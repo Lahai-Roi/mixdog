@@ -397,10 +397,10 @@ fn a_model_call_failure_is_a_sign_in_one_only_when_this_pcs_login_was_refused() 
 fn the_first_frame_of_the_ports_feed_is_the_ports_section_or_nothing() {
     let section = json!({ "section": "ports", "revision": 1, "value": [{ "port": 3000, "addresses": [], "process": null, "pid": null }] });
     let other = json!({ "section": "hosts", "revision": 1, "value": [] });
-    let listed = ports_snapshot(Some(&json!({ "feedId": "ports", "state": { "sections": [other, section] } })));
+    let listed = ports_snapshot(Some(&json!({ "feedId": "ports", "state": { "sections": [other, section] } }))).unwrap();
     assert_eq!(listed.iter().map(|port| port.port).collect::<Vec<_>>(), [3000]);
-    assert!(ports_snapshot(Some(&json!({ "feedId": "ports", "state": { "sections": [] } }))).is_empty());
-    assert!(ports_snapshot(None).is_empty());
+    assert!(ports_snapshot(Some(&json!({ "feedId": "ports", "state": { "sections": [] } }))).is_none());
+    assert!(ports_snapshot(None).is_none());
 }
 
 #[test]
@@ -1001,4 +1001,104 @@ async fn the_ports_panel_of_a_window_works_on_its_pool_link_for_the_window_s_lif
     view_until(&link, |state| *state == LinkState::Connected).await;
     assert!(Arc::ptr_eq(&rig.pool.get("box").expect("still pooled"), &link));
     assert_eq!(within(link.ports().forward(8100, None)).await.unwrap().remote_port, 8100);
+}
+
+#[tokio::test]
+async fn ports_already_open_at_the_first_snapshot_are_not_suggested_as_new() {
+    let rig = rig().await;
+    let (link, conn, _) = open_link(&rig).await;
+    mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(link.ports().list().detected, None);
+    assert!(link.ports().list().suggested.is_empty());
+    let viewing = {
+        let link = link.clone();
+        tokio::spawn(async move { link.view_ports(true).await })
+    };
+    let request = frame_of(&conn, "system/ports/subscribe").await;
+    conn.server_send(&json!({ "id": request["id"], "result": { "id": "sub-1", "mode": "snapshot", "epoch": "e1", "startSeq": 1 } }));
+    within(viewing).await.unwrap().unwrap();
+    // An unsampled snapshot before any real sample must not seed the baseline with an empty list.
+    conn.server_send(
+        &json!({ "method": "feed/snapshot", "params": { "feedId": "ports", "state": { "sections": [] } }, "feed": { "id": "ports", "epoch": "e1", "seq": 0 } }),
+    );
+    mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(link.ports().list().detected, None);
+    assert!(link.ports().list().suggested.is_empty());
+    conn.server_send(&json!({
+        "method": "system/ports/updated",
+        "params": { "section": "ports", "revision": 1, "value": [
+            { "port": 3000, "addresses": ["127.0.0.1"], "process": "node", "pid": 7 },
+            { "port": 5432, "addresses": ["127.0.0.1"], "process": "postgres", "pid": 9 }
+        ] },
+        "feed": { "id": "ports", "epoch": "e1", "seq": 1 }
+    }));
+    within(async {
+        while link.ports().list().detected.as_ref().is_none_or(|ports| ports.len() != 2) {
+            mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(link.ports().list().suggested.is_empty(), "ports open at the first sample are not new");
+    conn.server_send(&json!({
+        "method": "system/ports/updated",
+        "params": { "section": "ports", "revision": 2, "value": [
+            { "port": 3000, "addresses": ["127.0.0.1"], "process": "node", "pid": 7 },
+            { "port": 5432, "addresses": ["127.0.0.1"], "process": "postgres", "pid": 9 },
+            { "port": 8080, "addresses": ["127.0.0.1"], "process": "python", "pid": 11 }
+        ] },
+        "feed": { "id": "ports", "epoch": "e1", "seq": 2 }
+    }));
+    within(async {
+        while link.ports().list().detected.as_ref().is_none_or(|ports| ports.len() != 3) {
+            mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(link.ports().list().suggested, [8080]);
+}
+
+#[tokio::test]
+async fn a_sampled_first_snapshot_seeds_open_ports_without_suggesting_them() {
+    let rig = rig().await;
+    let (link, conn, _) = open_link(&rig).await;
+    let viewing = {
+        let link = link.clone();
+        tokio::spawn(async move { link.view_ports(true).await })
+    };
+    let request = frame_of(&conn, "system/ports/subscribe").await;
+    conn.server_send(&json!({ "id": request["id"], "result": { "id": "sub-1", "mode": "snapshot", "epoch": "e1", "startSeq": 1 } }));
+    within(viewing).await.unwrap().unwrap();
+    conn.server_send(&json!({
+        "method": "feed/snapshot",
+        "params": { "feedId": "ports", "state": { "sections": [
+            { "section": "ports", "revision": 1, "value": [
+                { "port": 3000, "addresses": ["127.0.0.1"], "process": "node", "pid": 7 },
+                { "port": 5432, "addresses": ["127.0.0.1"], "process": "postgres", "pid": 9 }
+            ] }
+        ] } },
+        "feed": { "id": "ports", "epoch": "e1", "seq": 0 }
+    }));
+    within(async {
+        while link.ports().list().detected.as_ref().is_none_or(|ports| ports.len() != 2) {
+            mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(link.ports().list().suggested.is_empty());
+    conn.server_send(&json!({
+        "method": "system/ports/updated",
+        "params": { "section": "ports", "revision": 2, "value": [
+            { "port": 3000, "addresses": ["127.0.0.1"], "process": "node", "pid": 7 },
+            { "port": 5432, "addresses": ["127.0.0.1"], "process": "postgres", "pid": 9 },
+            { "port": 5173, "addresses": ["127.0.0.1"], "process": "vite", "pid": 12 }
+        ] },
+        "feed": { "id": "ports", "epoch": "e1", "seq": 1 }
+    }));
+    within(async {
+        while link.ports().list().detected.as_ref().is_none_or(|ports| ports.len() != 3) {
+            mixdog_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(link.ports().list().suggested, [5173]);
 }

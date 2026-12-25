@@ -531,6 +531,7 @@ fn rig_shell(tokens: mixdog_rt::LaneTokens, elevation: Arc<dyn ElevationGate>, n
         windows: false,
         powershell,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(golden_ms),
     });
     let processes = Arc::new(FakeProcesses::default());

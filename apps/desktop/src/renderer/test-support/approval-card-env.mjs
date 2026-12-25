@@ -70,8 +70,10 @@ export async function mount(element) {
     title: () => doc.querySelector('.approval-title')?.textContent,
     requester: () => doc.querySelector('.approval-chip-name')?.textContent,
     // A pointer click (detail 1); keyboard activation clicks with detail 0.
-    click: (node, detail = 1) =>
-      act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail }))),
+    click: async (node, detail = 1) => {
+      await settle();
+      await act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail })));
+    },
     key: (key, options = {}, target = doc.activeElement || doc.body) =>
       act(async () =>
         target.dispatchEvent(

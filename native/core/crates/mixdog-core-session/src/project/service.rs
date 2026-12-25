@@ -37,6 +37,7 @@ use mixdog_scm::worktree::maintenance::CleanupOptions;
 use mixdog_scm::worktree::maintenance::SessionSource;
 use mixdog_scm::worktree::manager::Worktrees;
 use mixdog_scm::worktree::menu::branch_menu_entries;
+use mixdog_scm::worktree::removal::RemovalConsent;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -135,6 +136,11 @@ fn wire(failure: ScmFailure) -> CoreError {
         ScmFailure::Command { domain, text } => failed(domain, text),
         other => scm_error(other),
     }
+}
+
+/// What a removal's input agrees to lose.
+fn consent_of(input: &Map<String, Value>) -> RemovalConsent {
+    RemovalConsent { force: flag(input, "force"), found: text_of(input, "confirmedFound") }
 }
 
 /// `{ ...input }` of an action's input: a `null` cannot be destructured; anything that is not an
@@ -344,7 +350,7 @@ impl ProjectService {
 
     /// Delete managed worktree `entryId` from the worktree list, whoever owns it: a live owner or a
     /// session or background command working in the folder refuses; dirty or unmerged work needs
-    /// `force`.
+    /// `force`, or `confirmedFound`: the `found` of the refusal the person answered.
     async fn delete_worktree(&self, input: &Value, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         let input = fields(input, "entryId")?;
         let entry_id = text_of(&input, "entryId");
@@ -360,7 +366,7 @@ impl ProjectService {
         // The scope is read again under the admission, as the callback of `withManagementFolders` does.
         let live = (self.live)();
         let retained = self.sessions.stored_session_ids().await?;
-        let removed = self.worktrees.remove_orphaned(entry_id.as_deref().unwrap_or_default(), flag(&input, "force"), &live, &retained, true, cancel).await?;
+        let removed = self.worktrees.remove_orphaned(entry_id.as_deref().unwrap_or_default(), consent_of(&input), &live, &retained, true, cancel).await?;
         Ok(json!({ "removed": removed, "entryId": entry_id, "path": folder }))
     }
 
@@ -373,7 +379,7 @@ impl ProjectService {
         self.worktrees.set_archived_session_worktrees(&ids, flag(&input, "archived"), cancel).await
     }
 
-    /// The session's own worktree removal (`removeWorktree({ force, expectedRevision })`).
+    /// The session's own worktree removal (`removeWorktree({ force, confirmedFound, expectedRevision })`).
     async fn remove_worktree(&self, params: &p::ProjectRemoveWorktreeParams, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         let Some(thread) = &params.thread_id else { return Err(ScmFailure::invalid("threadId", "the thread whose worktree to remove")) };
         let input = match &params.input {
@@ -381,7 +387,7 @@ impl ProjectService {
             None => Map::new(),
         };
         let expected = input.get("expectedRevision").and_then(Value::as_u64);
-        self.workspaces.remove_worktree(thread.as_str(), flag(&input, "force"), expected, false, cancel).await
+        self.workspaces.remove_worktree(thread.as_str(), consent_of(&input), expected, false, cancel).await
     }
 
     /// Measured shadow-snapshot usage for one registered Project without initializing storage.

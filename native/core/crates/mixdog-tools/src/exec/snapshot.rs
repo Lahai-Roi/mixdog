@@ -55,6 +55,8 @@ pub struct Snapshots {
     waiters: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     wait_entered: tokio::sync::Notify,
+    #[cfg(test)]
+    lane_submits: std::sync::atomic::AtomicUsize,
 }
 
 struct FlightGuard<'a> {
@@ -190,20 +192,44 @@ impl Snapshots {
         let config = PathBuf::from(config_file(request.shell_path, &home));
         let dir = request.data_dir.join("shell-snapshots");
         let sweep = !self.swept.swap(true, Ordering::AcqRel);
-        let (sweep_dir, config_probe) = (dir.clone(), config.clone());
+        let shell_prefix = format!("{}|", request.shell_path);
+        let cached_hint: Option<(String, PathBuf)> = {
+            let cache = lock(&self.cache);
+            cache.iter().find(|(k, _)| k.starts_with(&shell_prefix)).map(|(k, v)| (k.clone(), v.clone()))
+        };
+        let (sweep_dir, config_probe, shell_path_owned) = (dir.clone(), config.clone(), request.shell_path.to_owned());
+        #[cfg(test)]
+        self.lane_submits.fetch_add(1, Ordering::Relaxed);
         let probe = request
             .lane
             .submit(request.cancel, move |_| {
                 if sweep {
                     sweep_stale(&sweep_dir);
                 }
-                rc_state(&config_probe)
+                let (config_exists, mtime, size) = rc_state(&config_probe);
+                let key = format!("{shell_path_owned}|{mtime}|{size}");
+                let hint_check = match cached_hint {
+                    Some((hint_key, hint_path)) if hint_key == key => Some((hint_path.clone(), hint_path.exists())),
+                    _ => None,
+                };
+                (config_exists, key, hint_check)
             })
             .ok()?
             .await
             .ok()?;
-        let (config_exists, mtime, size) = probe;
-        let key = format!("{}|{mtime}|{size}", request.shell_path);
+        let (config_exists, key, hint_check) = probe;
+        if let Some((hint_path, present)) = hint_check {
+            if present {
+                if lock(&self.cache).get(&key) == Some(&hint_path) {
+                    return Some(hint_path);
+                }
+            } else {
+                let mut cache = lock(&self.cache);
+                if cache.get(&key) == Some(&hint_path) {
+                    cache.remove(&key);
+                }
+            }
+        }
         loop {
             if request.cancel.is_cancelled() {
                 return None;
@@ -232,6 +258,8 @@ impl Snapshots {
                 Action::Failed => return None,
                 Action::Cached(path) => {
                     let probe = path.clone();
+                    #[cfg(test)]
+                    self.lane_submits.fetch_add(1, Ordering::Relaxed);
                     let present = request.lane.submit(request.cancel, move |_| probe.exists()).ok()?.await.ok()?;
                     if present {
                         return Some(path);
@@ -294,7 +322,7 @@ impl Snapshots {
     /// bash-completion's `find` subshells, which leak on a timeout kill).
     async fn run(&self, request: &SnapshotRequest<'_>, path: &Path, config: Option<String>) -> Option<PathBuf> {
         let script = snapshot_script(request.shell_path, &path.to_string_lossy(), config.as_deref(), request.launcher_dir);
-        let handle = ProcessHandle(format!("snapshot-{}", request.call));
+        let handle = ProcessHandle(format!("snapshot-{}", super::task_id_of(&request.thread, &request.call)));
         let spawn = SpawnRequest {
             handle: handle.clone(),
             command: CommandSpec::Argv { program: request.shell_path.to_owned(), args: vec!["-c".into(), "-l".into(), script] },
@@ -654,6 +682,61 @@ mod tests {
         mixdog_rt::time::timeout(Duration::from_secs(5), spawn_rx.wait_for(|&n| n >= 2)).await.expect("follower retried as new leader").unwrap();
         release_tx.send(true).unwrap();
         assert!(follower.await.unwrap().is_some(), "follower must retry and succeed after leader cancellation");
+        assert_eq!(mock.spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_snapshot_hit_uses_one_lane_job_and_rebuilds_if_deleted() {
+        let tokens = mixdog_rt::testing::tokens();
+        let data = tempfile::tempdir().unwrap();
+        let cwd = AbsPath::new(data.path().to_path_buf()).unwrap();
+        let (mock, _spawn_rx, release_tx) = SingleFlightProcesses::new();
+        release_tx.send(true).unwrap();
+        let processes: Arc<dyn ProcessManager> = mock.clone();
+        let snapshots = Arc::new(Snapshots::default());
+        let shell_path = data.path().join("fakebash").to_string_lossy().into_owned();
+        let cancel = CancellationToken::new();
+
+        let call_get = |id: &str| {
+            let snapshots = Arc::clone(&snapshots);
+            let processes = Arc::clone(&processes);
+            let cancel = cancel.clone();
+            let cwd = cwd.clone();
+            let data_dir = data.path().to_path_buf();
+            let shell_path = shell_path.clone();
+            let id = id.to_owned();
+            async move {
+                snapshots
+                    .get(SnapshotRequest {
+                        processes: &processes,
+                        lane: tokens.spawn_io,
+                        cancel: &cancel,
+                        shell_path: &shell_path,
+                        data_dir: &data_dir,
+                        launcher_dir: "",
+                        cwd,
+                        thread: ThreadId::from("t"),
+                        call: ToolCallId::from(id),
+                    })
+                    .await
+            }
+        };
+
+        let first = call_get("c1").await.expect("first snapshot created");
+        assert!(first.exists());
+        assert_eq!(mock.spawns.load(Ordering::SeqCst), 1);
+
+        // Cached hit must verify rc_state + snapshot existence in 1 lane job (was 2).
+        snapshots.lane_submits.store(0, Ordering::Release);
+        let second = call_get("c2").await.expect("cached snapshot hit");
+        assert_eq!(second, first);
+        assert_eq!(snapshots.lane_submits.load(Ordering::Acquire), 1, "cached hit must submit 1 lane job, not 2");
+        assert_eq!(mock.spawns.load(Ordering::SeqCst), 1);
+
+        // If the cached snapshot file is removed from disk, the next get() detects it and rebuilds.
+        std::fs::remove_file(&first).unwrap();
+        let third = call_get("c3").await.expect("rebuilt after delete");
+        assert!(third.exists());
         assert_eq!(mock.spawns.load(Ordering::SeqCst), 2);
     }
 }

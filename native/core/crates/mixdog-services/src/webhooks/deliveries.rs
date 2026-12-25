@@ -9,20 +9,29 @@ pub fn extract_delivery_id(headers: &Headers) -> Option<&str> {
     ["x-github-delivery", "x-delivery-id", "x-request-id"].into_iter().find_map(|h| headers.get(h).map(String::as_str).filter(|v| !v.is_empty()))
 }
 
+const CONTENT_ID_PREFIX: &str = "body-sha256-";
+
 pub fn content_delivery_id(raw_body: &[u8]) -> String {
     let digest = Sha256::digest(raw_body);
-    format!("body-sha256-{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("{CONTENT_ID_PREFIX}{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 /// The claim identity. Keying on the digest alone would suppress two distinct deliveries of
 /// identical content forever; binding the sender's id keeps replays of one captured
-/// delivery duplicates while repeated legitimate payloads stay distinct.
-pub fn delivery_id(headers: &Headers, raw_body: &[u8]) -> String {
+/// delivery duplicates while repeated legitimate payloads stay distinct. Telegram and Stripe
+/// send no id header but number every event inside its body.
+pub fn delivery_id(headers: &Headers, raw_body: &[u8], parser: Option<&str>) -> String {
     let digest = content_delivery_id(raw_body);
-    match extract_delivery_id(headers) {
+    match extract_delivery_id(headers).or(parser.filter(|p| matches!(*p, "telegram" | "stripe"))) {
         Some(source) => format!("{}:{digest}", mixdog_js::slice_utf16(source, 120)),
         None => digest,
     }
+}
+
+/// Whether nothing but the content names the delivery `id` (a bare [`content_delivery_id`]): the same body again may be the
+/// sender's retry or a new event.
+pub fn named_by_content_only(id: &str) -> bool {
+    id.strip_prefix(CONTENT_ID_PREFIX).is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub fn headers_summary(headers: &Headers) -> Value {
@@ -55,9 +64,14 @@ mod tests {
     #[test]
     fn id_binds_sender_id_to_the_body_digest() {
         let empty_digest = "body-sha256-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        assert_eq!(delivery_id(&h(&[]), b""), empty_digest);
-        assert_eq!(delivery_id(&h(&[("x-github-delivery", "d1")]), b""), format!("d1:{empty_digest}"));
-        assert_eq!(delivery_id(&h(&[("x-request-id", "r")]), b"").split(':').next(), Some("r"));
+        assert_eq!(delivery_id(&h(&[]), b"", Some("generic")), empty_digest);
+        assert_eq!(delivery_id(&h(&[("x-github-delivery", "d1")]), b"", None), format!("d1:{empty_digest}"));
+        assert_eq!(delivery_id(&h(&[("x-request-id", "r")]), b"", Some("telegram")).split(':').next(), Some("r"));
+        assert_eq!(delivery_id(&h(&[]), b"", Some("telegram")), format!("telegram:{empty_digest}"));
+        assert!(named_by_content_only(empty_digest));
+        for sent in ["d1", &format!("d1:{empty_digest}"), &format!("{empty_digest}:{empty_digest}"), "body-sha256-d1"] {
+            assert!(!named_by_content_only(sent), "{sent}");
+        }
     }
 
     #[test]

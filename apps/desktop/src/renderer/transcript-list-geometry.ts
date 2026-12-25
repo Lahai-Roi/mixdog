@@ -95,6 +95,13 @@ function setRoom(element: HTMLElement, side: 'marginBottom' | 'top' | 'height', 
   element.style[side] = next > 0 ? `${next}px` : '';
 }
 
+/** Whether `endRowOnPixel(element, box)` will change `element.style.marginBottom`. */
+export function willEndRowOnPixelChangeMargin(element: HTMLElement, box: RowBox): boolean {
+  const room = rowSize(box) - box.height;
+  const next = room * pixelRatio() < LAYOUT_UNIT / 2 ? 0 : laidOutLength(room);
+  return Math.abs((Number.parseFloat(element.style.marginBottom) || 0) - next) >= LAYOUT_UNIT / 8;
+}
+
 /** Ends the row `element`, laid out as `box`, on a whole device pixel; the size it then takes, which the list's model holds
  *  it at. A scroll offset is a whole number of them, so rows ending in between left a followed view a different fraction off
  *  its end at every height: what stands under them moved up and down by it. The status line it ends in starts on one too. */

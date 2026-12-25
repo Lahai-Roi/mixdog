@@ -12,6 +12,7 @@ impl SessionActor {
         {
             self.fail_all(error);
         }
+        self.ask_repair();
         if !self.hand_off() {
             return;
         }
@@ -40,7 +41,8 @@ impl SessionActor {
 
     /// `false` when the durability task is gone and every entry was failed.
     pub(super) fn hand_off(&mut self) -> bool {
-        let units = if self.draft_fenced() { Vec::new() } else { self.outbox.handoff(self.ch.dur_tx.capacity(), std::mem::take(&mut self.retry_due)) };
+        let held = self.draft_fenced() || self.repairing.as_ref().is_some_and(|repairing| repairing.records.is_some());
+        let units = if held { Vec::new() } else { self.outbox.handoff(self.ch.dur_tx.capacity(), std::mem::take(&mut self.retry_due)) };
         for unit in units {
             let msg = ToDurability::Append { generation: self.generation, records: unit.records };
             if self.ch.dur_tx.try_send(msg).is_err() {
@@ -367,6 +369,7 @@ impl SessionActor {
             FromDurability::Pending(pending) => self.pending = pending,
             FromDurability::Retried(result) => self.durability_retried(result),
             FromDurability::Redacted => {}
+            FromDurability::Repaired(result) => self.repaired(result),
         }
     }
 
@@ -411,6 +414,9 @@ impl SessionActor {
             );
         }
         if !self.outbox.has_unsaved() {
+            if let Some(mark) = self.mark_after_save.take() {
+                mark.clear();
+            }
             for rid in std::mem::take(&mut self.drafts_after_save) {
                 self.ended_drafts.remove(&rid);
                 self.draft_push(super::super::turn_draft::DraftWrite::Remove { rid }, None);

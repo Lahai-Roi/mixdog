@@ -51,13 +51,14 @@ fn a_failed_run_leaves_the_document_that_was_there() {
 }
 
 #[test]
-fn an_existing_deck_or_pdf_is_not_replaced_without_overwrite_and_nothing_runs() {
+fn an_existing_document_is_not_replaced_without_overwrite_and_nothing_runs() {
     let office = Harness::new();
-    for (path, html) in [ROUTES[0], ROUTES[3]] {
+    for (path, html) in ROUTES {
         office.put(path, "existing bytes");
         let text = office.text_of(json!({ "action": "author", "path": path, "script": html }), false).replace('\\', "/");
         assert!(
-            text.starts_with("Error: author target already exists: ") && text.ends_with(&format!("/{path}; pass overwrite:true to replace it")),
+            text.starts_with("Error: author target already exists: ")
+                && text.ends_with(&format!("/{path}; pass overwrite:true to replace it, or another path to keep it")),
             "{path}: {text}"
         );
         assert!(!text.contains("no browser here"), "{path}: the check comes before the browser is asked for");

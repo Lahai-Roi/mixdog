@@ -8,7 +8,8 @@ import {
   sessionDiffSetCapped,
   utf8ByteLength,
 } from './session-diff-model';
-import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
+import { defaultSessionLaneStore, useSessionLaneSelector } from './session-lane-store';
+import type { Snapshot } from './desktop-types';
 import {
   fileIdentity,
   listedTurnChanges,
@@ -83,6 +84,8 @@ function turnRows(files: readonly TurnChangesFile[], root: string, patches: Patc
  *  every file's, null = none yet). Only a file the list names is asked for,
  *  each read keeps its own outcome, and a read of an earlier generation (a
  *  history epoch: Undo / Reapply / Delete history; a Refresh) changes nothing. */
+const selectLaneItems = (snapshot: Snapshot | null) => snapshot?.items;
+
 export function useSessionDiffTurn({
   sessionId,
   checkpointId,
@@ -110,8 +113,14 @@ export function useSessionDiffTurn({
   const patches = useMemo(() => (held.generation === generation ? held : noPatches(generation)), [held, generation]);
   // Older records' counts come from the transcript, as on the card.
   const needsCounts = files.some((file) => file.unmeasured);
-  const lane = useSessionLane(sessionId, defaultSessionLaneStore, undefined, needsCounts);
-  const items = needsCounts ? lane?.items : undefined;
+  const laneItems = useSessionLaneSelector(
+    sessionId,
+    selectLaneItems,
+    defaultSessionLaneStore,
+    Object.is,
+    needsCounts
+  );
+  const items = needsCounts ? laneItems : undefined;
   const all = useMemo(
     () => (reply ? turnRows(listedTurnChanges(files, items, undefined, root), root, patches) : NO_ROWS),
     [reply, files, items, root, patches]

@@ -57,7 +57,7 @@ impl BatchHost for World {
     }
 }
 
-struct NoNetwork;
+pub struct NoNetwork;
 
 impl Fetch for NoNetwork {
     fn get(&self, request: &FetchRequest<'_>) -> Result<FetchResponse, String> {

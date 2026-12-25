@@ -6,7 +6,7 @@ import { decodeRelayBinaryFrame, encodeRelayBinaryFrame } from './relay-binary-f
 import { DESKTOP_HANDSHAKE_STALLED_CLOSE, DESKTOP_OFFLINE_CLOSE } from './relay-close-codes.mjs';
 import { failMediaPending, forwardMediaFrame } from './relay-media-proxy.mjs';
 import { cleanName } from './pair-codes.mjs';
-import { APPROVED_CLAIM_RETAIN_MS, EXPIRED_CLAIM_RETAIN_MS } from './relay-pairing.mjs';
+import { APPROVED_CLAIM_RETAIN_MS, EXPIRED_CLAIM_RETAIN_MS, claimReplaced } from './relay-pairing.mjs';
 import {
   bindNativeToken,
   dropNativeBindings,
@@ -202,17 +202,28 @@ function approveClaim({ store, deviceId, claims }, message) {
 function denyClaim({ deviceId, claims }, message) {
   if (typeof message.claimId !== 'string') return;
   const claim = claims?.get(message.claimId);
-  if (claim && claim.deviceId === deviceId) claim.status = 'denied';
+  if (!claim || claim.deviceId !== deviceId) return;
+  if (claim.status === 'pending') claim.replaced = claimReplaced(claims, claim);
+  claim.status = 'denied';
 }
 
-function listClients({ store, deviceId, socket, entry, sendJson }, message) {
+function listClients({ store, deviceId, socket, entry, sendJson, claims }, message) {
   if (typeof message.requestId !== 'string') return;
   const online = new Set([...entry.clients.values()].map((phone) => phone.browserClientId).filter(Boolean));
-  sendJson(socket, {
-    type: 'clients-list',
-    requestId: message.requestId,
-    clients: store.listClients(deviceId, online),
-  });
+  const clients = store.listClients(deviceId, online);
+  // A desktop that asks behind its approval learns whether the claim was
+  // approved: the client's other fields change without it too.
+  // One not held here (this relay restarted, or its phone has used the token)
+  // is `unknown` in every row, which is no refusal.
+  if (typeof message.claimId === 'string') {
+    const claim = claims?.get(message.claimId);
+    const held = claim?.deviceId === deviceId;
+    for (const row of clients) {
+      if (!held) row.claim = 'unknown';
+      else if (row.id === claim.clientId) row.claim = claim.status;
+    }
+  }
+  sendJson(socket, { type: 'clients-list', requestId: message.requestId, clients });
 }
 
 function revokeClient({ store, deviceId, socket, entry, sendJson, nativeBindings, webPush }, message) {
@@ -233,7 +244,9 @@ function revokeClient({ store, deviceId, socket, entry, sendJson, nativeBindings
   sendJson(socket, {
     type: 'client-revoked',
     requestId: message.requestId,
-    ok: removed,
+    // A client that is not there is unpaired: the desktop asks again when the
+    // first answer was lost, and must not be refused for ever.
+    ok: removed || !store.hasClient(deviceId, message.clientId),
   });
 }
 

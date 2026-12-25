@@ -29,7 +29,7 @@ import { activeSessionTerminalId, openSessionTerminalTab } from '../session-term
 import type { DesktopSessionSummary } from '../../shared/contract';
 import type { DesktopTerminalRunRequest } from '../../shared/terminal-command';
 import { handleTerminalRunRequest, onTerminalRevealRequested, requestTerminalFocus } from '../terminal-command-request';
-import { onVisualizeEmptied, onVisualizeRevealRequested } from '../visualize-store';
+import { onVisualizeEmptied, onVisualizeRevealRequested } from '../visualize-store-bridge';
 import { useStableEvent } from '../use-stable-event';
 import { useShownView, viewLabel } from '../view-change-log';
 import { desktopFeatureEnabled } from '../desktop-feature-config';

@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BOT_DELETED_EVENT } from '../agent-profile-actions';
 import { closeSessionTabsEverywhere } from '../session-tab-cleanup';
 import { sessionDisplayTitle } from '../session-display-title';
@@ -7,6 +7,8 @@ import { t } from '../i18n';
 import type { WorkspaceTab } from '../navigation';
 import type { DesktopSessionSummary } from '../../shared/contract';
 import { isIncompleteCatalogError } from '../../shared/session-catalog';
+import { isRemoteCallTimeoutError } from '../remote-call-deadline';
+import { onceConnected } from '../remote-connection-state';
 
 export function retitleSessionTabs(tabs: WorkspaceTab[], sessions: readonly DesktopSessionSummary[]): WorkspaceTab[] {
   let byId: Map<string, DesktopSessionSummary> | null = null;
@@ -30,14 +32,39 @@ type SessionActivityOptions = Pick<
   'sessions' | 'setTabs' | 'refreshSessions'
 > & {
   setSessionCatalogReady: (ready: boolean) => void;
+  /** Whether the last read of the session list failed. */
+  setSessionListFailed: (failed: boolean) => void;
   closePaneTab: (key: string) => void;
 };
+
+/** What the start knows of the session list. A failed read is made good by any whole list (`onListed`), whoever asked for it,
+ *  before the failure or after. */
+export function useSessionListState() {
+  const [sessionCatalogReady, setSessionCatalogReady] = useState(false);
+  const [sessionListFailed, setFailed] = useState(false);
+  const listed = useRef(false);
+  const failed = useRef(false);
+  const setSessionListFailed = useCallback((value: boolean) => {
+    failed.current = value && !listed.current;
+    setFailed(failed.current);
+    // A transition, as the list that came may still be one: the two render together.
+    if (value && listed.current) startTransition(() => setSessionCatalogReady(true));
+  }, []);
+  const onListed = useCallback(() => {
+    listed.current = true;
+    if (!failed.current) return;
+    setSessionListFailed(false);
+    setSessionCatalogReady(true);
+  }, [setSessionListFailed]);
+  return { sessionCatalogReady, setSessionCatalogReady, sessionListFailed, setSessionListFailed, onListed };
+}
 
 export function useAppSessionActivity({
   sessions,
   setTabs,
   refreshSessions,
   setSessionCatalogReady,
+  setSessionListFailed,
   closePaneTab,
 }: SessionActivityOptions) {
   const runningAutomationNames = useMemo(() => {
@@ -65,19 +92,22 @@ export function useAppSessionActivity({
     return () => window.removeEventListener(BOT_DELETED_EVENT, onBotDeleted);
   }, [setTabs, closePaneTab]);
   useEffect(() => {
-    let live = true;
+    const mount = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Child pane effects commit first, keeping visible reads ahead of this
     // lightweight catalog reconciliation in the worker queue.
     const read = (attempt: number): void => {
-      void refreshSessions().then(
+      void onceConnected(() => refreshSessions(), mount.signal).then(
         () => {
-          if (live) setSessionCatalogReady(true);
+          if (mount.signal.aborted) return;
+          setSessionListFailed(false);
+          setSessionCatalogReady(true);
         },
         (error: unknown) => {
-          if (!live) return;
-          // A host that showed its first page and then failed to finish the list leaves the catalog incomplete: not ready, read again.
-          if (isIncompleteCatalogError(error))
+          if (mount.signal.aborted) return;
+          setSessionListFailed(true);
+          // A list that was cut short or got no answer is still to be read: the catalog is not ready.
+          if (isIncompleteCatalogError(error) || isRemoteCallTimeoutError(error))
             timer = setTimeout(() => read(attempt + 1), Math.min(30_000, 1_000 * 2 ** attempt));
           else setSessionCatalogReady(true);
         }
@@ -85,9 +115,9 @@ export function useAppSessionActivity({
     };
     read(0);
     return () => {
-      live = false;
+      mount.abort();
       clearTimeout(timer);
     };
-  }, [refreshSessions, setSessionCatalogReady]);
+  }, [refreshSessions, setSessionCatalogReady, setSessionListFailed]);
   return { runningAutomationNames };
 }

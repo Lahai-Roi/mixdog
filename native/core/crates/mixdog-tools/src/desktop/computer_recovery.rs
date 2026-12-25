@@ -340,7 +340,7 @@ mod tests {
     /// (`capture_*`, `privileged_worker_*`, `msaa_*`, `focus_required`, ...) belong here because `error-recovery.mjs` never named them.
     /// So do the remote screen's input codes (`cursor_unavailable`, `out_of_bounds`, `protocol_error`: `--screen-input` answers the
     /// desktop, never the model) and the JPEG encoder's own `wic` failure, which falls back to PNG and never reaches a reply.
-    const WITHOUT_RECOVERY: [&str; 57] = [
+    const WITHOUT_RECOVERY: [&str; 58] = [
         "a11y_action_failed",
         "a11y_value_failed",
         "accessibility_blocked_by_integrity",
@@ -360,6 +360,7 @@ mod tests {
         "capture_wgc_unavailable",
         "capture_withheld",
         "clipboard_unavailable",
+        "clipboard_withheld",
         // The native elevation pipe now emits the same pre-dispatch capacity
         // refusal as Node's worker pool; Node gives it no recovery action.
         "computer_capacity_exhausted",

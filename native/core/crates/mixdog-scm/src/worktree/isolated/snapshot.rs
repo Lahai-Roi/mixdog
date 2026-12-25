@@ -182,7 +182,7 @@ impl IsolatedWorkers {
             self.worktrees.scm().git.run(&uncancelled, &top_level, &["worktree", "lock", "--reason", &reason, &target]).await.map_err(map_scm_error)?;
 
             // Materialize Lead's exact working tree and staged index into the worker's detached checkout.
-            self.worktrees.write_snapshot(&worktree_root, &baseline, Some(&head_tree), false, &uncancelled).await.map_err(map_scm_error)?;
+            self.worktrees.write_snapshot(&worktree_root, &baseline, Some(&head_tree), &uncancelled).await.map_err(map_scm_error)?;
 
             // Release the repository lock before applying includes and running dependency setup
             // (which may run package managers for minutes).

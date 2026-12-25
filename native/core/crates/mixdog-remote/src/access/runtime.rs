@@ -30,7 +30,7 @@ use crate::identity::{
     rotate_e2ee_identity, rotate_pairing_token,
 };
 use crate::leg::caps::{NativePlatform, RelayCaps};
-use crate::leg::control::{ControlError, ControlRequests};
+use crate::leg::control::{ControlError, ControlRequests, REVOKE_TIMEOUT};
 use crate::leg::frame::{Payload, encode_binary_frame, json_frame};
 use crate::leg::inbound::Inbound;
 use crate::leg::socket::{LegConfig, LegEvent, Outgoing, revoke_registration, run_leg, validated_relay_url};
@@ -292,6 +292,69 @@ pub struct RuntimeConfig {
 struct PendingClaim {
     request: ClaimRequest,
     cancel: CancellationToken,
+    /// An approval of an earlier request of this client, which this one replaced, went out and nothing confirmed it.
+    doubted: bool,
+    /// How the relay listed the client ahead of this claim's first approval, from when that went out until it is known what became
+    /// of it.
+    before: Option<Registration>,
+    /// An answer is under way. The claim stays listed meanwhile, so that a newer request of its phone replaces it like any other.
+    answering: bool,
+    /// Its phone connected during that answer, which only the approval can have let it do.
+    opened: bool,
+}
+
+impl PendingClaim {
+    /// The client may have access by an approval nothing confirmed: a denial has to take it back.
+    fn maybe_approved(&self) -> bool {
+        self.doubted || self.before.is_some()
+    }
+}
+
+/// The `lastSeenAt` a relay lists a client with, `None` when it does not list it. Registering the client sets it anew.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Registration(Option<i64>);
+
+impl Registration {
+    fn of(rows: &Value, client_id: &str) -> Self {
+        Self(parse_client_list(rows).iter().find(|row| row.id == client_id).map(|row| row.last_seen_at))
+    }
+}
+
+/// The one answer under way for a prompt: however it ends, a prompt it leaves open takes another.
+struct Answering {
+    inner: Arc<Inner>,
+    claim_id: String,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let Some(pending) = self.inner.state().pending_claims.get_mut(&self.claim_id) {
+            pending.answering = false;
+        }
+    }
+}
+
+/// Whether the relay took the approval it was sent ahead of the listing `rows`, asked for with the claim: `None` when it no longer
+/// holds the claim (it restarted, or the phone has used the approval), which is neither a yes nor a no.
+fn approval_taken(rows: &Value, client_id: &str, before: Registration) -> Option<bool> {
+    let row = rows.as_array().and_then(|rows| rows.iter().find(|row| row["id"] == client_id));
+    let Some(row) = row else { return Some(false) };
+    match row["claim"].as_str() {
+        Some("unknown") => None,
+        Some(status) => Some(status == "approved"),
+        // An earlier relay does not say it: how it lists the phone is all there is.
+        None => Some(Registration::of(rows, client_id) != before),
+    }
+}
+
+/// The relay's listing, asked for in the queue place `room`, with what became of the claim `claim_id`.
+async fn list_in(live: &Live, room: mpsc::OwnedPermit<Outgoing>, claim_id: &str) -> Result<Value, ControlError> {
+    let send = |envelope: Value| {
+        room.send(Outgoing::Text(envelope.to_string()));
+        true
+    };
+    let claim = Map::from_iter([("claimId".to_owned(), json!(claim_id))]);
+    live.controls.request("list-clients", claim, send).await
 }
 
 /// Everything that exists while a leg is up (or being redialed).
@@ -864,7 +927,8 @@ impl Inner {
         let (running, connected, claims, live, online) = {
             let state = self.state();
             let now = now_ms();
-            let claims: Vec<Value> = state.pending_claims.values().filter(|p| p.request.expires_at > now).map(|p| claim_value(&p.request)).collect();
+            let claims: Vec<Value> =
+                state.pending_claims.values().filter(|p| p.request.expires_at > now).map(|p| claim_value(&p.request, p.maybe_approved())).collect();
             (state.live.is_some(), state.connected && state.listed, claims, state.live.clone(), state.online.clone())
         };
         let settings = self.cfg.settings.read();
@@ -1394,8 +1458,12 @@ impl RemoteRuntime {
     /// pending removals marked, as 1.5.5 showed it.
     pub async fn list_clients(&self) -> Result<Vec<Value>, RemoteError> {
         let rows = self.control("list-clients", Map::new()).await?;
+        self.take_listing(&rows).await
+    }
+
+    async fn take_listing(&self, rows: &Value) -> Result<Vec<Value>, RemoteError> {
         let device_keys = self.inner.device_keys();
-        let listed: Vec<ClientInfo> = parse_client_list(&rows).into_iter().filter(|row| !device_keys || is_credential_id(&row.id)).collect();
+        let listed: Vec<ClientInfo> = parse_client_list(rows).into_iter().filter(|row| !device_keys || is_credential_id(&row.id)).collect();
         {
             let mut state = self.inner.state();
             if state.live.is_some() && state.connected {
@@ -1590,6 +1658,28 @@ impl RemoteRuntime {
         self.inner.cfg.events.device_forgotten(credential_id).await;
     }
 
+    /// Asks the relay to unpair `id`. An unpair it did before, whose answer was lost, is refused by some relays when asked again: one
+    /// that no longer lists the device has done it.
+    async fn unpaired_at_relay(&self, id: &str) -> bool {
+        if self.control("revoke-client", revoke_payload(id)).await.is_ok() {
+            return true;
+        }
+        let listed = self.control("list-clients", Map::new()).await;
+        listed.is_ok_and(|rows| rows.is_array() && parse_client_list(&rows).iter().all(|row| row.id != id))
+    }
+
+    /// Sends the revocation queued for `id`, if it is still queued, and takes it off the queue once the relay did it.
+    async fn apply_revocation(&self, id: &str) {
+        let Ok(roster) = self.inner.roster().await else { return };
+        // Checked right before the send: an entry withdrawn meanwhile is not sent.
+        let Some(revocation) = lock(&roster).revocation(id) else { return };
+        if self.unpaired_at_relay(id).await {
+            self.forget_device(id).await;
+            let applied = id.to_owned();
+            let _ = self.inner.with_roster(move |roster, lane| roster.applied(lane, &applied, revocation)).await;
+        }
+    }
+
     /// Revocations queued while access was off or the relay down, applied once the relay answers.
     async fn drain_pending_revokes(&self) {
         for _attempt in 0..80 {
@@ -1603,13 +1693,7 @@ impl RemoteRuntime {
             }
             let queued = lock(&roster).pending();
             for id in queued {
-                // Checked right before the send: an entry withdrawn meanwhile is not sent.
-                let Some(revocation) = lock(&roster).revocation(&id) else { continue };
-                if self.control("revoke-client", revoke_payload(&id)).await.is_ok() {
-                    self.forget_device(&id).await;
-                    let applied = id.clone();
-                    let _ = self.inner.with_roster(move |roster, lane| roster.applied(lane, &applied, revocation)).await;
-                }
+                self.apply_revocation(&id).await;
             }
             self.inner.refresh();
             return;
@@ -1640,43 +1724,215 @@ impl RemoteRuntime {
 
     /// The window answered an approval prompt. False when no such prompt is open.
     pub async fn resolve_claim(&self, claim_id: &str, approved: bool) -> Result<bool, RemoteError> {
-        let Some(pending) = self.inner.drop_claim(claim_id) else { return Ok(false) };
-        pending.cancel.cancel();
-        let live = self.inner.live().ok().filter(|_| approved);
-        let client = live.as_ref().and_then(|_| self.inner.state().claims.approvable(claim_id).map(str::to_owned));
-        // The approval is in the device book before it leaves: the phone's first hello is checked against its secret, after a restart
-        // too. One that cannot be written is not sent; the claim is denied and the window told.
-        let (answer, written) = match (live, client) {
-            // Device keys off: 1.5.5's approval, the pairing material alone. Approving the device again is an explicit re-pair: an
-            // unpair still queued for it is withdrawn (the next drain would revoke the new pairing) before the approval leaves, so the
-            // device's first connection is not refused as unpaired.
-            (Some(live), Some(client)) if !self.inner.device_keys() => {
-                let answer = self.inner.state().claims.approve(claim_id, &live.identity.pairing(), None);
-                if answer.get("type").and_then(Value::as_str) == Some("claim-approve") {
-                    let _ = self.inner.with_roster(move |roster, lane| roster.repaired(lane, &client)).await;
-                }
-                (answer, Ok(()))
-            }
-            (Some(live), Some(client)) => {
-                let (secret, digest) = crate::e2ee::approval_secret();
-                match self.inner.with_roster(move |roster, lane| roster.approved(lane, &client, &digest, book_time())).await {
-                    Ok(Ok(())) => (self.inner.state().claims.approve(claim_id, &live.identity.pairing(), Some(&secret)), Ok(())),
-                    Ok(Err(error)) => (crate::clients::claims::deny(claim_id), Err(RemoteError::from(error))),
-                    Err(error) => (crate::clients::claims::deny(claim_id), Err(error)),
-                }
-            }
-            _ => (crate::clients::claims::deny(claim_id), Ok(())),
+        if approved { self.allow_claim(claim_id).await } else { self.deny_claim(claim_id).await }
+    }
+
+    /// True once the relay lists the phone as registered by this approval, or a phone only the approval can let in connected. Otherwise
+    /// it is an error and the prompt stays open.
+    async fn allow_claim(&self, claim_id: &str) -> Result<bool, RemoteError> {
+        let Some(_answering) = self.begin_answer(claim_id) else { return Ok(false) };
+        let (live, connected, client_id, before) = {
+            let state = self.inner.state();
+            let Some(pending) = state.pending_claims.get(claim_id) else { return Ok(false) };
+            (state.live.clone(), state.connected, pending.request.client_id.clone(), pending.before)
         };
-        let approving = answer.get("type").and_then(Value::as_str) == Some("claim-approve");
-        let sent = self.inner.cfg.link.send(&answer);
+        let live = live.filter(|_| connected).ok_or(ControlError::NotConnected)?;
+        let connection = lock(&live.connection).clone();
+        let link = self.inner.cfg.link.clone();
+        // Room for the approval and the listings ahead of it and behind it; a queue that is only full is waited for.
+        let rooms = mixdog_rt::time::timeout(REVOKE_TIMEOUT, async { Some((link.reserve().await?, link.reserve().await?, link.reserve().await?)) }).await;
+        let (first_room, approval_room, listing_room) = rooms.map_err(|_| ControlError::TimedOut)?.ok_or(ControlError::NotConnected)?;
+        // A phone may be listed already. The first approval's listing stands for the ones after it: that approval may be the one taken.
+        let before = match before {
+            Some(before) => before,
+            None => Registration::of(&list_in(&live, first_room, claim_id).await?, &client_id),
+        };
+        if !self.inner.state().pending_claims.contains_key(claim_id) {
+            return Ok(false);
+        }
+        let refusal = match self.make_approval(&live, claim_id).await {
+            Ok(Some(answer)) => {
+                let doubted = {
+                    let mut state = self.inner.state();
+                    // It expired, or a newer request of its phone replaced it: the relay was told no.
+                    let Some(pending) = state.pending_claims.get_mut(claim_id) else { return Ok(false) };
+                    pending.before = Some(before);
+                    approval_room.send(Outgoing::Text(answer.to_string()));
+                    pending.doubted
+                };
+                let listed = list_in(&live, listing_room, claim_id).await;
+                // A listing answered on a later connection says nothing about an approval written to the one before.
+                let listed = listed.and_then(|rows| if connection.is_cancelled() { Err(ControlError::NotConnected) } else { Ok(rows) });
+                return self.settle_approval(claim_id, &client_id, before, doubted, listed).await;
+            }
+            Ok(None) => RemoteError::Invalid("The request expired.".into()),
+            Err(error) => error,
+        };
+        if let Some(pending) = self.inner.drop_claim(claim_id) {
+            pending.cancel.cancel();
+        }
+        approval_room.send(Outgoing::Text(crate::clients::claims::deny(claim_id).to_string()));
         self.inner.refresh();
-        written?;
-        if approving && sent && self.list_clients().await.is_err() {
+        Err(refusal)
+    }
+
+    /// The approval envelope of `claim_id`, `None` when the claim can no longer be approved. It is in the device book before it leaves:
+    /// the phone's first hello is checked against its secret, after a restart too. One that cannot be written is not sent.
+    async fn make_approval(&self, live: &Live, claim_id: &str) -> Result<Option<Value>, RemoteError> {
+        let client = self.inner.state().claims.approvable(claim_id).map(str::to_owned);
+        let Some(client) = client else { return Ok(None) };
+        let pairing = live.identity.pairing();
+        let is_approval = |answer: &Value| answer.get("type").and_then(Value::as_str) == Some("claim-approve");
+        if self.inner.device_keys() {
+            let (secret, digest) = crate::e2ee::approval_secret();
+            self.inner.with_roster(move |roster, lane| roster.approved(lane, &client, &digest, book_time())).await??;
+            let answer = self.inner.state().claims.approve(claim_id, &pairing, Some(&secret));
+            return Ok(Some(answer).filter(is_approval));
+        }
+        // Device keys off: 1.5.5's approval, the pairing material alone. Approving the device again is an explicit re-pair: an
+        // unpair still queued for it is withdrawn (the next drain would revoke the new pairing) before the approval leaves, so the
+        // device's first connection is not refused as unpaired.
+        let answer = self.inner.state().claims.approve(claim_id, &pairing, None);
+        if !is_approval(&answer) {
+            return Ok(None);
+        }
+        let _ = self.inner.with_roster(move |roster, lane| roster.repaired(lane, &client)).await;
+        Ok(Some(answer))
+    }
+
+    /// Ends an Allow with what the relay answered to the listing sent behind the approval: `before` is how it listed the phone ahead
+    /// of the claim's first approval, `doubted` the claim's own. Allowed again, a new approval goes out: the relay keeps the first it
+    /// read, and the device book takes the phone with the secret of either.
+    async fn settle_approval(
+        &self,
+        claim_id: &str,
+        client_id: &str,
+        before: Registration,
+        doubted: bool,
+        listed: Result<Value, ControlError>,
+    ) -> Result<bool, RemoteError> {
+        let after = listed.as_ref().ok().map(|rows| Registration::of(rows, client_id));
+        let taken = listed.as_ref().ok().and_then(|rows| approval_taken(rows, client_id, before));
+        // An approval the relay did not take leaves only the doubt about an earlier request, and none about a phone it does not list.
+        let doubt = doubted && after.is_some_and(|after| after.0.is_some());
+        let allowed = {
+            let mut state = self.inner.state();
+            let opened = state.pending_claims.get(claim_id).is_some_and(|pending| pending.opened);
+            let allowed = taken.unwrap_or(opened);
+            if allowed && let Some(pending) = state.pending_claims.remove(claim_id) {
+                pending.cancel.cancel();
+            }
+            if allowed || taken.is_some() {
+                if let Some(pending) = state.pending_claims.get_mut(claim_id) {
+                    pending.before = None;
+                }
+                // A newer request of the phone took the doubt over when it replaced this one.
+                for pending in state.pending_claims.values_mut().filter(|pending| pending.request.client_id == client_id) {
+                    pending.doubted = !allowed && doubt;
+                }
+            }
+            allowed
+        };
+        let answered = match listed {
+            Ok(rows) => self.take_listing(&rows).await.map(|_| ()),
+            Err(error) => Err(error.into()),
+        };
+        if answered.is_err() {
             // Leave the roster unmarked so the next state read retries the listing.
             self.inner.state().listed = false;
+        }
+        if !allowed && taken.is_some() && !doubt {
+            // Nobody holds the secret recorded for it.
+            let roster = self.inner.roster().await?;
+            let waiting = matches!(lock(&roster).device_check(client_id), DeviceCheck::Approved(_));
+            if waiting {
+                let _ = self.withdraw_approval(client_id).await;
+            }
+        }
+        self.inner.refresh();
+        if allowed {
+            return Ok(true);
+        }
+        if taken.is_some() {
+            return Err(RemoteError::Failed("The relay did not take the approval. Ask to connect again on that device.".into()));
+        }
+        answered?;
+        Err(RemoteError::Failed(
+            "The relay no longer holds this request, so it cannot say whether the approval arrived. Ask to connect again on that device.".into(),
+        ))
+    }
+
+    async fn deny_claim(&self, claim_id: &str) -> Result<bool, RemoteError> {
+        let Some(_answering) = self.begin_answer(claim_id) else { return Ok(false) };
+        self.inner.cfg.link.send(&crate::clients::claims::deny(claim_id));
+        let doubted =
+            self.inner.state().pending_claims.get(claim_id).filter(|pending| pending.maybe_approved()).map(|pending| pending.request.client_id.clone());
+        if let Some(client_id) = doubted {
+            self.withdraw_approval(&client_id).await?;
+        }
+        if let Some(pending) = self.inner.drop_claim(claim_id) {
+            pending.cancel.cancel();
+        }
+        self.inner.refresh();
+        Ok(true)
+    }
+
+    /// Takes the prompt `claim_id` for one answer; none while another is under way.
+    fn begin_answer(&self, claim_id: &str) -> Option<Answering> {
+        let mut state = self.inner.state();
+        let pending = state.pending_claims.get_mut(claim_id).filter(|pending| !pending.answering)?;
+        pending.answering = true;
+        pending.opened = false;
+        Some(Answering { inner: self.inner.clone(), claim_id: claim_id.to_owned() })
+    }
+
+    /// Unpairs a client whose approval may have got through. In force once recorded; a relay that cannot be asked now is asked at the
+    /// next open.
+    async fn withdraw_approval(&self, client_id: &str) -> Result<(), RemoteError> {
+        let queued = client_id.to_owned();
+        self.inner.with_roster(move |roster, lane| roster.queue_revoke(lane, &queued)).await??;
+        self.drop_credential(client_id);
+        self.inner.cfg.events.owed_access_changed();
+        let connected = self.inner.state().connected;
+        if connected {
+            self.apply_revocation(client_id).await;
+        }
+        Ok(())
+    }
+
+    /// Nobody answered in time. An approval that may have reached the relay is left as it is: the phone may be using it.
+    fn expire_claim(&self, claim_id: &str) {
+        let Some(pending) = self.inner.drop_claim(claim_id) else { return };
+        if !pending.maybe_approved() {
+            self.inner.cfg.link.send(&crate::clients::claims::deny(claim_id));
+        }
+        self.inner.refresh();
+    }
+
+    /// The phone of the open `client_id` is connected (its handshake is done, or its session was taken up): the approval of a prompt
+    /// that waits for its confirmation arrived, if the relay did not list the phone ahead of it. A phone listed before connects on
+    /// its earlier pairing as well, and one connecting on an earlier request's approval says nothing of a newer request.
+    fn phone_opened(&self, client_id: &str) {
+        let settled = {
+            let mut state = self.inner.state();
+            let Some(phone) = state.table.credential_of(client_id).filter(|id| !id.is_empty()).map(str::to_owned) else { return };
+            let open = state.pending_claims.len();
+            state.pending_claims.retain(|_, pending| {
+                if pending.before != Some(Registration(None)) || pending.request.client_id != phone {
+                    return true;
+                }
+                if pending.answering {
+                    pending.opened = true;
+                    return true;
+                }
+                pending.cancel.cancel();
+                false
+            });
+            state.pending_claims.len() < open
+        };
+        if settled {
             self.inner.refresh();
         }
-        Ok(true)
     }
 
     fn open_claim(&self, request: ClaimRequest) {
@@ -1689,8 +1945,10 @@ impl RemoteRuntime {
             // One container can have only one live prompt: a newer request replaces an older key
             // its reloaded page can no longer use.
             let stale: Vec<String> = state.pending_claims.iter().filter(|(_, p)| p.request.client_id == request.client_id).map(|(id, _)| id.clone()).collect();
-            let replaced = stale.iter().filter_map(|id| state.pending_claims.remove(id)).collect();
-            state.pending_claims.insert(request.claim_id.clone(), PendingClaim { request: request.clone(), cancel: cancel.clone() });
+            let replaced: Vec<PendingClaim> = stale.iter().filter_map(|id| state.pending_claims.remove(id)).collect();
+            let doubted = replaced.iter().any(PendingClaim::maybe_approved);
+            let pending = PendingClaim { request: request.clone(), cancel: cancel.clone(), doubted, before: None, answering: false, opened: false };
+            state.pending_claims.insert(request.claim_id.clone(), pending);
             replaced
         };
         for old in replaced {
@@ -1702,7 +1960,7 @@ impl RemoteRuntime {
         tokio::spawn(async move {
             tokio::select! {
                 () = cancel.cancelled() => {}
-                () = mixdog_rt::time::sleep(wait) => { let _ = runtime.resolve_claim(&claim_id, false).await; }
+                () = mixdog_rt::time::sleep(wait) => runtime.expire_claim(&claim_id),
             }
         });
         self.inner.refresh();
@@ -2034,6 +2292,9 @@ impl RemoteRuntime {
 
     async fn on_open(&self, live: &Arc<Live>) {
         let name = self.inner.host_name();
+        // Ahead of `connected`: an approval given as soon as the leg is up watches this connection, not the one lost before it.
+        let connection = live.cancel.child_token();
+        *lock(&live.connection) = connection.clone();
         {
             let mut state = self.inner.state();
             // Nothing the previous leg declared survives into this one.
@@ -2070,8 +2331,7 @@ impl RemoteRuntime {
         });
         // An exchange the relay leaves unanswered holds the drain no longer than this connection; what is still queued is the
         // next open's.
-        let (runtime, connection, leg) = (self.clone(), live.cancel.child_token(), live.clone());
-        *lock(&live.connection) = connection.clone();
+        let (runtime, leg) = (self.clone(), live.clone());
         tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -2390,7 +2650,7 @@ impl RemoteRuntime {
             received
         };
         self.moved();
-        if let Received::Resumed { key, generation, session, replaced, .. } = received {
+        let resumed = if let Received::Resumed { key, generation, session, replaced, .. } = received {
             if let Some(old) = replaced {
                 session.relay_detached();
                 self.inner.cfg.link.send(&json!({ "type": "close-client", "clientId": old, "reason": "resumed on another connection" }));
@@ -2398,8 +2658,14 @@ impl RemoteRuntime {
             session.relay_attached();
             self.inner.bridge.set_away(&key, generation, false);
             self.inner.cfg.registry.set_peer_transport_in(generation, &key);
-        }
+            Some(key)
+        } else {
+            None
+        };
         drop(moving);
+        if let Some(key) = resumed {
+            self.phone_opened(&key);
+        }
     }
 
     /// Queues the handshake's `answer` to the open `generation` of the client with `room` and opens its bridge, in one step under the
@@ -2473,6 +2739,7 @@ impl RemoteRuntime {
                 if !self.bind_device_key(client_id, generation).await {
                     return;
                 }
+                self.phone_opened(client_id);
                 self.drop_kept_sessions_of(client_id);
                 if !self.attach_peer(client_id, generation).await {
                     return;
@@ -2504,6 +2771,7 @@ impl RemoteRuntime {
                 if !self.bind_device_key(client_id, generation).await {
                     return;
                 }
+                self.phone_opened(client_id);
                 self.drop_kept_sessions_of(client_id);
                 self.open_transport(client_id, generation, channel, ready).await;
                 self.attach_and_open(client_id, generation).await;

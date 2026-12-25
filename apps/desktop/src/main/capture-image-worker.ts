@@ -637,7 +637,8 @@ function resolveSharpEntryUrl(): string {
   return pathToFileURL(req.resolve('sharp')).href;
 }
 
-const DEFAULT_WORKER_IDLE_MS = 60_000;
+/** Never on Windows: each unload of sharp's libvips there keeps TLS slots of the process, which has 1,088. */
+const DEFAULT_WORKER_IDLE_MS = process.platform === 'win32' ? Number.POSITIVE_INFINITY : 60_000;
 
 export interface CaptureImageWorkerLike {
   readonly threadId: number;

@@ -47,13 +47,23 @@ impl Helper {
         self.output.read::<FromWorker>().expect("a frame").expect("the helper's output is open")
     }
 
+    /// The stream's next messages up to its `n`th match, which ends one.
     fn lines(&mut self, id: u64, n: usize) -> Vec<u64> {
-        (0..n)
-            .map(|_| match self.read() {
-                FromWorker::Item { id: from, item: Item::Match { line, .. } } if from == id => line,
+        let mut lines = Vec::new();
+        while lines.len() < n {
+            match self.read() {
+                FromWorker::Items { id: from, items } if from == id => {
+                    assert!(!items.is_empty(), "a message without items");
+                    for item in items {
+                        let Item::Match { line, .. } = item else { panic!("not a match of stream {id}: {item:?}") };
+                        lines.push(line);
+                    }
+                }
                 other => panic!("not a match of stream {id}: {other:?}"),
-            })
-            .collect()
+            }
+        }
+        assert_eq!(lines.len(), n, "more of stream {id} than was asked for");
+        lines
     }
 
     fn end(mut self) -> i32 {
@@ -122,7 +132,7 @@ fn a_searchs_deadline_and_refusal_cross_as_the_engine_answers_them() {
     let mut last = None;
     loop {
         match helper.read() {
-            FromWorker::Item { id: 1, item } => last = Some(item),
+            FromWorker::Items { id: 1, items } => last = items.into_iter().last(),
             FromWorker::End { id: 1 } => break,
             other => panic!("{other:?}"),
         }
@@ -131,7 +141,8 @@ fn a_searchs_deadline_and_refusal_cross_as_the_engine_answers_them() {
     assert_eq!(failure.error().unwrap().kind, FsErrorKind::TimedOut);
 
     helper.send(&ToWorker::Search { id: 2, search: Search::of(&search(&root, "(needle", None), Instant::now()), summary: true });
-    let FromWorker::Item { id: 2, item: Item::Failure { failure } } = helper.read() else { panic!("no refusal") };
+    let FromWorker::Items { id: 2, items } = helper.read() else { panic!("no refusal") };
+    let Ok([Item::Failure { failure }]) = <[Item; 1]>::try_from(items) else { panic!("not one refusal") };
     assert!(matches!(failure.error().unwrap().kind, FsErrorKind::InvalidPattern { message } if message.contains("regex parse error")));
     assert_eq!(helper.read(), FromWorker::End { id: 2 });
     helper.send(&ToWorker::Release { id: 1 });

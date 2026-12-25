@@ -212,6 +212,8 @@ pub struct SearchRequest {
     pub class: SearchClass,
 }
 
+/// A row of line 0 and count 0 tells of its file and not of a match: with column 0 its search stopped at a NUL byte; with
+/// column 1 it is not in UTF-8, so text beyond ASCII in the pattern could not match in it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SearchMatch {
     pub path: AbsPath,

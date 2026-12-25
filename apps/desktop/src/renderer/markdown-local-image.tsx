@@ -1,6 +1,9 @@
+import { lazyComponent } from './deferred-module';
 import { useContext, useId, useReducer, useRef, useState, type ReactNode } from 'react';
-import { ImageLightbox, lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox';
+import { lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox-registry';
 import { t } from './i18n';
+
+const ImageLightbox = lazyComponent(() => import('./image-lightbox').then((module) => module.ImageLightbox));
 import { usePictureHold } from './local-image-hold';
 import { openProjectFileInDefaultApp, useLocalImagePreview } from './local-image-preview';
 import {

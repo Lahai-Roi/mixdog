@@ -21,7 +21,7 @@ const EXACT_SPAN = new RegExp(
 const EXACT_PLACEHOLDER = /<pre>\u0000(\d+)\u0000<\/pre>|\u0000(\d+)\u0000/g;
 
 /** Rendered HTML with presentation-only differences removed: whitespace
- *  between and inside block tags, and a list item's paragraph wrapper (a
+ *  between and inside block tags and next to line breaks, and a list item's paragraph wrapper (a
  *  tight list and a loose list hold the same content). Code and math keep
  *  their whitespace. */
 export function semanticMarkdown(markdown: string): string {
@@ -36,6 +36,7 @@ export function semanticMarkdown(markdown: string): string {
     .replace(/<\/p>\s*<\/li>/g, '</li>')
     .replace(/<\/p>\s*<(ul|ol)>/g, '<$1>')
     .replace(/\s+/g, ' ')
+    .replace(/ ?<br> ?/g, '<br>')
     .replace(
       /\s*(<\/?(?:p|li|ul|ol|blockquote|table|thead|tbody|tr|th|td|h[1-6]|pre|hr|details|summary)\b[^>]*>)\s*/g,
       '$1'
@@ -99,18 +100,89 @@ function installTextEscaping(manager: MarkdownManager): void {
   target.escapeMarkdownSyntax = (text) => escapeRichMarkdownText(text, base);
 }
 
+const sameMarks = (a?: JSONContent, b?: JSONContent) =>
+  JSON.stringify(a?.marks ?? []) === JSON.stringify(b?.marks ?? []);
+
+/** `doc` with the inline content of its textblocks (code apart) mapped. */
+function mapInline(schema: Schema, node: JSONContent, map: (content: JSONContent[]) => JSONContent[]): JSONContent {
+  const type = schema.nodes[node.type ?? ''];
+  if (!node.content || !type || type.spec.code) return node;
+  const content = type.inlineContent ? map(node.content) : node.content.map((child) => mapInline(schema, child, map));
+  return { ...node, content };
+}
+
+/** Newlines in the text become soft breaks. */
+function splitLineWraps(content: JSONContent[]): JSONContent[] {
+  return content.flatMap((child) => {
+    if (child.type !== 'text' || !child.text?.includes('\n')) return [child];
+    const { text, ...rest } = child;
+    return text
+      .split('\n')
+      .flatMap((line, index) => [
+        ...(index ? [{ ...rest, type: 'hardBreak', attrs: { soft: true } }] : []),
+        ...(line ? [{ ...rest, text: line }] : []),
+      ]);
+  });
+}
+
+/** Whether `content` ends in the two spaces that make a newline a hard break. */
+function endsInTwoSpaces(content: JSONContent[]): boolean {
+  let tail = '';
+  for (let index = content.length - 1; index >= 0 && tail.length < 2; index--) {
+    const { type, text } = content[index];
+    if (type !== 'text') break;
+    tail = text + tail;
+  }
+  return tail.endsWith('  ');
+}
+
+/** Soft breaks become newlines in the text again. Those an edit left on an
+ *  empty line are dropped (a blank line would end the paragraph), as are
+ *  those after two spaces: the newline would read as a hard break, while the
+ *  spaces alone mean what the wrap does. */
+function joinLineWraps(content: JSONContent[]): JSONContent[] {
+  if (!content.some((child) => child.attrs?.soft)) return content;
+  const out: JSONContent[] = [];
+  let wrap: JSONContent | null = null;
+  let lineStart = true;
+  const push = (child: JSONContent) => {
+    const last = out.at(-1);
+    if (child.type === 'text' && last?.type === 'text' && sameMarks(last, child)) {
+      out[out.length - 1] = { ...last, text: `${last.text}${child.text}` };
+    } else out.push(child);
+  };
+  for (const child of content) {
+    if (child.type === 'hardBreak') {
+      if (!child.attrs?.soft) {
+        wrap = null;
+        lineStart = true;
+        push(child);
+      } else if (!lineStart) wrap ??= child;
+      continue;
+    }
+    if (wrap) {
+      if (child.type === 'text' && !child.text?.trim()) continue;
+      if (!endsInTwoSpaces(out)) push({ type: 'text', text: '\n', ...(wrap.marks ? { marks: wrap.marks } : {}) });
+      wrap = null;
+    }
+    push(child);
+    lineStart = false;
+  }
+  return out;
+}
+
 /** A codec over an existing schema and Markdown manager (the live editor's own). */
 export function richMarkdownCodecFor(schema: Schema, manager: MarkdownManager): RichMarkdownCodec {
   installTextEscaping(manager);
   return {
     schema,
     parse(markdown) {
-      const json = manager.parse(markdown.replace(/\r\n?/g, '\n'));
+      const json = mapInline(schema, manager.parse(markdown.replace(/\r\n?/g, '\n')), splitLineWraps);
       const node = schema.nodeFromJSON(json.content?.length ? json : { type: 'doc', content: [{ type: 'paragraph' }] });
       node.check();
       return node.toJSON();
     },
-    serialize: (doc) => manager.serialize(doc),
+    serialize: (doc) => manager.serialize(mapInline(schema, doc, joinLineWraps)),
   };
 }
 
@@ -185,6 +257,10 @@ function inlineMeaning(block: ProseMirrorNode): unknown[] {
     );
     if (!child.isText) {
       if (child.type.name === 'hardBreak') {
+        if (child.attrs.soft) {
+          space = true;
+          return;
+        }
         space = false;
         if (out.length) out.push('\n');
         return;
@@ -681,34 +757,151 @@ function refineTable(source: string, a: Tokens.Table, target: string, b: Tokens.
   return before && after ? spliceUnits(source, before, target, after, '\n') : null;
 }
 
+/** Words, hard and plain line endings, runs of spaces and single other characters. */
+const TEXT_UNITS = /[\p{L}\p{N}\p{M}]+| {2}\n|\n|[ \t]+?(?= {2}\n)|[ \t]+|[\s\S]/gu;
+
+function textUnits(text: string): SourceUnit[] {
+  return Array.from(text.matchAll(TEXT_UNITS), (match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+    key: match[0],
+  }));
+}
+
+/** A replacement of `base[from, to)` by the text of `other[start, end)`. */
+interface Hunk {
+  from: number;
+  to: number;
+  start: number;
+  end: number;
+}
+
+function textHunks(base: SourceUnit[], other: SourceUnit[]): Hunk[] {
+  const hunks: Hunk[] = [];
+  let from = 0;
+  let start = 0;
+  const pairs = unchangedPairs(base, other, 0, base.length, 0, other.length);
+  for (const [to, end] of [...pairs, [base.length, other.length]]) {
+    if (from < to || start < end) hunks.push({ from, to, start, end });
+    from = to + 1;
+    start = end + 1;
+  }
+  return hunks;
+}
+
+/** The edit `base` → `edited` applied to `source`, whose canonical form
+ *  `base` is: where the edit changed nothing, the source's own characters
+ *  stay (delimiters, escapes, indents, padding). The caller verifies it. */
+function mergeUntouchedText(source: string, base: string, edited: string): string {
+  if (source === base) return edited;
+  const bases = textUnits(base);
+  const sources = textUnits(source);
+  const targets = textUnits(edited);
+  const own = textHunks(bases, sources);
+  const differs = new Set(own.flatMap(({ from, to }) => Array.from({ length: to - from }, (_, i) => from + i)));
+  const edits = textHunks(bases, targets).map((hunk) => {
+    // An insertion or deletion between equal characters has no one place:
+    // it goes before those the source writes differently.
+    let { from, to, start, end } = hunk;
+    while (from > 0 && differs.has(from - 1)) {
+      const last = from === to ? targets[end - 1] : start === end ? bases[to - 1] : undefined;
+      if (last?.key !== bases[from - 1].key) break;
+      from--;
+      to--;
+      start--;
+      end--;
+    }
+    return { from, to, start, end };
+  });
+  const overlaps = (a: Hunk, b: Hunk) =>
+    a.from === a.to ? b.from < a.from && a.from < b.to : a.from < b.to && b.from < a.to;
+  // The source's own indent goes with the line ending before it.
+  const joinsLine = (hunk: Hunk) =>
+    hunk.from > 0 &&
+    bases[hunk.from - 1].key.endsWith('\n') &&
+    edits.some(
+      (edit) =>
+        edit.from < hunk.from &&
+        hunk.from <= edit.to &&
+        !(edit.start < edit.end && targets[edit.end - 1].key.endsWith('\n'))
+    );
+  const parts = [
+    ...own
+      .filter((hunk) => !joinsLine(hunk) && !edits.some((edit) => overlaps(hunk, edit) || overlaps(edit, hunk)))
+      .map((hunk) => ({ ...hunk, units: sources, text: source, own: true })),
+    ...edits.map((hunk) => ({ ...hunk, units: targets, text: edited, own: false })),
+  ].sort((a, b) => {
+    if (a.from !== b.from || a.to !== b.to) return a.from - b.from || a.to - b.to;
+    // Text only the source has (an indent) opens its line, else it ends it.
+    const opensLine = a.from === 0 || bases[a.from - 1].key.endsWith('\n');
+    return a.own === opensLine ? -1 : 1;
+  });
+  let out = '';
+  let at = 0;
+  const baseAt = (index: number) => (index < bases.length ? bases[index].start : base.length);
+  for (const { from, to, start, end, units, text } of parts) {
+    out += base.slice(baseAt(at), baseAt(from));
+    if (start < end) out += text.slice(units[start].start, units[end - 1].end);
+    at = to;
+  }
+  return out + base.slice(baseAt(at));
+}
+
+const TABLE_DELIMITER_ROW = /^[> \t]*(?=[^\n]*\|)(?=[^\n]*-)[-:| \t]+$/m;
+
+/** Canonical `markdown` closer to how `source` writes lists and tables: list
+ *  items under its one bullet, and, where it has a table, cells without the
+ *  padding the serializer fits to the widest one (an edit in one cell would
+ *  change every row). */
+function inStyleOf(source: string, markdown: string): string {
+  const bullet = /^[> \t]*([-*+])[ \t]/m.exec(source)?.[1];
+  let out = markdown;
+  if (bullet && bullet !== '-') out = out.replace(/^([> \t]*)-(?=[ \t])/gm, `$1${bullet}`);
+  if (!TABLE_DELIMITER_ROW.test(source)) return out;
+  return out.replace(/^[> \t]*\|.*\|$/gm, (row) => {
+    const cells = row.replace(/(?<=\|) {2,}| {2,}(?=\|)/g, ' ');
+    return TABLE_DELIMITER_ROW.test(row) ? cells.replace(/-{3,}/g, '---') : cells;
+  });
+}
 /**
- * Carries an edit into the original source: blocks the edit did not change
- * keep their exact original bytes (list markers, emphasis style, blank
- * lines), and so do the unchanged items, rows and quoted blocks inside a
- * changed list, table or quote; only the changed parts take the editor's
- * canonical form. The result is verified to mean exactly `edited`; otherwise
- * `edited` is used. Line endings and the trailing newline follow the original.
+ * Carries an edit into the original source: what the edit did not change
+ * keeps its exact original bytes. With `canonical` (the original as the
+ * serializer wrote it before the edit) that holds down to the words of a
+ * changed block; without it, or where that does not read back, for blocks,
+ * list items, table rows and quoted blocks, and only the changed ones take
+ * the editor's canonical form. The result is verified to mean exactly
+ * `edited`; otherwise `edited` is used. Line endings and the trailing newline
+ * follow the original.
  */
-export function reconcileMarkdown(original: string, edited: string): string {
+export function reconcileMarkdown(original: string, edited: string, canonical?: string): string {
   const eol = dominantEol(original);
   const source = toLf(original);
   const target = toLf(edited);
   const trailing = /\n*$/.exec(source)?.[0] ?? '';
   const withTrailing = (text: string) => text.replace(/\n*$/, '') + trailing;
   const meaning = semanticMarkdown(target);
-  let result = withTrailing(target);
-  const before = sourceBlocks(source);
-  const after = sourceBlocks(target);
-  if (before && after) {
-    // Block-level splicing alone is the fallback when the finer one fails.
-    for (const refine of [refineBlock, undefined]) {
-      const spliced = withTrailing(spliceUnits(source, before, target, after, '\n\n', refine));
-      if (semanticMarkdown(spliced) === meaning) {
-        result = spliced;
-        break;
+  const reconciled = () => {
+    if (canonical !== undefined) {
+      const core = source.slice(0, source.length - trailing.length);
+      const base = toLf(canonical).replace(/\n*$/, '');
+      const next = target.replace(/\n*$/, '');
+      for (const adapt of [(text: string) => inStyleOf(source, text), (text: string) => text]) {
+        const merged = withTrailing(mergeUntouchedText(core, adapt(base), adapt(next)));
+        if (semanticMarkdown(merged) === meaning) return merged;
       }
     }
-  }
+    const before = sourceBlocks(source);
+    const after = sourceBlocks(target);
+    if (before && after) {
+      // Block-level splicing alone is the fallback when the finer one fails.
+      for (const refine of [refineBlock, undefined]) {
+        const spliced = withTrailing(spliceUnits(source, before, target, after, '\n\n', refine));
+        if (semanticMarkdown(spliced) === meaning) return spliced;
+      }
+    }
+    return withTrailing(target);
+  };
+  const result = reconciled();
   return eol === '\r\n' ? result.replace(/\n/g, '\r\n') : result;
 }
 

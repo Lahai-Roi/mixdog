@@ -21,6 +21,8 @@ use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
 use serde::Deserialize;
 use serde::Deserializer;
+use serde::Serialize;
+use serde_json::Map;
 use serde_json::Value;
 use sha2::Digest as _;
 use sha2::Sha256;
@@ -156,7 +158,7 @@ impl UserFileArchive {
         }
         let root = archive_root(&self.data_dir);
         std::fs::create_dir_all(&root).map_err(|error| format!("creating {}: {error}", root.display()))?;
-        let stem = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"), self.kind);
+        let stem = format!("{}-{}", chrono::Utc::now().format(ARCHIVE_STAMP), self.kind);
         for attempt in 0..1000_u32 {
             let candidate = root.join(if attempt == 0 { stem.clone() } else { format!("{stem}-{attempt}") });
             match std::fs::create_dir(&candidate) {
@@ -298,6 +300,13 @@ pub fn valid_preset_id(id: &str) -> bool {
 /// An id a user preset may take.
 pub fn user_preset_id(id: &str) -> bool {
     valid_preset_id(id) && !RESERVED_IDS.contains(&id)
+}
+
+/// Whether Windows reads `name`, with or without an extension, as a device and not a file.
+pub fn is_device_name(name: &str) -> bool {
+    let head = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let numbered = |stem: &str| head.strip_prefix(stem).is_some_and(|rest| matches!(rest.as_bytes(), [b'1'..=b'9']));
+    matches!(head.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
 }
 
 pub fn is_shipped(id: &str) -> bool {
@@ -772,6 +781,10 @@ pub trait HarnessFiles {
     /// The entry names of `dir`: `Ok(None)` when there is no such directory, an error when it is there but cannot be
     /// listed, so that a folder read in part is never taken for a whole one.
     fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String>;
+    /// The entry names of `dir` that may be folders, as [`Self::names`]; entries known to be plain files are left out.
+    fn dirs(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        self.names(dir)
+    }
 }
 
 /// `base` as it would read after a write: `files` written, `hidden` moved away. A change is resolved over it and
@@ -883,6 +896,8 @@ pub struct Loaded {
     pub content_revision: String,
     /// Set when the preset was read from its last-known-good copy: why its own files could not serve.
     pub fallback: Option<Failure>,
+    /// The ids in `rules.disabled` that name no block of the composition: a rule an update took away stays off if it returns.
+    pub unknown_disabled: Vec<String>,
 }
 
 impl Loaded {
@@ -1054,6 +1069,145 @@ pub fn load(files: &dyn HarnessFiles, layout: &Layout, id: &str) -> Result<Loade
     }
 }
 
+/// How the name of an archive folder starts: the time of its operation, UTC.
+pub const ARCHIVE_STAMP: &str = "%Y%m%dT%H%M%S%3fZ";
+/// Preset ids moved whole by an import archive, written before commit so a missing `meta.json` never masks them.
+pub const ARCHIVE_MOVED_FILE: &str = "presets-moved.json";
+
+/// A state of a user preset under the archive: whole, or a single replaced file ([`archived_whole`]).
+pub struct ArchivedPreset {
+    pub id: String,
+    /// The operation's folder.
+    pub folder: PathBuf,
+    /// Where the operation kept the harness files: `<base>/presets/<id>`.
+    pub base: PathBuf,
+}
+
+/// The states of user presets under the archive, newest first.
+pub fn archived_presets(files: &dyn HarnessFiles, data_dir: &Path) -> Result<Vec<ArchivedPreset>, String> {
+    let root = archive_root(data_dir);
+    let mut folders = files.dirs(&root)?.unwrap_or_default();
+    folders.sort();
+    let mut found = Vec::new();
+    for folder in folders.into_iter().rev().map(|name| root.join(name)) {
+        let Some(top) = files.dirs(&folder)? else { continue };
+        let mut bases = Vec::new();
+        if top.iter().any(|name| name == "files") {
+            let import_base = folder.join("files").join(HARNESS_DIR);
+            if files.dirs(&import_base)?.is_some_and(|names| names.iter().any(|name| name == PRESETS_DIR)) {
+                bases.push(import_base);
+            }
+        }
+        if top.iter().any(|name| name == PRESETS_DIR) {
+            bases.push(folder.clone());
+        }
+        for base in bases {
+            let Some(ids) = files.dirs(&base.join(PRESETS_DIR))? else { continue };
+            found.extend(ids.into_iter().filter(|id| user_preset_id(id)).map(|id| ArchivedPreset { id, folder: folder.clone(), base: base.clone() }));
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the operation of archive folder `folder` moved preset `id` whole, as its `meta.json` or `presets-moved.json` lists it.
+fn archived_whole(files: &dyn HarnessFiles, folder: &Path, id: &str) -> bool {
+    if let Some(meta) = files.read(&folder.join("meta.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+        let moved = format!("{PRESETS_DIR}/{id}");
+        return meta["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["action"] == "moved" && entry["path"].as_str().is_some_and(|path| path.strip_prefix("harness/").unwrap_or(path) == moved)
+            })
+        });
+    }
+    files
+        .read(&folder.join(ARCHIVE_MOVED_FILE))
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .is_some_and(|ids| ids.iter().any(|moved| moved == id))
+}
+
+/// The preset a conversation is pinned to, with what its header holds to tell the presets that had the id apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetPin {
+    pub preset: String,
+    /// The content the prompt was last composed from, else the content the conversation was created with.
+    pub revision: Option<String>,
+    /// When the conversation was created, in epoch milliseconds.
+    pub created_at: Option<i64>,
+}
+
+impl PresetPin {
+    pub fn new(preset: &str) -> Self {
+        Self { preset: preset.to_owned(), ..Self::default() }
+    }
+
+    /// The pin `header` holds; `None` for a conversation pinned to no preset.
+    pub fn of(header: &Map<String, Value>) -> Option<Self> {
+        let text = |key: &str| header.get(key).and_then(Value::as_str).filter(|text| !text.is_empty());
+        Some(Self {
+            preset: text(HEADER_PRESET)?.to_owned(),
+            revision: text(HEADER_APPLIED_REVISION).or_else(|| text(HEADER_REVISION)).map(str::to_owned),
+            created_at: header.get("createdAt").and_then(Value::as_f64).filter(|at| *at > 0.0).map(|at| at as i64),
+        })
+    }
+
+    /// The pin as the id of a `harness` item: the preset as this conversation has it.
+    pub fn to_id(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The pin [`Self::to_id`] wrote; `None` for a plain preset id.
+    pub fn from_id(id: &str) -> Option<Self> {
+        id.starts_with('{').then(|| serde_json::from_str(id).ok()).flatten()
+    }
+}
+
+/// The time an archive folder's name starts with ([`ARCHIVE_STAMP`]), `None` for a name that starts with none.
+fn archive_stamp(folder: &Path) -> Option<&str> {
+    let stamp = folder.file_name()?.to_str()?.get(..19)?;
+    (stamp.as_bytes()[8] == b'T' && stamp.ends_with('Z')).then_some(stamp)
+}
+
+/// Preset `id` as the archive state under `base` holds it, its last good copy standing in. A state that cannot serve is
+/// `missing`: no other preset is this one.
+fn load_archived(files: &dyn HarnessFiles, layout: &Layout, id: &str, base: &Path) -> Result<Loaded, Failure> {
+    load_user(files, layout, id, &base.join(PRESETS_DIR).join(id), None).or_else(|primary| {
+        match load_user(files, layout, id, &base.join(LKG_DIR).join(id), None) {
+            Ok(loaded) => Ok(Loaded { fallback: Some(primary), ..loaded }),
+            Err(_) => Err(Failure { problem: "missing", diagnostics: primary.diagnostics }),
+        }
+    })
+}
+
+/// [`load`] for a conversation: the preset it was created on, read from the archive when that is where it went, so an id
+/// given twice or imported again brings it no other preset's rules. The preset in place when the conversation was created
+/// is the one archived first after that; with none archived since, it is the one in place now, whose edits reach the
+/// conversation. `missing` when the preset cannot be read any more.
+pub fn load_pinned(files: &dyn HarnessFiles, layout: &Layout, pin: &PresetPin) -> Result<Loaded, Failure> {
+    let id = pin.preset.as_str();
+    let live = load(files, layout, id);
+    let gone = matches!(&live, Err(failure) if failure.problem == "missing");
+    if !user_preset_id(id) || (pin.revision.is_none() && pin.created_at.is_none() && !gone) {
+        return live;
+    }
+    let mut states = archived_presets(files, layout.data_dir).map_err(Failure::missing)?;
+    states.retain(|state| state.id == id && archived_whole(files, &state.folder, id));
+    let created = pin.created_at.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.format(ARCHIVE_STAMP).to_string());
+    if let Some(created) = &created
+        && let Some(own) = states.iter().rev().find(|state| archive_stamp(&state.folder).is_some_and(|stamp| stamp >= created.as_str()))
+    {
+        return load_archived(files, layout, id, &own.base);
+    }
+    let holds = |loaded: &Loaded| pin.revision.as_deref() == Some(loaded.content_revision.as_str());
+    if (gone || created.is_none())
+        && !live.as_ref().is_ok_and(holds)
+        && let Some(own) = states.iter().filter_map(|state| load_archived(files, layout, id, &state.base).ok()).find(holds)
+    {
+        return Ok(own);
+    }
+    live
+}
+
 /// User preset `id` read from `dir`, its document replaced by `raw` when given, over its base.
 pub fn load_user(files: &dyn HarnessFiles, layout: &Layout, id: &str, dir: &Path, raw: Option<&Value>) -> Result<Loaded, Failure> {
     let own = read_layer(files, dir, id, false, raw)?;
@@ -1148,7 +1302,7 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
             blocks.push(Block { disabled: disabled.contains(&block_id), id: block_id, dir, name, path, layer });
         }
     }
-    diagnostics.extend(disabled.iter().filter(|id| !known.contains(*id)).map(|id| format!("rules.disabled: \"{id}\" names no block")));
+    let unknown_disabled: Vec<String> = disabled.iter().filter(|id| !known.contains(*id)).cloned().collect();
     let mut bodies = BTreeMap::new();
     for block in blocks.iter().filter(|block| !block.disabled || block.layer.is_some()) {
         match files.read(&block.path) {
@@ -1179,7 +1333,8 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
     if !diagnostics.is_empty() {
         return Err(Failure::invalid(diagnostics));
     }
-    let content_revision = content_revision(mode.map_or("none", RulesMode::as_str), &blocks, &bodies);
+    let applies = chain.iter().rev().find_map(|layer| layer.preset.applies_to.as_ref());
+    let content_revision = content_revision_with_applies(mode.map_or("none", RulesMode::as_str), &blocks, &bodies, applies);
     Ok(Loaded {
         id: id.to_owned(),
         chain,
@@ -1192,14 +1347,30 @@ fn resolve(files: &dyn HarnessFiles, layout: &Layout, id: &str, chain: Vec<Layer
         bodies,
         content_revision,
         fallback: None,
+        unknown_disabled,
     })
 }
 
 /// The revision of what a preset composes: its mode, and each block with its state and enabled text.
 pub fn content_revision(mode: &str, blocks: &[Block], bodies: &BTreeMap<String, Vec<u8>>) -> String {
+    content_revision_with_applies(mode, blocks, bodies, None)
+}
+
+fn content_revision_with_applies(mode: &str, blocks: &[Block], bodies: &BTreeMap<String, Vec<u8>>, applies: Option<&AppliesTo>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"harness\0");
     hasher.update(mode.as_bytes());
+    if let Some(applies) = applies {
+        hasher.update(b"\0applies");
+        for role in &applies.roles {
+            hasher.update(format!("\0r{}\0", role.len()).as_bytes());
+            hasher.update(role.as_bytes());
+        }
+        for model in &applies.models {
+            hasher.update(format!("\0m{}\0", model.len()).as_bytes());
+            hasher.update(model.as_bytes());
+        }
+    }
     for block in blocks {
         hasher.update(b"\0");
         hasher.update(block.id.as_bytes());

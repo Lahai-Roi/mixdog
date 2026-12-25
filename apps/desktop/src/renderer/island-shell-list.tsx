@@ -1,15 +1,19 @@
+import { lazyComponent } from './deferred-module';
 import { ChevronRight } from 'lucide-react';
 import { type ComponentProps, memo, useEffect, useMemo, useRef } from 'react';
 import { shellFinishedLabel, type JobRow, type ShellStopState } from './background-jobs-model';
 import { useWholeRowList } from './whole-row-list';
 import { ShellJobContent, ShellRowButton, useShellStops } from './shell-job-controls';
-import { ShellJobOutputView } from './ShellJobOutputView';
 import { t } from './i18n';
 import { ClearFinishedButton, IslandColumnSizer, IslandPanelHead } from './IslandPanelFoot';
 import { dismissShellRows } from './session-jobs';
 import { MxIcon } from './MxIcon';
 import { useStableCallback } from './use-stable-callback';
 import { HeadFigures, jobsTabMark, widestClocks } from './island-marks';
+
+const LazyShellJobOutputView = lazyComponent(() =>
+  import('./ShellJobOutputView').then((module) => module.ShellJobOutputView)
+);
 
 type ShellJobItemProps = {
   row: JobRow;
@@ -151,7 +155,7 @@ export function ShellsPanel({
   if (activeJob) {
     return (
       <section className="composer-island-panel composer-island-output-panel" aria-label={t('Output')}>
-        <ShellJobOutputView
+        <LazyShellJobOutputView
           sessionId={sessionId}
           row={activeJob}
           stop={stopOf(activeJob)}

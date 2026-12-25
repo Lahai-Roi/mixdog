@@ -26,7 +26,7 @@ const bundle = await build({
         read: (id) => window.store.read(id).then((data) => data, () => null),
         has: (id) => window.store.has(id),
         remove: (id) => window.store.remove(id),
-        sweep: (owner) => sweepClosedOwners(backend, navigator.locks, owner),
+        sweep: (owner, kept) => sweepClosedOwners(backend, navigator.locks, owner, () => new Set(kept)),
         // Granted once the browser has let go of a closed page's owner lock (a close releases it a moment later).
         released: (owner) => navigator.locks.request(\`mixdog-composer-payloads:\${owner}\`, () => {}),
         owners: () => backend.owners(),
@@ -85,7 +85,7 @@ async function windowAs(owner) {
     read: (id) => page.evaluate((value) => window.payloads.read(value), id),
     has: (id) => page.evaluate((value) => window.payloads.has(value), id),
     remove: (id) => page.evaluate((value) => window.payloads.remove(value), id),
-    sweep: () => page.evaluate((name) => window.payloads.sweep(name), owner),
+    sweep: (kept = []) => page.evaluate((name, ids) => window.payloads.sweep(name, ids), owner, kept),
     owners: () => page.evaluate(() => window.payloads.owners()),
   };
 }
@@ -114,6 +114,7 @@ test('a starting window sweeps a closed or reloaded window, never a live one', a
   const reloading = await windowAs('reloaded-c');
   const kept = await live.write('draft of the live window');
   const gone = await closing.write('draft of a closed window');
+  const unsent = await closing.write('picture of a stored message');
   const beforeReload = await reloading.write('draft before a reload');
   await closing.page.close();
   // A reload is a new page: its owner (and its lock) went with the old one, and so did its drafts' attachments.
@@ -124,10 +125,13 @@ test('a starting window sweeps a closed or reloaded window, never a live one', a
     await window.payloads.released('closed-b');
     await window.payloads.released('reloaded-c');
   });
-  await starting.sweep();
+  await starting.sweep([unsent]);
   assert.equal(await starting.read(kept), 'draft of the live window');
   assert.equal(await starting.read(gone), null);
   assert.equal(await starting.read(beforeReload), null);
+  assert.equal(await starting.read(unsent), 'picture of a stored message', 'a message not sent yet names it');
+  await starting.sweep();
+  assert.equal(await starting.read(unsent), null, 'named no more');
   assert.deepEqual((await starting.owners()).sort(), ['live-a']);
   await live.remove(kept);
   await live.page.close();

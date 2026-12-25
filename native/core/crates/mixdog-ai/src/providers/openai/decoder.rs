@@ -188,6 +188,28 @@ pub struct ResponsesDecoder {
     dedupe: Dedupe,
 }
 
+/// The headers an event carries in itself (`turn-state-headers.mjs:41-46`), in the order they are looked up: the event's, the
+/// response's, the response metadata's, the event metadata's. A string value is taken when not empty, a number or boolean as
+/// its text, a list by its first non-empty string.
+pub(super) fn event_headers(event: &Value) -> Vec<(String, String)> {
+    fn text(value: &Value) -> Option<String> {
+        match value {
+            Value::String(text) if !text.is_empty() => Some(text.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Array(items) => items.iter().filter_map(Value::as_str).find(|s| !s.is_empty()).map(str::to_owned),
+            _ => None,
+        }
+    }
+    let carriers = [event.get("headers"), event.pointer("/response/headers"), event.pointer("/response/metadata/headers"), event.pointer("/metadata/headers")];
+    carriers
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|headers| headers.iter().filter_map(|(name, value)| Some((name.clone(), text(value)?))))
+        .collect()
+}
+
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -594,7 +616,7 @@ impl ResponsesDecoder {
         self.failure_param = error.and_then(|e| e.get("param")).and_then(Value::as_str).map(str::to_owned);
         let err = classify(&Failure {
             status: None,
-            headers: &[],
+            headers: &event_headers(status_event),
             error,
             envelope: Some(status_event),
             wire_event: true,
@@ -1684,6 +1706,28 @@ mod split_read_tests {
         assert_eq!(failure.partial_model.as_deref(), Some("served"));
         let (_, failure) = read_every_way(&[json!({"type":"error","error":{"message":"boom"},"response":{"model":"not-confirmed"}})]);
         assert!(failure.partial_model.is_none());
+    }
+
+    /// A WebSocket has no response headers: a refusal carries its own in the event, and the wait they name is the
+    /// failure's as an HTTP response's is.
+    #[test]
+    fn a_refusal_event_keeps_the_wait_its_own_headers_name() {
+        use std::time::Duration;
+        let refused = |headers: Value| json!({ "type": "error", "status": 429, "error": { "code": "rate_limit_exceeded", "message": "slow down" }, "headers": headers });
+        for (headers, wait, should_retry) in [
+            (json!({ "Retry-After": "7" }), Some(Duration::from_secs(7)), None),
+            (json!({ "retry-after": 7, "retry-after-ms": ["1500"] }), Some(Duration::from_millis(1500)), None),
+            (json!({ "retry-after": "0", "x-should-retry": "false" }), None, Some(false)),
+            (Value::Null, None, None),
+        ] {
+            let mut decoder = ResponsesDecoder::new(Framing::WebSocket, Arc::new(SessionContext::default()), ProviderId::from("openai"));
+            let error = decoder.feed(refused(headers.clone()).to_string().as_bytes()).expect_err("refused");
+            assert_eq!((error.kind, error.status), (ErrorKind::RateLimited, Some(429)), "{headers}");
+            assert_eq!((error.retry_after, error.should_retry), (wait, should_retry), "{headers}");
+        }
+        let (_, failure) =
+            read_every_way(&[json!({ "type": "response.failed", "response": { "headers": { "retry-after": "3" }, "error": { "code": "slow_down" } } })]);
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(3)));
     }
 
     #[test]

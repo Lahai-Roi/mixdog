@@ -535,6 +535,38 @@ async fn undo_conversation_only_happy_path_receipt_and_legacy_rewind() {
     let _ = sub1;
 }
 
+/// The turns an undo removes take the image choices made for their messages along: the message sent next stands in the place of
+/// the first of them, and an image of it is none of those. A new start among them starts there instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_takes_the_image_choices_of_the_messages_it_removes_along() {
+    use mixdog_core_api::domain::image_overlay::ImageOverlay;
+    use mixdog_core_api::domain::image_overlay::PartKey;
+    use mixdog_core_api::domain::image_overlay::stable_message_id;
+    let env = UndoTestEnv::new();
+    let handle = env.start_thread().await;
+    env.run_turn(&handle, "turn one", "sub-1").await;
+    let sub2 = env.run_turn(&handle, "turn two", "sub-2").await;
+    let rows = env.directory.model_context(&handle.id).read().await.expect("context");
+    let recorded = |row: &serde_json::Value| row.pointer("/meta/transcript/messageId").and_then(|id| id.as_str()).map(str::to_owned);
+    let ids: Vec<String> = rows.iter().enumerate().map(|(index, (_, row))| stable_message_id(recorded(row).as_deref(), index)).collect();
+    let taken = rows.iter().position(|(_, row)| row.to_string().contains("turn two")).expect("the prompt taken back");
+    let image = |index: usize| PartKey { message_id: ids[index].clone(), part: 0 };
+    let mut choices = ImageOverlay::default();
+    choices.omit(image(taken - 1));
+    choices.omit(image(taken));
+    choices.start_new_context_at(ids[taken].clone());
+    let data_dir = handle.deps.user_cwd.data_dir();
+    super::image_overlay_store::save(data_dir, handle.id.as_str(), &choices).expect("saved");
+
+    let preview = env.preview(&handle, &sub2).await;
+    env.execute(&handle, &preview.position, &preview.preview_token, UndoMode::ConversationOnly, "op-undo-images").await.expect("undo");
+
+    let left = super::image_overlay_store::load(data_dir, handle.id.as_str()).expect("the choices");
+    assert!(left.edit(&image(taken)).is_none(), "the choice of the message taken back is gone");
+    assert!(left.edit(&image(taken - 1)).is_some(), "the choice of a message that stays stays");
+    assert_eq!(left.new_context_at(), Some(ids[taken - 1].as_str()));
+}
+
 // ── 2. Happy path: ConversationAndFiles across multiple turns ────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -893,6 +925,7 @@ async fn undo_stops_running_turn_and_background_work_and_waits_for_real_exit() {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 1_700_000_000_000),
     });
     let shells = Arc::new(ShellControl::new(exec, Arc::new(NoopProcesses)));
@@ -3965,8 +3998,11 @@ async fn repro_defect1_post_cut_needs_attention_has_unlock_exit_keeping_cut_and_
     std::fs::remove_file(&proof).unwrap();
     std::fs::create_dir(&proof).unwrap();
     env.rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let blocked = reopened.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-blocked" }), "op-del-blocked")).await.unwrap();
-    assert!(matches!(blocked, Reply::Value(serde_json::Value::Bool(false))), "the last settlement receipt must survive a write error");
+    let blocked = reopened.request(request("thread/delete", json!({ "threadId": thread_id, "opId": "op-del-blocked" }), "op-del-blocked")).await;
+    assert!(
+        matches!(&blocked, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED"),
+        "the last settlement receipt must survive a write error: {blocked:?}"
+    );
     std::fs::remove_dir(&proof).unwrap();
     drop(reopened);
     let reopened2 = env.restart_and_reopen(&thread_id).await;
@@ -4614,6 +4650,7 @@ async fn stuck_in_flight_tool_enters_needs_attention_and_can_be_abandoned() {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 1_700_000_000_000),
     });
     let shells = Arc::new(ShellControl::new(exec, Arc::new(NoopProcesses)));
@@ -4737,6 +4774,7 @@ async fn undo_waits_for_worker_turn_detached_tool_write_before_prepare() {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 1_700_000_000_000),
     });
     let shells = Arc::new(ShellControl::new(exec, Arc::new(NoopProcesses)));

@@ -122,6 +122,17 @@ test('the whole code space shares one guess budget across sources', () => {
   assert.equal(codes.resolve(fresh, 'fresh-source').status, 'ok');
 });
 
+test('with a fixed list of PCs, strangers’ guesses hold back only sources that were struck themselves', () => {
+  const { now } = clock();
+  const codes = new PairCodes({ now, sharedGuessLimit: false });
+  const right = issue(codes).code;
+  const wrong = right === '000000' ? '000001' : '000000';
+  for (let i = 0; i < GLOBAL_FAIL_LIMIT; i += 1) codes.resolve(wrong, `src-${i % 12}`);
+  assert.equal(codes.resolve(right, 'src-0').status, 'limited');
+  assert.equal(codes.resolve(wrong, 'owner').status, 'invalid', 'the owner may mistype');
+  assert.equal(codes.resolve(right, 'owner').status, 'ok');
+});
+
 async function withRelay(run) {
   const dir = mkdtempSync(join(tmpdir(), 'mixdog-relay-paircode-'));
   const relay = await startRelay({ port: 0, dataDir: join(dir, 'data') });

@@ -1,8 +1,8 @@
+import { lazyComponent } from './deferred-module';
 import {
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
-  createContext,
   useContext,
   useEffect,
   useId,
@@ -21,26 +21,29 @@ import {
 import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
 import { t } from './i18n';
 import { formatCompactElapsed, formatElapsedOrZero } from './text-format';
-import { ImageLightbox } from './image-lightbox';
+const ImageLightbox = lazyComponent(() => import('./image-lightbox').then((module) => module.ImageLightbox));
 import { bindCardKeys, cardScrolledAway, isTypingTarget } from './question-card-keys';
 import { useSurfaceActive } from './surface-activity';
 import { touchPrimaryPointer } from './surface-input-focus';
+import { useClock } from './use-clock';
 import { isComposerComposing } from './use-composer-ime';
+import { ApprovalOpenSessionContext } from './approval-state';
 
-/** Opens a sub-agent's session from the card ("세션 열기"); provided by the dock. */
-export const ApprovalOpenSessionContext = createContext<((sessionId: string) => void) | null>(null);
+export { ApprovalOpenSessionContext };
 
-// A key that answered one card must not answer the next queued one: a card
-// takes no key for a moment after it appears or after any card decided.
+// The press that answered one card must not answer the next queued one: a card
+// takes no key and no click for a moment after it appears or after any card decided.
 // 400 ms: long enough that the press that answered one card cannot answer the next, as is common practice.
-const KEY_SETTLE_MS = 400;
+const SETTLE_MS = 400;
 let lastDecisionAt = 0;
 export const noteApprovalDecision = () => {
   lastDecisionAt = Date.now();
 };
-/** Milliseconds left of a card's settling since it mounted at `mountedAt`. */
-const settleLeft = (mountedAt: number) =>
-  Math.max(0, KEY_SETTLE_MS - (Date.now() - Math.max(mountedAt, lastDecisionAt)));
+/** Whether a card that appeared at `mountedAt` still settles; a system clock set back ends it. */
+export const cardSettling = (mountedAt: number) => {
+  const since = Date.now() - Math.max(mountedAt, lastDecisionAt);
+  return since >= 0 && since < SETTLE_MS;
+};
 
 export interface ApprovalButton {
   label: string;
@@ -52,10 +55,17 @@ export interface ApprovalButton {
   /** "Always allow": never the initial focus and never the card's own Enter;
    *  pressed only by a click, or Enter / Space on it once focused on purpose. */
   always?: boolean;
-  /** Its tooltip and accessible description (what "Always allow" changes,
+  /** Its tooltip and accessible description (what a lasting allow changes,
    *  why a click is required); the label otherwise. */
   hint?: string;
   onClick?: () => void;
+}
+
+export interface ApprovalReach {
+  /** The lasting allow's label. */
+  label: string;
+  text: string;
+  narrower: ApprovalButton[];
 }
 
 /** A URL as the plate's dimmed address: site and path only, no scheme, query, fragment, or trailing slash. */
@@ -186,6 +196,8 @@ export interface ApprovalPromptProps {
   more?: ReactNode;
   /** Left to right, the primary last. */
   buttons: ApprovalButton[];
+  /** How far the lasting allow reaches, drawn (a phone shows no tooltip), and the narrower lasting allows. */
+  reach?: ApprovalReach | null;
   /** Which button takes focus: the allow, or deny for anything risky. `card`: none; only its own fields and buttons
    *  answer Enter, and Esc answers from its fields too. */
   focus: 'deny' | 'primary' | 'card';
@@ -214,16 +226,7 @@ export function deadlineText(ms: number): string {
 }
 
 function useNow(enabled: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  // An off-screen card does not tick; shown again, it catches up at once.
-  const surfaceActive = useSurfaceActive();
-  useEffect(() => {
-    if (!enabled || !surfaceActive) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [enabled, surfaceActive]);
-  return now;
+  return useClock(enabled);
 }
 
 const idle = () => {
@@ -426,7 +429,7 @@ function useApprovalKeys(
       if (!ownField && (!armed.current || inField || !keysOpen(node, document.activeElement))) return;
       if (!document.hasFocus()) return;
       const state = live.current;
-      const settling = settleLeft(mountedAt.current) > 0;
+      const settling = cardSettling(mountedAt.current);
       const handled = () => {
         event.preventDefault();
         event.stopPropagation();
@@ -467,6 +470,7 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
     preview,
     more,
     buttons,
+    reach,
     focus,
     enterAllows,
     onDeny,
@@ -490,10 +494,10 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
   let initialIndex = (focus === 'deny' || primaryIsAlways) && denyIndex >= 0 ? denyIndex : primaryIndex;
   if (focus === 'card') initialIndex = -1;
 
-  // The one dispatch path of an accepted decision (click, pane Enter, Esc):
-  // it restarts every other card's settle window before the answer goes out.
+  // The one dispatch path of a decision (click, pane Enter, Esc): it takes none while the card settles, and
+  // restarts every other card's settle window before the answer goes out.
   const press = (button: ApprovalButton) => {
-    if (button.disabled || busy) return;
+    if (button.disabled || busy || cardSettling(mountedAt.current)) return;
     noteApprovalDecision();
     if (button.deny && onDeny) return onDeny('');
     button.onClick?.();
@@ -513,6 +517,10 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
 
   const left = expiresAt && !status ? t('{{left}} left', { left: clock(expiresAt - now) }) : '';
   const cornerText = corner ?? left;
+  /** An allow Enter must not press takes no key of its own either. */
+  const blockKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (!enterAllows && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  };
   return (
     <section
       ref={ref}
@@ -539,6 +547,28 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
       {(head || visual || preview) && <ApprovalPlate head={head} visual={visual} rows={preview} more={more} />}
       {children}
       {error && <ErrorNotice {...screenNoticeProps(error)} />}
+      {reach && !status && (
+        <p className="approval-reach">
+          <span>
+            <b>{reach.label}</b> {reach.text}
+          </span>
+          {reach.narrower.map((button) => (
+            <button
+              key={button.label}
+              type="button"
+              className="approval-link"
+              disabled={busy || button.disabled}
+              title={button.hint}
+              // Space clicks as its keyup's default action.
+              onKeyDown={blockKey}
+              onKeyUp={blockKey}
+              onClick={() => press(button)}
+            >
+              {button.label}
+            </button>
+          ))}
+        </p>
+      )}
       <div className="approval-actions">
         <span className="approval-lead">
           <span className="approval-queue">{queue || (deadline && !status ? deadlineText(deadline - now) : '')}</span>
@@ -579,9 +609,6 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
                 if (button.deny) shortcut = 'Esc';
                 else if (index === primaryIndex && enterPresses) shortcut = 'Enter';
                 const pointerOnly = !enterAllows && !button.deny;
-                const blockKey = (event: KeyboardEvent<HTMLButtonElement>) => {
-                  if (pointerOnly && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-                };
                 return (
                   <button
                     // biome-ignore lint/suspicious/noArrayIndexKey: buttons are positional and never reorder
@@ -596,9 +623,9 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
                     aria-describedby={button.hint ? `${titleId}-hint-${index}` : undefined}
                     aria-keyshortcuts={shortcut === 'Esc' ? 'Escape' : shortcut || undefined}
                     data-pointer-only={pointerOnly || undefined}
-                    onKeyDown={blockKey}
+                    onKeyDown={pointerOnly ? blockKey : undefined}
                     // Space clicks as its keyup's default action.
-                    onKeyUp={blockKey}
+                    onKeyUp={pointerOnly ? blockKey : undefined}
                     onClick={() => press(button)}
                   >
                     <span className="approval-button-label">{button.label}</span>

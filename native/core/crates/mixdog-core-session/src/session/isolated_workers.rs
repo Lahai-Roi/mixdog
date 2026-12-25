@@ -124,7 +124,7 @@ impl IsolationPort for ScmIsolationPort {
         &self,
         lead_cwd: &str,
         owner_session_id: &str,
-        worker_tag_hint: &str,
+        worker_tag: &str,
         cancel: &CancellationToken,
     ) -> Result<IsolatedWorkerInfo, IsolationFailure> {
         let record = self
@@ -133,7 +133,7 @@ impl IsolationPort for ScmIsolationPort {
                 CreateWorkerRequest {
                     lead_cwd: PathBuf::from(lead_cwd),
                     owner_session_id: owner_session_id.to_owned(),
-                    worker_tag: worker_tag_hint.to_owned(),
+                    worker_tag: worker_tag.to_owned(),
                     limits: IsolationLimits::default(),
                 },
                 cancel,

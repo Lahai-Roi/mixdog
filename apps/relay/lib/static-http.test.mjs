@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { createServer, request } from 'node:http';
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync, brotliCompressSync } from 'node:zlib';
@@ -57,6 +58,55 @@ test('each representation of an asset has its own validator', () =>
     const gz = await get({ 'accept-encoding': 'gzip' });
     assert.equal(new Set([raw.headers.etag, br.headers.etag, gz.headers.etag]).size, 3);
   }));
+
+test('a download the client aborts closes its file', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mixdog-static-abort-'));
+  const target = join(dir, 'large.bin');
+  writeFileSync(target, Buffer.alloc(32 * 1024 * 1024));
+  const { createReadStream } = fs;
+  let source;
+  t.mock.method(fs, 'createReadStream', (...args) => {
+    source = createReadStream(...args);
+    return source;
+  });
+  syncBuiltinESMExports();
+  let gone;
+  const server = createServer((req, res) => {
+    gone = new Promise((resolve) => res.once('close', resolve));
+    sendStaticFile(req, res, target);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const at = { host: '127.0.0.1', port: server.address().port, agent: false };
+    // The first answer comes from the bytes read for the validator; later ones are streamed.
+    await new Promise((resolve, reject) => {
+      const first = request({ ...at, method: 'HEAD' }, (res) => res.resume().once('end', resolve));
+      first.once('error', reject);
+      first.end();
+    });
+    await new Promise((resolve) => {
+      const req = request(at, (res) => {
+        res.on('error', () => {});
+        res.once('data', () => {
+          res.pause();
+          req.destroy();
+          resolve();
+        });
+      });
+      req.on('error', () => {});
+      req.end();
+    });
+    await gone;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(source.destroyed, true);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    source?.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('a conditional request keeps security headers and cookies on a 304 in every encoding', () =>
   withStaticServer(async ({ get }) => {

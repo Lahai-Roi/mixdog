@@ -8,7 +8,6 @@ import {
   sessionTerminalId,
   takePendingTerminalInput,
 } from './session-terminal-tabs';
-import { markTerminalRunUnseen } from './terminal-run-status';
 
 type RevealListener = (sessionId: string) => void;
 type InputListener = (input: string) => void;
@@ -118,7 +117,11 @@ export function revealSessionTerminalTab(
 export function handleTerminalRunRequest({ sessionId, terminalId, tabs }: DesktopTerminalRunRequest): void {
   if (!sessionId) return;
   adoptSessionTerminalTabs(sessionId, listedTabsFor(sessionId, terminalId, tabs));
-  if (terminalId) markTerminalRunUnseen(sessionId, terminalId);
+  if (terminalId) {
+    void import('./terminal-run-status')
+      .then(({ markTerminalRunUnseen }) => markTerminalRunUnseen(sessionId, terminalId))
+      .catch(() => undefined);
+  }
 }
 
 function deliverInput(input: string, listeners: Iterable<InputListener>): void {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { authenticateLeg, browserSocketOriginAllowed, clientIp } from './relay-http.mjs';
+import { authenticateLeg, browserSocketOriginAllowed, clientIp, noteProxiedCaller } from './relay-http.mjs';
 
 test('browser websocket upgrades require the relay origin', () => {
   assert.equal(
@@ -45,6 +45,26 @@ test('caller identity falls back when the socket has no address', () => {
   assert.equal(clientIp({ socket: { remoteAddress: '203.0.113.9' } }), '203.0.113.9');
   assert.equal(clientIp({ socket: {} }), 'unknown');
   assert.equal(clientIp({}), 'unknown');
+});
+
+test('a proxy on this machine names the caller; what the caller wrote himself counts for nothing', () => {
+  const caller = (remoteAddress, forwarded) => {
+    const request = { socket: { remoteAddress }, headers: { 'x-forwarded-for': forwarded } };
+    noteProxiedCaller(request);
+    return clientIp(request);
+  };
+  assert.equal(caller('127.0.0.1', '203.0.113.9'), '203.0.113.9');
+  assert.equal(caller('::ffff:127.0.0.1', '203.0.113.9'), '203.0.113.9');
+  assert.equal(caller('::1', '203.0.113.9'), '203.0.113.9');
+  assert.equal(caller('127.0.0.1', '10.0.0.1, 203.0.113.9'), '203.0.113.9', 'only the last address is the proxy’s');
+  assert.equal(caller('198.51.100.4', '203.0.113.9'), '198.51.100.4', 'the header of a direct caller is ignored');
+  for (const junk of [undefined, '', 'unknown', '203.0.113.9, x']) assert.equal(caller('127.0.0.1', junk), '127.0.0.1');
+  assert.equal(caller('127.0.0.1', '::ffff:203.0.113.9'), '203.0.113.9');
+  // One subscriber's IPv6 addresses are one caller.
+  const one = caller('127.0.0.1', '2001:db8:1:ab01::1');
+  assert.equal(caller('127.0.0.1', '2001:db8:1:abff:9:8:7:6'), one);
+  assert.notEqual(caller('127.0.0.1', '2001:db8:1:ac01::1'), one);
+  assert.equal(caller('127.0.0.1', '2001:db8::1'), caller('127.0.0.1', '2001:db8:0:0:1:2:3:4'));
 });
 
 test('trust-on-first-use upgrades charge unknown ids and failed secrets', () => {

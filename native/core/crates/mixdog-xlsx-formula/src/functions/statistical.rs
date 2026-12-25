@@ -3,8 +3,8 @@
 //! reductions below are copied in their original order; no distribution/special
 //! function implementation or dependency is shared with the distribution task.
 use crate::coerce::{
-    any_error, apply_criteria, array_values_to_numbers, clean_float, flatten, is_defined, is_truthy, meets_criteria, numbers, parse_number, parse_number_array,
-    to_js_number,
+    any_error, apply_criteria, apply_criterion, array_values_to_numbers, clean_float, filled_pairs, flatten, is_defined, is_truthy, meets_criteria, numbers,
+    parse_number, parse_number_array, to_js_number,
 };
 use crate::registry::Table;
 use crate::value::{ErrorValue, Failure, Value};
@@ -20,14 +20,29 @@ fn numeric(value: &Value) -> Result<f64, ErrorValue> {
         _ => unreachable!(),
     }
 }
-fn array(value: &Value) -> Result<Vec<f64>, ErrorValue> {
-    parsed(&flatten(std::slice::from_ref(value)))
-}
 fn parsed(values: &[Value]) -> Result<Vec<f64>, ErrorValue> {
     parse_number_array(values).map(|values| values.iter().map(to_js_number).collect())
 }
+/// The numbers of one list, its empty cells left out.
 fn all(args: &[Value]) -> Result<Vec<f64>, ErrorValue> {
-    parsed(&flatten(args))
+    parsed(&flatten(args).into_iter().filter(is_defined).collect::<Vec<_>>())
+}
+fn list(value: &Value) -> Result<Vec<f64>, ErrorValue> {
+    all(std::slice::from_ref(value))
+}
+/// The numbers of two lists that go in pairs ([`filled_pairs`]).
+fn pairs(first: &Value, second: &Value) -> Result<(Vec<f64>, Vec<f64>), ErrorValue> {
+    let (first, second) = filled_pairs(first, second).ok_or(ErrorValue::Na)?;
+    match (parsed(&first), parsed(&second)) {
+        (Ok(first), Ok(second)) => Ok((first, second)),
+        _ => Err(ErrorValue::Value),
+    }
+}
+/// The numbers of a list for LINEST and the functions that fit as it does: Excel's pages give an empty cell no meaning
+/// there, so it is `#VALUE!`.
+fn complete(value: &Value) -> Result<Vec<f64>, ErrorValue> {
+    let cells = flatten(std::slice::from_ref(value));
+    if cells.iter().any(|cell| matches!(cell, Value::Null)) { Err(ErrorValue::Value) } else { parsed(&cells) }
 }
 fn values(numbers: Vec<f64>) -> Value {
     Value::Array(numbers.into_iter().map(Value::Number).collect())
@@ -125,17 +140,21 @@ fn average(args: &[Value], logical: bool) -> Value {
             Value::Bool(true) if logical => sum += 1.0,
             _ => {}
         }
-        if logical && !matches!(value, Value::Null) {
+        if logical {
             count += 1.0;
         }
     }
     number_or_num(sum / count)
 }
 fn variance(args: &[Value], logical: bool, population: bool) -> Value {
-    let flat = if logical { flatten(args) } else { numbers(args).into_iter().map(Value::Number).collect() };
+    let flat: Vec<Value> =
+        if logical { flatten(args).into_iter().filter(is_defined).collect() } else { numbers(args).into_iter().map(Value::Number).collect() };
+    let freedom = flat.len() as f64 - if population { 0.0 } else { 1.0 };
+    if freedom <= 0.0 {
+        return Value::Error(ErrorValue::Div0);
+    }
     let average = to_js_number(&average(&[Value::Array(flat.clone())], logical));
     let mut sigma = 0.0;
-    let mut count = 0.0;
     for value in &flat {
         let x = match value {
             Value::Number(n) => *n,
@@ -143,11 +162,8 @@ fn variance(args: &[Value], logical: bool, population: bool) -> Value {
             _ => 0.0,
         };
         sigma += math::pow(x - average, 2.0);
-        if !matches!(value, Value::Null) {
-            count += 1.0;
-        }
     }
-    let result = sigma / (count - if population { 0.0 } else { 1.0 });
+    let result = sigma / freedom;
     if population { number_or_num(result) } else { Value::Number(result) }
 }
 fn percentile(mut array: Vec<f64>, k: f64, exclusive: bool) -> Value {
@@ -202,44 +218,6 @@ fn factorial(n: f64) -> Result<f64, Failure> {
     }
     Ok(value)
 }
-// The source's direct parseNumberArray (INTERCEPT only), not flatten().
-fn direct_array(value: &Value) -> Result<Value, Failure> {
-    match value {
-        Value::Array(items) => Ok(match parse_number_array(items) {
-            Ok(v) => Value::Array(v),
-            Err(e) => Value::Error(e),
-        }),
-        Value::Utf16(units) if !units.is_empty() => {
-            let index = units.len() - 1;
-            let last = Value::from_utf16(vec![units[index]]);
-            if let Value::Error(e) = parse_number(&last) {
-                return Ok(Value::Error(e));
-            }
-            // Explicit final exception text boundary; the input Value remains intact.
-            let text = String::from_utf16_lossy(units);
-            Err(Failure::thrown(format!("Cannot assign to read only property '{index}' of string '{text}'")))
-        }
-        Value::Text(text) if !text.is_empty() => {
-            let chars: Vec<_> = text.encode_utf16().collect();
-            let index = chars.len() - 1;
-            let last = Value::from_utf16(chars[index..index + 1].to_vec());
-            if let Value::Error(e) = parse_number(&last) {
-                return Ok(Value::Error(e));
-            }
-            Err(Failure::thrown(format!("Cannot assign to read only property '{index}' of string '{text}'")))
-        }
-        other if !is_truthy(other) => Ok(Value::Error(ErrorValue::Value)),
-        other => Ok(other.clone()),
-    }
-}
-fn array_length(value: &Value) -> Option<usize> {
-    match value {
-        Value::Array(a) => Some(a.len()),
-        Value::Text(s) => Some(s.encode_utf16().count()),
-        Value::Utf16(units) => Some(units.len()),
-        _ => None,
-    }
-}
 
 fn eval_avedev(args: &[Value]) -> Result<Value, Failure> {
     let flat: Vec<_> = flatten(args).into_iter().filter(is_defined).collect();
@@ -254,41 +232,12 @@ fn eval_averageif(args: &[Value]) -> Result<Value, Failure> {
     if args.len() <= 1 {
         return Ok(Value::Error(ErrorValue::Na));
     }
-    let raw = if is_truthy(arg(args, 2)) { arg(args, 2) } else { arg(args, 0) };
-    let defined: Vec<_> = flatten(std::slice::from_ref(raw)).into_iter().filter(is_defined).collect();
-    let averages = original!(parsed(&defined));
-    let range = flatten(&[arg(args, 0).clone()]);
-    let criteria = arg(args, 1);
-    let mut count = 0.0;
-    let mut sum = 0.0;
-    for (i, value) in range.iter().enumerate() {
-        if wildcard(criteria) || meets_criteria(value, criteria) {
-            sum += at(&averages, i);
-            count += 1.0;
-        }
-    }
-    Ok(Value::Number(sum / count))
+    let selected = original!(apply_criterion(&args[0], &args[1], args.get(2)));
+    Ok(average(&selected, false))
 }
 fn eval_multi_criteria(name: &str, args: &[Value]) -> Result<Value, Failure> {
-    let empty_args = [Value::Undefined];
-    let selected = match apply_criteria(if args.is_empty() { &empty_args } else { args }) {
-        Ok(values) => values,
-        Err(_) if name == "AVERAGEIFS" => {
-            return Err(Failure::thrown("values.reduce is not a function"));
-        }
-        // An Error's length is undefined; Math.max/min.apply reads it as
-        // an empty array-like object, giving -/+Infinity.
-        Err(_) => {
-            return Ok(Value::Number(if name == "MAXIFS" { f64::NEG_INFINITY } else { f64::INFINITY }));
-        }
-    };
-    Ok(if name == "AVERAGEIFS" {
-        let sum = selected.iter().fold(0.0, |sum, x| sum + to_js_number(x));
-        let avg = sum / selected.len() as f64;
-        Value::Number(if avg.is_nan() { 0.0 } else { avg })
-    } else {
-        extreme(selected.iter().map(to_js_number), name == "MAXIFS", selected.is_empty())
-    })
+    let selected = original!(apply_criteria(args));
+    Ok(if name == "AVERAGEIFS" { average(&selected, false) } else { extreme(selected.iter().map(to_js_number), name == "MAXIFS", selected.is_empty()) })
 }
 fn eval_counta_countblank(name: &str, args: &[Value]) -> Value {
     let a = flatten(args);
@@ -309,20 +258,17 @@ fn eval_countifs(args: &[Value]) -> Value {
     for i in (0..args.len()).step_by(2) {
         let a = flatten(&[arg(args, i).clone()]);
         let c = arg(args, i + 1);
-        if !wildcard(c) {
-            if a.len() > result.len() {
-                result.resize(a.len(), false);
-            }
-            for (j, v) in a.iter().enumerate() {
-                result[j] = result[j] && meets_criteria(v, c);
-            }
+        if a.len() != result.len() {
+            return Value::Error(ErrorValue::Value);
+        }
+        for (met, v) in result.iter_mut().zip(&a) {
+            *met = *met && (wildcard(c) || meets_criteria(v, c));
         }
     }
     Value::Number(result.iter().filter(|v| **v).count() as f64)
 }
 fn eval_correlation(name: &str, args: &[Value]) -> Result<Value, Failure> {
-    let a = value_error!(array(arg(args, 0)));
-    let b = value_error!(array(arg(args, 1)));
+    let (a, b) = original!(pairs(arg(args, 0), arg(args, 1)));
     let am = mean(&a);
     let bm = mean(&b);
     let n = a.len() as f64;
@@ -392,8 +338,15 @@ fn eval_fisher(name: &str, args: &[Value]) -> Result<Value, Failure> {
     }))
 }
 fn eval_frequency(args: &[Value]) -> Result<Value, Failure> {
-    let data = value_error!(array(arg(args, 0)));
-    let bins = value_error!(array(arg(args, 1)));
+    let counted = |value: &Value| {
+        let cells: Vec<_> = flatten(std::slice::from_ref(value)).into_iter().filter(is_defined).collect();
+        if cells.is_empty() { Ok(Vec::new()) } else { parsed(&cells) }
+    };
+    let data = value_error!(counted(arg(args, 0)));
+    let bins = value_error!(counted(arg(args, 1)));
+    if bins.is_empty() {
+        return Ok(values(vec![data.len() as f64]));
+    }
     let mut result = vec![0.0; bins.len() + 1];
     for (i, count) in result.iter_mut().enumerate() {
         for &x in &data {
@@ -415,8 +368,9 @@ fn eval_extreme(name: &str, args: &[Value]) -> Result<Value, Failure> {
     let logical = name.ends_with('A');
     let max = name.starts_with("MAX");
     Ok(if logical {
+        a.retain(is_defined);
         array_values_to_numbers(&mut a);
-        let n: Vec<_> = a.iter().map(|v| if matches!(v, Value::Undefined | Value::Null) { 0.0 } else { to_js_number(v) }).collect();
+        let n: Vec<_> = a.iter().map(to_js_number).collect();
         extreme(n.iter().copied(), max, n.is_empty())
     } else {
         let n = numbers(&a);
@@ -428,12 +382,9 @@ fn eval_median(args: &[Value]) -> Result<Value, Failure> {
     if let Some(error) = any_error(&a) {
         return Ok(Value::Error(error));
     }
+    a.retain(is_defined);
     array_values_to_numbers(&mut a);
-    // Array.sort moves undefined behind all comparator-visible values.
-    let undefined = a.iter().filter(|v| matches!(v, Value::Undefined)).count();
-    a.retain(|v| !matches!(v, Value::Undefined));
     js_sort_by(&mut a, |a, b| to_js_number(a) - to_js_number(b));
-    a.extend(std::iter::repeat_n(Value::Undefined, undefined));
     let get = |i: usize| a.get(i).cloned().unwrap_or(Value::Undefined);
     let len = a.len();
     let middle = if len % 2 == 1 {
@@ -492,7 +443,7 @@ fn eval_large(args: &[Value]) -> Result<Value, Failure> {
     })
 }
 fn eval_small(args: &[Value]) -> Value {
-    let parsed_array = array(arg(args, 0));
+    let parsed_array = list(arg(args, 0));
     let k = numeric(arg(args, 1));
     match (parsed_array, k) {
         (Err(e), _) => Value::Error(e),
@@ -504,7 +455,7 @@ fn eval_small(args: &[Value]) -> Value {
     }
 }
 fn eval_percentile(name: &str, args: &[Value]) -> Result<Value, Failure> {
-    let a = value_error!(array(arg(args, 0)));
+    let a = value_error!(list(arg(args, 0)));
     let k = value_error!(numeric(arg(args, 1)));
     Ok(percentile(a, k, name.ends_with("EXC")))
 }
@@ -515,7 +466,7 @@ fn eval_quartile(name: &str, args: &[Value]) -> Result<Value, Failure> {
 }
 fn eval_rank(name: &str, args: &[Value]) -> Result<Value, Failure> {
     let n = value_error!(numeric(arg(args, 0)));
-    let mut a = value_error!(array(arg(args, 1)));
+    let mut a = value_error!(list(arg(args, 1)));
     sort(&mut a, is_truthy(arg(args, 2)));
     let index = a.iter().position(|x| *x == n).map_or(-1.0, |i| i as f64);
     let count = a.iter().filter(|x| **x == n).count() as f64;
@@ -535,11 +486,14 @@ fn eval_standardize(args: &[Value]) -> Result<Value, Failure> {
 fn eval_stdev(name: &str, args: &[Value]) -> Value {
     let population = name == "STDEV.P" || name == "STDEVPA";
     let v = variance(args, name == "STDEVA" || name == "STDEVPA", population);
+    if matches!(v, Value::Error(_)) {
+        return v;
+    }
     let result = to_js_number(&v).sqrt();
     if population { number_or_num(result) } else { Value::Number(result) }
 }
 fn eval_trimmean(args: &[Value]) -> Result<Value, Failure> {
-    let mut a = value_error!(array(arg(args, 0)));
+    let mut a = value_error!(list(arg(args, 0)));
     let p = value_error!(numeric(arg(args, 1)));
     sort(&mut a, true);
     // FLOOR(n*p,2)/2, followed by rest/initial, whose `idx || 1`
@@ -599,20 +553,13 @@ fn slice_index(index: f64, length: usize) -> usize {
 fn regression_call(name: &str, args: &[Value]) -> Result<Value, Failure> {
     let offset = usize::from(name == "FORECAST");
     let forecast_x = if offset == 1 { value_error!(numeric(arg(args, 0))) } else { 0.0 };
-    let (y, x) = if name == "INTERCEPT" {
-        let y = direct_array(arg(args, 0))?;
-        let x = direct_array(arg(args, 1))?;
-        if matches!(y, Value::Error(_)) || matches!(x, Value::Error(_)) {
-            return Ok(Value::Error(ErrorValue::Value));
-        }
-        if array_length(&y) != array_length(&x) {
-            return Ok(Value::Error(ErrorValue::Na));
-        }
-        (value_error!(array(&y)), value_error!(array(&x)))
+    let (known_y, known_x) = (arg(args, offset), arg(args, offset + 1));
+    let (y, x) = if matches!(name, "LINEST" | "LOGEST" | "TREND") {
+        (value_error!(complete(known_y)), value_error!(complete(known_x)))
     } else {
-        (value_error!(array(arg(args, offset))), value_error!(array(arg(args, offset + 1))))
+        original!(pairs(known_y, known_x))
     };
-    let new_x = if name == "TREND" { Some(value_error!(array(arg(args, 2)))) } else { None };
+    let new_x = if name == "TREND" { Some(value_error!(complete(arg(args, 2)))) } else { None };
     if name == "LOGEST" && y.len() != x.len() {
         return Ok(Value::Error(ErrorValue::Value));
     }
@@ -634,11 +581,11 @@ fn regression_call(name: &str, args: &[Value]) -> Result<Value, Failure> {
     })
 }
 fn growth(args: &[Value]) -> Result<Value, Failure> {
-    let y = original!(array(arg(args, 0)));
+    let y = original!(complete(arg(args, 0)));
     let x_raw = if matches!(arg(args, 1), Value::Undefined) { values((1..=y.len()).map(|n| n as f64).collect()) } else { arg(args, 1).clone() };
     let new_raw = if matches!(arg(args, 2), Value::Undefined) { &x_raw } else { arg(args, 2) };
-    let x = value_error!(array(&x_raw));
-    let new_x = value_error!(array(new_raw));
+    let x = value_error!(complete(&x_raw));
+    let new_x = value_error!(complete(new_raw));
     let constant = matches!(arg(args, 3), Value::Undefined) || is_truthy(arg(args, 3));
     let (mut ax, mut ay, mut axy, mut axx) = (0.0, 0.0, 0.0, 0.0);
     for (i, &yi) in y.iter().enumerate() {
@@ -659,7 +606,7 @@ fn growth(args: &[Value]) -> Result<Value, Failure> {
     Ok(values(new_x.into_iter().map(|x| math::exp(alpha + beta * x)).collect()))
 }
 fn percentrank(exclusive: bool, args: &[Value]) -> Result<Value, Failure> {
-    let mut a = value_error!(array(arg(args, 0)));
+    let mut a = value_error!(list(arg(args, 0)));
     let x = value_error!(numeric(arg(args, 1)));
     let significance = if matches!(arg(args, 2), Value::Undefined) { 3.0 } else { value_error!(numeric(arg(args, 2))) };
     sort(&mut a, true);

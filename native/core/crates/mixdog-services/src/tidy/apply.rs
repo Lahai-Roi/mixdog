@@ -23,9 +23,10 @@ pub struct FileChange {
 
 #[async_trait]
 pub trait WriteHost: Send + Sync {
-    /// Durable replace of `path` with `content`. A cancelled `cancel` refuses the write before it
-    /// starts (`atomicWrite`: `if (resolvedSignal?.aborted) throw abortReasonOf(..)`).
-    async fn atomic_write(&self, path: &Path, content: &[u8], session_id: Option<&str>, cancel: Option<&CancellationToken>) -> Result<(), String>;
+    /// Durable replace of `path`, which still holds `expected`, with `content`: a reader sees the one or the other whole, and a
+    /// file that holds anything else by now is refused. A cancelled `cancel` refuses the write before it starts (`atomicWrite`:
+    /// `if (resolvedSignal?.aborted) throw abortReasonOf(..)`).
+    async fn atomic_write(&self, path: &Path, expected: &[u8], content: &[u8], cancel: Option<&CancellationToken>) -> Result<(), String>;
     /// Best-effort invalidation of caches that may hold the old bytes.
     async fn note_written(&self, paths: &[PathBuf], session_id: Option<&str>);
     /// Records the changes as the session's own file changes (counted and undoable).
@@ -249,7 +250,7 @@ async fn write_planned(
         return Err("the file changed since the scan: it no longer holds the bytes the rules matched".to_owned());
     }
     let next = apply_replacements(&current, &plan.replacements)?;
-    host.atomic_write(full, &next, session_id, cancel).await?;
+    host.atomic_write(full, &current, &next, cancel).await?;
     host.note_written(std::slice::from_ref(&full.to_owned()), session_id).await;
     Ok((current, next))
 }
@@ -309,9 +310,12 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl WriteHost for Recording {
-        async fn atomic_write(&self, path: &Path, content: &[u8], _: Option<&str>, cancel: Option<&CancellationToken>) -> Result<(), String> {
+        async fn atomic_write(&self, path: &Path, expected: &[u8], content: &[u8], cancel: Option<&CancellationToken>) -> Result<(), String> {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err("atomicWrite aborted".to_owned());
+            }
+            if std::fs::read(path).map_err(|e| e.to_string())? != expected {
+                return Err("the file changed".to_owned());
             }
             std::fs::write(path, content).map_err(|e| e.to_string())?;
             self.writes.lock().unwrap().push((path.to_owned(), content.to_vec()));

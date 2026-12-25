@@ -19,7 +19,7 @@ use super::plan::{Prices, TTL_1H_MS, warming_enabled};
 use super::stores::{Log, Now};
 use super::stream::{WarmFailure, WarmUsage};
 use crate::catalog::UsageArgs;
-use crate::registry::accounting::{Facts, RecordArgs, UsagePricing, UsageSink, make_usage_record, random_uuid};
+use crate::registry::accounting::{Facts, RecordArgs, UsagePricing, UsageSink, make_usage_record_with, random_uuid};
 
 /// `CACHE_WARM_SOURCE`.
 pub const CACHE_WARM_SOURCE: &str = "cache-warm";
@@ -212,14 +212,14 @@ impl WarmDeps for ProcessWarmDeps {
             input_tokens_inclusive: false,
             media: None,
             service_tier: None,
-            request_service_tier: None,
+            request_service_tier: (!usage.speed.is_empty()).then(|| usage.speed.to_owned()),
             response_id: String::new(),
             account: account_id.to_owned(),
             duration_ms: now - started_at,
             origin: None,
             id: None,
         };
-        let row = make_usage_record(&args, self.pricing.as_ref(), &random_uuid)?;
+        let row = make_usage_record_with(&args, usage.speed, self.pricing.as_ref(), &random_uuid)?;
         ledger.record_queued(row).await
     }
 

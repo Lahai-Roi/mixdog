@@ -111,8 +111,9 @@ impl ShellFollow {
 
 pub struct DaemonSettingsEffects {
     _shell_follow: ShellFollow,
+    /// The warmer takes the cache-warming switch of every adopted document (an imported settings bundle, an outside edit).
+    _warming_follow: AdoptionGuard,
     shell: Arc<ConfiguredShell>,
-    warmer: Arc<Warmer>,
     config: Config,
     readiness: Arc<ProviderReadiness>,
     registry: Arc<ProviderRegistry>,
@@ -127,7 +128,14 @@ impl DaemonSettingsEffects {
         registry: Arc<ProviderRegistry>,
     ) -> Arc<Self> {
         let _shell_follow = ShellFollow::start(&config, &shell);
-        Arc::new(Self { _shell_follow, shell, warmer, config, readiness, registry })
+        let (warmed, stored) = (Arc::downgrade(&warmer), config.clone());
+        let _warming_follow = config.on_adoption(move || {
+            let on = stored.agent().get("promptCacheWarming") == Some(&Value::Bool(true));
+            if let Some(warmer) = warmed.upgrade() {
+                warmer.note_enabled(on);
+            }
+        });
+        Arc::new(Self { _shell_follow, _warming_follow, shell, config, readiness, registry })
     }
 }
 
@@ -143,8 +151,8 @@ impl SettingsEffects for DaemonSettingsEffects {
         Some(self.shell.get())
     }
 
-    fn note_cache_warming_enabled(&self, enabled: bool) {
-        self.warmer.note_enabled(enabled);
+    fn note_cache_warming_enabled(&self, _enabled: bool) {
+        // As with the shell: `_warming_follow` applied the saved document, and this may resume after a newer one.
     }
 
     /// The saved option is already the config's: the provider caches drop, a switched-off

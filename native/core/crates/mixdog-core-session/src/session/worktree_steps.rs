@@ -2,6 +2,7 @@
 //! pushes the exact undo of what it changed onto the transaction's journal.
 
 use mixdog_protocol::RemovalRemnant;
+use mixdog_scm::worktree::carry::carry_returned;
 
 use super::*;
 
@@ -98,7 +99,7 @@ impl Inner {
         let (tx_id, journal) = transaction;
         let project_path = previous.project_path.clone();
         let project = self.ops.inspect(&project_path, cancel).await?;
-        let (entry, changes) = match self.ops.session_worktree(session, cancel).await? {
+        let (entry, changes, carry_ref) = match self.ops.session_worktree(session, cancel).await? {
             Some(entry) => {
                 if !self.ops.exists(&entry.path, cancel).await? {
                     return Err(errors::missing(None, Some(entry.id.clone()), Some(entry.path.clone())));
@@ -109,11 +110,14 @@ impl Inner {
                 assert_retained_fits(&entry, &project, &project_path)?;
                 self.ops.claim(&entry.id, session, cancel).await?;
                 journal.push(self.release_undo(&entry.id, session, false));
-                (entry, None)
+                match self.ops.wt.unfinished_carry(&entry, cancel).await? {
+                    Some((count, reference)) => (entry, Some(("carried", count)), reference),
+                    None => (entry, None, None),
+                }
             }
             None => {
                 let created = self.create_entry(session, &project, tx_id, name, options, cancel).await?;
-                (created.record, created.changes)
+                (created.record, created.changes, created.carry_ref)
             }
         };
         // Cancelled after the worktree exists: it stays retained (same txId on retry), the
@@ -147,12 +151,24 @@ impl Inner {
                 cancel,
             )
             .await?;
-        let warnings = entry.extra.get("warnings").cloned().filter(JsonValue::is_array).unwrap_or_else(|| json!([]));
-        let mut extra = vec![("warnings", warnings)];
+        if changes.is_some_and(|(mode, _)| mode == "carried") {
+            self.carry_followed(&entry.id, carry_ref.as_deref()).await;
+        }
+        let mut warnings = entry.extra.get("warnings").and_then(JsonValue::as_array).cloned().unwrap_or_default();
+        warnings.retain(|warning| warning != mixdog_scm::worktree::carry::CARRIED_CHANGES);
+        let mut extra = vec![("warnings", json!(warnings))];
         if let Some((mode, count)) = changes {
             extra.push(("changes", json!({ "mode": mode, "count": count })));
         }
         Ok(with_fields(entered, extra))
+    }
+
+    /// The session works in `entry_id` now. Until here its record and the recovery ref say that the project folder's changes are
+    /// in a worktree no session has entered.
+    async fn carry_followed(&self, entry_id: &str, reference: Option<&str>) {
+        if let Err(error) = self.ops.wt.finish_carry_move(entry_id, reference, &CancellationToken::new()).await {
+            tracing::warn!(id = %entry_id, "a finished carry is told again: {error}");
+        }
     }
 
     /// A carry clears the project folder: it is held, and every session sharing it must be quiet (no
@@ -193,9 +209,11 @@ impl Inner {
         let project = self.ops.inspect(&project_path, cancel).await?;
         let resolved = self.ops.resolve_branch(&project_path, branch, create, None, TxScope { session, tx_id }, options.confirm_large, cancel).await?;
         let entry = resolved.entry;
+        let mut carried = None;
         if let Some(entry) = &entry {
             journal.push(self.release_undo(&entry.id, session, resolved.reference_added));
             assert_retained_fits(entry, &project, &project_path)?;
+            carried = self.ops.wt.unfinished_carry(entry, cancel).await?;
         }
         if cancel.is_cancelled() {
             return Err(ScmFailure::Cancelled);
@@ -208,6 +226,11 @@ impl Inner {
         if entry.is_some() {
             self.host.copy_project_identity(&project_path, &cwd).await?;
         }
+        let changes = match &entry {
+            _ if carried.is_some() => Some("carried"),
+            Some(entry) if carry_returned(entry) => None,
+            _ => Some("left"),
+        };
         let result = self
             .commit(
                 session,
@@ -222,7 +245,7 @@ impl Inner {
                     merge_target: project.current_branch.clone(),
                 },
                 journal,
-                Some(Move { from: previous.cwd.clone(), changes: Some("left".into()) }),
+                Some(Move { from: previous.cwd.clone(), changes: changes.map(str::to_owned) }),
                 cancel,
             )
             .await?;
@@ -230,7 +253,9 @@ impl Inner {
             journal.push(self.claim_undo(left, session));
             self.ops.release(left, session, true, cancel).await?;
         }
-        Ok(result)
+        let (Some(entry), Some((count, reference))) = (entry, carried) else { return Ok(result) };
+        self.carry_followed(&entry.id, reference.as_deref()).await;
+        Ok(with_fields(result, vec![("changes", json!({ "mode": "carried", "count": count }))]))
     }
 
     /// WORKTREE_REMOVAL_INCOMPLETE: the deletion started but something in the folder is still
@@ -265,7 +290,7 @@ impl Inner {
         self: &Arc<Self>,
         session: &str,
         previous: &Workspace,
-        force: bool,
+        consent: &RemovalConsent,
         journal: &mut Journal,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
@@ -277,7 +302,7 @@ impl Inner {
             None
         };
         if let Some(entry) = &entry {
-            self.ops.assert_removable(&entry.id, force, session, cancel).await?;
+            self.ops.assert_removable(&entry.id, consent, session, cancel).await?;
         }
         let mut result = json!({ "revision": previous.revision, "workspace": previous.to_value() });
         if previous.is_bound() {
@@ -307,7 +332,7 @@ impl Inner {
         }
         let Some(entry) = entry else { return Ok(with_fields(result, vec![("removed", JsonValue::Null)])) };
         let revision = result["revision"].as_u64().unwrap_or(previous.revision);
-        self.delete_worktree(session, (&entry, force), revision, result, journal, cancel).await
+        self.delete_worktree(session, (&entry, consent), revision, result, journal, cancel).await
     }
 
     /// The deletion itself, and what its outcome means for the journal: a refusal before anything was
@@ -315,18 +340,18 @@ impl Inner {
     async fn delete_worktree(
         self: &Arc<Self>,
         session: &str,
-        removal: (&WorktreeRecord, bool),
+        removal: (&WorktreeRecord, &RemovalConsent),
         revision: u64,
         result: JsonValue,
         journal: &mut Journal,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
-        let (entry, force) = removal;
+        let (entry, consent) = removal;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = self.before_remove.lock().unwrap().take() {
             hook();
         }
-        match self.ops.wt.remove(&entry.id, force, Some(session), cancel).await {
+        match self.ops.wt.remove(&entry.id, consent.clone(), Some(session), cancel).await {
             Ok(removed) if removed["removed"] == true => Ok(with_fields(result, vec![("removed", removed)])),
             Ok(partly) => {
                 // What the deletion left (`remaining`, `retryable`) is the caller's to retry or report.
@@ -380,7 +405,7 @@ impl Inner {
         let state = match target {
             Target::Worktree { .. } => TransitionState::Provisioning,
             Target::Branch { .. } | Target::Project { .. } => TransitionState::Switching,
-            Target::Remove { .. } => TransitionState::Removing,
+            Target::Remove(_) => TransitionState::Removing,
         };
         let marker = previous.in_transition(state, &tx_id).to_value();
         self.host.set_workspace(session, Some(marker.clone()));
@@ -392,7 +417,7 @@ impl Inner {
                 Target::Branch { branch, create } => {
                     self.enter_project_branch(session, &previous, (branch, *create), &options, (&tx_id, &mut journal), cancel).await
                 }
-                Target::Remove { force } => self.remove_retained(session, &previous, *force, &mut journal, cancel).await,
+                Target::Remove(consent) => self.remove_retained(session, &previous, consent, &mut journal, cancel).await,
                 Target::Project { cwd, desktop_session, pending } => {
                     let branch = self.project_folder_branch(session, &previous.project_path, cancel).await?;
                     self.enter_project_branch(session, &previous, (&branch, false), &options, (&tx_id, &mut journal), cancel).await?;
@@ -424,12 +449,12 @@ impl Inner {
     pub(super) async fn remove_worktree(
         self: &Arc<Self>,
         session: &str,
-        force: bool,
+        consent: impl Into<RemovalConsent>,
         expected_revision: Option<u64>,
         own_turn: bool,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
-        self.transition(session, Target::Remove { force }, Options { expected_revision, own_turn, ..Options::default() }, cancel).await
+        self.transition(session, Target::Remove(consent.into()), Options { expected_revision, own_turn, ..Options::default() }, cancel).await
     }
 
     /// `runTransition`: a branch or retained-worktree entry from a request.

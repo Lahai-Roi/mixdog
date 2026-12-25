@@ -690,6 +690,7 @@ fn status_answer(lifecycle: &crate::lifecycle::Lifecycle) -> String {
         stalled_ms: 0,
         work_stalled_ms: 0,
         control_stalled_ms: 0,
+        terminal_programs: Some(Vec::new()),
     })
     .unwrap();
     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())

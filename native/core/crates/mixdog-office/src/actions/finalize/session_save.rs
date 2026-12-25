@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::actions::{ComSessions, Host};
 use crate::session::SessionHandle;
 use crate::session::registry::{Registry, lock};
+use crate::session::working_copy::OwnCopy;
 use crate::snapshot::ComHost;
 
 /// What a call to the Office host failed with: its `error`, else the fallback.
@@ -18,7 +19,7 @@ pub(in crate::actions) fn failure(answer: &Value, fallback: &str) -> String {
     answer.get("error").filter(|error| truthy(error)).map_or_else(|| fallback.to_owned(), value_to_string)
 }
 
-/// `save(session)`.
+/// `save(session)`. A working copy that was saved stays, edited or not.
 pub async fn save_session<H: ComHost>(host: &H, handle: &SessionHandle) -> Result<Value, String> {
     let (id, format, mode, target, microsoft_office, signal) = {
         let session = lock(handle);
@@ -41,11 +42,13 @@ pub async fn save_session<H: ComHost>(host: &H, handle: &SessionHandle) -> Resul
             return Err(failure(&answer, "Microsoft Office save failed"));
         }
     }
+    lock(handle).working_copy_created = false;
     Ok(json!({ "ok": true, "session": id, "saved": true, "path": target }))
 }
 
 /// `closeSession(session, { save, signal })`: the session saved when asked, its Office document closed, and the session released.
-/// When `remove_unmodified` is true and the session holds an unmodified working copy it created, that copy is removed from disk.
+/// When `remove_unmodified` is true and the session holds a working copy it made, which neither it nor anybody else changed, that
+/// copy is removed from disk.
 pub async fn close_session<P: WriteProof, H: Host>(
     proof: &P,
     host: &H,
@@ -80,17 +83,14 @@ pub async fn close_session<P: WriteProof, H: Host>(
         save_session(host, handle).await?;
     }
     registry.release(env, handle);
-    let (source, target, ownership, should_remove) = {
+    let (target, ownership, unedited) = {
         let session = lock(handle);
-        let should_remove =
-            remove_unmodified && !save && !session.created && session.working_copy_created && session.snapshot_version == 0 && session.has_working_copy();
-        (session.source.clone(), session.target.clone(), session.com.ownership.clone(), should_remove)
+        (session.target.clone(), session.com.ownership.clone(), OwnCopy::unedited(&session).filter(|_| remove_unmodified && !save))
     };
-    let reported_path = if should_remove {
-        let _ = mixdog_fsio::remove_file(proof, &target);
-        if source.is_empty() { target } else { source }
-    } else {
-        target
+    // The answer names the file that is there: the document when its unused copy went, else the copy.
+    let reported_path = match unedited {
+        Some(copy) if copy.remove(proof) => copy.source,
+        _ => target,
     };
     Ok(closed_record(id, reported_path, ownership, cleanup, unconfirmed))
 }

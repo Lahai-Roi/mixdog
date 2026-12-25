@@ -27,10 +27,10 @@ pub struct ApprovalDecision {
     pub reason: &'static str,
 }
 
-/// Esc/d/n deny, a/y approve (blocked when `lasting_only` so permanent consent requires explicit selection); `None` for any other key and for a question approval or none pending.
+/// Esc/d/n deny, a/y approve (blocked when `lasting_only` so permanent consent requires explicit selection); `None` for any other key, modified chords, key releases, a question approval, or none pending.
 pub fn approval_shortcut_decision(approval: Option<&ToolApproval>, input: &str, key: &KeyFlags) -> Option<ApprovalDecision> {
     let approval = approval?;
-    if approval.kind == "question" {
+    if approval.kind == "question" || key.ctrl || key.meta || key.super_key || key.hyper || key.event_type == Some(mixdog_term::KeyEventType::Release) {
         return None;
     }
     let value = js_to_lowercase(js_trim(input));
@@ -160,8 +160,12 @@ pub fn handle_global_key(host: &mut dyn GlobalKeyHost, input: &str, key: &KeyFla
     // A drag whose button release never reached the app leaves the drag stuck active: a keystroke proves the gesture is
     // over, so it is settled through the path a real release takes before any branch below reads the selection.
     host.settle_stuck_drag();
+    let picker = host.picker_open();
+    let text_entry = host.text_entry_open();
     let approval = host.tool_approval();
-    if let Some(decision) = approval_shortcut_decision(approval.as_ref(), input, key) {
+    if (key.escape || (!picker && !text_entry))
+        && let Some(decision) = approval_shortcut_decision(approval.as_ref(), input, key)
+    {
         if let Some(approval) = approval {
             host.resolve_tool_approval(&approval.id, decision);
         }
@@ -175,7 +179,6 @@ pub fn handle_global_key(host: &mut dyn GlobalKeyHost, input: &str, key: &KeyFla
         host.toggle_expand();
         return GlobalKeyOutcome::Consumed;
     }
-    let picker = host.picker_open();
     let (is_chord, direction) = decode_selection_move_chord(input, key);
     // The chord is consumed whenever a transcript or status grid selection is live, even if the focus clamps at an edge.
     // When none is live it falls through to the prompt input.
@@ -245,6 +248,15 @@ mod tests {
         assert_eq!(approval_shortcut_decision(Some(&lasting), "", &escape).map(|d| d.approved), Some(false));
         assert_eq!(approval_shortcut_decision(Some(&question), "y", &KeyFlags::default()), None);
         assert_eq!(approval_shortcut_decision(None, "y", &KeyFlags::default()), None);
+        let ctrl = KeyFlags { ctrl: true, ..KeyFlags::default() };
+        let meta = KeyFlags { meta: true, ..KeyFlags::default() };
+        let release = KeyFlags { event_type: Some(mixdog_term::KeyEventType::Release), ..KeyFlags::default() };
+        assert_eq!(approval_shortcut_decision(Some(&tool), "a", &ctrl), None);
+        assert_eq!(approval_shortcut_decision(Some(&tool), "y", &ctrl), None);
+        assert_eq!(approval_shortcut_decision(Some(&tool), "y", &meta), None);
+        assert_eq!(approval_shortcut_decision(Some(&tool), "d", &ctrl), None);
+        assert_eq!(approval_shortcut_decision(Some(&tool), "n", &meta), None);
+        assert_eq!(approval_shortcut_decision(Some(&tool), "y", &release), None);
     }
 
     #[test]

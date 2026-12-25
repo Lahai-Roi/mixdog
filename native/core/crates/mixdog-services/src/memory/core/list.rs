@@ -27,11 +27,21 @@ pub struct ListEntry {
     pub index_revision: Option<String>,
 }
 
+/// An entry a conversation of its scope does not carry in full, by its public address.
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftOut {
+    pub id: i64,
+    pub project_id: Option<String>,
+    pub agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectScopeOf {
     pub path: String,
     pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Debug)]

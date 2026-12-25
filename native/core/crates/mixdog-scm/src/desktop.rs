@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::Scm;
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
+use crate::git::literal;
 use crate::inspect::history;
 use crate::inspect::status::path_text;
 use crate::inspect::status::short_status_lines;
@@ -96,16 +97,22 @@ impl Scm {
     /// fails is empty: the context is raw material, not a verdict.
     pub async fn git_request_context(self: &Arc<Self>, cwd: &Path, cancel: &CancellationToken, paths: &[String], base: &str) -> Result<Value, ScmFailure> {
         let git = &self.git;
+        // The paths are the work tree's; `cwd` may be a folder below it.
+        let top = crate::inspect::status::cached_git_root(git, cancel, cwd).await.map_or_else(|_| cwd.to_path_buf(), std::path::PathBuf::from);
+        let root = top.as_path();
         let attempt = |args: Vec<String>| async move {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            git.run(cancel, cwd, &refs).await.unwrap_or_default()
+            git.run(cancel, root, &refs).await.unwrap_or_default()
         };
         let untracked: std::collections::HashSet<String> = if paths.is_empty() {
             Default::default()
         } else {
-            let mut args = vec!["ls-files".to_owned(), "--others".into(), "--exclude-standard".into(), "-z".into(), "--".into()];
-            args.extend(paths.iter().cloned());
-            attempt(args).await.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect()
+            attempt(vec!["ls-files".to_owned(), "--others".into(), "--exclude-standard".into(), "-z".into()])
+                .await
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect()
         };
         let status_short = attempt(vec!["status".into(), "--short".into(), "--branch".into(), "-z".into()]);
         let changed = async { worktree_content_changes(git, cancel, cwd).await.ok().flatten() };
@@ -119,12 +126,12 @@ impl Scm {
         let file_patches = futures::future::join_all(paths.iter().map(|path| async move {
             let patch = if untracked.contains(&path.replace('\\', "/")) {
                 // `diff --no-index` exits 1 when the files differ: its stdout is the answer.
-                git.outcome(cancel, cwd, &["diff", "--no-index", "--", "/dev/null", path], &RunOptions::default())
+                git.outcome(cancel, root, &["diff", "--no-index", "--", "/dev/null", path], &RunOptions::default())
                     .await
                     .map(|out| out.stdout_text())
                     .unwrap_or_default()
             } else {
-                attempt(vec!["diff".into(), "HEAD".into(), "--".into(), path.clone()]).await
+                attempt(vec!["diff".into(), "HEAD".into(), "--".into(), literal(path)]).await
             };
             let truncated = patch.chars().count() > FILE_PATCH_LIMIT;
             json!({

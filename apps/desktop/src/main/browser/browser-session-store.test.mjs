@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -106,6 +106,7 @@ test('site logout preserves unrelated sessions when the old snapshot cannot be r
     jar.shift();
     canEncrypt = false;
   }, 'example.test');
+  assert.deepEqual(await readdir(directory), ['session-cookies.bin'], 'no second file that could be damaged alone');
   assert.equal(await createBrowserSessionStore(host).restore(), 1);
   assert.deepEqual(
     writes.splice(0).map((cookie) => cookie.domain),
@@ -163,6 +164,53 @@ test('a fresh sign-in saves while the startup snapshot remains unreadable', asyn
       ['.example.test', '/', 'fresh-session'],
     ]
   );
+});
+
+test('a restore that failed does not stop this run from saving, nor lose what the file still holds', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mixdog-session-failed-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const codec = {
+    encrypt: async (text) => Buffer.from(text).reverse(),
+    decrypt: async (data) => Buffer.from(data).reverse().toString(),
+  };
+  const run = (jar) =>
+    createBrowserSessionStore({
+      directory,
+      cookies: {
+        get: async () => jar,
+        set: async ({ domain, value }) => jar.push(sessionCookie({ domain, value })),
+      },
+      ...codec,
+    });
+  const held = async () => {
+    const jar = [];
+    await run(jar).restore();
+    return jar.map(({ domain, value }) => [domain, value]);
+  };
+  const seed = run([sessionCookie({ value: 'old' }), sessionCookie({ domain: '.other.test', value: 'old' })]);
+  await seed.save();
+  const signOuts = `${seed.file}.sign-outs.json`;
+
+  // What names the signed-out sites cannot be read for now.
+  await mkdir(signOuts);
+  const jar = [];
+  const store = run(jar);
+  await assert.rejects(store.restore(), { code: 'EISDIR' });
+  jar.push(sessionCookie({ value: 'this-run' }));
+  await assert.rejects(store.save(), { code: 'EISDIR' }, 'tried again at each save, not given up for the run');
+  await rmdir(signOuts);
+  assert.equal(await store.save(), 1);
+  assert.deepEqual(await held(), [
+    ['.example.test', 'this-run'],
+    ['.other.test', 'old'],
+  ]);
+
+  // What can never be read again holds nothing back.
+  await writeFile(signOuts, '{');
+  const damaged = run([sessionCookie({ value: 'after-damage' })]);
+  await assert.rejects(damaged.restore(), SyntaxError);
+  assert.equal(await damaged.save(), 1);
+  assert.deepEqual(await held(), [['.example.test', 'after-damage']]);
 });
 
 test('autosave after a partial restore cannot promote an older cookie over a newer unreadable one', async (t) => {
@@ -306,4 +354,138 @@ test('a NUL-filled snapshot restores nothing, and the next save replaces it with
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('B8: autosave skips cookies.get without pages only when nothing is owed, renews restored cookies, retries failed watcher saves, and persists mid-save changes', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  const { watchBrowserSessionCookies } = await import('./browser-session-store.ts');
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+  const directory = await mkdtemp(join(tmpdir(), 'mixdog-session-idle-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let gets = 0;
+  let hasPages = false;
+  let now = 1_000_000;
+  let failEncrypt = false;
+  let failGet = false;
+  let encryptGate = null;
+  const jar = [sessionCookie()];
+  const store = createBrowserSessionStore({
+    cookies: {
+      get: async () => {
+        gets += 1;
+        if (failGet) throw new Error('cookie store busy');
+        return [...jar];
+      },
+      set: async () => {},
+    },
+    directory,
+    autosaveMs: 60_000,
+    now: () => now,
+    encrypt: async (text) => {
+      if (encryptGate) await encryptGate;
+      return failEncrypt ? null : Buffer.from(text, 'utf8').reverse();
+    },
+    decrypt: async (data) => Buffer.from(data).reverse().toString('utf8'),
+  });
+  const cookies = new EventEmitter();
+  const stopWatch = watchBrowserSessionCookies(cookies, store, { flushStore: async () => {} }, 1_000);
+  const stopAuto = store.startAutosave(() => hasPages);
+  t.after(() => {
+    stopWatch();
+    stopAuto();
+  });
+  const tickOnly = async (ms) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const tickAndAwaitInFlightSave = async (ms, expectedGets) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    assert.equal(gets, expectedGets, `timer itself started save #${expectedGets}`);
+    await store.save().catch(() => undefined);
+    assert.equal(gets, expectedGets, `joining in-flight save #${expectedGets} caused 0 extra reads`);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // 1. Fresh/restored store (`lastWritten === null`): autosave is owed even with no pages open.
+  await tickAndAwaitInFlightSave(60_000, 1);
+
+  // 2. Nothing owed now: 5 idle autosave intervals perform 0 cookies.get calls.
+  for (let i = 0; i < 5; i += 1) await tickOnly(60_000);
+  assert.equal(gets, 1, '0 cookies.get reads over 5 idle intervals once saved and unchanged');
+
+  // 3. After restore(), lastWritten is null again: restored cookies must be renewed on next autosave.
+  await store.restore();
+  await tickAndAwaitInFlightSave(60_000, 2);
+
+  // 4. Watcher sees a session cookie change, but its save fails (encryption unavailable): next autosave retries!
+  jar.push(sessionCookie({ name: 'sid2', value: 'second' }));
+  failEncrypt = true;
+  cookies.emit('changed', {}, { name: 'sid2', session: true }, 'explicit', false);
+  await tickOnly(1_000);
+  assert.equal(gets, 3, 'watcher attempted save');
+  failEncrypt = false;
+  await tickAndAwaitInFlightSave(60_000, 4);
+
+  // 5. Watcher save throws: next autosave retries!
+  jar.push(sessionCookie({ name: 'sid3', value: 'third' }));
+  failGet = true;
+  cookies.emit('changed', {}, { name: 'sid3', session: true }, 'explicit', false);
+  await tickOnly(1_000);
+  assert.equal(gets, 5, 'watcher attempted throwing save');
+  failGet = false;
+  await tickAndAwaitInFlightSave(60_000, 6);
+
+  // 6. Mid-save jar change: hold a save after cookies.get, mutate jar + fire watcher, finish first save,
+  //    then verify the next idle autosave stores the second change.
+  let releaseEncrypt = () => {};
+  encryptGate = new Promise((resolve) => {
+    releaseEncrypt = resolve;
+  });
+  jar.push(sessionCookie({ name: 'sid4', value: 'fourth' }));
+  cookies.emit('changed', {}, { name: 'sid4', session: true }, 'explicit', false);
+  now += 1_000;
+  t.mock.timers.tick(1_000);
+  const firstSave = store.save();
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gets, 7, 'first save read the jar and is now held in encrypt');
+  // Mutate the jar and fire the watcher while save #1 is still in flight.
+  jar.push(sessionCookie({ name: 'sid5', value: 'fifth' }));
+  cookies.emit('changed', {}, { name: 'sid5', session: true }, 'explicit', false);
+  await tickOnly(1_000);
+  assert.equal(gets, 7, 'watcher coalesced onto the in-flight save without re-reading yet');
+  // Let save #1 finish writing (it only contains up to sid4).
+  encryptGate = null;
+  releaseEncrypt();
+  await firstSave;
+  await new Promise((resolve) => setImmediate(resolve));
+  const firstSnapshot = JSON.parse(Buffer.from(await readFile(store.file)).reverse().toString('utf8'));
+  assert.equal(
+    firstSnapshot.cookies.some((c) => c.name === 'sid5'),
+    false,
+    'first save did not yet include the mid-save cookie'
+  );
+  // Next idle autosave must run (changeSeq > savedSeq) and persist sid5.
+  await tickAndAwaitInFlightSave(60_000, 8);
+  const secondSnapshot = JSON.parse(Buffer.from(await readFile(store.file)).reverse().toString('utf8'));
+  assert.equal(
+    secondSnapshot.cookies.some((c) => c.name === 'sid5' && c.value === 'fifth'),
+    true,
+    'second change persisted on next idle autosave'
+  );
+
+  // 7. Clean again: idle interval skips.
+  await tickOnly(60_000);
+  assert.equal(gets, 8, 'skips again once mid-save change is stored');
+
+  // 8. After UNCHANGED_REFRESH_MS (24 h), snapshot age is refreshed even without pages.
+  now += 24 * 60 * 60 * 1_000;
+  await tickAndAwaitInFlightSave(60_000, 9);
+
+  // 9. When a page is open, autosave runs normally (unchanged fingerprint returns early without disk write).
+  hasPages = true;
+  await tickOnly(60_000);
+  assert.equal(gets, 10, 'runs normally when a page is open');
 });

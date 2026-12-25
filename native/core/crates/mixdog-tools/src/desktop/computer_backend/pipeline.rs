@@ -28,7 +28,9 @@ use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::COMMAND_TIMEOUT;
 use super::HOST_READ_ACTIONS;
+use super::HelperFailure;
 use super::ProcessComputerBackend;
 use super::computer_lane;
 use super::computer_linux;
@@ -73,6 +75,8 @@ impl ProcessComputerBackend {
         cancel: &CancellationToken,
     ) -> Result<Vec<ToolPart>, ComputerError> {
         let before = computer_settle::before(self, action, &command, cancel).await?;
+        // A hold may have begun while the windows were read.
+        self.shared.user_control.admit_step(&self.config.session_id, action)?;
         let asked = AUTO_CAPTURE_ACTIONS.contains(&action).then(|| command.clone());
         let mut result = self.call(command, cancel).await?;
         computer_settle::after(self, action, before, &mut result, cancel).await?;
@@ -103,11 +107,27 @@ impl ProcessComputerBackend {
         command.insert("pointer_feedback".into(), json!(false));
         self.call(command, cancel).await
     }
-}
 
-#[async_trait]
-impl ComputerSecretHost for ProcessComputerBackend {
-    async fn execute(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String> {
+    /// Has the helper name the field `write` puts a secret into, and keeps its key: whatever comes of the write, and whoever stops it,
+    /// no read shows the field from then on. A field that cannot be named gets no secret.
+    async fn name_secret_field(&self, write: &Map<String, Value>, cancel: &CancellationToken) -> Result<String, ComputerError> {
+        let mut read = computer_capture::read_command("window_predicates");
+        read.insert("include_elements".into(), json!(false));
+        read.insert("secret".into(), json!(true));
+        for key in ["session_id", "window_id", "ref"] {
+            if let Some(value) = write.get(key) {
+                read.insert(key.into(), value.clone());
+            }
+        }
+        let reply = self.exchange_as(read, COMMAND_TIMEOUT, true, cancel).await?.map_err(HelperFailure::into_error)?;
+        self.shared.secret_fields.learn(&reply).ok_or_else(|| ComputerError::Failed {
+            code: "background_unavailable".into(),
+            message: "background_unavailable: the helper did not name the field; no input was sent".into(),
+        })
+    }
+
+    /// A command of the secret host; `fill` when it is the secret fill's own.
+    async fn run_for_secret_host(&self, command: Map<String, Value>, fill: bool) -> Result<Map<String, Value>, String> {
         // A handoff secret is typed through the host's router, which refuses input while "Observation only" is on (`find` is a read).
         if let Err(ComputerError::Failed { message, .. }) = computer_policy::admit(&command, self.observe_only(), &self.frames) {
             return Err(message);
@@ -135,8 +155,35 @@ impl ComputerSecretHost for ProcessComputerBackend {
             return Err(held(parts));
         }
         let issued = command.clone();
-        let outcome = self.call(command, &cancel).await;
+        let mut command = command;
+        // A mark that came with a caller's command says nothing.
+        for mark in ["secret", "secret_field"] {
+            command.shift_remove(mark);
+        }
+        // The fill reads its field to know a one-character box; no other read shows the value.
+        if !(fill && text(&command, "action") == "find") {
+            self.shared.secret_fields.hide_from(&mut command);
+        }
+        let sent = async {
+            if fill && text(&command, "action") == "type" {
+                let field = self.name_secret_field(&command, &cancel).await?;
+                command.insert("secret_field".into(), json!(field));
+            }
+            self.exchange_as(command, COMMAND_TIMEOUT, true, &cancel).await?.map_err(HelperFailure::into_error)
+        };
+        let outcome = sent.await;
         control.settle_step(self, &issued, outcome).await
+    }
+}
+
+#[async_trait]
+impl ComputerSecretHost for ProcessComputerBackend {
+    async fn execute(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String> {
+        self.run_for_secret_host(command, false).await
+    }
+
+    async fn execute_fill(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String> {
+        self.run_for_secret_host(command, true).await
     }
 
     fn arm_focus(&self) {

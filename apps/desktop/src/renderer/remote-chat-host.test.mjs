@@ -39,13 +39,14 @@ const itemOf = (row) =>
 const foldRows = (items) => mergeToolRows(items.map((item) => rowOf(item)).filter(Boolean));
 
 /** The host adapter over a scripted core: `replies` by protocol method (an Error is thrown), `state` the thread the phone holds. */
-function adapter({ replies = {}, state, remoteSession, device = 'Test phone' }) {
+function adapter({ replies = {}, state, remoteSession, device = 'Test phone', store }) {
   const sent = [];
   // PH-1: a call's transmission claim reaches the writer as the `sent` option of the client method (phone-send-scope.ts). The client the
   // adapter reaches is the call's scoped client; a request written without the claim is listed in `unclaimed`.
   const claim = () => {};
   const unclaimed = [];
   const raw = {
+    ...(store ? { store } : {}),
     call: async (method, params, options) => {
       sent.push({ method, params });
       if (options?.sent !== claim) unclaimed.push(method);
@@ -409,4 +410,127 @@ test('heldHistory counts in the shared cache budget, releases on trim/reclaim/de
   assert.ok(totalBudgetedChars() - before >= 120_000);
   await api.deleteSession(S);
   assert.equal(totalBudgetedChars(), before, 'deleting the session forgets its heldHistory');
+});
+
+test('L1: staleView anchors to the tail history position and transfers only newer items, falling back on gap, overflow, or invalid cursor', async () => {
+  const storedItem = (index, kind, device) => ({
+    ...(kind === 'user'
+      ? { type: 'userMessage', id: `u${index}`, content: [{ type: 'text', text: `msg ${index}` }], device }
+      : { type: 'agentMessage', id: `a${index}`, text: `reply ${index}` }),
+    meta: { ext: { historyPosition: `h1:0:rec-${index}` } },
+  });
+  const history = Array.from({ length: 200 }, (_, i) => storedItem(i, i % 2 === 0 ? 'user' : 'assistant', 'PC'));
+  const held = foldRows(history);
+
+  const serveItems = (items) => {
+    let returnedItems = 0;
+    return {
+      returned: () => returnedItems,
+      reply(params) {
+        if (params.cursor && params.sortDirection === 'asc') {
+          const at = items.findIndex((item) => item.meta.ext.historyPosition === params.cursor);
+          if (at < 0) throw rpcError('cursorInvalidated', { threadId: S });
+          const after = items.slice(at + 1);
+          const slice = after.slice(0, params.limit);
+          returnedItems += slice.length;
+          return { data: slice, hasOlder: true, hasNewer: after.length > slice.length };
+        }
+        const slice = items.slice(-params.limit);
+        returnedItems += slice.length;
+        return { data: slice, hasOlder: items.length > slice.length, hasNewer: false };
+      },
+    };
+  };
+
+  // Up to date: 0 items transferred instead of 200.
+  {
+    const server = serveItems(history);
+    const { api, sent } = adapter({
+      replies: { 'thread/items/list': (p) => server.reply(p), 'turn/start': { kind: 'started', turnId: 't1' } },
+      state: { items: held },
+    });
+    assert.equal(await api.submitToSession(S, 'hello'), true);
+    assert.equal(server.returned(), 0);
+    assert.deepEqual(sent[0], {
+      method: 'thread/items/list',
+      params: { threadId: S, cursor: 'h1:0:rec-199', sortDirection: 'asc', limit: 512 },
+    });
+  }
+
+  // Another device wrote 1 prompt after the held tail: transfers only 1 item, refuses with exact message & refresh.
+  {
+    const next = storedItem(200, 'user', 'PC');
+    const server = serveItems([...history, next]);
+    const { api, sent } = adapter({
+      replies: { 'thread/items/list': (p) => server.reply(p), 'turn/start': { kind: 'started', turnId: 't1' } },
+      state: { items: held },
+    });
+    await assert.rejects(api.submitToSession(S, 'hello'), {
+      name: 'Error',
+      message: 'This conversation changed on another device. Review the latest messages, then send again.',
+    });
+    assert.equal(server.returned(), 1);
+    assert.equal(
+      sent.some((s) => s.method === 'turn/start'),
+      false
+    );
+    assert.equal(sent.filter((s) => s.resume).length, 1);
+  }
+
+  // Same device wrote 1 prompt after the held tail: transfers only 1 item and accepts.
+  {
+    const next = storedItem(200, 'user', 'Test phone');
+    const server = serveItems([...history, next]);
+    const { api } = adapter({
+      replies: { 'thread/items/list': (p) => server.reply(p), 'turn/start': { kind: 'started', turnId: 't1' } },
+      state: { items: held },
+    });
+    assert.equal(await api.submitToSession(S, 'hello'), true);
+    assert.equal(server.returned(), 1);
+  }
+
+  // Invalidated cursor (e.g. rewind): falls back to full tail check.
+  {
+    const rewound = [...history.slice(0, 10), storedItem(300, 'user', 'PC')];
+    const server = serveItems(rewound);
+    const { api, sent } = adapter({
+      replies: { 'thread/items/list': (p) => server.reply(p), 'turn/start': { kind: 'started', turnId: 't1' } },
+      state: { items: held },
+    });
+    await assert.rejects(api.submitToSession(S, 'hello'), /conversation changed/);
+    assert.equal(sent.filter((s) => s.method === 'thread/items/list').length, 2);
+    assert.equal(sent[1].params.cursor, undefined);
+  }
+
+  // Overflow (hasNewer: true): falls back to full newest window so the 512-newest rule stays exact.
+  {
+    let listCalls = 0;
+    const { api, sent } = adapter({
+      replies: {
+        'thread/items/list': (p) => {
+          listCalls += 1;
+          if (p.cursor) return { data: [storedItem(200, 'user', 'PC')], hasOlder: true, hasNewer: true };
+          return { data: [storedItem(900, 'assistant')], hasOlder: true, hasNewer: false };
+        },
+        'turn/start': { kind: 'started', turnId: 't1' },
+      },
+      state: { items: held },
+    });
+    assert.equal(await api.submitToSession(S, 'hello'), true);
+    assert.equal(listCalls, 2);
+    assert.equal(sent[1].params.cursor, undefined);
+  }
+
+  // Positioned fold with a gap: skips anchored path and checks full newest window so a prompt in the gap is caught.
+  {
+    const gappedHistory = [...history.slice(0, 5), storedItem(999, 'user', 'PC'), ...history.slice(5)];
+    const server = serveItems(gappedHistory);
+    const { api, sent } = adapter({
+      replies: { 'thread/items/list': (p) => server.reply(p), 'turn/start': { kind: 'started', turnId: 't1' } },
+      state: { items: held },
+      store: { thread: () => ({ state: { held: { gap: 'h1:0:rec-4' } } }) },
+    });
+    await assert.rejects(api.submitToSession(S, 'hello'), /conversation changed/);
+    assert.equal(sent[0].params.cursor, undefined);
+  }
 });

@@ -64,6 +64,7 @@ use super::config::Route;
 use super::config::WireContext;
 use super::config::request_scope;
 use super::decoder::ResponsesDecoder;
+use super::decoder::event_headers;
 use super::delta;
 use super::delta::Chain;
 use super::effort::EffortProjection;
@@ -1380,7 +1381,7 @@ impl ResponsesSend {
                 self.adapter.pool.mark_http(scope);
             }
             if let Some(wait) = error.retry_after {
-                self.adapter.context.retry_wait(wait).await;
+                self.adapter.context.retry_wait(wait.min(crate::admission::COOLDOWN_COORDINATION_CAP)).await;
             }
             self.wire_kind = Wire::Http;
             // What the fallback answers is not the roster's to refresh (Node's refresh check precedes the fallback).
@@ -1559,20 +1560,10 @@ pub(crate) struct ResponsesStream {
     served: Option<String>,
 }
 
-/// `_captureTurnStateFromEvent`'s carriers (`turn-state-headers.mjs:41-46`), in its order: the event's headers, the
-/// response's, the response metadata's, the event metadata's. A header name matches in any letter case; a string
-/// value is taken when not empty, a number or boolean as its text, a list by its first non-empty string.
+/// `_captureTurnStateFromEvent`: the turn state among the headers an event carries ([`event_headers`]), its name in any
+/// letter case.
 fn event_turn_state(event: &Value) -> Option<String> {
-    let carriers = [event.get("headers"), event.pointer("/response/headers"), event.pointer("/response/metadata/headers"), event.pointer("/metadata/headers")];
-    carriers.into_iter().flatten().filter_map(Value::as_object).find_map(|headers| {
-        headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(TURN_STATE_HEADER)).find_map(|(_, value)| match value {
-            Value::String(text) if !text.is_empty() => Some(text.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            Value::Bool(b) => Some(b.to_string()),
-            Value::Array(items) => items.iter().filter_map(Value::as_str).find(|s| !s.is_empty()).map(str::to_owned),
-            _ => None,
-        })
-    })
+    event_headers(event).into_iter().find(|(name, _)| name.eq_ignore_ascii_case(TURN_STATE_HEADER)).map(|(_, value)| value)
 }
 
 /// The turn state of one frame, read from the parsed event as Node reads its decoded keys (`socket-handlers.mjs:93`).

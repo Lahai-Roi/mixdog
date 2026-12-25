@@ -247,15 +247,79 @@ test('attaches child error and exit listeners to log safely and clean up state',
 
   children[0].exitCode = 1;
   children[0].emit('exit', 1, null);
-  for (let i = 0; i < 20; i += 1) {
-    const cur = JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8'));
-    if (cur.pid === null) break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  // Settles once the start it has made itself is over and written.
+  assert.deepEqual(await host.start(), { started: false, adopted: false, pid: 72002 });
   const savedAfterExit = JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8'));
-  assert.equal(savedAfterExit.pid, null);
+  assert.equal(savedAfterExit.pid, 72002, 'the record is of the one started in its place');
+  children[1].exitCode = 1;
   await host.stop({ preserve: false });
   assert.deepEqual(killed, [], 'already-exited child is not signaled');
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, null);
+});
+
+test('a relay that died is started again, once when it dies early; one that was stopped is not', async (t) => {
+  const fx = makeFixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const children = [];
+  const host = createLocalRelayHost({
+    env: {
+      MIXDOG_RELAY_URL: 'wss://example.ts.net',
+      MIXDOG_LOCAL_RELAY_DIR: fx.relayDir,
+      MIXDOG_LOCAL_RELAY_ENV: fx.envFile,
+    },
+    isPortListening: async () => false,
+    spawnImpl: () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 73001 + children.length,
+        exitCode: null,
+        signalCode: null,
+        unref() {},
+      });
+      children.push(child);
+      return child;
+    },
+    verifyRelayProcess: async () => true,
+    isPidAlive: () => false,
+    killImpl: () => {},
+    onLog: () => {},
+  });
+  const die = (child) => {
+    child.exitCode = 1;
+    child.emit('exit', 1, null);
+  };
+  const started = async (count, why) => {
+    const deadline = 500;
+    for (let i = 0; i < deadline; i += 1) {
+      if (children.length >= count) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(children.length, count, why);
+    // Settles once the start before it is over.
+    await host.start();
+  };
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+  await host.start();
+  t.mock.timers.setTime(1_060_000);
+  die(children[0]);
+  await started(2, 'started again');
+  assert.equal(JSON.parse(readFileSync(join(fx.dataDir, 'managed-relay.json'), 'utf8')).pid, 73002);
+  die(children[1]);
+  await started(3, 'it may have run well and died early');
+  die(children[2]);
+  await settled();
+  assert.equal(children.length, 3, 'twice in a row: it would end again');
+
+  await host.start();
+  t.mock.timers.setTime(1_120_000);
+  await host.stop({ preserve: false });
+  die(children[3]);
+  await settled();
+  assert.equal(children.length, 4, 'a stopped relay stays stopped');
+
+  await host.start();
+  die(children[4]);
+  await started(6, 'the next deliberate start has its own second chance');
 });
 
 test('refuses to adopt or signal an unverified or reused PID', async (t) => {

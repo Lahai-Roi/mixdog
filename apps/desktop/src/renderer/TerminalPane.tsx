@@ -6,8 +6,8 @@ import { SearchAddon } from '@xterm/addon-search';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { beginBootSurface, reportBootSurfaceStage } from './boot-metrics';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { holdBootSurface, reportBootSurfaceStage } from './boot-metrics';
 import { reportRendererFailure } from './RendererRecovery';
 import { errorMessageText, errorSummary } from './ErrorNotice';
 import { TerminalLocalEcho } from './terminal-local-echo';
@@ -33,8 +33,18 @@ import {
   consumeTerminalFocus,
   onTerminalCommandRequested,
   registerActiveTerminalFocus,
+  requestTerminalFocus,
 } from './terminal-command-request';
-import { terminalReplayGrids } from '../shared/terminal-protocol';
+import {
+  bindOpenedTerminal,
+  giveTerminal,
+  holdTerminalPane,
+  subscribeSessionTerminalTabs,
+  takeUnansweredTerminal,
+  terminalOpener,
+  terminalReplaced,
+} from './session-terminal-tabs';
+import { terminalReplayGrids, type TerminalEnsureAsk } from '../shared/terminal-protocol';
 import {
   CONNECTION_REATTACHED_EVENT,
   connectionLinkView,
@@ -85,8 +95,6 @@ type TerminalView = {
   id: string | null;
   /** Authoritative terminal-feed snapshot generation last rendered into `term`. */
   feedGen: number | null;
-  /** Profile id the live PTY was ensured with; a strip change respawns it. */
-  shell?: string;
   term: Terminal;
   fit: FitAddon;
   search: SearchAddon;
@@ -133,10 +141,9 @@ type TerminalView = {
   fontAtOpen: boolean;
 };
 const terminalViews = new Map<string, TerminalView>();
-/** Last ensured shell profile per live tab so a shell change respawns its PTY even across remounts. */
-const terminalShells = new Map<string, string>();
-/** Views with an ensure/attach call in flight so an explicit close can dispose a late PTY answer. */
-const inflightViews = new Map<string, Set<TerminalView>>();
+/** The ensure/attach calls in flight, by the tab's opener or else its id, each with the terminal it will have answered (null for none): an
+ *  explicit close waits for them. */
+const inflightAnswers = new Map<string, Map<TerminalView, Promise<string | null>>>();
 const DOCK_TERMINAL_KEY = '__dock__';
 
 const TERMINAL_FONT = '400 13px "JetBrains Mono Variable"';
@@ -191,16 +198,15 @@ function unwatchTerminalSizeOwnerIfEmpty(): void {
   unwatchSizeOwner = undefined;
 }
 
-function trackInflightView(key: string, view: TerminalView): () => void {
-  let set = inflightViews.get(key);
-  if (!set) {
-    set = new Set();
-    inflightViews.set(key, set);
-  }
-  set.add(view);
-  return () => {
-    set.delete(view);
-    if (set.size === 0) inflightViews.delete(key);
+function trackInflightAnswer(key: string, view: TerminalView): (answered: string | null) => void {
+  const calls = inflightAnswers.get(key) ?? new Map<TerminalView, Promise<string | null>>();
+  inflightAnswers.set(key, calls);
+  let settle: (answered: string | null) => void = () => {};
+  calls.set(view, new Promise((resolve) => (settle = resolve)));
+  return (answered) => {
+    calls.delete(view);
+    if (calls.size === 0) inflightAnswers.delete(key);
+    settle(answered);
   };
 }
 
@@ -239,7 +245,7 @@ type AbortableTerminalDesktop = {
     id: string | null,
     cwd?: string | null,
     shell?: string | null,
-    size?: { cols: number; rows: number } | null,
+    ask?: TerminalEnsureAsk | null,
     signal?: AbortSignal
   ) => ReturnType<NonNullable<typeof window.mixdogDesktop.termEnsure>>;
   termAttach?: (id: string, signal?: AbortSignal) => ReturnType<NonNullable<typeof window.mixdogDesktop.termAttach>>;
@@ -257,10 +263,10 @@ function callTermEnsure(
   id: string | null,
   cwd: string | null,
   shell: string | null,
-  size: { cols: number; rows: number } | null,
-  signal: AbortSignal
+  ask: TerminalEnsureAsk | null,
+  signal?: AbortSignal
 ) {
-  return (window.mixdogDesktop as AbortableTerminalDesktop).termEnsure?.(id, cwd, shell, size, signal);
+  return (window.mixdogDesktop as AbortableTerminalDesktop).termEnsure?.(id, cwd, shell, ask, signal);
 }
 
 function callTermAttach(id: string, signal: AbortSignal) {
@@ -459,7 +465,6 @@ function terminalView(key: string): TerminalView {
           return buffer.cursorX;
         },
         cols: () => term.cols,
-        validationStreak: 1,
       })
     : null;
   const created: TerminalView = {
@@ -533,6 +538,8 @@ export function terminalPaintsAtOnce(terminalId: string): boolean {
 export function prewarmTerminal(terminalId: string): Promise<boolean> {
   const existing = terminalViews.get(terminalId);
   if (existing?.id) return Promise.resolve(true);
+  // A terminal running under the number a tab opened just now asks for is another device's.
+  if (terminalOpener(terminalId)) return Promise.resolve(false);
   if (connectionLinkView()?.terminalsAvailable === false) {
     if (existing) discardUnopenedView(terminalViews, terminalId, existing);
     return Promise.resolve(false);
@@ -607,16 +614,21 @@ export async function disposeTerminalPane(id: string): Promise<void> {
   pendingClears.delete(id);
   const view = terminalViews.get(id);
   if (view) view.ptyDisposed = true;
-  const inflight = inflightViews.get(id);
-  if (inflight) {
-    for (const pending of inflight) pending.ptyDisposed = true;
-  }
-  terminalShells.delete(id);
+  const unanswered = takeUnansweredTerminal(id);
+  const inflight = [...(inflightAnswers.get(unanswered?.opener ?? id) ?? [])];
+  for (const [pending] of inflight) pending.ptyDisposed = true;
   clearTerminalViewState(id);
   forgetTerminalModifiers(id);
   const ptyId = view?.id || id;
   if (view) releaseTerminalView(id, view, false);
-  await window.mixdogDesktop.termDispose?.(ptyId);
+  // The terminal to end is the one an ensure in flight answers: ended any sooner it would not be there yet, and any later it would be the
+  // one a restart has started meanwhile.
+  const answered = inflight.length ? await Promise.all(inflight.map(([, answer]) => answer)) : [];
+  const ended = new Set(answered.filter((answer) => answer !== null));
+  if (unanswered?.answered) ended.add(unanswered.answered);
+  // A tab the core never answered has no terminal, and its id may name another device's.
+  if (!ended.size && !unanswered) ended.add(ptyId);
+  await Promise.all([...ended].map((ptyId) => window.mixdogDesktop.termDispose?.(ptyId)));
 }
 
 /** Terminal ink stays dark in every theme (01-tokens.css), so the match colors
@@ -754,8 +766,12 @@ export default function TerminalPane({
   const [linkMenu, setLinkMenu] = useState<ScmContextMenuState | null>(null);
   const search = useMemo(() => terminalSearch(key), [key]);
   const phoneLayout = useMobileRemoteSurface();
-  beginBootSurface('terminal', key);
-  reportBootSurfaceStage('terminal', key, 'module');
+  useLayoutEffect(() => {
+    if (!active) return undefined;
+    const release = holdBootSurface('terminal', key);
+    reportBootSurfaceStage('terminal', key, 'module');
+    return release;
+  }, [active, key]);
   // While the phone shows this terminal its grid is the PTY's: renew the claim
   // for the host's lease, and hand the size back (so the PC fits its own pane
   // again) the moment the phone stops showing it. Declared before the mount
@@ -876,45 +892,24 @@ export default function TerminalPane({
     }, 1_500);
     scrollDisposable = term.onScroll(schedulePersist);
     const stopCursorBlink = blinkTerminalCursor(term, container);
-    const runEnsure = async (mode: TerminalConnectMode) => {
-      const previousShell = terminalShells.get(key);
-      const shellChanged = previousShell !== undefined && previousShell !== shell;
-      // A warm-up never respawns: the open's ensure applies the shell change.
-      if (mode === 'attach' && shellChanged) return;
+    const runEnsure = async (mode: TerminalConnectMode): Promise<void> => {
+      const opener = terminalOpener(key);
+      // As prewarmTerminal: this tab has no terminal to attach to.
+      if (mode === 'attach' && opener) return;
       // Only the core knows whether this ensure starts the shell: it always carries the grid the user sees, which a shell it starts
       // starts at and a running one ignores. It is the pane's layout when the ensure is asked for, read before this mount focuses the
       // terminal (so before any keypad that focus raises). A pane that cannot be measured asks at once, with none (the core's default).
       const size = mode === 'ensure' && activeRef.current ? measurePaneGrid(view, container) : null;
-      // A strip shell change respawns THIS tab's PTY: dispose the old
-      // process, clear the scrollback, and let ensure() below create the
-      // replacement under the same terminal id (tab identity holds).
-      if (shellChanged) {
-        const previous = view.id || terminalId || key;
-        detachTerminalOutput(view);
-        view.id = null;
-        view.feedGen = null;
-        terminalShells.delete(key);
-        clearTerminalViewState(key);
-        view.localEcho?.reset();
-        await view.writer.writeReplay('', () => {
-          try {
-            term.reset();
-          } catch {
-            /* fresh spawn repaints anyway */
-          }
-        });
-        await window.mixdogDesktop.termDispose?.(previous);
-        if (disposed) return;
-      }
-      const ensureNow = () =>
-        callTermEnsure(view.id ?? terminalId ?? null, cwd, shell || null, size, view.abortController.signal);
-      const untrackInflight = trackInflightView(key, view);
+      const ask = opener ? { ...size, opener } : size;
+      // Only the answer says which terminal a tab opened just now got: it is waited for even once the pane is gone.
+      const signal = opener ? undefined : view.abortController.signal;
+      const ensureNow = () => callTermEnsure(view.id ?? terminalId ?? null, cwd, shell || null, ask, signal);
+      const settleInflight = trackInflightAnswer(opener ?? key, view);
       view.inflightAttachCount += 1;
       let ensured: Awaited<ReturnType<typeof ensureNow>> | null | undefined;
       let alreadyAttached = false;
       let isNewPty = false;
       let reattached = false;
-      let disposeAfterMountId: string | null = null;
       try {
         if (mode === 'attach') {
           const liveFeedGen = view.id !== null ? getTerminalFeedGeneration(view.id) : null;
@@ -940,15 +935,22 @@ export default function TerminalPane({
           if (!disposed) onReadyRef.current?.();
           return;
         }
+        if (opener && !view.ptyDisposed) {
+          // Another number than asked: the tab goes on in a pane of its own under it, with the focus this one was opened with.
+          const renamed = ensured.id !== key;
+          if (renamed) handOffOrDetachPty(ensured.id, ensured.id, view);
+          const onScreen = bindOpenedTerminal(opener, ensured.id);
+          if (renamed) {
+            if (onScreen) requestTerminalFocus('', ensured.id);
+            return;
+          }
+        }
         if (disposed) {
           // Only an explicit tab/session close kills a PTY whose ensure() settled
-          // after unmount; hiding a pane detaches this window's feed subscription
+          // after unmount (disposeTerminalPane, which waits for this answer);
+          // hiding a pane detaches this window's feed subscription
           // unless another active mount already took over or is binding this terminal.
-          if (view.ptyDisposed) {
-            disposeAfterMountId = ensured.id;
-          } else {
-            handOffOrDetachPty(key, ensured.id, view);
-          }
+          if (!view.ptyDisposed) handOffOrDetachPty(key, ensured.id, view);
         } else {
           // A viewport saved under the id is another view's or an earlier shell's, never this new one's.
           if (ensured.spawned === true) clearTerminalViewState(key);
@@ -969,21 +971,16 @@ export default function TerminalPane({
             view.feedGen = sessionGen;
           }
           view.handedOffPtyIds.delete(ensured.id);
+          if (!alreadyAttached) giveTerminal(key, ensured);
         }
       } finally {
-        untrackInflight();
+        settleInflight(ensured?.id ?? null);
         view.inflightAttachCount = Math.max(0, view.inflightAttachCount - 1);
         flushUnboundHandedOffPtys(key, view);
-      }
-      if (disposeAfterMountId) {
-        await window.mixdogDesktop.termDispose?.(disposeAfterMountId);
-        return;
       }
       if (disposed || !ensured) return;
       // An answer without `sizeOwner` means nobody owns the size: a follower that missed the release stops following.
       if (!alreadyAttached) applyEnsuredSizeOwner(view, ensured.sizeOwner);
-      view.shell = shell;
-      terminalShells.set(key, shell);
       if (isNewPty || ensured.spawned === true) fitScheduler.invalidateResize();
       // A warm-up's replay still being written (opened mid-replay) finishes
       // before this pane fits and reports ready, with its saved viewport.
@@ -1041,11 +1038,20 @@ export default function TerminalPane({
       });
       if (replayWrite) await replayWrite;
       if (disposed) return;
+      if (terminalReplaced(key)) {
+        // Replaced while this attempt was under way, which kept the listener below from starting another.
+        pendingRestore = null;
+        replayOnReattach = true;
+        refit();
+        return runEnsure(mode);
+      }
       if (pendingClears.delete(key)) term.clear();
       // A command a chat code block sent to this terminal is entered once the
       // PTY is attached, including one sent before the pane existed.
       stopCommands ??= onTerminalCommandRequested(key, (input) => {
-        if (view.id) window.mixdogDesktop.termWrite?.(view.id, input);
+        if (!view.id) return;
+        view.localEcho?.onInput(input);
+        window.mixdogDesktop.termWrite?.(view.id, input);
       });
       // Restored split ratios settle in the commit before this frame. Fitting
       // earlier leaves xterm with the startup pane's stale row count and a
@@ -1139,6 +1145,11 @@ export default function TerminalPane({
     };
     window.addEventListener('mixdog:remote-reconnected', onRemoteReconnected);
     window.addEventListener(CONNECTION_REATTACHED_EVENT, onConnectionReattached);
+    // What is typed here and closed goes to the terminal the id names, so that is the one to show.
+    const releasePane = holdTerminalPane(key);
+    const stopReplaced = subscribeSessionTerminalTabs(() => {
+      if (view.id && view.inflightAttachCount === 0 && terminalReplaced(key)) onConnectionReattached();
+    });
     // A server without terminals: the pane says so instead of retrying.
     if (connectionLinkView()?.terminalsAvailable !== false) attemptEnsure();
     else onReadyRef.current?.();
@@ -1157,6 +1168,8 @@ export default function TerminalPane({
       openRef.current = null;
       window.removeEventListener('mixdog:remote-reconnected', onRemoteReconnected);
       window.removeEventListener(CONNECTION_REATTACHED_EVENT, onConnectionReattached);
+      stopReplaced();
+      releasePane();
       window.clearTimeout(fitDebounce);
       fitScheduler.dispose();
       if (fitSchedulerRef.current === fitScheduler) fitSchedulerRef.current = null;

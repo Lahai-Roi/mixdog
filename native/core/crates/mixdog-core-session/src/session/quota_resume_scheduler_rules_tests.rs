@@ -6,13 +6,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_core_base::quota_resume::QuotaResumeStore;
 use mixdog_js::json_number;
 use mixdog_rt::CancellationToken;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
-use super::quota_resume_scheduler::{FireOutcome, QuotaResumeScheduler, ResumeClock, ResumeHost, ResumeLog, SessionRoute, UsageError};
+use super::quota_resume_scheduler::{FireOutcome, QuotaResumeScheduler, ResumeClock, ResumeHost, ResumeLog, SessionRoute};
 
 /// A clock only the test moves: `sleep` returns when `advance` brings the clock to its deadline.
 struct ManualClock {
@@ -131,13 +132,19 @@ impl ResumeHost for GateHost {
         Ok(())
     }
     async fn route(&self, _session_id: &str) -> SessionRoute {
-        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned() }
+        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned(), account: String::new() }
     }
     fn agent_only(&self, _session_id: &str) -> bool {
         false
     }
-    async fn usable(&self, _provider: &str, _model: &str) -> Result<bool, UsageError> {
+    fn archived(&self, _session_id: &str) -> bool {
+        false
+    }
+    async fn usable(&self, _route: &SessionRoute) -> Result<bool, Unread> {
         Ok(true)
+    }
+    async fn sign_in_needed(&self, _session_id: &str, _provider: &str) -> Result<(), String> {
+        unreachable!("every route is usable")
     }
     async fn fire(&self, session_id: &str, generation: u64) -> Result<FireOutcome, String> {
         self.fires.lock().unwrap().push((session_id.to_owned(), generation));
@@ -159,6 +166,8 @@ struct Calls {
     reads: HashMap<String, usize>,
     usable: Vec<Value>,
     fire: Vec<Value>,
+    /// The sessions told to sign in again, with the provider named.
+    told: Vec<(String, String)>,
 }
 
 struct Host {
@@ -182,21 +191,33 @@ impl ResumeHost for Host {
         let read = calls.reads.entry(session_id.to_owned()).or_default();
         *read += 1;
         let route = &routes[(*read).min(routes.len()) - 1];
-        SessionRoute { provider: route["provider"].as_str().unwrap().to_owned(), model: route["model"].as_str().unwrap().to_owned() }
+        let field = |key: &str| route[key].as_str().unwrap_or_default().to_owned();
+        SessionRoute { provider: field("provider"), model: field("model"), account: field("account") }
     }
 
     fn agent_only(&self, session_id: &str) -> bool {
         self.spec["agentOnly"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(session_id)))
     }
 
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, UsageError> {
-        self.calls.lock().unwrap().usable.push(json!({ "provider": provider, "model": model }));
+    fn archived(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    async fn usable(&self, route: &SessionRoute) -> Result<bool, Unread> {
+        self.calls.lock().unwrap().usable.push(json!({ "provider": route.provider, "model": route.model, "account": route.account }));
         match self.spec.get("usable") {
             None => Ok(true),
             Some(Value::Bool(usable)) => Ok(*usable),
-            Some(other) if other.get("fail").is_some() => Err(UsageError::Failed(other["fail"].as_str().unwrap().to_owned())),
-            Some(other) => Err(UsageError::ProxyUnavailable(other["proxy"].as_str().unwrap().to_owned())),
+            Some(other) => {
+                let why = |key: &str| other[key].as_str().map(str::to_owned);
+                Err(why("signedOut").map(Unread::SignedOut).or(why("refused").map(Unread::Refused)).unwrap_or_else(|| Unread::Unreached(why("fail").unwrap())))
+            }
         }
+    }
+
+    async fn sign_in_needed(&self, session_id: &str, provider: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().told.push((session_id.to_owned(), provider.to_owned()));
+        Ok(())
     }
 
     async fn fire(&self, session_id: &str, generation: u64) -> Result<FireOutcome, String> {
@@ -296,13 +317,19 @@ impl ResumeHost for HungFireHost {
         Ok(())
     }
     async fn route(&self, _session_id: &str) -> SessionRoute {
-        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned() }
+        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned(), account: String::new() }
     }
     fn agent_only(&self, _session_id: &str) -> bool {
         false
     }
-    async fn usable(&self, _provider: &str, _model: &str) -> Result<bool, UsageError> {
+    fn archived(&self, _session_id: &str) -> bool {
+        false
+    }
+    async fn usable(&self, _route: &SessionRoute) -> Result<bool, Unread> {
         Ok(true)
+    }
+    async fn sign_in_needed(&self, _session_id: &str, _provider: &str) -> Result<(), String> {
+        unreachable!("every route is usable")
     }
     async fn fire(&self, session_id: &str, _generation: u64) -> Result<FireOutcome, String> {
         self.fires.lock().unwrap().push(session_id.to_owned());
@@ -345,13 +372,19 @@ impl ResumeHost for OnceHost {
         Ok(())
     }
     async fn route(&self, _session_id: &str) -> SessionRoute {
-        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned() }
+        SessionRoute { provider: "openai-oauth".to_owned(), model: "gpt-x".to_owned(), account: String::new() }
     }
     fn agent_only(&self, _session_id: &str) -> bool {
         false
     }
-    async fn usable(&self, _provider: &str, _model: &str) -> Result<bool, UsageError> {
+    fn archived(&self, _session_id: &str) -> bool {
+        false
+    }
+    async fn usable(&self, _route: &SessionRoute) -> Result<bool, Unread> {
         Ok(true)
+    }
+    async fn sign_in_needed(&self, _session_id: &str, _provider: &str) -> Result<(), String> {
+        unreachable!("every route is usable")
     }
     async fn fire(&self, session_id: &str, generation: u64) -> Result<FireOutcome, String> {
         let key = (session_id.to_owned(), generation);
@@ -548,20 +581,58 @@ const CASES: &[Case] = &[
         }],
     },
     Case {
-        name: "a usage reading that fails counts as no usage left",
+        name: "a usage reading that fails says nothing of the quota: it is taken again every five minutes and uses no attempt",
         spec: r#"{"usable":{"fail":"timeout"}}"#,
         entries: &[("s1", 0.0)],
         armed: Some(0),
-        steps: &[Step {
-            advance: 0.0,
-            log: &["quota resume usage reading failed provider=openai-oauth: timeout", "quota resume session=s1 outcome=exhausted-retry"],
-            queue: &[("s1", 1, 300_000.0, 1)],
-            armed: Some(300_000),
-        }],
+        steps: &[
+            Step { advance: 0.0, log: &["quota resume failed session=s1: timeout"], queue: &[("s1", 1, 300_000.0, 0)], armed: Some(300_000) },
+            Step { advance: 300_000.0, log: &["quota resume failed session=s1: timeout"], queue: &[("s1", 1, 600_000.0, 0)], armed: Some(300_000) },
+        ],
+    },
+    Case {
+        name: "a dead sign-in is read once more and then ends the resume, and the user is asked to sign in again",
+        spec: r#"{"usable":{"signedOut":"invalid_grant"}}"#,
+        entries: &[("s1", 0.0)],
+        armed: Some(0),
+        steps: &[
+            Step {
+                advance: 0.0,
+                log: &["quota resume could not read the usage session=s1: invalid_grant", "quota resume session=s1 outcome=exhausted-retry"],
+                queue: &[("s1", 1, 300_000.0, 1)],
+                armed: Some(300_000),
+            },
+            Step {
+                advance: 300_000.0,
+                log: &["quota resume could not read the usage session=s1: invalid_grant", "quota resume session=s1 outcome=signed-out"],
+                queue: &[],
+                armed: None,
+            },
+        ],
+    },
+    Case {
+        name: "a usage page that refuses the question is asked once more and then ends the resume",
+        spec: r#"{"usable":{"refused":"usage 404"}}"#,
+        entries: &[("s1", 0.0)],
+        armed: Some(0),
+        steps: &[
+            Step {
+                advance: 0.0,
+                log: &["quota resume could not read the usage session=s1: usage 404", "quota resume session=s1 outcome=exhausted-retry"],
+                queue: &[("s1", 1, 300_000.0, 1)],
+                armed: Some(300_000),
+            },
+            Step {
+                advance: 300_000.0,
+                log: &["quota resume could not read the usage session=s1: usage 404", "quota resume session=s1 outcome=refused"],
+                queue: &[],
+                armed: None,
+            },
+        ],
     },
     Case {
         name: "an unreachable usage proxy fails the fire without using an attempt",
-        spec: r#"{"usable":{"proxy":"pc offline"}}"#,
+        spec: r#"{"usable":{"fail":"pc offline"}}"#,
         entries: &[("s1", 0.0)],
         armed: Some(0),
         steps: &[Step { advance: 0.0, log: &["quota resume failed session=s1: pc offline"], queue: &[("s1", 1, 300_000.0, 0)], armed: Some(300_000) }],
@@ -569,6 +640,13 @@ const CASES: &[Case] = &[
     Case {
         name: "a route that changes while the session is read is looked at again in thirty seconds",
         spec: r#"{"routes":[{"provider":"openai-oauth","model":"gpt-x"},{"provider":"anthropic","model":"claude-y"}]}"#,
+        entries: &[("s1", 0.0)],
+        armed: Some(0),
+        steps: &[Step { advance: 0.0, log: &["quota resume session=s1 outcome=route-changed"], queue: &[("s1", 1, 30_000.0, 0)], armed: Some(30_000) }],
+    },
+    Case {
+        name: "a route pinned to another account while the usage is read is a changed route",
+        spec: r#"{"routes":[{"provider":"openai-oauth","model":"gpt-x","account":"a"},{"provider":"openai-oauth","model":"gpt-x","account":"b"}]}"#,
         entries: &[("s1", 0.0)],
         armed: Some(0),
         steps: &[Step { advance: 0.0, log: &["quota resume session=s1 outcome=route-changed"], queue: &[("s1", 1, 30_000.0, 0)], armed: Some(30_000) }],
@@ -675,5 +753,7 @@ async fn the_clock_arms_one_timer_and_each_tick_settles_entries_by_the_rules() {
             assert_eq!(queue(&store, NOW, 0), Value::Array(queued), "{at}: queue");
             assert_eq!(armed, step.armed, "{at}: armed");
         }
+        let told: &[(String, String)] = if case.spec.contains("signedOut") { &[("s1".into(), "openai-oauth".into())] } else { &[] };
+        assert_eq!(host.calls.lock().unwrap().told, told, "{}: asked to sign in", case.name);
     }
 }

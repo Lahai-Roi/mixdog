@@ -329,6 +329,58 @@ fn matches_scope(task: &Record, scope: &Scope, include_unattributed: bool) -> bo
     scope.host_pid.is_some() && task.host_pid == scope.host_pid
 }
 
+/// A job as [`JobBoard::cancel_below`] places it under the job whose turn started it.
+struct Launched {
+    task_id: String,
+    owner: String,
+    /// The session it runs on.
+    session: String,
+    started_ms: i64,
+    finished_ms: Option<i64>,
+    /// The task whose turn started it, by its launch record (`None` inside: a turn no task ran); `None` when no record tells.
+    origin: Option<Option<String>>,
+}
+
+impl Launched {
+    fn of(task: &Record) -> Self {
+        let id = |id: &Option<String>| js_trim(id.as_deref().unwrap_or_default()).to_owned();
+        Self {
+            task_id: task.task_id.clone(),
+            owner: id(&task.session_id),
+            session: id(&task.meta.session_id),
+            started_ms: task.started_ms,
+            finished_ms: task.finished_ms,
+            origin: None,
+        }
+    }
+
+    /// A job whose row left the board, by its launch record.
+    fn evicted(record: mixdog_core_api::work_provenance::LaunchProvenance) -> Self {
+        let ms = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        Self {
+            task_id: record.task_id,
+            owner: js_trim(&record.origin_thread).to_owned(),
+            session: js_trim(record.worker_session_id.as_deref().unwrap_or_default()).to_owned(),
+            started_ms: ms(record.admitted_at_ms),
+            finished_ms: record.settled_at_ms.map(ms),
+            origin: None,
+        }
+    }
+
+    /// Without a record, a job its session started while `parent` ran is that job's.
+    fn started_by(&self, parent: &Launched) -> bool {
+        match &self.origin {
+            Some(task) => task.as_deref() == Some(parent.task_id.as_str()),
+            None => {
+                !self.owner.is_empty()
+                    && self.owner == parent.session
+                    && self.started_ms >= parent.started_ms
+                    && parent.finished_ms.is_none_or(|at| self.started_ms < at)
+            }
+        }
+    }
+}
+
 /// A running job `session_id` started (its caller, else its owner).
 fn runs_for(task: &Record, session_id: &str) -> bool {
     task.status == "running" && task.notify_session.as_deref() == Some(session_id)
@@ -1283,6 +1335,8 @@ impl JobBoard {
         if is_terminal(&task.status) {
             return false;
         }
+        // Nothing runs that it could stop.
+        task.cancel = None;
         task.status = normalize_status(&completion.status);
         let finished_ms = self.now();
         task.finished_ms = Some(finished_ms);
@@ -1503,6 +1557,48 @@ impl JobBoard {
         running
     }
 
+    /// Cancels the running jobs below `task_id`, at every depth: those its own turn led to, also below an agent that has
+    /// finished since, and none such an agent started for other work. Nobody is told, as a report would wake the agent whose
+    /// task was cancelled.
+    pub fn cancel_below(&self, task_id: &str, reason: &str) {
+        let mut rest: Vec<Launched> = self.lock().tasks.iter().map(Launched::of).collect();
+        if let Some(provenance) = self.provenance() {
+            // A finished job is trimmed off the board while what it started runs on: its record stands in for its row.
+            let mut known: std::collections::HashSet<String> = rest.iter().map(|job| job.task_id.clone()).collect();
+            let mut next = 0;
+            while let Some(job) = rest.get_mut(next) {
+                next += 1;
+                let Some(record) = provenance.get(&job.task_id) else { continue };
+                job.origin = (record.parent_task_id.is_some() || record.turn_id.is_some()).then(|| record.parent_task_id.clone());
+                if let Some(parent) = record.parent_task_id
+                    && known.insert(parent.clone())
+                {
+                    rest.extend(provenance.get(&parent).map(Launched::evicted));
+                }
+            }
+        }
+        let Some(at) = rest.iter().position(|job| job.task_id == task_id) else { return };
+        // Cancelled already or not, its turn goes on until it is stopped.
+        let mut above = vec![Launched { finished_ms: None, ..rest.swap_remove(at) }];
+        let mut below = Vec::new();
+        while let Some(parent) = above.pop() {
+            let (started, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|job| job.started_by(&parent));
+            rest = others;
+            below.extend(started.iter().map(|job| job.task_id.clone()));
+            above.extend(started);
+        }
+        for job in below {
+            self.cancel(&job, reason, CancelNotice::Never);
+        }
+    }
+
+    /// Whether `task_id` was cancelled and its owner is told so ([`CancelNotice::Default`] or [`CancelNotice::Now`]).
+    pub fn cancel_reported(&self, task_id: &str) -> bool {
+        let state = self.lock();
+        let task = state.tasks.iter().find(|t| t.task_id == task_id && t.status == "cancelled");
+        task.is_some_and(|t| matches!(t.cancel_state, Some(CancelState::Pending | CancelState::Delivering | CancelState::Delivered)))
+    }
+
     fn cancel_with(
         &self,
         task_id: &str,
@@ -1535,6 +1631,7 @@ impl JobBoard {
                 });
                 (None, String::new())
             } else {
+                let hook = task.cancel.take();
                 let completion =
                     Completion { error: Some(reason.to_owned()), notify: notice == CancelNotice::Now, terminal_reason, ..Completion::new("cancelled") };
                 self.complete_locked(task, completion, &mut effects);
@@ -1550,7 +1647,7 @@ impl JobBoard {
                         }));
                     }
                 }
-                (task.cancel.clone(), task.operation.clone())
+                (hook, task.operation.clone())
             }
         };
         if let Some(settled) = already_settled {

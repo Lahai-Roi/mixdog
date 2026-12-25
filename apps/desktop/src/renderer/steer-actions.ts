@@ -6,7 +6,7 @@ import type { DesktopPromptContent, DesktopSubmitOptions, DesktopTurnTakeoverRec
 import type { ComposerProps } from './Composer';
 import { restoreAttachmentsFromRecord } from './composer-attachment-restore';
 import { composerSubmitErrorText } from './composer-submit-error';
-import { composerScopeHasContent } from './composer-draft';
+import { composerScopeHasContent, releaseUnsentPrompt, unsentRetry } from './composer-draft';
 import { heldSendableNow, type PendingPromptItem } from './conversation-prompt-items';
 import type { RecordValue } from './desktop-types';
 import { t } from './i18n';
@@ -217,7 +217,20 @@ export function useSteerActions({
     submit,
     onTaken,
   });
-  latest.current = { steerItems, turnId, sessionId, recoveryScope, invokeCapability, invokeResult, submit, onTaken };
+  const taken = (ids: string[]) => {
+    ids.forEach(releaseUnsentPrompt);
+    onTaken(ids);
+  };
+  latest.current = {
+    steerItems,
+    turnId,
+    sessionId,
+    recoveryScope,
+    invokeCapability,
+    invokeResult,
+    submit,
+    onTaken: taken,
+  };
   const draft = useRef<ComposerDraftHandoff | null>(null);
   const inFlight = useRef(false);
   const actions = useMemo<SteerActions>(() => {
@@ -305,8 +318,9 @@ export function useSteerActions({
       const { invokeCapability: invoke, onTaken: taken } = latest.current;
       const origin = originScope();
       if (item.steer === 'failed') {
+        const held = await unsentRetry(item);
         taken([id]);
-        const record = item.retry ? promptRestoreRecord(item.retry.content, item.retry.options) : { text: item.text };
+        const record = held ? promptRestoreRecord(held.content, held.options) : { text: item.text };
         restoreDraft(draft, origin, record, options);
         return;
       }
@@ -322,10 +336,20 @@ export function useSteerActions({
     };
     const retry = async (id: string) => {
       const item = find(id);
-      if (item?.steer !== 'failed' || !item.retry) return;
-      const { content, options } = item.retry;
-      const { submit: send } = latest.current;
+      if (item?.steer !== 'failed') return;
       const origin = originScope();
+      const { sessionId: pressedIn } = latest.current;
+      const held = await unsentRetry(item);
+      // The pane sends into the conversation it shows: moved on while the attachments were read, the message waits in its own.
+      if (latest.current.sessionId !== pressedIn || (!pressedIn && originScope().scope !== origin.scope)) return;
+      if (!held) return;
+      // An attachment went with the page that was sending it: what is left waits in the editor for it.
+      if (!held.whole) {
+        await takeBack(id, { notice: t('This message had attachments. Attach them again before you send it.') });
+        return;
+      }
+      const { content, options } = held;
+      const { submit: send } = latest.current;
       let accepted: unknown = false;
       let refusal: string | undefined;
       try {

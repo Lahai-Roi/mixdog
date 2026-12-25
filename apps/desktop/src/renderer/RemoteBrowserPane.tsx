@@ -70,6 +70,7 @@ import './desktop/32-browser-pane.css';
 type TouchView = {
   pinch(scale: number, x: number, y: number, dx: number, dy: number): void;
   pan(dx: number, dy: number): void;
+  settle?(): void;
   panning(): boolean;
   fitted(): boolean;
   fit(): void;
@@ -143,22 +144,32 @@ function useRemoteTouch({
         gestureRef.current.pinch(scale, x, y, dx, dy),
       pan: (dx: number, dy: number) => gestureRef.current.pan(dx, dy),
     };
-    if (!phone) {
-      return createRemoteTouchController({
-        ...shared,
-        fitted: () => gestureRef.current.fitted(),
-        fit: () => gestureRef.current.fit(),
-        panning: () => gestureRef.current.panning(),
-        indicator: (x, y) => dot(x, y),
-      });
-    }
-    return createPhoneTouchController({
-      ...shared,
-      panning: () => gestureRef.current.panning(),
-      zoomToggle: (x, y) => gestureRef.current.toggle(x, y),
-      screen: () => ({ width: window.innerWidth, height: window.innerHeight }),
-      indicator: (x, y, radius) => dot(x, y, radius * 2),
-    });
+    const controller = !phone
+      ? createRemoteTouchController({
+          ...shared,
+          fitted: () => gestureRef.current.fitted(),
+          fit: () => gestureRef.current.fit(),
+          panning: () => gestureRef.current.panning(),
+          indicator: (x, y) => dot(x, y),
+        })
+      : createPhoneTouchController({
+          ...shared,
+          panning: () => gestureRef.current.panning(),
+          zoomToggle: (x, y) => gestureRef.current.toggle(x, y),
+          screen: () => ({ width: window.innerWidth, height: window.innerHeight }),
+          indicator: (x, y, radius) => dot(x, y, radius * 2),
+        });
+    return {
+      ...controller,
+      up(id: number, x: number, y: number) {
+        controller.up(id, x, y);
+        gestureRef.current.settle?.();
+      },
+      cancel(id: number) {
+        controller.cancel(id);
+        gestureRef.current.settle?.();
+      },
+    };
   }, [phone, client, viewportPoint, frameRef, imageRef, contentRef, setTouchDot, tapRef, gestureRef]);
 }
 
@@ -632,7 +643,8 @@ export default function RemoteBrowserPane({
     contentRef,
     phone,
     pictureGeometry?.viewportWidth ?? 0,
-    pictureGeometry?.viewportHeight ?? 0
+    pictureGeometry?.viewportHeight ?? 0,
+    surfaceRef
   );
   const frameZoom = useRemoteFrameZoom(sessionId, ownerSessionId, surfaceRef);
   const zoom = phone ? remoteView.zoom : frameZoom.zoom;
@@ -772,6 +784,7 @@ export default function RemoteBrowserPane({
     ? {
         pinch: remoteView.pinch,
         pan: remoteView.pan,
+        settle: remoteView.settle,
         panning: remoteView.zoomed,
         fitted: () => true,
         fit: () => {},
@@ -787,6 +800,7 @@ export default function RemoteBrowserPane({
           frameZoom.pinch(scale, x, y, dx, dy, remotePinchMaxZoom(box, source, window.devicePixelRatio || 1));
         },
         pan: frameZoom.panBy,
+        settle: frameZoom.settle,
         panning: () => frameZoom.zoomRef.current > 1,
         fitted: () => frameZoom.zoomRef.current === 1,
         fit: () => frameZoom.zoom.set(1),

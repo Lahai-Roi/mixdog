@@ -452,6 +452,19 @@ async fn a_staged_update_is_told_once_as_the_notice_of_its_version() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn connection_status_does_not_register_a_subscriber_or_consume_update_notices() {
+    let mut rig = Rig::open_default().await;
+    let status = rig.store.connection_status();
+    assert_eq!(*status.borrow(), mixdog_session_view::store::ConnectionState::Ready);
+    // Notice arriving after connection_status() is held but before subscribe() must not be marked told or dropped.
+    let ready = json!({ "key": "update-ready", "code": "update-ready", "params": { "version": "1.5.0" } });
+    rig.app_section("notice/updated", "notice", Some("update-ready"), 1, ready).await;
+    let mut ui = rig.store.subscribe();
+    let ui_notices: Vec<StoreEvent> = Rig::pending_events(&mut ui).into_iter().filter(|event| matches!(event, StoreEvent::Notice { .. })).collect();
+    assert_eq!(ui_notices, vec![StoreEvent::Notice { text: "mixdog v1.5.0 ready \u{2014} restart to apply.".to_owned(), level: "info".to_owned() }]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_session_list_reads_every_page_or_the_one_asked_for() {
     let rig = Rig::open_default().await;
     let options = json!({ "limit": 2, "cwd": "/w" });

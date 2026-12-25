@@ -93,6 +93,9 @@
 .routines-sub {
   display: block;
 }
+.routines-missed {
+  color: var(--mx-warning);
+}
 /* A row that opens its editor: the name and line are one flat button. */
 .routines-open {
   padding: 0;

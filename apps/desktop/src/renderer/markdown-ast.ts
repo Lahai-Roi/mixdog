@@ -2,10 +2,16 @@ import { unified } from 'unified';
 import remarkGfm from 'remark-gfm';
 import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
+import { isKatexStylesLoaded, loadKatexStyles } from './katex-styles-loader';
 import { containsMarkdownMath } from './markdown-math-detect';
 import { safeMarkdownUrl } from './markdown-url';
 import { readWindowsPathsAsText } from './markdown-windows-path';
-import { rehypeSharedHighlight } from './shared-lowlight';
+import {
+  getSharedLowlight,
+  isCoreHighlightLanguage,
+  isSharedLowlightInitialized,
+  rehypeSharedHighlight,
+} from './shared-lowlight';
 
 import {
   htmlLineBreaksToBreaks,
@@ -39,6 +45,8 @@ interface MarkdownAstNode {
 export interface MarkdownAstRoot extends MarkdownAstNode {
   type: 'root';
   children: MarkdownAstNode[];
+  /** A grammar its code names could not be loaded: that code reads plain. */
+  unhighlighted?: true;
 }
 
 interface SyntaxNode {
@@ -209,15 +217,16 @@ let mathProcessor: MarkdownProcessor | null = null;
 let mathLoadPromise: Promise<void> | null = null;
 
 export function isMarkdownMathLoaded(): boolean {
-  return mathProcessor !== null;
+  return mathProcessor !== null && isKatexStylesLoaded();
 }
 
 /** Loads `remark-math`, `rehype-katex` and KaTeX metrics only when text contains math. */
 export function loadMarkdownMathSupport(): Promise<void> {
-  if (mathProcessor) return Promise.resolve();
+  // Its styles may have failed where its plugins did not: only they are asked for again.
+  if (mathProcessor) return loadKatexStyles();
   if (!mathLoadPromise) {
-    mathLoadPromise = import('./markdown-math-plugins')
-      .then((plugins) => {
+    mathLoadPromise = Promise.all([import('./markdown-math-plugins'), loadKatexStyles()])
+      .then(([plugins]) => {
         mathProcessor = buildProcessor(plugins);
       })
       .catch((error: unknown) => {
@@ -235,6 +244,49 @@ function runProcessor(processor: MarkdownProcessor, source: string): MarkdownAst
   return normalizeAstNode(transformed, source) as MarkdownAstRoot;
 }
 
+// A fence at any depth of quotes and lists. An indented code block that shows one only loads a grammar early.
+const FENCED_LANG_RE = /^(?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*(?:`{3,}|~{3,})[ \t]*([^\s`~]+)/gm;
+/** Languages with nothing left to load: no grammar goes by the name, or it is registered under another one. */
+const settledLanguages = new Set<string>();
+
+/** Drops the settled names, which any reply can add to; the next fence with one looks it up again. */
+export function forgetSettledLanguages(): void {
+  settledLanguages.clear();
+}
+
+/** Fenced code language tags in `source` that are not bundled eagerly and not yet loaded. */
+export function unloadedFencedLanguages(source: string): string[] {
+  if (!source.includes('```') && !source.includes('~~~')) return [];
+  const missing: string[] = [];
+  for (const match of source.matchAll(FENCED_LANG_RE)) {
+    const lang = match[1].toLowerCase();
+    if (lang === 'math' || lang === 'no-highlight' || lang === 'nohighlight' || isCoreHighlightLanguage(lang)) {
+      continue;
+    }
+    if (settledLanguages.has(lang)) continue;
+    if (isSharedLowlightInitialized() && getSharedLowlight().registered(lang)) continue;
+    if (!missing.includes(lang)) missing.push(lang);
+  }
+  return missing;
+}
+
+/** Loads the grammars `source`'s fences name. False when one could not be loaded: the next parse asks for it again. */
+export async function loadFencedLanguages(source: string): Promise<boolean> {
+  const missing = unloadedFencedLanguages(source);
+  if (missing.length === 0) return true;
+  try {
+    const extra = await import('./shared-lowlight-extra');
+    await extra.ensureSharedLowlightLanguages(missing.map((lang) => ({ lang })));
+    for (const lang of missing) {
+      const canonical = extra.resolveDiffHighlightLanguage(lang);
+      if (!canonical || getSharedLowlight().registered(canonical)) settledLanguages.add(lang);
+    }
+  } catch {
+    return false;
+  }
+  return unloadedFencedLanguages(source).length === 0;
+}
+
 export function parseMarkdownToHast(text: string): MarkdownAstRoot {
   const source = String(text ?? '');
   const processor = mathProcessor && containsMarkdownMath(source) ? mathProcessor : baseProcessor;
@@ -243,8 +295,11 @@ export function parseMarkdownToHast(text: string): MarkdownAstRoot {
 
 export async function parseMarkdownToHastAsync(text: string): Promise<MarkdownAstRoot> {
   const source = String(text ?? '');
-  if (containsMarkdownMath(source) && !mathProcessor) {
-    await loadMarkdownMathSupport();
-  }
-  return parseMarkdownToHast(source);
+  const [highlighted] = await Promise.all([
+    loadFencedLanguages(source),
+    containsMarkdownMath(source) ? loadMarkdownMathSupport() : undefined,
+  ]);
+  const root = parseMarkdownToHast(source);
+  if (!highlighted) root.unhighlighted = true;
+  return root;
 }

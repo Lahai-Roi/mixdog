@@ -446,6 +446,10 @@ test('remote_settings_and_new_claims_follow_the_remote_section', async () => {
   await flush();
   assert.deepEqual(settings, [{ enabled: false, name: 'a', defaultName: 'b' }]);
   assert.equal(claims.length, 1);
+  const unconfirmed = { claimId: 'k2', approvalUnconfirmed: true };
+  set('remote', null, { ...base, claims: [unconfirmed] });
+  await flush();
+  assert.deepEqual(claims.slice(1), [unconfirmed]);
 });
 
 test('setting_writes_are_checked_before_anything_is_sent', async () => {

@@ -55,6 +55,18 @@ pub fn save(data_dir: &Path, session: &str, overlay: &ImageOverlay) -> Result<()
     publish_file_with(&path, &bytes, Access::Inherit).map_err(|error| OverlayError::Io(error.to_string()))
 }
 
+/// `heir`, a copy of `source`'s conversation, holds the overlay that cannot be read as it is: its sends say the same of it.
+#[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job")]
+pub fn copy_unread(data_dir: &Path, source: &str, heir: &str) -> Result<(), OverlayError> {
+    let bytes = std::fs::read(file(data_dir, source)?).map_err(|error| OverlayError::Io(error.to_string()))?;
+    publish_file_with(&file(data_dir, heir)?, &bytes, Access::Inherit).map_err(|error| OverlayError::Io(error.to_string()))
+}
+
+/// Replaces the session's overlay with one that cannot be read: its sends say so until a new start replaces it.
+pub(super) fn save_unread(data_dir: &Path, session: &str) -> Result<(), OverlayError> {
+    publish_file_with(&file(data_dir, session)?, b"{}", Access::Inherit).map_err(|error| OverlayError::Io(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use mixdog_core_api::domain::image_overlay::PartKey;

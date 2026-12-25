@@ -497,13 +497,15 @@ export const PUSH_RESTATE_INTERVAL_MS = 60_000;
 type WorkerMessages = Pick<ServiceWorkerContainer, 'addEventListener' | 'removeEventListener'>;
 
 /** State the subscription on every connection until the desktop has accepted it; once accepted, connections within
- *  PUSH_RESTATE_INTERVAL_MS are left alone unless the paired PCs changed. A renewal the worker reports restarts the statement. */
+ *  PUSH_RESTATE_INTERVAL_MS are left alone unless the paired PCs changed. A renewal the worker reports restarts the statement.
+ *  `connected`: installed after a connection's `readyEvent`, it states the subscription for that connection at once. */
 export function installPushSubscriptionSync(
   api: PushRegistrationApi | undefined,
   readyEvent: string,
   target: Pick<Window, 'addEventListener' | 'removeEventListener'> = window,
   environment: PushHostEnvironment = {},
-  messages: WorkerMessages | undefined = typeof navigator === 'undefined' ? undefined : navigator.serviceWorker
+  messages: WorkerMessages | undefined = typeof navigator === 'undefined' ? undefined : navigator.serviceWorker,
+  connected = false
 ): () => void {
   const now = (): number => environment.now?.() ?? Date.now();
   const pairing = (): string =>
@@ -547,6 +549,7 @@ export function installPushSubscriptionSync(
   };
   target.addEventListener(readyEvent, onReady);
   messages?.addEventListener('message', onMessage);
+  if (connected) onReady();
   return () => {
     target.removeEventListener(readyEvent, onReady);
     messages?.removeEventListener('message', onMessage);
@@ -558,6 +561,8 @@ export function installPushSubscriptionSync(
 export interface NotificationTap {
   sessionId: string;
   hostId: string;
+  /** When it was tapped (epoch ms), of a tap that was parked. */
+  createdAt?: number;
 }
 
 /** Take the tap the worker parked, exactly once. */
@@ -577,7 +582,7 @@ export async function claimNotificationClick(environment: AppStateEnvironment = 
     const now = environment.now ?? Date.now();
     // A tap from an hour ago is not a request to open anything now.
     if (!sessionId || now - createdAt > NOTIFICATION_CLICK_TTL_MS) return null;
-    return { sessionId, hostId };
+    return { sessionId, hostId, createdAt };
   } catch {
     return null;
   }

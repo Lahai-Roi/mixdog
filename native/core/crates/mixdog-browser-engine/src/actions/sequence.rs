@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::error::HostCallError;
 use crate::limits::SEQUENCE_STEP_ACTIONS;
 use crate::refs::ref_set::RefSet;
+use crate::refs::reply_recovery::CLICKED_NODE;
 use crate::settle::settle::StepKind;
 use crate::settle::settle::StepResult;
 use crate::settle::settle::cancelled;
@@ -57,8 +58,9 @@ fn step_command_at(command: &Value, step: &Value, action: &str, index: Option<us
         };
     }
     out.insert("internalStep".to_string(), Value::Bool(true));
-    out.shift_remove("_approvedStepKey");
-    out.shift_remove("_approvedStepBinding");
+    for key in ["_approvedStepKey", "_approvedStepBinding", CLICKED_NODE] {
+        out.shift_remove(key);
+    }
     if let Some(idx) = index
         && let Some(entry) = command.get("_approvedSequenceSteps").and_then(Value::as_array).and_then(|arr| arr.get(idx))
     {
@@ -103,7 +105,11 @@ async fn run_one(cx: &ActionContext<'_>, runner: &dyn StepRunner, start: &Start,
         cx.page.restore_ref_set(refs.clone());
     }
     let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-    let result = runner.run_step(number, step_command_at(cx.command, step, action, Some(index)), cx.cancel).await?;
+    let mut command = step_command_at(cx.command, step, action, Some(index));
+    if let Some(node) = step.get("ref").and_then(Value::as_str).and_then(|ref_id| cx.recovery.clicked_node(ref_id)) {
+        command[CLICKED_NODE] = Value::from(node);
+    }
+    let result = runner.run_step(number, command, cx.cancel).await?;
     match result.outcome {
         StepKind::Blocked | StepKind::Inconclusive => Err(ActionError::Failed(result.text)),
         StepKind::Completed => Ok(()),

@@ -331,10 +331,10 @@ fn parse_private(bytes: &[u8], parent: &Dict) -> Result<Private> {
     if size == 0.0 || offset >= bytes.len() as f64 {
         return Ok(Private::Present { subrs: None });
     }
-    if offset + size > bytes.len() as f64 {
+    let (size, offset) = (size.max(0.0) as usize, offset.max(0.0) as usize);
+    if size > bytes.len() - offset {
         return error("CFF Private DICT extends past end of font");
     }
-    let (size, offset) = (size.max(0.0) as usize, offset.max(0.0) as usize);
     let dict = Dict::from_entries(parse_dict(&bytes[offset..offset + size]));
     let subrs_offset = dict.scalar(OP_SUBRS).unwrap_or(0.0);
     if subrs_offset == 0.0 {
@@ -1450,6 +1450,16 @@ mod tests {
         // 100 (1 byte), 1000 (28 int16), -1.5 (30 nibbles `-1.5` then 0xf), then operator 17; then `12 7`
         let dict = [num(100), 28, 0x03, 0xe8, 30, 0xe1, 0xa5, 0xff, 17, 12, 7];
         assert_eq!(parse_dict(&dict), vec![(17, vec![100.0, 1000.0, -1.5]), ((12 << 8) | 7, vec![])]);
+    }
+
+    #[test]
+    fn a_private_dict_with_a_negative_offset_that_ends_past_the_font_is_an_error() {
+        let bytes = [0u8; 20];
+        let top = |size: f64, offset: f64| Dict::from_entries(vec![(OP_PRIVATE, vec![size, offset])]);
+        assert!(parse_private(&bytes, &top(25.0, -10.0)).is_err());
+        assert!(parse_private(&bytes, &top(1e300, 5.0)).is_err());
+        assert!(matches!(parse_private(&bytes, &top(10.0, -10.0)), Ok(Private::Present { subrs: None })));
+        assert!(matches!(parse_private(&bytes, &top(-10.0, 5.0)), Ok(Private::Present { subrs: None })));
     }
 
     #[test]

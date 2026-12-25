@@ -8,11 +8,14 @@ use mixdog_fsio::Unlaned;
 use mixdog_office_com::com::fake::Fake;
 use mixdog_office_com::host::Emitter;
 use mixdog_office_com::office::Env;
+use mixdog_office_com::office::NEEDS_PASSWORD;
 use mixdog_office_com::office::ScriptedApplications;
+use mixdog_office_com::office::assert_no_password;
 use mixdog_office_com::platform::FakePlatform;
 use mixdog_office_com::platform::FakeWindow;
 use mixdog_office_com::platform::Platform;
 use mixdog_office_com::ps::Value;
+use mixdog_office_com::ps::fingerprint::text_sha256;
 use mixdog_office_com::ps::json::emit_json;
 use mixdog_office_com::ps::payload;
 use mixdog_office_com::state::SessionState;
@@ -275,6 +278,45 @@ fn an_existing_create_target_is_refused_before_anything_starts_unless_overwrite_
     assert_eq!(world.stdout.text(), "");
 }
 
+#[test]
+fn a_file_that_appears_while_office_starts_is_not_saved_over() {
+    for replaces in [None, Some("document")] {
+        file_saved_while_office_starts(replaces);
+    }
+}
+
+/// `replaces` is what the file there holds that the create may replace; none when the name is free as Office starts.
+fn file_saved_while_office_starts(replaces: Option<&str>) {
+    let mut world = World::new("create-race");
+    let path = if replaces.is_some() { world.file("r.docx") } else { world.path("r.docx") };
+    let mut log = Log::default();
+    log.get(1, "Hwnd", null());
+    log.get(1, "HWND", null());
+    log.initialize(1, "docx", false);
+    log.get(1, "Documents", obj(2));
+    log.call(2, "Add", vec![], obj(3));
+    word_defaults(&mut log, 3);
+    log.call(3, "Close", vec![i4(0)], empty());
+    log.get(1, "Documents", obj(2));
+    log.get(2, "Count", i4(0));
+    log.call(1, "Quit", vec![], empty());
+    let fake = log.fake();
+    let (starts, users) = (world.new_process(500, "WINWORD", 9001, "OpusApp", false), path.clone());
+    world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), move || {
+        starts();
+        mixdog_fsio::write(&Unlaned, &users, b"saved by another program").expect("write");
+    });
+    let request = json!({
+        "action": "open_session", "session": "s1", "format": "docx", "path": path, "mode": "background", "create": true,
+        "overwrite": replaces.is_some(), "replaces": replaces.map(text_sha256),
+    });
+    let error = world.open(request).err().expect("refused");
+    fake.finish();
+    assert_eq!(error, format!("Office create target already exists: {path}"));
+    assert_eq!(world.out.take_created(), None, "Office wrote nothing");
+    assert_eq!(mixdog_fsio::read(&Unlaned, &path).expect("read"), b"saved by another program");
+}
+
 /// The calls of the portable template's defaults of a new Word document `doc`.
 fn word_defaults(log: &mut Log, doc: u64) {
     let normal_format = |log: &mut Log| {
@@ -342,6 +384,32 @@ fn a_new_word_document_gets_the_portable_templates_defaults_in_order_and_is_save
     world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", false));
     world.open(json!({"action": "open_session", "session": "s1", "format": "docx", "path": path, "mode": "background", "create": true})).expect("created");
     fake.finish();
+}
+
+#[test]
+fn a_create_over_the_file_it_may_replace_notes_the_file_that_is_there_after_the_save() {
+    let mut world = World::new("word-create-over");
+    let path = world.file("o.docx");
+    let mut log = Log::default();
+    log.get(1, "Hwnd", null());
+    log.get(1, "HWND", null());
+    log.initialize(1, "docx", false);
+    log.get(1, "Documents", obj(2));
+    log.call(2, "Add", vec![], obj(3));
+    word_defaults(&mut log, 3);
+    log.call(3, "SaveAs2", vec![s(&path), i4(16)], empty());
+    log.get(3, "ActiveWindow", obj(4));
+    log.get(4, "Hwnd", i4(9001));
+    let fake = log.fake();
+    world.apps.queue_create_then("Word.Application", Ok(fake.object(1)), world.new_process(500, "WINWORD", 9001, "OpusApp", false));
+    let may_go = text_sha256("document");
+    let request = json!({
+        "action": "open_session", "session": "s1", "format": "docx", "path": path, "mode": "background", "create": true,
+        "overwrite": true, "replaces": may_go,
+    });
+    world.open(request).expect("created");
+    fake.finish();
+    assert_eq!(world.out.take_created(), Some(may_go), "the scripted save leaves the bytes that were there");
 }
 
 #[test]
@@ -493,6 +561,51 @@ fn the_requests_own_refusals_have_the_script_texts() {
     assert_eq!(missing, format!("Office document not found: {path}"));
     let empty = world.open(json!({"session": "s", "format": "docx", "path": "", "mode": "background"})).err().expect("refused");
     assert_eq!(empty, "Exception calling \"GetFullPath\" with \"1\" argument(s): \"The path is not of a legal form.\"");
+}
+
+fn package(part: &str, xml: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer.start_file(part, zip::write::SimpleFileOptions::default()).expect("a part");
+    writer.write_all(xml.as_ref()).expect("its content");
+    writer.finish().expect("a package").into_inner()
+}
+
+#[test]
+fn a_file_that_asks_for_a_password_is_refused_before_a_hidden_application_is_started() {
+    let mut world = World::new("password");
+    let encrypted = [0xD0_u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1].to_vec();
+    let utf16 = |xml: &str, unit: fn(u16) -> [u8; 2]| xml.encode_utf16().flat_map(unit).collect::<Vec<u8>>();
+    let word = |mark: &str| package("word/settings.xml", &format!("<w:settings><w:writeProtection {mark}/></w:settings>"));
+    let excel = |mark: &str| package("xl/workbook.xml", &format!("<workbook><fileSharing userName=\"a\" {mark}/></workbook>"));
+    let asking = [
+        ("docx", encrypted.clone()),
+        ("xlsx", encrypted.clone()),
+        ("pptx", encrypted),
+        ("docx", word("w:algorithmName=\"SHA-512\" w:hashValue=\"x\"")),
+        ("docx", word("w:recommended=\"1\" w:hash=\"x\"")),
+        ("xlsx", excel("reservationPassword=\"CC1A\"")),
+        ("xlsx", excel("algorithmName=\"SHA-512\" hashValue=\"x\"")),
+        ("pptx", package("ppt/presentation.xml", "<p:presentation><p:modifyVerifier algorithmName=\"SHA-512\"/></p:presentation>")),
+        // As XML may also be written: space around the `=`, a `>` in a value, UTF-16 with its mark and without.
+        ("docx", word("w:hash\r\n = \"x\"")),
+        ("xlsx", package("xl/workbook.xml", "<x-1:workbook><x-1:fileSharing userName='a>\"b' reservationPassword =\"CC1A\"/></x-1:workbook>")),
+        ("xlsx", package("xl/workbook.xml", utf16("\u{FEFF}<workbook><fileSharing hashValue=\"x\"/></workbook>", u16::to_le_bytes))),
+        ("xlsx", package("xl/workbook.xml", utf16("<workbook><fileSharing hashValue=\"x\"/></workbook>", u16::to_be_bytes))),
+    ];
+    for (index, (format, bytes)) in asking.into_iter().enumerate() {
+        let path = world.path(&format!("asking-{index}.{format}"));
+        mixdog_fsio::write(&Unlaned, &path, bytes).expect("a document");
+        let error = world.open(json!({"session": "s1", "format": format, "path": path, "mode": "background"})).err().expect("refused");
+        assert_eq!(error, NEEDS_PASSWORD, "{path}");
+    }
+    // A file that only recommends to be opened read-only asks for nothing.
+    for (format, bytes) in
+        [("docx", word("w:recommended=\"1\"")), ("xlsx", excel("readOnlyRecommended=\"1\"")), ("xlsx", excel("x=\" hashValue=\" readOnlyRecommended=\"1\""))]
+    {
+        let path = world.path(&format!("open.{format}"));
+        mixdog_fsio::write(&Unlaned, &path, bytes).expect("a document");
+        assert_eq!(assert_no_password(&Unlaned, format, &path), Ok(()));
+    }
 }
 
 #[test]

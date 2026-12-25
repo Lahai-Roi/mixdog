@@ -26,7 +26,7 @@ use crate::obj;
 use crate::observer::{Observer, Scope, now_ms};
 use crate::platform::{self, Button, Desktop, Wid, WindowInfo, parse_window_id, window_id};
 use crate::protocol::{Obj, POINTER_MARKER, RESPONSE_MARKER, Req, write_line};
-use crate::session::{RestorePoint, Session};
+use crate::session::Session;
 use cursor::ThemeRun;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -116,9 +116,8 @@ pub struct Host {
 /// One helper process runs under one scope: Off ends it, and On starts a new process.
 const SCOPE_EPOCH: u64 = 1;
 
-/// The resident host. It exits 3 when its scope was revoked and the input it
-/// held could not all be released (the core records that cleanup as
-/// unconfirmed); otherwise as before.
+/// The resident host. It exits 3 when the input it held could not all be
+/// released (the core records that cleanup as unconfirmed).
 pub fn run() {
     let cfg = Config::from_env();
     let observer = Observer::new();
@@ -186,7 +185,7 @@ impl Host {
         }
         let released = self.release_on_exit();
         let drained = !self.authority.is_revoked() || self.authority.release_held();
-        (released && drained) || !self.authority.is_revoked()
+        released && drained
     }
 
     fn release_on_exit(&self) -> bool {
@@ -280,6 +279,8 @@ impl Host {
         if req.truthy("read_only") && !read {
             return Err(format!("read_only run: '{action}' is a mutation"));
         }
+        // A field is named to its caller before a secret goes into it.
+        let secret_field = self.secret_field(req)?;
         // Activating a window is foreground input whatever the delivery says.
         let input_scope = (req.delivery_foreground() || action == "focus_window") && !read;
         if input_scope {
@@ -296,7 +297,10 @@ impl Host {
             }
         }
         let routed = if input_scope { elevated::route(self, req) } else { None };
-        let result = routed.unwrap_or_else(|| self.dispatch_action(&action, req));
+        let mut result = routed.unwrap_or_else(|| self.dispatch_action(&action, req));
+        if let (Some(field), Ok(reply)) = (secret_field, &mut result) {
+            reply.insert("secret_field".into(), json!(field));
+        }
         if input_scope {
             self.scope.borrow_mut().end();
         }
@@ -760,19 +764,12 @@ impl Host {
         ))
     }
 
-    fn record_restore_point(&self, target: Wid, previous: Wid) -> Option<Value> {
-        let original = self.session(|session| session.restore_point.is_none().then_some(session.original_focus))?;
-        let restore = if self.is_window(original) { original } else { previous };
-        let (cursor_x, cursor_y) = self.desktop.cursor();
-        let point = RestorePoint { target, restore: if self.is_window(restore) { restore } else { 0 }, cursor_x, cursor_y };
-        self.session(|session| session.restore_point = Some(point));
-        let restore_id = if point.restore != 0 { window_id(point.restore) } else { String::new() };
-        Some(json!({
-            "target_window_id": window_id(point.target),
-            "restore_window_id": restore_id,
-            "cursor_x": point.cursor_x,
-            "cursor_y": point.cursor_y,
-        }))
+    fn note_first_target(&self, target: Wid) {
+        self.session(|session| {
+            if session.first_target == 0 {
+                session.first_target = target;
+            }
+        });
     }
 
     /// Runs `body` with the pointer modifiers held, releasing them however it ends.
@@ -818,7 +815,7 @@ impl Host {
         let previous = self.desktop.foreground();
         self.remember_focus_origin(previous, target);
         self.scope.borrow_mut().begin(&self.observer)?;
-        let restore_point = self.record_restore_point(target, previous);
+        self.note_first_target(target);
         let prior_dispatch = self.dispatch.replace(Some(Dispatch { target, ready: false, holder: None }));
         let mut theme = ThemeRun::default();
         let mut outcome = self.foreground_body(target, action, pointer_may_activate, previous, &mut theme, body);
@@ -827,23 +824,7 @@ impl Host {
         // (EndPointerActivation).
         self.dispatch.set(prior_dispatch);
         self.scope.borrow_mut().end();
-        self.report_restore_point(restore_point, &mut outcome);
         outcome
-    }
-
-    /// Puts a restore point this action recorded on its reply. A failed first
-    /// input moved the desktop too: its reply carries the point under
-    /// `result` like any other.
-    fn report_restore_point(&self, point: Option<Value>, outcome: &mut Res<Obj>) {
-        let Some(point) = point else { return };
-        match outcome {
-            Ok(result) => {
-                result.insert("restore_point".into(), point);
-            }
-            Err(_) => {
-                self.error_result.borrow_mut().get_or_insert_with(Obj::new).insert("restore_point".into(), point);
-            }
-        }
     }
 
     fn foreground_body(
@@ -1787,7 +1768,6 @@ mod tests {
         assert_eq!(code(&typed), Some("foreground_unavailable"));
         assert_eq!(typed.get("text"), Some(&json!(text)));
         assert_eq!(typed.get("window_id"), Some(&json!(window_id(3))));
-        assert_eq!(typed.get("restore_point"), None);
         let clicked = click_window_3(&host).unwrap();
         assert_eq!(code(&clicked), Some("foreground_unavailable"));
         let focused = host.handle(&focus_request(None)).unwrap();
@@ -1951,25 +1931,6 @@ mod tests {
     }
 
     #[test]
-    fn a_first_focus_window_reports_the_restore_point() {
-        let (host, _, script) = live(1);
-        script.cursor.set((4, 5));
-        let focused = run(&host, json!({ "action": "focus_window", "window_id": "hwnd:0x3" }));
-        assert_eq!(focused.get("verified"), Some(&json!(true)), "{focused:?}");
-        assert_eq!(
-            focused.get("restore_point"),
-            Some(&json!({
-                "target_window_id": window_id(3),
-                "restore_window_id": window_id(1),
-                "cursor_x": 4,
-                "cursor_y": 5,
-            }))
-        );
-        let typed = host.handle(&type_request("a")).unwrap();
-        assert_eq!(typed.get("restore_point"), None);
-    }
-
-    #[test]
     fn focusing_a_covered_browser_confirms_only_once_its_page_is_back() {
         let (host, _, script) = live(1);
         script.parked.set(Some(true));
@@ -2052,60 +2013,6 @@ mod tests {
         assert_eq!((frame.get("browser_frame"), frame.get("content_parked")), (None, Some(&json!(true))));
         let read = run(&host, json!({ "action": "window_predicates", "window_id": "hwnd:0x1", "include_elements": false }));
         assert_eq!((read["exists"].clone(), read["browser_frame"].clone()), (json!(true), json!(false)));
-    }
-
-    #[test]
-    fn the_restore_point_is_reported_by_the_first_foreground_input_only() {
-        let (host, _, script) = live(1);
-        script.cursor.set((7, 9));
-        let first = host.handle(&type_request("a")).unwrap();
-        assert_eq!(
-            first.get("restore_point"),
-            Some(&json!({
-                "target_window_id": window_id(3),
-                "restore_window_id": window_id(1),
-                "cursor_x": 7,
-                "cursor_y": 9,
-            }))
-        );
-        script.cursor.set((20, 20));
-        let second = host.handle(&type_request("a")).unwrap();
-        assert_eq!(second.get("restore_point"), None);
-        // A released session starts over.
-        run(&host, json!({ "action": "release_session" }));
-        script.foreground.set(3);
-        let again = host.handle(&type_request("a")).unwrap();
-        assert_eq!(
-            again.get("restore_point"),
-            Some(&json!({
-                "target_window_id": window_id(3),
-                "restore_window_id": window_id(3),
-                "cursor_x": 20,
-                "cursor_y": 20,
-            }))
-        );
-    }
-
-    #[test]
-    fn a_failed_first_foreground_input_still_reports_its_restore_point() {
-        let (host, _, script) = live(1);
-        script.trip.set(Some((2, Trip::UserInput)));
-        let request = r#"{"id":7,"action":"type","delivery":"foreground","window_id":"hwnd:0x3","text":"ab"}"#;
-        let reply = host.reply(request);
-        assert_eq!(reply["ok"], json!(false), "{reply}");
-        assert_eq!(
-            reply["result"]["restore_point"],
-            json!({
-                "target_window_id": window_id(3),
-                "restore_window_id": window_id(1),
-                "cursor_x": 0,
-                "cursor_y": 0,
-            })
-        );
-        script.trip.set(None);
-        let reply = host.reply(request);
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["result"].get("restore_point"), None);
     }
 
     #[test]
@@ -2225,6 +2132,34 @@ mod tests {
         assert!(host.serve_lines(stdin::Router::new(std::io::Cursor::new(input), host.authority.clone())));
         assert_eq!(*log.borrow(), ["key"], "only the held key was let go");
         assert!(host.sessions.borrow()["default"].held_keys.is_empty());
+    }
+
+    /// A wait, fixed or for quiet, ends with the revocation and is refused; it does not sleep out its time.
+    #[test]
+    fn a_wait_ends_when_its_scope_is_revoked() {
+        for request in [r#"{"id":1,"action":"wait","duration":30}"#, r#"{"id":1,"action":"wait","duration":30,"quiet":true}"#] {
+            let (host, _) = setup(3, false);
+            let scope = host.authority.clone();
+            let revoking = std::thread::spawn(move || {
+                sleep_ms(50);
+                scope.revoke()
+            });
+            let started = std::time::Instant::now();
+            let reply = host.reply(request);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{request}");
+            assert!(reply["error"].as_str().unwrap_or_default().starts_with("computer_scope_revoked:"), "{reply}");
+            revoking.join().unwrap();
+        }
+    }
+
+    /// A helper that ends by itself says with its exit when it could not let go of what it held, revoked or not.
+    #[test]
+    fn a_helper_that_ends_holding_input_says_so() {
+        let (host, _) = setup(3, false);
+        assert!(host.serve_lines(stdin::Router::new(std::io::Cursor::new(""), crate::port::Scope::open(SCOPE_EPOCH))));
+        // The fake desktop refuses keys: the held one cannot be let go of.
+        host.sessions.borrow_mut().entry("default".into()).or_default().held_keys.push(("a".into(), Vec::new(), crate::keys::Key::Char('a')));
+        assert!(!host.serve_lines(stdin::Router::new(std::io::Cursor::new(""), crate::port::Scope::open(SCOPE_EPOCH))));
     }
 
     /// A request whose wait is held unresolved (its settle sleep) while Off is acknowledged cannot submit afterwards: the

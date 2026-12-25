@@ -64,7 +64,7 @@ function breadcrumbMoreActions({
       label: t('Download / Share'),
       icon: Download,
       onSelect: () =>
-        void startProjectFileDownload(sessionId, relPath, undefined, accessToken ? projectPath : undefined),
+        void startProjectFileDownload(sessionId, projectPath, relPath, { granted: Boolean(accessToken) }),
     });
   }
   moreActions.push(
@@ -416,7 +416,7 @@ export function EditorBreadcrumbs({
               className="editor-breadcrumb-download"
               aria-label={t('Download / Share')}
               onClick={() =>
-                void startProjectFileDownload(sessionId, relPath, undefined, accessToken ? projectPath : undefined)
+                void startProjectFileDownload(sessionId, projectPath, relPath, { granted: Boolean(accessToken) })
               }
             >
               <Download size={16} aria-hidden="true" />

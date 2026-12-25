@@ -7,7 +7,15 @@
 //! [`crate::state`] runs against a replayed call log and a scripted platform in the tests. Every property the hosts set with
 //! its failure ignored is set here with its failure ignored.
 
+use std::io;
+use std::io::BufReader;
+use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use mixdog_fsio::ReadProof;
+use regex::Regex;
+use zip::ZipArchive;
 
 use crate::com::Error;
 use crate::com::Obj;
@@ -337,6 +345,63 @@ pub fn new_hidden_application(env: &Env<'_>, format: &str, prog_id: &str) -> Res
 
 fn document_of(value: Value) -> Result<Obj> {
     value.into_obj().ok_or_else(|| Error::host("Microsoft Office did not answer a document."))
+}
+
+/// What a file with a password answers where the application is hidden: nobody sees its question, and the open would wait for ever.
+pub const NEEDS_PASSWORD: &str = "the file has a password, and a hidden Microsoft Office cannot ask for it; open the file in Microsoft Office and use mode:'attach', or save a copy without the password";
+
+/// The signature of an OLE container, which is what an encrypted package is.
+pub(crate) const OLE_SIGNATURE: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
+
+/// Whether the file at `path` is encrypted: an OLE container where the package, a ZIP file, belongs.
+pub fn is_encrypted_package<P: ReadProof>(proof: &P, path: &str) -> io::Result<bool> {
+    let mut header = [0_u8; 4];
+    let mut file = mixdog_fsio::File::open(proof, path)?;
+    Ok(file.read(&mut header)? == header.len() && header == OLE_SIGNATURE)
+}
+
+/// The element of a package that asks for a password before the file may be written: Word's, Excel's and PowerPoint's.
+fn write_password_element() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        let quoted = r#"(?:[^>"']|"[^"]*"|'[^']*')*?"#;
+        Regex::new(&format!(
+            r"<(?:[\w.-]+:)?(?:writeProtection|fileSharing)\b{quoted}\s(?:[\w.-]+:)?(?:hash|hashValue|reservationPassword)\s*=|<(?:[\w.-]+:)?modifyVerifier\b"
+        ))
+        .expect("the write password pattern is valid")
+    })
+}
+
+/// The text of an XML part: UTF-16 where its first bytes say so, else UTF-8.
+fn xml_text(xml: &[u8]) -> String {
+    let utf16 = |unit: fn([u8; 2]) -> u16| String::from_utf16_lossy(&xml.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect::<Vec<_>>());
+    match xml {
+        [0xFF, 0xFE, ..] | [b'<', 0, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] | [0, b'<', ..] => utf16(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(xml).into_owned(),
+    }
+}
+
+fn asks_for_password<P: ReadProof>(proof: &P, format: &str, path: &str) -> io::Result<bool> {
+    if is_encrypted_package(proof, path)? {
+        return Ok(true);
+    }
+    let part = match format {
+        "docx" => "word/settings.xml",
+        "xlsx" => "xl/workbook.xml",
+        "pptx" => "ppt/presentation.xml",
+        _ => return Ok(false),
+    };
+    let mut package = ZipArchive::new(BufReader::new(mixdog_fsio::File::open(proof, path)?)).map_err(io::Error::other)?;
+    let mut xml = Vec::new();
+    package.by_name(part).map_err(io::Error::other)?.read_to_end(&mut xml)?;
+    Ok(write_password_element().is_match(&xml_text(&xml)))
+}
+
+/// Refuses a file whose open for editing asks for a password, to read it or to write it. A file that cannot be read here is left for
+/// Office to refuse.
+pub fn assert_no_password<P: ReadProof>(proof: &P, format: &str, path: &str) -> std::result::Result<(), String> {
+    if asks_for_password(proof, format, path).unwrap_or(false) { Err(NEEDS_PASSWORD.to_owned()) } else { Ok(()) }
 }
 
 /// `Open-BackgroundDocument`.

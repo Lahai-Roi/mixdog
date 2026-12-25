@@ -31,6 +31,7 @@ import {
   type HarnessRowRadio,
   type HarnessRowToggle,
 } from './harness-shared';
+import { PresetReachNotice, ReplacedByPresetBadge, usePresetReach } from './harness-preset-reach';
 import { type HarnessMutationOutcome, useHarnessController } from './harness-state';
 import { HarnessSystemPreview } from './harness-system-preview';
 import {
@@ -485,6 +486,7 @@ const EMPTY_RULE_FORM: SystemRuleForm = { label: '', body: '' };
 
 export function HarnessSystemPanel(context: PanelContext) {
   const controller = useHarnessController(context, { loadTools: true });
+  const reach = usePresetReach(context);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [resetEpoch, setResetEpoch] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
@@ -602,6 +604,9 @@ export function HarnessSystemPanel(context: PanelContext) {
           <HarnessAddButton ariaLabel={t('Add system rule')} disabled={controller.busy} onClick={openAddModal} />
         }
       >
+        {sharedFiles.some((file) => reach.replaces('shared', file.id, file.custom)) && (
+          <PresetReachNotice reach={reach} />
+        )}
         {sharedFiles.length === 0 ? (
           <ListEmpty
             loading={controller.loading}
@@ -616,6 +621,7 @@ export function HarnessSystemPanel(context: PanelContext) {
               Boolean(file.tools?.length) && (controller.loadingTools || Boolean(controller.toolsError));
             const checked = locked ? false : !blockDisabled;
             const title = sharedRuleTitle(file);
+            const replaced = reach.replaces('shared', file.id, file.custom);
             let statusBadge: ReactNode = null;
             let lockNote: string | undefined;
             if (lockReason === 'feature-off') {
@@ -632,11 +638,12 @@ export function HarnessSystemPanel(context: PanelContext) {
                 title={title}
                 code={ruleCondition(file)}
                 badges={
-                  statusBadge || file.custom ? (
+                  statusBadge || file.custom || replaced ? (
                     <>
                       <InstructionBadges file={badgeFileFor(file.custom ? { ...file, modified: false } : file)} />
                       {file.custom && <span className="settings-status">{t('Custom')}</span>}
                       {statusBadge}
+                      {replaced && <ReplacedByPresetBadge />}
                     </>
                   ) : undefined
                 }

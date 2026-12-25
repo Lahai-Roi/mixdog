@@ -4,7 +4,7 @@ import { deferredModule, useDeferredModule } from './deferred-module';
 import { InitialSurface } from './InitialSurface';
 import { useMobileRemoteSurface } from './mobile-surface';
 
-import { beginBootSurface, holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { holdBootSurface, reportBootSurfaceReady } from './boot-metrics';
 import { Conversation } from './Conversation';
 import {
   contextSlice,
@@ -32,6 +32,8 @@ import { useSessionLaneRead } from './use-session-lane-read';
 import { useReturnHold } from './conversation-return-hold';
 import { useSessionWork } from './session-work';
 import { useSessionEntryTrace } from './use-session-entry-trace';
+import { useBootConversationHold } from './use-boot-conversation-hold';
+import { isRemoteHostRenderer } from './remote-ui-projection';
 import { requestSessionRead } from './session-read-request';
 export { requestSessionRead } from './session-read-request';
 import { t } from './i18n';
@@ -47,7 +49,15 @@ import {
 import { contextMetrics, ContextUsageIndicator } from './transcript-status';
 import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
-import { ComposerRoutineReadout } from './composer-routine-readout';
+
+const composerRoutineReadoutModule = deferredModule(() => import('./composer-routine-readout'));
+
+function LazyComposerRoutineReadout(props: { sessionId: string; hidden: boolean }) {
+  const mod = useDeferredModule(composerRoutineReadoutModule, { retry: true, load: !props.hidden });
+  if (!mod) return null;
+  const Readout = mod.ComposerRoutineReadout;
+  return <Readout {...props} />;
+}
 import { ComposerUsageReadout, sameLiveSample } from './composer-usage-readout';
 import {
   ContextPrefetchOwnerContext,
@@ -56,7 +66,7 @@ import {
   prefetchContextStatus,
   recordContextPrefetchOwnerReading,
   useEffectiveCompactEpoch,
-} from './session-rail-info';
+} from './session-context-prefetch';
 import { useSessionRailOpen } from './session-rail-layout';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
 
@@ -237,12 +247,6 @@ function useWarmDraftHandoff(bootKey: string, surfaceReady: boolean): boolean {
     const frame = window.requestAnimationFrame(() => setPresentedPaintKey(bootKey));
     return () => window.cancelAnimationFrame(frame);
   }, [bootKey, paintKeyChanged, warmDraftHandoff]);
-  beginBootSurface('conversation', bootKey);
-  useEffect(() => {
-    if (!surfaceReady) return;
-    reportBootSurfaceStage('conversation', bootKey, 'data');
-    reportBootSurfaceReady('conversation', bootKey);
-  }, [bootKey, surfaceReady]);
   return warmDraftHandoff;
 }
 
@@ -619,10 +623,34 @@ export const PaneConversation = memo(function PaneConversation({
   const [transcriptHidden] = useState(createSurfaceHoldSignal);
   const revealHidden = useSyncExternalStore(transcriptHidden.subscribe, transcriptHidden.get, transcriptHidden.get);
   const entryStalled = (entryPending || revealHidden) && stalledEntry === `${sessionId}\n${visit}\n${entryAttempt}`;
+  // A lane the core ended is known gone as it ends: the pane says so without waiting out a read of it.
+  const ended = useSyncExternalStore(
+    subscribeLaneLiveness,
+    () => sessionId !== '' && defaultSessionLaneStore.sessionEnded(sessionId)
+  );
+  const unavailable = (readUnavailable || ended || entryStalled) && !hidden;
   const surfaceReady = paintGate.reveal && !entryPending && !listHeld;
   const showingIncoming = presentedSessionId === sessionId;
   const timelinePending = showingIncoming && !promotingFromDraft && Boolean(sessionId && !hidden && lane === null);
   const bootKey = sessionId || 'new-task';
+  const askRetry = () => {
+    if (readUnavailable) retryRead();
+    if (entryStalled) {
+      setEntryAttempt((attempt) => attempt + 1);
+      void requestSessionRead(sessionId, { retry: true });
+    }
+  };
+  useBootConversationHold({
+    bootKey,
+    sessionId,
+    visit,
+    hidden,
+    surfaceReady,
+    readUnavailable,
+    entryStalled,
+    ended,
+    ask: askRetry,
+  });
   const warmDraftHandoff = useWarmDraftHandoff(bootKey, surfaceReady);
   const contextIndicator = useMemo(
     () => (
@@ -673,12 +701,6 @@ export const PaneConversation = memo(function PaneConversation({
     ),
     [sessionId, hidden, rowsHeld]
   );
-  // A lane the core ended is known gone as it ends: the pane says so without waiting out a read of it.
-  const ended = useSyncExternalStore(
-    subscribeLaneLiveness,
-    () => sessionId !== '' && defaultSessionLaneStore.sessionEnded(sessionId)
-  );
-  const unavailable = (readUnavailable || ended || entryStalled) && !hidden;
   useSessionEntryTrace(
     hidden || mobileSurface || heldSnapshot || promotingFromDraft ? '' : sessionId,
     visit,
@@ -689,9 +711,11 @@ export const PaneConversation = memo(function PaneConversation({
   );
   const retry = () => {
     reportRetry();
-    if (!entryStalled) return retryRead();
-    setEntryAttempt((attempt) => attempt + 1);
-    void requestSessionRead(sessionId, { retry: true });
+    if (readUnavailable || entryStalled) askRetry();
+    // The pane keeps showing the lane of a session that ended, and its own read asks for nothing over a lane. On the desktop
+    // the service lane opens the session again by itself (service-route.ts), and only its live frame ends the notice.
+    else if (ended && hasLane && isRemoteHostRenderer()) void requestSessionRead(sessionId, { retry: true });
+    else retryRead();
   };
   const lanePending = !contentReady && !unavailable && !mobileSurface;
   // What the pane can hand over to: a draft, a session shown where it rests (its rows revealed at their final boxes, its
@@ -834,19 +858,18 @@ export function PaneGoalIsland({ sessionId, hidden }: { sessionId: string; hidde
     sessionGoalModule.load().catch(() => setFailed(true));
   }, []);
   // A plan or another session coming after a failed load asks again.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId and goalPresent are the triggers of another try
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the trigger of another try
   useEffect(() => {
-    if (shown && !module) load();
+    if (shown && goalPresent && !module) load();
   }, [shown, module, load, sessionId, goalPresent]);
   // The placeholder is all there is to draw at 0/0, or once the load failed; a restored Goal holds the boot reveal
   // until its own capsule has painted.
   const settled = Boolean(module) || failed || !goalPresent;
-  useEffect(() => (shown ? holdBootSurface('goal-island', sessionId) : undefined), [shown, sessionId]);
+  useLayoutEffect(() => (shown ? holdBootSurface('goal-island', sessionId) : undefined), [shown, sessionId]);
   useEffect(() => {
     if (shown && settled) reportBootSurfaceReady('goal-island', sessionId);
   }, [shown, settled, sessionId]);
   if (!shown) return null;
-  beginBootSurface('goal-island', sessionId);
   return module ? (
     <module.SessionGoalIsland snapshot={snapshot} />
   ) : (
@@ -880,7 +903,7 @@ function PaneUsageReadout({
 }) {
   // A bot's home thread or a group room (agent mode) reads routines here; a coding session its usage.
   return agentIdOfHomeSession(sessionId) || roomIdOfSession(sessionId) ? (
-    <ComposerRoutineReadout sessionId={sessionId} hidden={hidden} />
+    <LazyComposerRoutineReadout sessionId={sessionId} hidden={hidden} />
   ) : (
     <PaneCodingUsageReadout sessionId={sessionId} hidden={hidden} onOpenUsage={onOpenUsage} />
   );

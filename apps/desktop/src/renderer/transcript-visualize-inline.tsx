@@ -6,7 +6,6 @@ import { withHeadMarkup } from '../shared/sandbox-storage-shim';
 import { inlineContentIsPage } from '../shared/visualize-inline-page';
 import { t } from './i18n';
 import { isMobileDeviceSurface, usePhoneSurfaceMarked } from './mobile-surface';
-import { isRemoteHostRenderer } from './remote-ui-projection';
 import { loadSandboxedPage } from './sandboxed-page-preview';
 import { useSurfaceActive } from './surface-activity';
 import { HeightSeat } from './transcript-height-motion';
@@ -16,29 +15,16 @@ import {
   CHAT_SCRIPTED_FRAME_SANDBOX,
   CHAT_STATIC_FRAME_SANDBOX,
   type ChatInlineMode,
-  chatInlineExpanded,
   chatInlineMode,
+  chatInlineScripted,
   collapseChatInline,
   pruneChatInline,
-  subscribeChatInline,
+  useChatInlineExpanded,
 } from './visualize-chat-inline';
+export { chatInlineScripted, useChatInlineExpanded };
 import { forwardFrameGestures } from './visualize-chat-frame-gestures';
 import { buildInlineDocument, inlineThemeFromDocument, renderInlineContent } from './visualize-inline';
 import { remoteInlinePageSource } from './visualize-inline-remote';
-
-/** A remote client loads scripted pages through the relay's /preview-frame;
- *  the desktop window's CSP refuses their inline scripts. */
-export function chatInlineScripted(): boolean {
-  return isRemoteHostRenderer();
-}
-
-export function useChatInlineExpanded(sessionId: string): readonly string[] {
-  return useSyncExternalStore(
-    subscribeChatInline,
-    () => chatInlineExpanded(sessionId),
-    () => chatInlineExpanded(sessionId)
-  );
-}
 
 const stop = (event: { stopPropagation(): void }) => event.stopPropagation();
 

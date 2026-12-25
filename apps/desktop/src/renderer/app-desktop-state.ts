@@ -4,7 +4,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { SessionSnapshot } from '../shared/contract';
 import { type Snapshot, EMPTY_SNAPSHOT } from './desktop-types';
-import { currentRemoteConnectionState, subscribeRemoteConnectionState } from './remote-connection-state';
+import { isRemoteCallTimeoutError } from './remote-call-deadline';
+import {
+  isRemoteConnectionInterruptedError,
+  isRemoteConnectionReady,
+  REMOTE_CONNECTION_READY_EVENT,
+  subscribeRemoteConnectionState,
+  subscribeRemoteReturn,
+} from './remote-connection-state';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { holdStatsDataCache } from './command-surface-cache';
 import {
@@ -49,11 +56,20 @@ export function useDesktopState() {
       return;
     }
     let live = true;
+    const remote = isRemoteHostRenderer();
+    const remoteLinkUp = isRemoteConnectionReady;
     // A remote client reads statistics only for its open dialog: background
     // warmup re-read them over the tunnel on every turn of every session.
-    const releaseStats = holdStatsDataCache(host, { background: !isRemoteHostRenderer() });
+    const releaseStats = holdStatsDataCache(host, { background: !remote });
+    let isHydrated = false;
+    let initialReadFailed = false;
+    let initialReadError = '';
+    let readPending = false;
+    let retryAfterPending = false;
     const update = (next: SessionSnapshot | null) => {
       if (live) {
+        isHydrated = true;
+        retryAfterPending = false;
         applyReceivedSnapshot(next);
         setHydrated(true);
         const previousReadError = initialReadError;
@@ -62,41 +78,67 @@ export function useDesktopState() {
         setError((current) => (current === previousReadError ? '' : current));
       }
     };
-    let initialReadFailed = false;
-    let initialReadError = '';
-    let readPending = false;
     const readInitialSnapshot = () => {
-      if (!live || readPending) return;
+      if (!live || isHydrated || readPending) return;
       readPending = true;
+      retryAfterPending = false;
+      const startedLinkUp = remote && remoteLinkUp();
+      let retryOnSettle = false;
       Promise.resolve()
         .then(() => host.getSnapshot())
         .then(update)
         .catch((reason) => {
-          if (live) {
-            initialReadFailed = true;
-            initialReadError = errorMessage(reason);
-            setError(initialReadError);
-            // Native boot retains its bounded recovery. A remote boot needs a
-            // real host snapshot, not merely a completed (failed) attempt.
-            if (!isRemoteHostRenderer()) setHydrated(true);
+          if (!live || isHydrated) return;
+          initialReadFailed = true;
+          initialReadError = errorMessage(reason);
+          setError(initialReadError);
+          // Native boot retains its bounded recovery. A remote boot needs a
+          // real host snapshot, not merely a completed (failed) attempt.
+          if (!remote) {
+            setHydrated(true);
+            return;
+          }
+          if (
+            remoteLinkUp() &&
+            (!startedLinkUp ||
+              retryAfterPending ||
+              isRemoteConnectionInterruptedError(reason) ||
+              isRemoteCallTimeoutError(reason))
+          ) {
+            retryOnSettle = true;
           }
         })
         .finally(() => {
           readPending = false;
+          if (!live || isHydrated) return;
+          if ((retryOnSettle || retryAfterPending) && remote && remoteLinkUp()) {
+            retryAfterPending = false;
+            readInitialSnapshot();
+          }
         });
     };
-    readInitialSnapshot();
-    const unsubscribeConnection = subscribeRemoteConnectionState(() => {
-      if (initialReadFailed && currentRemoteConnectionState() === 'connected') {
-        readInitialSnapshot();
+    const retryIfConnected = () => {
+      if (!live || isHydrated || !remote || !remoteLinkUp()) return;
+      if (readPending) {
+        retryAfterPending = true;
+        return;
       }
-    });
+      if (initialReadFailed) readInitialSnapshot();
+    };
+    readInitialSnapshot();
+    const unsubscribeConnection = subscribeRemoteConnectionState(retryIfConnected);
+    const unsubscribeReturn = subscribeRemoteReturn(retryIfConnected);
+    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, retryIfConnected);
+    window.addEventListener('mixdog:remote-state-gap', retryIfConnected);
     const unsubscribe = host.subscribeState(update);
     return () => {
       live = false;
       releaseStats();
       cancelLayoutFrame(snapshotStore);
       unsubscribeConnection();
+      unsubscribeReturn();
+      window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, retryIfConnected);
+      window.removeEventListener('mixdog:remote-state-gap', retryIfConnected);
       unsubscribe?.();
     };
   }, [applyReceivedSnapshot, snapshotStore]);

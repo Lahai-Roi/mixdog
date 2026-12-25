@@ -21,6 +21,8 @@ const { readRemoteFile, REMOTE_PREVIEW_CHUNK_BYTES } = await import('./remote-fi
 const { buildPageSrcdoc, resolvePageReference } = await import('./remote-page-inliner.ts');
 const { openSandboxedPagePreview, PREVIEW_LINK, sandboxedPageDocument } = await import('./sandboxed-page-preview.ts');
 const { sandboxStorageShimScript } = await import('../shared/sandbox-storage-shim.ts');
+const { BLOCKED_NETWORK_CSP } = await import('../shared/visualize-network-policy.ts');
+const { withBlockedNetwork } = await import('./visualize-blocked-network.ts');
 
 // Fake host serving `files` through the same two methods as the real one.
 function fakeHost(files) {
@@ -478,12 +480,28 @@ test('the viewer frame is sandboxed to scripts only, hands the document over on 
   dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: ready, source: frameWindow }));
   // Only one document is ever delivered.
   dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: ready, source: frameWindow }));
-  // The document arrives with the storage shim ahead of the page's own markup.
-  assert.deepEqual(posted, [[{ type: 'mixdog-preview-document', html: sandboxedPageDocument('<p>x</p>') }, '*']]);
+  // The document arrives with the storage shim ahead of the page's own markup, under the no-outside-network policy.
+  const html = sandboxedPageDocument(withBlockedNetwork('<p>x</p>'));
+  assert.deepEqual(posted, [[{ type: 'mixdog-preview-document', html }, '*']]);
+  assert.ok(html.includes(`content="${BLOCKED_NETWORK_CSP}"`));
   assert.ok(posted[0][0].html.startsWith(`<script>${sandboxStorageShimScript()}</script>`));
   assert.ok(posted[0][0].html.endsWith('<p>x</p>'));
   close();
   assert.equal(document.querySelector('iframe'), null);
+});
+
+test('the viewer names each outside address its page was refused, as the visualize tab does', () => {
+  globalThis.window = dom.window;
+  const close = openSandboxedPagePreview('<p>x</p>', 'index.html');
+  const data = { type: 'mixdog-page-blocked', url: 'https://evil.example/leak', directive: 'connect-src' };
+  const send = (source) => dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data, source }));
+  send(dom.window);
+  assert.equal(document.querySelector('[role="dialog"] [role="status"]'), null);
+  send(document.querySelector('iframe').contentWindow);
+  const notice = document.querySelector('[role="dialog"] [role="status"]');
+  assert.match(notice.textContent, /https:\/\/evil\.example\/leak/);
+  assert.match(notice.textContent, /Outside network is blocked\./);
+  close();
 });
 
 test('the viewer falls back to srcdoc when the frame route never answers', (t) => {
@@ -493,7 +511,7 @@ test('the viewer falls back to srcdoc when the frame route never answers', (t) =
   const frame = document.querySelector('iframe');
   t.mock.timers.tick(3100);
   assert.equal(frame.getAttribute('src'), null);
-  assert.equal(frame.srcdoc, sandboxedPageDocument('<p>y</p>'));
+  assert.equal(frame.srcdoc, sandboxedPageDocument(withBlockedNetwork('<p>y</p>')));
   assert.ok(frame.srcdoc.endsWith('<p>y</p>'));
   close();
 });

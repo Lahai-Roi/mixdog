@@ -110,7 +110,8 @@ pub trait WebhookStore: Send + Sync {
     async fn any_enabled_endpoint(&self) -> Result<bool, String> {
         Ok(false)
     }
-    /// Atomic claim and dedup in one step; only a failed handoff (not a failed bot run) can be reclaimed.
+    /// Atomic claim and dedup in one step; only a failed handoff (not a failed bot run) can be reclaimed. A body without a
+    /// sender's id is a duplicate only while its earlier delivery is being handled.
     async fn claim_delivery(&self, endpoint: &str, delivery_id: &str, claim: Claim<'_>) -> Result<bool, String>;
     /// Release a claim whose request did not hand off a job.
     async fn fail_handoff(&self, endpoint: &str, delivery_id: &str, error: &str) -> Result<(), String> {
@@ -137,6 +138,9 @@ pub trait WebhookDispatch: Send + Sync {
     }
 
     async fn handle(&self, name: &str, payload: Value, headers: &Headers, delivery_id: &str, endpoint_in_table: bool) -> Result<HttpReply, String>;
+
+    /// Takes up the deliveries accepted before the core went down that still wait for their run.
+    async fn resume(&self) {}
 }
 
 /// How long `process` may take. Node's request handler has no deadline, but the relay that forwards
@@ -310,6 +314,10 @@ impl WebhookService {
         *self.config.write().unwrap() = config;
     }
 
+    pub async fn resume(&self) {
+        self.dispatch.resume().await;
+    }
+
     /// Whether anything that receives through the listener is registered: an endpoint of the table that is not
     /// switched off, or one of the config file's (`channels.endpoints`). Node serves `/webhook/<name>` for exactly
     /// these (`handleWebhookPost`: the table first, the config second, `enabled === false` refused).
@@ -472,7 +480,7 @@ impl WebhookService {
             return Ok(probe_reply(agree, secret.is_some()));
         }
         let body_text = String::from_utf8_lossy(raw_body);
-        let id = delivery_id(headers, raw_body);
+        let id = delivery_id(headers, raw_body, parser.as_deref());
         let Some(owner) = ActiveDelivery::begin(&self.active, name, &id) else {
             return Ok(HttpReply { status: 503, body: json!({"error":"delivery in progress","id":id}) });
         };

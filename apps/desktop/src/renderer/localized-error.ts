@@ -12,6 +12,7 @@ import {
   MCP_GMAIL_PASSWORD_INVALID,
   MCP_GMAIL_PASSWORD_MISSING,
   MCP_GMAIL_PASSWORD_REJECTED,
+  MCP_HIDDEN_VALUE,
   MCP_INSECURE_URL,
   MCP_INSECURE_WEBSOCKET_URL,
   MCP_INVALID_CALLBACK,
@@ -37,6 +38,7 @@ import {
   MCP_PROBE_UNREACHABLE,
   MCP_SCOPE_CLOSED,
   MCP_SCOPE_NOT_GRANTED,
+  MCP_SERVER_OUTDATED,
   MCP_SESSION_UNAVAILABLE,
   MCP_UNKNOWN_CONNECTOR,
 } from '../shared/mcp-error-codes';
@@ -127,6 +129,10 @@ function localizeMcpErrorCode(code: string | undefined): string {
       return t('The session closed while reconnecting. Try again.');
     case MCP_INVALID_CONFIG:
       return t('The server configuration is not valid.');
+    case MCP_HIDDEN_VALUE:
+      return t('The saved value is hidden here. Enter the whole value again.');
+    case MCP_SERVER_OUTDATED:
+      return t('This server was changed elsewhere. Close it and open it again, then make your change.');
     case MCP_PLUGIN_NOT_REGISTERED:
       return t('The plugin is not registered.');
     case MCP_PLUGIN_NO_SERVERS:

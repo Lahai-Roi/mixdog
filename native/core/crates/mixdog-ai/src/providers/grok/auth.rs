@@ -357,9 +357,9 @@ enum Refreshed {
 
 /// One exchange that produced nothing.
 enum Unrefreshed {
-    /// The exchange or its write failed: another may follow.
+    /// The exchange failed: another may follow.
     Exchange(ProviderError),
-    /// The exchange was made, its write declined, and what the file holds instead cannot be read. The refresh token is
+    /// The exchange was made, its tokens are not in the file, and what the file holds cannot be read. The refresh token is
     /// spent: no other exchange follows.
     Unread(ProviderError),
 }
@@ -891,6 +891,74 @@ mod tests {
         assert!(header.is_some_and(|(_, value)| value == "Bearer a1"));
         assert_eq!(*endpoint.seen.lock().unwrap(), 3, "the refresh was tried to its end");
     }
+
+    /// The exchange is granted, and its result cannot be written while another process holds the file. The refresh token
+    /// is spent, so it is not exchanged again (the endpoint would refuse it as a dead grant): the send goes out on the
+    /// new sign-in, which is written once the file is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refreshed_sign_in_that_could_not_be_written_is_kept_and_not_exchanged_again() {
+        use crate::oauth::pace::FakePace;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file) = signed_in(&dir, 60_000);
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("expires_at\":", "expires_at\":1,\"was\":")).unwrap();
+        let dead = (400, r#"{"error":"invalid_grant"}"#);
+        let endpoint = gated(&[(200, r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#), dead, dead]);
+        endpoint.gate.add_permits(3);
+        let pace = Arc::new(FakePace { now: std::sync::atomic::AtomicU64::new(now_ms()), ..FakePace::default() });
+        let credential = GrokCredential::new(endpoint.clone(), file.clone()).with_pace(pace);
+        let bearer = |header: Option<(String, String)>| header.map(|(_, value)| value);
+
+        let writer = LockProcess::new(mixdog_statefile::LockOwner::another_in_process());
+        let lock = mixdog_statefile::lock_path(&path);
+        let held = file.lease(&lock, &writer, &SystemPace, REFRESH_LEASE, credential.header());
+        assert_eq!(bearer(held.await.expect("the other process held the file").expect("still signed in")).as_deref(), Some("Bearer a2"));
+        assert_eq!(*endpoint.seen.lock().unwrap(), 1, "the spent refresh token was sent again");
+        for _ in 0..500 {
+            assert_eq!(bearer(credential.header().await.expect("signed in")).as_deref(), Some("Bearer a2"));
+            if std::fs::read_to_string(&path).unwrap().contains("\"r2\"") {
+                return;
+            }
+            mixdog_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the kept sign-in never reached the file");
+    }
+
+    /// The file has become unreadable when the exchange is granted: whether the sign-in it was made for is still there is
+    /// not known, so its tokens are not sent. The spent refresh token is not exchanged again, not by a later send either
+    /// whose held token has expired, and the new sign-in is served once the file reads as the one it was exchanged for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refreshed_sign_in_over_an_unreadable_file_is_kept_unsent_and_not_exchanged_again() {
+        use crate::oauth::pace::FakePace;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file) = signed_in(&dir, 60_000);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let dead = (400, r#"{"error":"invalid_grant"}"#);
+        let endpoint = gated(&[(200, r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#), dead, dead]);
+        let pace = Arc::new(FakePace { now: std::sync::atomic::AtomicU64::new(now_ms()), ..FakePace::default() });
+        let credential = Arc::new(GrokCredential::new(endpoint.clone(), file).with_pace(pace.clone()));
+        let sending = tokio::spawn({
+            let credential = credential.clone();
+            async move { credential.header().await }
+        });
+        endpoint.arrived.acquire().await.unwrap().forget();
+        std::fs::write(&path, "[ half").unwrap();
+        endpoint.gate.add_permits(3);
+        let header = sending.await.unwrap().expect("the token the send read is still in date");
+        assert!(header.is_some_and(|(_, value)| value == "Bearer a1"));
+        assert_eq!(*endpoint.seen.lock().unwrap(), 1, "the spent refresh token was sent again");
+
+        pace.now.fetch_add(120_000, std::sync::atomic::Ordering::SeqCst);
+        let error = credential.header().await.expect_err("the held token has expired, and the file still cannot be read");
+        assert!(!error.reauth_required && error.message.contains("cannot be read"), "{}", error.message);
+        assert_eq!(*endpoint.seen.lock().unwrap(), 1, "the held refresh token was exchanged though it is spent");
+
+        std::fs::write(&path, before).unwrap();
+        let header = credential.header().await.expect("still signed in");
+        assert!(header.is_some_and(|(_, value)| value == "Bearer a2"), "the new sign-in was lost");
+        assert_eq!(*endpoint.seen.lock().unwrap(), 1);
+    }
 }
 
 /// A failed refresh (`_postRefresh`, `grok-oauth-tokens.mjs:339`): `Grok OAuth token refresh failed (<status>): <the body,
@@ -1023,7 +1091,7 @@ async fn post_refresh(http: &dyn HttpSend, pace: &dyn Pace, file: &CredentialFil
             saved_document(&fresh),
         )
         .await
-        .map_err(|error| Unrefreshed::Exchange(Unusable::from(&error).provider_error("The refreshed Grok OAuth tokens could not be stored")))?;
+        .map_err(|error| Unrefreshed::Unread(Unusable::from(&error).provider_error("The refreshed Grok OAuth tokens could not be stored")))?;
     if written {
         return Ok(Refreshed::Tokens(fresh));
     }
@@ -1056,10 +1124,10 @@ async fn refresh_with_retry(http: &dyn HttpSend, pace: &dyn Pace, file: &Credent
 /// `refreshTokens` (`grok-oauth-tokens.mjs:387-433`): xAI rotates refresh tokens single-use, so the whole refresh runs
 /// holding the cross-process lease beside the credential file. Under it the file is read again: a generation another
 /// writer stored meanwhile (either token differs from `tokens`) is adopted without an exchange when it has no expiry or
-/// one at or after `now + skew`; otherwise the stored generation (or `tokens`) is exchanged, and a refused grant adopts
-/// or exchanges a generation a writer outside the lease rotated in meanwhile. A forced refresh is for the login a
-/// refused attempt was sent on (`tokens`) and for no other: a generation stored meanwhile is its answer as it is,
-/// never exchanged on that attempt's behalf.
+/// one at or after `now + skew`; otherwise the stored generation is exchanged, and a refused grant adopts or exchanges a
+/// generation a writer outside the lease rotated in meanwhile. Nothing is exchanged while the file cannot be read. A
+/// forced refresh is for the login a refused attempt was sent on (`tokens`) and for no other: a generation stored
+/// meanwhile is its answer as it is, never exchanged on that attempt's behalf.
 async fn refresh_tokens(
     http: &dyn HttpSend,
     pace: &dyn Pace,
@@ -1079,19 +1147,16 @@ async fn refresh_tokens(
     let file = &file.pinned().await;
     let held = async {
         let valid_after = pace.now_ms() + REFRESH_SKEW_MS;
-        let disk = match stored_in(file).await {
-            Stored::Tokens(disk) => Some(with_claimed_expiry(disk)),
+        let current = match stored_in(file).await {
+            Stored::Tokens(disk) => with_claimed_expiry(disk),
             // Signed out before anything was exchanged: nothing is, and that is how the refresh ends.
             Stored::SignedOut => return Ok(Refreshed::SignedOut),
-            Stored::Unreadable(_) => None,
+            // Whether `tokens` were exchanged already, here or elsewhere, only the file tells.
+            Stored::Unreadable(why) => return Err(unreadable_file(why)),
         };
-        if let Some(disk) = &disk
-            && !disk.same_login(&tokens)
-            && (force || disk.valid_at(valid_after))
-        {
-            return Ok(Refreshed::Replaced(disk.clone()));
+        if !current.same_login(&tokens) && (force || current.valid_at(valid_after)) {
+            return Ok(Refreshed::Replaced(current));
         }
-        let current = disk.unwrap_or(tokens);
         match refresh_with_retry(http, pace, file, &current).await {
             Err(error) if is_invalid_grant(&error) => match stored_in(file).await {
                 Stored::Tokens(rotated) if !rotated.same_login(&current) => {

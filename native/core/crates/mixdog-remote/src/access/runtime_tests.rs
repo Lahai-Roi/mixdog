@@ -2,7 +2,7 @@
 //! legs of the registrations it revokes) and names each by the device it authenticated as.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
@@ -221,6 +221,64 @@ fn answer(frame: &Value, revoke_ok: bool, clients: &Clients) -> Option<Value> {
     }
 }
 
+/// What the relay does with the next approvals it reads: each count is used up by one.
+#[derive(Default)]
+struct Approvals {
+    held: AtomicUsize,
+    refused: AtomicUsize,
+    /// An earlier relay's listings: they do not say what became of a claim.
+    silent: AtomicBool,
+    /// `lastSeenAt` moves with a refused approval (the phone was seen meanwhile) and not with one that is taken (the same moment).
+    misleading: AtomicBool,
+    /// By claim: its client, and whether the approval was taken.
+    verdicts: Mutex<HashMap<String, (Value, bool)>>,
+}
+
+impl Approvals {
+    /// Takes the approval of `claim_id`, which registers `client` once per id, or refuses it.
+    fn read(&self, claim_id: &str, mut client: Value, clients: &Clients) {
+        let taken = !one_of(&self.refused);
+        let step = u64::from(taken != self.misleading.load(Ordering::SeqCst));
+        lock(&self.verdicts).insert(claim_id.to_owned(), (client["id"].clone(), taken));
+        let mut clients = lock(clients);
+        let listed = clients.iter().position(|held| held["id"] == client["id"]);
+        let seen = listed.and_then(|at| clients[at]["lastSeenAt"].as_u64()).unwrap_or_default() + step;
+        if taken {
+            clients.retain(|held| held["id"] != client["id"]);
+            client["lastSeenAt"] = json!(seen);
+            clients.push(client);
+        } else if let Some(at) = listed {
+            clients[at]["lastSeenAt"] = json!(seen);
+        }
+    }
+
+    /// `reply` to `frame`, a listing asked for with a claim naming in its client's row what became of it.
+    fn told(&self, frame: &Value, mut reply: Value) -> Value {
+        let verdicts = lock(&self.verdicts);
+        let verdict = frame["claimId"].as_str().filter(|_| !self.silent.load(Ordering::SeqCst)).and_then(|id| verdicts.get(id));
+        if let Some((client, taken)) = verdict
+            && let Some(rows) = reply["clients"].as_array_mut()
+        {
+            for row in rows.iter_mut().filter(|row| row["id"] == *client) {
+                row["claim"] = json!(if *taken { "approved" } else { "denied" });
+            }
+        } else if frame["claimId"].is_string()
+            && !self.silent.load(Ordering::SeqCst)
+            && let Some(rows) = reply["clients"].as_array_mut()
+        {
+            for row in rows {
+                row["claim"] = json!("unknown");
+            }
+        }
+        reply
+    }
+}
+
+/// Uses up one of the `left`.
+fn one_of(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
+}
+
 /// One leg: the capabilities, without the `binaryFrames` a relay may withhold (`ice`: with TURN issuance, whose requests it never
 /// answers), then the relay's answers and the test's frames.
 #[allow(clippy::too_many_arguments, reason = "Test relay: each argument is one of the relay's shared parts.")]
@@ -234,6 +292,7 @@ async fn serve(
     legs: Legs,
     stalls: Arc<AtomicUsize>,
     held_listings: Arc<AtomicUsize>,
+    approvals: Arc<Approvals>,
 ) {
     let named = Arc::new(Mutex::new(String::new()));
     let name = named.clone();
@@ -252,6 +311,8 @@ async fn serve(
     if ws.send(Message::Text(caps.to_string().into())).await.is_err() {
         return;
     }
+    // An approval was read since the last listing.
+    let mut approval_read = false;
     loop {
         tokio::select! {
             // `biased`: what the test queued goes out before the answer to a request read in the same wake.
@@ -270,20 +331,22 @@ async fn serve(
                     && let Some(claim_id) = frame["claimId"].as_str()
                     && let Some(client) = lock(&claims).remove(claim_id)
                 {
-                    lock(&clients).push(client);
+                    approval_read = true;
+                    approvals.read(claim_id, client, &clients);
                 } else if frame["type"] == "claim-deny"
                     && let Some(claim_id) = frame["claimId"].as_str()
                 {
                     lock(&claims).remove(claim_id);
                 }
+                let behind = frame["type"] == "list-clients" && std::mem::take(&mut approval_read);
                 let held = match frame["type"].as_str() {
-                    Some("revoke-device") => Some(&stalls),
-                    Some("list-clients") => Some(&held_listings),
+                    Some("revoke-device") => Some(&*stalls),
+                    Some("list-clients") => Some(&*held_listings),
                     _ => None,
                 };
-                let stalled = held.is_some_and(|left| left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok());
-                if !stalled
-                    && let Some(reply) = answer(&frame, revoke_ok, &clients)
+                let stalled = held.is_some_and(one_of) || (behind && one_of(&approvals.held));
+                let reply = if stalled { None } else { answer(&frame, revoke_ok, &clients).map(|reply| approvals.told(&frame, reply)) };
+                if let Some(reply) = reply
                     && ws.send(Message::Text(reply.to_string().into())).await.is_err()
                 {
                     return;
@@ -306,6 +369,7 @@ struct Relay {
     stalls: Arc<AtomicUsize>,
     /// Listings still to read and leave unanswered.
     held_listings: Arc<AtomicUsize>,
+    approvals: Arc<Approvals>,
     /// The devices it lists.
     clients: Clients,
 }
@@ -339,14 +403,16 @@ impl Relay {
         let listings_left = held_listings.clone();
         let clients: Clients = Arc::new(Mutex::new(clients.iter().map(|id| json!({ "id": id })).collect()));
         let listed = clients.clone();
+        let approvals = Arc::new(Approvals::default());
+        let answered = approvals.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (clients, pending, seen, held, left, listings) =
-                    (clients.clone(), pending.clone(), seen_tx.clone(), held.clone(), left.clone(), listings_left.clone());
-                tokio::spawn(serve(stream, revoke_ok, ice, clients, pending, seen, held, left, listings));
+                let (clients, pending, seen, held, left, listings, answered) =
+                    (clients.clone(), pending.clone(), seen_tx.clone(), held.clone(), left.clone(), listings_left.clone(), answered.clone());
+                tokio::spawn(serve(stream, revoke_ok, ice, clients, pending, seen, held, left, listings, answered));
             }
         });
-        Self { port, seen, backlog: Vec::new(), legs, claims, stalls, held_listings, clients: listed }
+        Self { port, seen, backlog: Vec::new(), legs, claims, stalls, held_listings, approvals, clients: listed }
     }
 
     /// The next `count` device revocations are read and never answered: each exchange stalls past its upgrade.
@@ -357,6 +423,16 @@ impl Relay {
     /// The next `count` listings are read and never answered: each request ends at its control timeout.
     fn hold_listings(&self, count: usize) {
         self.held_listings.store(count, Ordering::SeqCst);
+    }
+
+    /// The next `count` approvals are taken, and the listing asked behind each is never answered.
+    fn hold_approvals(&self, count: usize) {
+        self.approvals.held.store(count, Ordering::SeqCst);
+    }
+
+    /// The next `count` approvals are read and not taken, as by a relay whose store cannot be written; its listings go on.
+    fn refuse_approvals(&self, count: usize) {
+        self.approvals.refused.store(count, Ordering::SeqCst);
     }
 
     /// From now on its listings also name `id`.
@@ -726,6 +802,390 @@ async fn a_pairing_prompt_ends_with_its_leg() {
     assert!(runtime.section_value().claims.is_empty(), "the prompt went with its leg");
     assert!(!runtime.resolve_claim("claim-1", true).await.unwrap(), "no prompt is left to approve");
     runtime.close().await;
+}
+
+/// An approval given while the leg is down does not vanish: the window is told, the prompt stays, and allowing it again once the
+/// leg is back reaches the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_given_while_the_leg_is_down_is_reported_and_can_be_given_again() {
+    let bound = Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let device = relay.leg().await;
+    let claim = json!({
+        "type": "client-claim", "claimId": "claim-1", "clientId": id_of(&SecretKey::generate()),
+        "publicKey": generate_claim_key_pair().public_key, "expiresAt": now_ms() + 60_000,
+    });
+    relay.send(&device, claim);
+    runtime.list_clients().await.unwrap();
+    let mut connected = runtime.watch_connected();
+    relay.lose(&device);
+    mixdog_rt::time::timeout(bound, connected.wait_for(|up| !up)).await.expect("the leg was lost").unwrap();
+
+    let refused = runtime.resolve_claim("claim-1", true).await;
+    assert_eq!(refused, Err(RemoteError::Failed("Relay is not connected.".into())));
+    assert_eq!(runtime.section_value().claims.len(), 1, "the prompt is still there to answer");
+
+    mixdog_rt::time::timeout(bound, connected.wait_for(|up| *up)).await.expect("the leg came back").unwrap();
+    assert_eq!(runtime.resolve_claim("claim-1", true).await, Ok(true));
+    mixdog_rt::time::timeout(bound, relay.frame(|_, frame| frame["type"] == "claim-approve")).await.expect("the approval reached the relay");
+    runtime.close().await;
+}
+
+/// A keyed runtime whose relay `relay` has shown it the prompt `claim-1`: the leg's device and the client the prompt is for.
+async fn prompted(relay: &mut Relay, runtime: &RemoteRuntime) -> (String, String) {
+    let device = relay.leg().await;
+    // `on_open`'s own listing, so that a listing the test holds back is the approval's.
+    relay.frame(|_, frame| frame["type"] == "list-clients").await;
+    let client = id_of(&SecretKey::generate());
+    relay.send(&device, claim_for("claim-1", &client, &generate_claim_key_pair()));
+    runtime.list_clients().await.unwrap();
+    (device, client)
+}
+
+fn answers(frame: &Value) -> bool {
+    matches!(frame["type"].as_str(), Some("claim-approve" | "claim-deny"))
+}
+
+/// The relay does not answer behind an approval, as on a connection that died under it: the window is not told the device is
+/// connected, and the prompt stays. Allowed again it goes out again, and the device book takes the secret of either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_the_relay_does_not_confirm_is_reported_and_can_be_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let (_, client) = prompted(&mut relay, &runtime).await;
+    relay.hold_approvals(1);
+    assert_eq!(runtime.resolve_claim("claim-1", true).await, Err(RemoteError::Failed("Relay device request timed out.".into())));
+    assert_eq!(runtime.section_value().claims.len(), 1, "the prompt is still there to answer");
+
+    assert_eq!(runtime.resolve_claim("claim-1", true).await, Ok(true));
+    assert!(runtime.section_value().claims.is_empty());
+    let sent = relay.arrived(|_, frame| answers(frame));
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|frame| frame["type"] == "claim-approve"), "{sent:?}");
+    assert!(matches!(device_check(&runtime, &client).await, DeviceCheck::Approved(digests) if digests.len() == 2));
+    runtime.close().await;
+}
+
+/// A connection lost behind an approval says at once that nothing confirmed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_lost_behind_an_approval_keeps_the_prompt() {
+    let bound = Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let (device, _) = prompted(&mut relay, &runtime).await;
+    let mut connected = runtime.watch_connected();
+    relay.hold_approvals(1);
+    let allowing = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.resolve_claim("claim-1", true).await }
+    });
+    relay.frame(|_, frame| answers(frame)).await;
+    relay.lose(&device);
+    assert!(allowing.await.unwrap().is_err());
+    assert_eq!(runtime.section_value().claims.len(), 1);
+    mixdog_rt::time::timeout(bound, connected.wait_for(|up| *up)).await.expect("the leg came back").unwrap();
+    runtime.close().await;
+}
+
+/// Denied after an approval that may have got through, the device is unpaired: the approval does not stand behind the user's no. The
+/// prompt says so first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denial_after_an_unconfirmed_approval_takes_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let (_, client) = prompted(&mut relay, &runtime).await;
+    assert_eq!(runtime.section_value().claims[0]["approvalUnconfirmed"], json!(false));
+    relay.hold_approvals(1);
+    assert!(runtime.resolve_claim("claim-1", true).await.is_err());
+    assert_eq!(runtime.section_value().claims[0]["approvalUnconfirmed"], json!(true));
+    assert!(matches!(device_check(&runtime, &client).await, DeviceCheck::Approved(_)));
+
+    assert_eq!(runtime.resolve_claim("claim-1", false).await, Ok(true));
+    relay.frame(|_, frame| frame["type"] == "claim-deny" && frame["claimId"] == "claim-1").await;
+    relay.frame(|_, frame| frame["type"] == "revoke-client" && frame["clientId"] == client.as_str()).await;
+    assert_eq!(device_check(&runtime, &client).await, DeviceCheck::Unpaired);
+    assert!(runtime.section_value().claims.is_empty());
+    runtime.close().await;
+}
+
+/// A connection that is dead and not noticed yet is found out before the approval leaves: nothing went out, so a no stays a plain no.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_is_not_sent_to_a_relay_that_answers_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    prompted(&mut relay, &runtime).await;
+    relay.hold_listings(1);
+    assert!(runtime.resolve_claim("claim-1", true).await.is_err());
+    assert!(relay.arrived(|_, frame| answers(frame)).is_empty());
+    assert_eq!(runtime.section_value().claims[0]["approvalUnconfirmed"], json!(false));
+
+    assert_eq!(runtime.resolve_claim("claim-1", false).await, Ok(true));
+    relay.frame(|_, frame| frame["type"] == "claim-deny").await;
+    assert!(relay.arrived(|_, frame| frame["type"] == "revoke-client").is_empty());
+    runtime.close().await;
+}
+
+/// A relay that lists its devices behind an approval but did not take it (its store could not be written) has connected nobody, also
+/// when the phone was listed before: the window gets an error, and the phone's earlier pairing stands. With device keys on and off, and
+/// with an earlier relay, which does not say what became of a claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_the_relay_refuses_is_not_a_connected_device() {
+    for device_keys in [true, false] {
+        for (paired, silent) in [(true, false), (false, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let client = id_of(&SecretKey::generate());
+            let earlier: Vec<&str> = if paired { vec![client.as_str()] } else { Vec::new() };
+            earlier_roster(dir.path(), &earlier);
+            let mut relay = Relay::listing(true, &earlier).await;
+            relay.approvals.silent.store(silent, Ordering::SeqCst);
+            let runtime = runtime_as(dir.path(), relay.port, Arc::new(Quiet), device_keys).await;
+            let device = relay.leg().await;
+            relay.frame(|_, frame| frame["type"] == "list-clients").await;
+            relay.send(&device, claim_for("claim-1", &client, &generate_claim_key_pair()));
+            runtime.list_clients().await.unwrap();
+            let check = device_check(&runtime, &client).await;
+
+            relay.refuse_approvals(1);
+            assert!(runtime.resolve_claim("claim-1", true).await.is_err(), "device_keys={device_keys} paired={paired}");
+            relay.frame(|_, frame| frame["type"] == "claim-approve").await;
+            let claims = runtime.section_value().claims;
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0]["approvalUnconfirmed"], json!(false));
+            assert_eq!(device_check(&runtime, &client).await, check, "device_keys={device_keys} paired={paired}");
+            assert_eq!(runtime.resolve_claim("claim-1", false).await, Ok(true));
+            assert_eq!(device_check(&runtime, &client).await, check, "a no ends nothing here");
+
+            relay.send(&device, claim_for("claim-2", &client, &generate_claim_key_pair()));
+            runtime.list_clients().await.unwrap();
+            assert_eq!(runtime.resolve_claim("claim-2", true).await, Ok(true), "one it takes, of a phone listed before or not");
+            runtime.close().await;
+        }
+    }
+}
+
+/// A phone that connects after an approval nothing confirmed was let in: its prompt counts as allowed and goes, also when the phone
+/// connects while the confirmation is still waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_connects_settles_its_unconfirmed_approval() {
+    for waiting in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Relay::start(true).await;
+        let runtime = keyed_runtime(dir.path(), relay.port).await;
+        let device = relay.leg().await;
+        relay.frame(|_, frame| frame["type"] == "list-clients").await;
+        let pairing = runtime.inner.live().unwrap().identity.pairing();
+        let (phone, claimant) = (SecretKey::generate(), generate_claim_key_pair());
+        let client = id_of(&phone);
+        relay.send(&device, claim_for("claim-1", &client, &claimant));
+        runtime.list_clients().await.unwrap();
+        relay.hold_approvals(1);
+        let allowing = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.resolve_claim("claim-1", true).await }
+        });
+        let secret = approval_of(&mut relay, "claim-1", &claimant).await.approval.unwrap();
+        if waiting {
+            relay.hello(&device, &pairing, "p1", &client, confirming(&phone, &secret)).await.expect("the approved phone");
+            assert_eq!(allowing.await.unwrap(), Ok(true));
+        } else {
+            assert!(allowing.await.unwrap().is_err());
+            relay.pair(&device, &pairing, "o1", OTHER_CRED).await;
+            assert_eq!(runtime.section_value().claims.len(), 1, "another phone settles nothing");
+            relay.hello(&device, &pairing, "p1", &client, confirming(&phone, &secret)).await.expect("the approved phone");
+        }
+        assert!(runtime.section_value().claims.is_empty());
+        assert_eq!(runtime.resolve_claim("claim-1", false).await, Ok(false), "a late no finds no prompt");
+        assert_eq!(device_check(&runtime, &client).await, DeviceCheck::Bound(public_of(&phone)));
+        runtime.close().await;
+    }
+}
+
+/// A phone that asks again while an Allow of its first request waits has one prompt, the newer: once that is answered, the failed
+/// confirmation of the first brings nothing back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_prompt_does_not_return_when_its_confirmation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let (device, client) = prompted(&mut relay, &runtime).await;
+    relay.hold_approvals(1);
+    let allowing = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.resolve_claim("claim-1", true).await }
+    });
+    relay.frame(|_, frame| frame["type"] == "claim-approve").await;
+    relay.send(&device, claim_for("claim-2", &client, &generate_claim_key_pair()));
+    runtime.list_clients().await.unwrap();
+    let shown: Vec<Value> = runtime.section_value().claims.iter().map(|claim| claim["claimId"].clone()).collect();
+    assert_eq!(shown, [json!("claim-2")]);
+    assert_eq!(runtime.resolve_claim("claim-2", false).await, Ok(true));
+    assert!(!allowing.is_finished(), "the first is still waited for");
+    assert!(allowing.await.unwrap().is_err());
+    assert!(runtime.section_value().claims.is_empty(), "answered once, not asked again");
+    runtime.close().await;
+}
+
+/// A phone that was paired before connects on that pairing, by a new handshake or by taking its session up, while an Allow of its new
+/// request waits: that confirms nothing, and with no word from the relay the prompt stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_paired_before_does_not_settle_its_new_request_by_connecting() {
+    for resumes in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Relay::listing(true, &[CRED]).await;
+        let runtime = runtime(dir.path(), relay.port).await;
+        let device = relay.leg().await;
+        relay.frame(|_, frame| frame["type"] == "list-clients").await;
+        let pairing = runtime.inner.live().unwrap().identity.pairing();
+        let (phone, session) = relay.pair_transport(&device, &pairing, "p1", CRED, true).await;
+        bridged(&runtime, "p1").await;
+        relay.leave(&device, "p1");
+        relay.send(&device, claim_for("claim-1", CRED, &generate_claim_key_pair()));
+        runtime.list_clients().await.unwrap();
+        relay.refuse_approvals(1);
+        relay.hold_approvals(1);
+        let allowing = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.resolve_claim("claim-1", true).await }
+        });
+        relay.frame(|_, frame| frame["type"] == "claim-approve").await;
+        if resumes {
+            let challenge = relay.open(&device, "p2", CRED).await;
+            let answer = relay.ask(&device, "p2", &resume_message(phone.resume_key().unwrap(), &session, challenge.challenge())).await;
+            assert_eq!(answer["type"], "e2ee-resumed");
+        } else {
+            relay.pair(&device, &pairing, "p2", CRED).await;
+        }
+        assert!(!allowing.is_finished(), "connected while the confirmation is waited for");
+        assert!(allowing.await.unwrap().is_err(), "resumes={resumes}");
+        assert_eq!(runtime.section_value().claims.len(), 1, "resumes={resumes}");
+        runtime.close().await;
+    }
+}
+
+/// The relay's word on the claim decides, not when it last saw the phone: a paired phone it saw between the two listings is not
+/// connected by an approval it refused, and one whose approval it took is, though its clock shows the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relays_word_on_the_claim_decides_whatever_its_last_seen_time_shows() {
+    for refused in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Relay::listing(true, &[CRED]).await;
+        let runtime = runtime(dir.path(), relay.port).await;
+        let device = relay.leg().await;
+        relay.send(&device, claim_for("claim-1", CRED, &generate_claim_key_pair()));
+        runtime.list_clients().await.unwrap();
+        relay.approvals.misleading.store(true, Ordering::SeqCst);
+        relay.refuse_approvals(usize::from(refused));
+        assert_eq!(runtime.resolve_claim("claim-1", true).await.is_ok(), !refused, "refused={refused}");
+        assert_eq!(runtime.section_value().claims.len(), usize::from(refused));
+        runtime.close().await;
+    }
+}
+
+/// The answer to an Allow is lost and the relay restarts, which forgets the claim; a phone paired before is seen again. Allowed once
+/// more, the relay says it does not hold the claim: no success, whatever its last seen time shows, and the prompt stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_the_relay_no_longer_holds_is_not_taken_for_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::listing(true, &[CRED]).await;
+    let runtime = runtime(dir.path(), relay.port).await;
+    let device = relay.leg().await;
+    relay.send(&device, claim_for("claim-1", CRED, &generate_claim_key_pair()));
+    runtime.list_clients().await.unwrap();
+    relay.hold_approvals(1);
+    assert!(runtime.resolve_claim("claim-1", true).await.is_err());
+
+    lock(&relay.approvals.verdicts).clear();
+    lock(&relay.clients)[0]["lastSeenAt"] = json!(now_ms());
+    assert!(runtime.resolve_claim("claim-1", true).await.is_err());
+    let claims = runtime.section_value().claims;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["approvalUnconfirmed"], json!(true), "neither allowed nor refused");
+    runtime.close().await;
+}
+
+/// A phone that asks again before the approval of its first request is confirmed, and then connects on that approval, has not had its
+/// newer request answered: that prompt stays, and a no to it ends the access the first approval gave.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_request_is_not_answered_by_the_approval_of_an_earlier_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    let device = relay.leg().await;
+    let pairing = runtime.inner.live().unwrap().identity.pairing();
+    let (phone, claimant) = (SecretKey::generate(), generate_claim_key_pair());
+    let client = id_of(&phone);
+    relay.send(&device, claim_for("claim-1", &client, &claimant));
+    runtime.list_clients().await.unwrap();
+    relay.hold_approvals(1);
+    assert!(runtime.resolve_claim("claim-1", true).await.is_err());
+    let secret = approval_of(&mut relay, "claim-1", &claimant).await.approval.unwrap();
+    relay.send(&device, claim_for("claim-2", &client, &generate_claim_key_pair()));
+    runtime.list_clients().await.unwrap();
+
+    relay.hello(&device, &pairing, "p1", &client, confirming(&phone, &secret)).await.expect("the approved phone");
+    let claims = runtime.section_value().claims;
+    assert_eq!(claims.iter().map(|claim| claim["claimId"].clone()).collect::<Vec<_>>(), [json!("claim-2")]);
+    assert_eq!(claims[0]["approvalUnconfirmed"], json!(true), "the prompt still says what a no ends");
+    assert_eq!(runtime.resolve_claim("claim-2", false).await, Ok(true));
+    assert_eq!(device_check(&runtime, &client).await, DeviceCheck::Unpaired);
+    runtime.close().await;
+}
+
+/// An outgoing queue that is full holds an approval up and never drops it: with room it goes out, and without any in time the window
+/// is told, not as a lost connection, and the prompt stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_behind_a_full_queue_waits_and_is_never_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = Relay::start(true).await;
+    let runtime = keyed_runtime(dir.path(), relay.port).await;
+    prompted(&mut relay, &runtime).await;
+    let link = runtime.inner.cfg.link.clone();
+    let mut held = Vec::new();
+    while let Some(permit) = link.try_reserve() {
+        held.push(permit);
+    }
+    assert_eq!(runtime.resolve_claim("claim-1", true).await, Err(RemoteError::Failed("Relay device request timed out.".into())));
+    assert_eq!(runtime.section_value().claims.len(), 1, "the prompt is still there to answer");
+    assert!(relay.arrived(|_, frame| answers(frame)).is_empty());
+
+    let allowing = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.resolve_claim("claim-1", true).await }
+    });
+    drop(held);
+    assert_eq!(allowing.await.unwrap(), Ok(true));
+    relay.frame(|_, frame| frame["type"] == "claim-approve").await;
+    runtime.close().await;
+}
+
+/// A queued unpair the relay refuses is done when the relay no longer lists the device (it unpaired it before and the answer was
+/// lost), and stays queued while it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_unpair_the_relay_had_already_done_leaves_the_queue() {
+    for (listed, left) in [(Vec::new(), 0), (vec![CRED], 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Relay::listing(false, &listed).await;
+        let runtime = runtime(dir.path(), relay.port).await;
+        relay.leg().await;
+        runtime.list_clients().await.unwrap();
+        runtime.set_enabled(false).await.unwrap();
+        runtime.revoke_client(CRED).await.unwrap();
+        assert_eq!(lock(&runtime.inner.roster().await.unwrap()).pending(), [CRED]);
+
+        relay.arrived(|_, _| false);
+        relay.backlog.clear();
+        runtime.set_enabled(true).await.unwrap();
+        relay.leg().await;
+        runtime.drain_pending_revokes().await;
+        assert_eq!(lock(&runtime.inner.roster().await.unwrap()).pending().len(), left, "listed: {listed:?}");
+        runtime.close().await;
+    }
 }
 
 /// Approving a pairing while connected fetches the updated device list from the relay so settings reads show the newly approved

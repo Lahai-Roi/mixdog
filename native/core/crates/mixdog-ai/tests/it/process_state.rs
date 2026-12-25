@@ -254,6 +254,13 @@ const VALUES: &[(&str, &str, Verdict)] = &[
         ),
     ),
     (
+        "oauth/store.rs",
+        "UNWRITTEN",
+        Survives(
+            "the renewed sign-ins their files do not hold yet, keyed by credential file path: the only copy of each; one leaves when its file has it, and a replay's credential files are its own",
+        ),
+    ),
+    (
         "providers/grok/auth.rs",
         "THIS",
         Survives(
@@ -280,6 +287,13 @@ const VALUES: &[(&str, &str, Verdict)] = &[
     ("providers/devin/families.rs", "REVIEWED", NotState("a constant family table")),
     ("providers/devin/families.rs", "REVIEWED_CLAIMS", NotState("derived from the constant family table")),
     ("providers/compat/schema.rs", "MEMO", NotState("verdicts of a pure schema check by schema text")),
+    ("providers/compat/schema.rs", "SHARED", NotState("verdicts of a pure schema check by rule and schema in key order")),
+    ("providers/compat/schema.rs", "SCHEMA_COMPILES", NotState("a unit test's count of schema compilations, compiled only into unit tests")),
+    ("providers/antigravity_cli/reconcile.rs", "SYSTEM_TOOLS_HASHES", NotState("a unit test's count of system and tool hashes, compiled only into unit tests")),
+    ("providers/antigravity_cli/reconcile.rs", "MESSAGE_DIGEST_CALLS", NotState("a unit test's count of message digest calls, compiled only into unit tests")),
+    ("providers/anthropic/prefix_trace.rs", "FINGERPRINT_CALLS", NotState("a unit test's count of prefix fingerprint calls, compiled only into unit tests")),
+    ("providers/anthropic/threads.rs", "THREADS_HASHED_BYTES", NotState("a unit test's count of streamed thread hash bytes, compiled only into unit tests")),
+    ("providers/anthropic/lowering.rs", "LOWERED_MESSAGES", NotState("a unit test's count of lowered messages, compiled only into unit tests")),
     ("providers/cursor/request.rs", "SCHEMAS", NotState("verdicts of a pure schema check by schema text")),
     ("providers/compat/wire_route.rs", "COMPILED", NotState("compiled patterns by pattern text")),
     ("providers/custom/mod.rs", "IDS", NotState("interned id strings")),

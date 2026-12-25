@@ -1,7 +1,7 @@
 import type { WebContents } from 'electron';
 
-import type { BrowserCommandResult } from './host-types';
-import { type BrowserRefSet, isBrowserStaleRefError, recoverBrowserRef } from './ref-recovery';
+import type { BrowserCommand, BrowserCommandResult } from './host-types';
+import { type BrowserRefSet, clickMayFollow, isBrowserStaleRefError, recoverBrowserRef } from './ref-recovery';
 import type { BrowserReplyHost } from './reply';
 import type { formatSnapshot } from './snapshot-format';
 
@@ -14,6 +14,8 @@ export interface BrowserRefRecoveryContext {
   notes: string[];
   /** Snapshot-free targets the host resolved to refs for this command. */
   resolvedTargets: string[];
+  /** Refs this command clicks or drags, named by the caller or resolved from its targets. */
+  clicked: Set<string>;
 }
 
 type RefRecoveryHost = Pick<BrowserReplyHost, 'state' | 'captureSnapshotPayload'>;
@@ -27,13 +29,32 @@ interface RefRecoveryReplies {
   ): string;
 }
 
-export function refRecoveryFor(state: BrowserReplyHost['state'], guest: WebContents): BrowserRefRecoveryContext {
+export function clicksItsRef(action: unknown): boolean {
+  return /^(?:click|drag)$/i.test(String(action ?? '').trim());
+}
+
+function clickedRefs(command: BrowserCommand): Set<string> {
+  const refs = new Set<string>();
+  for (const step of [command, ...(Array.isArray(command.steps) ? command.steps : [])]) {
+    if (!clicksItsRef(step?.action)) continue;
+    if (step.ref) refs.add(String(step.ref));
+    if ('targetRef' in step && step.targetRef) refs.add(String(step.targetRef));
+  }
+  return refs;
+}
+
+export function refRecoveryFor(
+  state: BrowserReplyHost['state'],
+  guest: WebContents,
+  command: BrowserCommand
+): BrowserRefRecoveryContext {
   return {
     source: state.peek(guest)?.refSet,
     replacements: new Map(),
     attempted: new Set(),
     notes: [],
     resolvedTargets: [],
+    clicked: clickedRefs(command),
   };
 }
 
@@ -87,15 +108,34 @@ export function createRefRecovery(host: RefRecoveryHost, replies: RefRecoveryRep
       // Recovery runs before the gesture is dispatched.
       const dialog = replies.dialogResult(guest, false);
       if (dialog) throw new RefRecoveryStopError(dialog.text);
+      const nodes = state.peek(guest)?.accessibilityRefs?.refs;
       const freshPayload = await captureSnapshotPayload(guest, { action: 'snapshot', maxElements: 500 }, signal);
-      const fresh = state.peek(guest)?.refSet;
+      const { refSet: fresh, accessibilityRefs } = state.peek(guest) ?? {};
       if (!fresh) throw error;
       const origin = context.source;
+      const earlier = new Map(context.replacements);
       context.replacements.clear();
+      // The new snapshot retires every ref of the last one; only an element whose node is another was replaced.
+      const sameNode = (ref: string, freshRef: string): boolean => {
+        const was = nodes?.get(earlier.get(ref) ?? ref);
+        const is = accessibilityRefs?.refs.get(freshRef);
+        return Boolean(was && is && was.backendNodeId === is.backendNodeId && was.sessionId === is.sessionId);
+      };
+      const recover = (fingerprint: typeof source): ReturnType<typeof recoverBrowserRef> => {
+        const recovered = recoverBrowserRef(fingerprint, fresh, origin);
+        const { ref } = recovered;
+        if (!ref || !context.clicked.has(fingerprint.ref) || clickMayFollow(fingerprint)) return recovered;
+        if (sameNode(fingerprint.ref, ref)) return recovered;
+        return {
+          reason:
+            `the page replaced this ${fingerprint.role}, and the one named the same now may belong to another item, so it was left alone; ` +
+            'check the page below and use the new ref, or a target if the page keeps replacing it',
+        };
+      };
       const candidates: Array<[string, string]> = [];
       const targetCounts = new Map<string, number>();
       for (const [originalRef, fingerprint] of origin?.refs || []) {
-        const recovered = recoverBrowserRef(fingerprint, fresh, origin);
+        const recovered = recover(fingerprint);
         if (recovered.ref) {
           targetCounts.set(recovered.ref, (targetCounts.get(recovered.ref) || 0) + 1);
           candidates.push([originalRef, recovered.ref]);
@@ -106,7 +146,7 @@ export function createRefRecovery(host: RefRecoveryHost, replies: RefRecoveryRep
           context.replacements.set(originalRef, targetRef);
         }
       }
-      const recovered = recoverBrowserRef(source, fresh, origin);
+      const recovered = recover(source);
       if (!recovered.ref) {
         throw new RefRecoveryStopError(
           `ref ${sourceRef} became stale; automatic recovery stopped because ${recovered.reason}.\n\n` +

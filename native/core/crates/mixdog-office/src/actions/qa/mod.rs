@@ -21,7 +21,7 @@ use self::review_assembly::{Assembly, assemble_qa_review};
 use crate::actions::{Host, Machine};
 use crate::batch::{BatchHost, apply_batch};
 use crate::inspect::issues;
-use crate::render::{RenderEngine, recalculate_for_review};
+use crate::render::RenderEngine;
 use crate::session::open::SessionCloser;
 use crate::session::registry::lock;
 use crate::session::{Backend, SessionHandle};
@@ -205,7 +205,7 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         // A portable workbook is calculated before it is read or drawn: the pixels then show the values the file holds, and
         // finalize's own recalculation finds nothing to change, so the review token the caller brings back is still the current
         // one. Recalculating only at finalize made every first render of a formula workbook stale by construction.
-        recalculate_for_review(self.engine(), handle).await?;
+        self.recalculate(handle).await?;
         let before = issues(self.inspect(), handle, args).await?;
         let (format, backend, target) = {
             let session = lock(handle);

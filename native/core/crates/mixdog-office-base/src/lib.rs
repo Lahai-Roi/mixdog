@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod line_breaks;
 pub mod page_sizes;
 pub mod values;
+pub mod working_copy;
 pub mod write_note;
 
 pub mod docx_style_defs;

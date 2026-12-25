@@ -10,14 +10,17 @@ const linksByBlock = new Map<Element, Set<HTMLElement>>();
 let observer: ResizeObserver | null = null;
 
 function fitLinks(entries: readonly ResizeObserverEntry[]): void {
+  const updates: Array<[HTMLElement, boolean]> = [];
   for (const { target, contentRect } of entries) {
     for (const link of linksByBlock.get(target) ?? []) {
       // Wrapped or not, the caption's line fragments add up to its one-line width.
       let width = 0;
       for (const rect of link.getClientRects()) width += rect.width;
-      link.toggleAttribute('data-overlong', width > contentRect.width + 0.5);
+      const overlong = width > contentRect.width + 0.5;
+      if (overlong !== link.hasAttribute('data-overlong')) updates.push([link, overlong]);
     }
   }
+  for (const [link, overlong] of updates) link.toggleAttribute('data-overlong', overlong);
 }
 
 /** Starts fitting `link` to its line; the returned function stops it. */

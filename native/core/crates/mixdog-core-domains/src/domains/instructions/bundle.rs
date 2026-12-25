@@ -4,7 +4,8 @@
 //! The config keys a bundle carries are `mixdog_core_config::config::bundle`'s allowlist; this module adds the files a
 //! section also holds (instruction overrides, workflow packs, harness presets) under a path allowlist of its own, the
 //! archive that precedes every import and the order of the writes: archive, inert files and active harness preset, then
-//! one atomic config update (rolling files back on config failure). Nothing is deleted: a replaced file or preset folder moves (or is copied) into
+//! one atomic config update (rolling files back on config failure). A journal of the changes stands beside the presets while
+//! they are made, so that an import a crash cut short is finished or undone at the next start. Nothing is deleted: a replaced file or preset folder moves (or is copied) into
 //! `<data>/harness/archive/<UTC>-import-<op>/files/`, beside `settings-bundle.json`, the secret-free export of the state
 //! the import replaced.
 
@@ -12,11 +13,13 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_base::support::coded;
 use mixdog_core_base::support::failed;
 use mixdog_core_base::support::on_lane;
+use mixdog_core_base::support::on_lane_wait;
 use mixdog_core_config::config::Config;
 use mixdog_core_config::config::ConfigError;
 use mixdog_core_config::config::bundle as cfg;
@@ -31,6 +34,8 @@ use mixdog_core_config::workflow::pack::read_document;
 use mixdog_fsio::ReadProof;
 use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -45,6 +50,7 @@ use super::MODES;
 use super::STYLES;
 use super::bad_argument;
 use super::decode_file;
+use super::locked;
 use super::op_tag;
 use super::presets::Archive;
 use super::presets::Disk;
@@ -52,7 +58,6 @@ use super::presets::PendingArchive;
 use super::presets::exclusive;
 use super::presets::layout;
 use super::presets::put;
-use super::presets::reserve;
 use super::presets::sync_lkg;
 use super::style_id_of;
 use super::style_slug;
@@ -75,6 +80,8 @@ pub(super) fn owns(group: &str) -> bool {
 pub(super) struct Host {
     config: Config,
     app_version: String,
+    /// Held while an import writes: the journal another call finds is then one that a stopped run left.
+    importing: Arc<tokio::sync::Mutex<()>>,
 }
 
 type Files = BTreeMap<String, String>;
@@ -119,32 +126,7 @@ fn safe_segment(name: &str) -> bool {
     if name.is_empty() || name.len() > 128 || name.ends_with('.') || name.contains("..") {
         return false;
     }
-    let head = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
-    !matches!(
-        head.as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
+    !harness::is_device_name(name)
 }
 
 fn style_stem(stem: &str) -> bool {
@@ -181,7 +163,11 @@ fn local_files<P: ReadProof>(lane: &P, paths: &InstructionPaths, section: &str, 
             {
                 files.insert("harness/active.json".into(), text.to_owned());
             }
-            for id in harness::user_preset_ids(&disk, data).into_iter().filter(|id| safe_segment(id)) {
+            for id in harness::user_preset_ids(&disk, data) {
+                if !safe_segment(&id) {
+                    warnings.push(format!("preset {id}: Windows reserves this name, left out"));
+                    continue;
+                }
                 let base = format!("harness/presets/{id}");
                 let mut found = Files::new();
                 let preset_file = format!("{base}/{PRESET_FILE}");
@@ -621,35 +607,124 @@ fn text_of(error: &CoreError) -> String {
     }
 }
 
-#[derive(Clone)]
+/// The journal of an import under way, in the harness folder: gone once the import is whole or undone.
+const JOURNAL_FILE: &str = "import-journal.json";
+
+/// A change of the import, listed before it is made: undoing one that was never made, or that was undone already, does nothing.
+#[derive(Clone, Serialize, Deserialize)]
 enum UndoStep {
-    RestoreFile { target: PathBuf, archived: PathBuf, expected: [u8; 32] },
-    RemoveFile { target: PathBuf, stop_dir: PathBuf, expected: [u8; 32] },
-    RestorePreset { dir: PathBuf, archived: PathBuf, expected: BTreeMap<String, [u8; 32]>, lkg_dir: PathBuf, lkg_backup: Option<PathBuf> },
-    RemovePreset { preset_id: String, dir: PathBuf, expected: BTreeMap<String, [u8; 32]>, lkg_dir: PathBuf, lkg_backup: Option<PathBuf> },
+    /// `archived`: the copy of the file that was there.
+    File { target: PathBuf, archived: Option<PathBuf>, expected: [u8; 32] },
+    /// `archived`: where the folder that was there moves to; `lkg_backup`: where its last-known-good copy moves to.
+    Preset { id: String, archived: Option<PathBuf>, staging: PathBuf, lkg_backup: Option<PathBuf>, expected: BTreeMap<String, [u8; 32]> },
 }
 
-#[derive(Default)]
-struct WriteState {
-    journal: Vec<UndoStep>,
-    staging_dirs: Vec<PathBuf>,
-    lkg_backups: Vec<PathBuf>,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Stage {
+    /// The files are being written.
+    Files,
+    /// Every file is written; the config update, the last write, may have landed.
+    Config,
+    /// Everything is written.
+    Done,
+}
+
+/// The config keys an import writes, as the bundle carries them.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ConfigPart {
+    sections: Map<String, Value>,
+    relay: bool,
+    defaults: Option<i64>,
+}
+
+impl ConfigPart {
+    /// Whether `doc` holds what the update writes; the update lands whole or not at all.
+    fn landed(&self, doc: &Doc) -> bool {
+        self.sections.iter().all(|(id, section)| {
+            let plan = cfg::plan_section(id, doc, Some(section), self.relay, self.defaults);
+            plan.status == cfg::Status::Same && !plan.writes_config()
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Journal {
+    op: String,
+    /// The import's folder in the archive.
+    archive: PathBuf,
+    stage: Stage,
+    config: ConfigPart,
+    steps: Vec<UndoStep>,
+}
+
+impl Journal {
+    fn file(data_dir: &Path) -> PathBuf {
+        harness::harness_root(data_dir).join(JOURNAL_FILE)
+    }
+
+    /// Whether the import has ended, whole or undone, whatever was written since. The archive's `meta.json` says so when the journal
+    /// itself could be neither rewritten nor removed.
+    fn ended(&self, lane: &InLane<DurabilityIo>) -> Result<bool, CoreError> {
+        Ok(self.stage == Stage::Done || there(lane, &self.archive.join("meta.json"))?)
+    }
+
+    fn write(&self, lane: &InLane<DurabilityIo>, data_dir: &Path) -> Result<(), CoreError> {
+        let bytes = serde_json::to_vec(self).map_err(|error| failed(DOMAIN, format!("the import journal: {error}")))?;
+        put(lane, &Self::file(data_dir), &bytes)
+    }
+
+    /// The archive as it stands, for its `meta.json`.
+    fn pending(&self, lane: &InLane<DurabilityIo>, data_dir: &Path) -> PendingArchive {
+        let entry = |path: &Path, action: &str| {
+            let relative = path.strip_prefix(data_dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            json!({ "path": relative, "action": action })
+        };
+        let entries = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                UndoStep::File { target, archived: Some(_), .. } => Some(entry(target, "copied")),
+                UndoStep::Preset { id, archived: Some(archived), .. } if mixdog_fsio::exists(lane, archived).unwrap_or(false) => {
+                    Some(entry(&harness::user_presets_dir(data_dir).join(id), "moved"))
+                }
+                _ => None,
+            })
+            .collect();
+        PendingArchive::of_import(data_dir, &self.archive, &self.op, entries)
+    }
 }
 
 fn bytes_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+fn at(path: &Path, error: &std::io::Error) -> CoreError {
+    failed(DOMAIN, format!("{}: {error}", path.display()))
+}
+
+fn there(lane: &InLane<DurabilityIo>, path: &Path) -> Result<bool, CoreError> {
+    mixdog_fsio::exists(lane, path).map_err(|error| at(path, &error))
+}
+
 fn free_path(lane: &InLane<DurabilityIo>, parent: &Path, stem: &str) -> Result<PathBuf, CoreError> {
     for attempt in 0..1000_u32 {
         let candidate = parent.join(if attempt == 0 { stem.to_owned() } else { format!("{stem}-{attempt}") });
-        match mixdog_fsio::exists(lane, &candidate) {
-            Ok(false) => return Ok(candidate),
-            Ok(true) => {}
-            Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", candidate.display()))),
+        if !there(lane, &candidate)? {
+            return Ok(candidate);
         }
     }
     Err(failed(DOMAIN, format!("no free path for {stem} in {}", parent.display())))
+}
+
+fn move_to(lane: &InLane<DurabilityIo>, from: &Path, to: &Path) -> Result<(), CoreError> {
+    mixdog_fsio::rename(lane, from, to).map_err(|error| failed(DOMAIN, format!("moving {} to {}: {error}", from.display(), to.display())))
+}
+
+fn remove_tree(lane: &InLane<DurabilityIo>, dir: &Path) -> Result<(), CoreError> {
+    match mixdog_fsio::remove_dir_all(lane, dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(at(dir, &error)),
+        _ => Ok(()),
+    }
 }
 
 fn dir_digests_inner(lane: &InLane<DurabilityIo>, root: &Path, dir: &Path, out: &mut BTreeMap<String, [u8; 32]>) -> Result<(), CoreError> {
@@ -678,128 +753,88 @@ fn dir_digests_inner(lane: &InLane<DurabilityIo>, root: &Path, dir: &Path, out: 
 }
 
 fn preset_matches(lane: &InLane<DurabilityIo>, dir: &Path, expected: &BTreeMap<String, [u8; 32]>) -> Result<bool, CoreError> {
-    match mixdog_fsio::exists(lane, dir) {
-        Ok(false) => return Ok(false),
-        Ok(true) => {}
-        Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", dir.display()))),
-    }
     let mut actual = BTreeMap::new();
     dir_digests_inner(lane, dir, dir, &mut actual)?;
     Ok(&actual == expected)
 }
 
-/// A preset written whole to a staging folder and published by renaming it over the preset's folder, which moves to the
-/// archive first; a failed publish puts the old folder back, and the archive no longer lists it as moved.
+fn active_paths(data_dir: &Path) -> [PathBuf; 2] {
+    [harness::active_file(data_dir), harness::lkg_root(data_dir).join(harness::ACTIVE_FILE)]
+}
+
+/// Copies the files `plan` replaces to the archive and lists each change it makes, in the order it makes them.
+fn prepare(lane: &InLane<DurabilityIo>, data_dir: &Path, archive: &mut Archive, plan: &Plan, op: &str, steps: &mut Vec<UndoStep>) -> Result<(), CoreError> {
+    for file in &plan.files {
+        let target = data_dir.join(&file.rel);
+        let archived = archive.keep_to(&target)?;
+        steps.push(UndoStep::File { target, archived, expected: bytes_digest(&file.bytes) });
+    }
+    let presets_dir = harness::user_presets_dir(data_dir);
+    let lkg_root = harness::lkg_root(data_dir);
+    for preset in &plan.presets {
+        let dir = presets_dir.join(&preset.id);
+        let archived = if there(lane, &dir)? { Some(archive.place_of(&dir)?) } else { None };
+        let lkg_backup =
+            if there(lane, &lkg_root.join(&preset.id))? { Some(free_path(lane, &lkg_root, &format!(".lkg-bak-{}-{op}", preset.id))?) } else { None };
+        steps.push(UndoStep::Preset {
+            id: preset.id.clone(),
+            archived,
+            staging: free_path(lane, &presets_dir, &format!(".staging-{}-{op}", preset.id))?,
+            lkg_backup,
+            expected: preset.files.iter().map(|(sub, bytes)| (sub.clone(), bytes_digest(bytes))).collect(),
+        });
+    }
+    if let Some((target, overrides)) = &plan.active {
+        let expected = bytes_digest(&harness::active_selection_bytes(target, overrides));
+        for target in active_paths(data_dir) {
+            let archived = archive.keep_to(&target)?;
+            steps.push(UndoStep::File { target, archived, expected });
+        }
+    }
+    Ok(())
+}
+
+/// A preset written whole to its staging folder and published by renaming it over the preset's folder, which moves to the
+/// archive first.
 fn publish_preset(
     lane: &InLane<DurabilityIo>,
     paths: &InstructionPaths,
     archive: &mut Archive,
     preset: &PresetWrite,
-    op: &str,
-    staging_dirs: &mut Vec<PathBuf>,
-) -> Result<Option<PathBuf>, CoreError> {
-    let presets_dir = harness::user_presets_dir(&paths.data_dir);
-    let dir = presets_dir.join(&preset.id);
-    let staging = reserve(lane, &presets_dir, &format!(".staging-{}-{op}", preset.id))?;
-    staging_dirs.push(staging.clone());
+    staging: &Path,
+    lkg_backup: Option<&Path>,
+) -> Result<(), CoreError> {
     for (sub, bytes) in &preset.files {
-        if let Err(error) = put(lane, &staging.join(sub), bytes) {
-            let _ = mixdog_fsio::remove_dir_all(lane, &staging);
-            return Err(error);
-        }
+        put(lane, &staging.join(sub), bytes)?;
     }
-    let moved = match archive.take_to(&dir) {
-        Ok(moved) => moved,
-        Err(error) => {
-            let _ = mixdog_fsio::remove_dir_all(lane, &staging);
-            return Err(error);
-        }
-    };
-    if let Err(error) = mixdog_fsio::rename(lane, &staging, &dir) {
-        let mut message = format!("publishing {}: {error}", dir.display());
-        if let Some(old) = moved
-            && let Err(restore) = archive.untake(&old, &dir)
-        {
-            message.push_str(&format!("; {}", text_of(&restore)));
-        }
-        let _ = mixdog_fsio::remove_dir_all(lane, &staging);
-        return Err(failed(DOMAIN, message));
+    if let Some(backup) = lkg_backup {
+        move_to(lane, &harness::lkg_root(&paths.data_dir).join(&preset.id), backup)?;
     }
-    staging_dirs.retain(|path| path != &staging);
-    Ok(moved)
+    let dir = harness::user_presets_dir(&paths.data_dir).join(&preset.id);
+    archive.take_to(&dir)?;
+    move_to(lane, staging, &dir)?;
+    sync_lkg(lane, &Disk(lane), paths, &preset.id, archive)
 }
 
-fn write_files(
-    lane: &InLane<DurabilityIo>,
-    paths: &InstructionPaths,
-    archive: &mut Archive,
-    plan: &Plan,
-    op: &str,
-    state: &mut WriteState,
-) -> Result<(), CoreError> {
-    let data = &paths.data_dir;
+/// Makes the changes `prepare` listed for `plan` in `steps`.
+fn write_files(lane: &InLane<DurabilityIo>, paths: &InstructionPaths, archive: &mut Archive, plan: &Plan, steps: &[UndoStep]) -> Result<(), CoreError> {
     for file in &plan.files {
-        let target = data.join(&file.rel);
-        let archived = archive.keep_to(&target)?;
-        put(lane, &target, &file.bytes)?;
-        let expected = bytes_digest(&file.bytes);
-        let step = match archived {
-            Some(archived) => UndoStep::RestoreFile { target, archived, expected },
-            None => UndoStep::RemoveFile { target, stop_dir: data.clone(), expected },
-        };
-        state.journal.push(step);
+        put(lane, &paths.data_dir.join(&file.rel), &file.bytes)?;
     }
-    let presets_dir = harness::user_presets_dir(data);
-    let lkg_root = harness::lkg_root(data);
     for preset in &plan.presets {
-        let dir = presets_dir.join(&preset.id);
-        let lkg_dir = lkg_root.join(&preset.id);
-        let lkg_backup = match mixdog_fsio::exists(lane, &lkg_dir) {
-            Ok(true) => {
-                let backup = free_path(lane, &lkg_root, &format!(".lkg-bak-{}-{op}", preset.id))?;
-                mixdog_fsio::rename(lane, &lkg_dir, &backup).map_err(|error| failed(DOMAIN, format!("backing up {}: {error}", lkg_dir.display())))?;
-                state.lkg_backups.push(backup.clone());
-                Some(backup)
-            }
-            Ok(false) => None,
-            Err(error) => return Err(failed(DOMAIN, format!("checking {}: {error}", lkg_dir.display()))),
-        };
-        let moved = match publish_preset(lane, paths, archive, preset, op, &mut state.staging_dirs) {
-            Ok(moved) => moved,
-            Err(error) => {
-                if let Some(backup) = lkg_backup {
-                    match mixdog_fsio::rename(lane, &backup, &lkg_dir) {
-                        Ok(()) => state.lkg_backups.retain(|path| path != &backup),
-                        Err(restore_error) => {
-                            return Err(failed(
-                                DOMAIN,
-                                format!("{}; failed to restore LKG backup {}: {restore_error}", text_of(&error), backup.display()),
-                            ));
-                        }
-                    }
-                }
-                return Err(error);
-            }
-        };
-        let expected: BTreeMap<String, [u8; 32]> = preset.files.iter().map(|(sub, bytes)| (sub.clone(), bytes_digest(bytes))).collect();
-        let step = match moved {
-            Some(archived) => UndoStep::RestorePreset { dir, archived, expected, lkg_dir, lkg_backup },
-            None => UndoStep::RemovePreset { preset_id: preset.id.clone(), dir, expected, lkg_dir, lkg_backup },
-        };
-        state.journal.push(step);
-        sync_lkg(lane, &Disk(lane), paths, &preset.id, archive)?;
+        let (staging, lkg_backup) = steps
+            .iter()
+            .find_map(|step| match step {
+                UndoStep::Preset { id, staging, lkg_backup, .. } if *id == preset.id => Some((staging, lkg_backup.as_deref())),
+                _ => None,
+            })
+            .expect("a prepared preset");
+        publish_preset(lane, paths, archive, preset, staging, lkg_backup)?;
     }
     if let Some((target, overrides)) = &plan.active {
         let bytes = harness::active_selection_bytes(target, overrides);
-        let expected = bytes_digest(&bytes);
-        for active_path in [harness::active_file(data), lkg_root.join(harness::ACTIVE_FILE)] {
-            let archived = archive.keep_to(&active_path)?;
-            put(lane, &active_path, &bytes)?;
-            let step = match archived {
-                Some(archived) => UndoStep::RestoreFile { target: active_path, archived, expected },
-                None => UndoStep::RemoveFile { target: active_path, stop_dir: data.clone(), expected },
-            };
-            state.journal.push(step);
+        for path in active_paths(&paths.data_dir) {
+            put(lane, &path, &bytes)?;
         }
     }
     Ok(())
@@ -818,31 +853,6 @@ fn prune_empty_parents(lane: &InLane<DurabilityIo>, start: Option<&Path>, stop_d
     }
 }
 
-fn restore_lkg(lane: &InLane<DurabilityIo>, lkg_dir: &Path, lkg_backup: Option<&Path>, warnings: &mut Vec<String>) {
-    if mixdog_fsio::exists(lane, lkg_dir).unwrap_or(false)
-        && let Err(error) = mixdog_fsio::remove_dir_all(lane, lkg_dir)
-    {
-        warnings.push(format!("rollback {}: {error}", lkg_dir.display()));
-        return;
-    }
-    if let Some(backup) = lkg_backup
-        && mixdog_fsio::exists(lane, backup).unwrap_or(false)
-        && let Err(error) = mixdog_fsio::rename(lane, backup, lkg_dir)
-    {
-        warnings.push(format!("rollback {}: {error}", lkg_dir.display()));
-    }
-}
-
-fn cleanup_paths(lane: &InLane<DurabilityIo>, paths: &[PathBuf], label: &str, warnings: &mut Vec<String>) {
-    for path in paths {
-        if mixdog_fsio::exists(lane, path).unwrap_or(false)
-            && let Err(error) = mixdog_fsio::remove_dir_all(lane, path)
-        {
-            warnings.push(format!("{label} {}: {error}", path.display()));
-        }
-    }
-}
-
 /// Whether the selection runtime reads from `active.json` (its last-known-good copy when it is malformed) names
 /// `preset_id`, as the default or for any role. A file that exists but cannot be read cannot be verified: that is an error.
 fn preset_is_selected(lane: &InLane<DurabilityIo>, data_dir: &Path, preset_id: &str) -> Result<bool, String> {
@@ -856,148 +866,204 @@ fn preset_is_selected(lane: &InLane<DurabilityIo>, data_dir: &Path, preset_id: &
     Ok(selected)
 }
 
+/// The file at `path`; `None` when there is none, one of its parents being a file included.
+fn held(lane: &InLane<DurabilityIo>, path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    match mixdog_fsio::read(lane, path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(at(path, &error)),
+    }
+}
+
+/// Puts the file at `target` back; one that is neither the import's nor the one it replaced is newer and stays.
+fn undo_file(
+    lane: &InLane<DurabilityIo>,
+    data_dir: &Path,
+    target: &Path,
+    archived: Option<&Path>,
+    expected: &[u8; 32],
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let current = held(lane, target)?;
+    let Some(archived) = archived else {
+        match current {
+            Some(current) if bytes_digest(&current) != *expected => {
+                warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display()));
+                return Ok(());
+            }
+            Some(_) => match mixdog_fsio::remove_file(lane, target) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(at(target, &error)),
+                _ => {}
+            },
+            None => {}
+        }
+        prune_empty_parents(lane, target.parent(), data_dir);
+        return Ok(());
+    };
+    let Some(before) = held(lane, archived)? else {
+        warnings.push(format!("rollback {}: its archived copy is gone, kept", target.display()));
+        return Ok(());
+    };
+    match current {
+        Some(current) if bytes_digest(&current) == *expected => put(lane, target, &before)?,
+        Some(current) if current == before => {}
+        Some(_) => warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display())),
+        None => warnings.push(format!("rollback {}: removed concurrently, kept", target.display())),
+    }
+    Ok(())
+}
+
+/// Puts preset `id`'s folder and its last-known-good copy back as they were; one that is no longer the import's stays.
+#[allow(clippy::too_many_arguments, reason = "the fields of one step")]
+fn undo_preset(
+    lane: &InLane<DurabilityIo>,
+    data_dir: &Path,
+    check_concurrent_activation: bool,
+    pending: &mut PendingArchive,
+    id: &str,
+    archived: Option<&Path>,
+    staging: &Path,
+    lkg_backup: Option<&Path>,
+    expected: &BTreeMap<String, [u8; 32]>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    remove_tree(lane, staging)?;
+    let dir = harness::user_presets_dir(data_dir).join(id);
+    let lkg_dir = harness::lkg_root(data_dir).join(id);
+    let moved = match archived {
+        Some(archived) if there(lane, archived)? => Some(archived),
+        _ => None,
+    };
+    if there(lane, &dir)? && (moved.is_some() || archived.is_none()) {
+        let selected = if check_concurrent_activation && archived.is_none() { preset_is_selected(lane, data_dir, id) } else { Ok(false) };
+        let kept = match selected {
+            Ok(true) => Some("activated concurrently, kept active preset".to_owned()),
+            Err(error) => Some(format!("could not verify active preset ({error}), kept preset")),
+            Ok(false) if !preset_matches(lane, &dir, expected)? => Some("modified concurrently, kept newer preset".to_owned()),
+            Ok(false) => None,
+        };
+        if let Some(why) = kept {
+            warnings.push(format!("rollback {}: {why}", dir.display()));
+            return lkg_backup.map_or(Ok(()), |backup| remove_tree(lane, backup));
+        }
+        remove_tree(lane, &lkg_dir)?;
+        // A folder removed in place could be found half there, and then taken for a newer one.
+        move_to(lane, &dir, staging)?;
+    }
+    if let Some(backup) = lkg_backup
+        && there(lane, backup)?
+    {
+        remove_tree(lane, &lkg_dir)?;
+        move_to(lane, backup, &lkg_dir)?;
+    }
+    if let Some(moved) = moved {
+        pending.untake(lane, moved, &dir)?;
+    }
+    remove_tree(lane, staging)
+}
+
+/// Undoes `steps`, last first; `false` when one could not be and is to be tried again.
 fn rollback_steps(
     lane: &InLane<DurabilityIo>,
     data_dir: &Path,
     check_concurrent_activation: bool,
     pending: &mut PendingArchive,
-    steps: Vec<UndoStep>,
-    staging_dirs: &[PathBuf],
+    steps: &[UndoStep],
     warnings: &mut Vec<String>,
-) {
-    for step in steps.into_iter().rev() {
-        match step {
-            UndoStep::RestoreFile { target, archived, expected } => match mixdog_fsio::read(lane, &target) {
-                Ok(current) if bytes_digest(&current) != expected => {
-                    warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display()));
-                }
-                Ok(_) => match mixdog_fsio::read(lane, &archived) {
-                    Ok(bytes) => {
-                        if let Err(error) = put(lane, &target, &bytes) {
-                            warnings.push(format!("rollback {}: {}", target.display(), text_of(&error)));
-                        }
-                    }
-                    Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    warnings.push(format!("rollback {}: removed concurrently, kept", target.display()));
-                }
-                Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
-            },
-            UndoStep::RemoveFile { target, stop_dir, expected } => match mixdog_fsio::read(lane, &target) {
-                Ok(current) if bytes_digest(&current) != expected => {
-                    warnings.push(format!("rollback {}: modified concurrently, kept newer file", target.display()));
-                }
-                Ok(_) => {
-                    match mixdog_fsio::remove_file(lane, &target) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
-                    }
-                    prune_empty_parents(lane, target.parent(), &stop_dir);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    prune_empty_parents(lane, target.parent(), &stop_dir);
-                }
-                Err(error) => warnings.push(format!("rollback {}: {error}", target.display())),
-            },
-            UndoStep::RestorePreset { dir, archived, expected, lkg_dir, lkg_backup } => match preset_matches(lane, &dir, &expected) {
-                Ok(true) => {
-                    if let Err(error) = mixdog_fsio::remove_dir_all(lane, &dir) {
-                        warnings.push(format!("rollback {}: {error}", dir.display()));
-                        continue;
-                    }
-                    if let Err(error) = pending.untake(lane, &archived, &dir) {
-                        warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error)));
-                    } else {
-                        restore_lkg(lane, &lkg_dir, lkg_backup.as_deref(), warnings);
-                    }
-                }
-                Ok(false) => {
-                    warnings.push(format!("rollback {}: modified concurrently, kept newer preset", dir.display()));
-                    if let Some(backup) = lkg_backup {
-                        cleanup_paths(lane, &[backup], "cleanup", warnings);
-                    }
-                }
-                Err(error) => warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error))),
-            },
-            UndoStep::RemovePreset { preset_id, dir, expected, lkg_dir, lkg_backup } => match if check_concurrent_activation {
-                preset_is_selected(lane, data_dir, &preset_id)
-            } else {
-                Ok(false)
-            } {
-                Ok(true) => {
-                    warnings.push(format!("rollback {}: activated concurrently, kept active preset", dir.display()));
-                    if let Some(backup) = lkg_backup {
-                        cleanup_paths(lane, &[backup], "cleanup", warnings);
-                    }
-                }
-                Err(error) => {
-                    warnings.push(format!("rollback {}: could not verify active preset ({error}), kept preset", dir.display()));
-                    if let Some(backup) = lkg_backup {
-                        cleanup_paths(lane, &[backup], "cleanup", warnings);
-                    }
-                }
-                Ok(false) => match preset_matches(lane, &dir, &expected) {
-                    Ok(true) => {
-                        if let Err(error) = mixdog_fsio::remove_dir_all(lane, &dir) {
-                            warnings.push(format!("rollback {}: {error}", dir.display()));
-                        } else {
-                            restore_lkg(lane, &lkg_dir, lkg_backup.as_deref(), warnings);
-                        }
-                    }
-                    Ok(false) => {
-                        warnings.push(format!("rollback {}: modified concurrently, kept newer preset", dir.display()));
-                        if let Some(backup) = lkg_backup {
-                            cleanup_paths(lane, &[backup], "cleanup", warnings);
-                        }
-                    }
-                    Err(error) => warnings.push(format!("rollback {}: {}", dir.display(), text_of(&error))),
-                },
-            },
+) -> bool {
+    let mut undone = true;
+    for step in steps.iter().rev() {
+        let result = match step {
+            UndoStep::File { target, archived, expected } => undo_file(lane, data_dir, target, archived.as_deref(), expected, warnings),
+            UndoStep::Preset { id, archived, staging, lkg_backup, expected } => {
+                undo_preset(lane, data_dir, check_concurrent_activation, pending, id, archived.as_deref(), staging, lkg_backup.as_deref(), expected, warnings)
+            }
+        };
+        if let Err(error) = result {
+            warnings.push(format!("rollback {}", text_of(&error)));
+            undone = false;
         }
     }
-    cleanup_paths(lane, staging_dirs, "cleanup", warnings);
+    undone
 }
 
-fn finalize_commit(lane: &InLane<DurabilityIo>, archive_name: &str, pending: &PendingArchive, lkg_backups: &[PathBuf]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    cleanup_paths(lane, lkg_backups, "cleanup", &mut warnings);
+/// Writes the archive's `meta.json`, by which the import has ended, whole or undone, and lets go of the journal.
+fn close(lane: &InLane<DurabilityIo>, data_dir: &Path, pending: &PendingArchive, warnings: &mut Vec<String>) {
     if let Err(error) = Archive::write_meta(lane, pending) {
-        warnings.push(format!("{archive_name}/meta.json: not written ({})", text_of(&error)));
+        warnings.push(format!("meta.json: not written ({})", text_of(&error)));
     }
-    warnings
+    let journal = Journal::file(data_dir);
+    match mixdog_fsio::remove_file(lane, &journal) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => warnings.push(text_of(&at(&journal, &error))),
+        _ => {}
+    }
 }
 
-fn finalize_rollback(
-    lane: &InLane<DurabilityIo>,
-    data_dir: &Path,
-    archive_name: &str,
-    mut pending: PendingArchive,
-    steps: Vec<UndoStep>,
-    staging_dirs: &[PathBuf],
-) -> Vec<String> {
+/// Ends an import whose last write has landed. The journal says so first: what it would be judged by later, the settings, can change.
+fn finalize_commit(lane: &InLane<DurabilityIo>, data_dir: &Path, journal: &mut Journal) -> Vec<String> {
     let mut warnings = Vec::new();
-    rollback_steps(lane, data_dir, true, &mut pending, steps, staging_dirs, &mut warnings);
-    if let Err(error) = Archive::write_meta(lane, &pending) {
-        warnings.push(format!("{archive_name}/meta.json: not written ({})", text_of(&error)));
+    if journal.stage != Stage::Done {
+        journal.stage = Stage::Done;
+        if let Err(error) = journal.write(lane, data_dir) {
+            warnings.push(text_of(&error));
+        }
+    }
+    for step in &journal.steps {
+        if let UndoStep::Preset { lkg_backup: Some(backup), .. } = step
+            && let Err(error) = remove_tree(lane, backup)
+        {
+            warnings.push(format!("cleanup {}", text_of(&error)));
+        }
+    }
+    close(lane, data_dir, &journal.pending(lane, data_dir), &mut warnings);
+    warnings
+}
+
+/// Undoes the import. A step that could not be undone leaves the journal, which the next start or import goes by.
+fn finalize_rollback(lane: &InLane<DurabilityIo>, data_dir: &Path, check_concurrent_activation: bool, journal: &Journal) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut pending = journal.pending(lane, data_dir);
+    if rollback_steps(lane, data_dir, check_concurrent_activation, &mut pending, &journal.steps, &mut warnings) {
+        close(lane, data_dir, &pending, &mut warnings);
     }
     warnings
 }
 
-#[derive(Clone)]
+/// Finishes the import a crash cut short when its last write had landed, else undoes it; what it could not put back as it
+/// was. Runs under the harness lock while no import runs.
+fn recover(lane: &InLane<DurabilityIo>, data_dir: &Path, doc: &Doc) -> Result<Vec<String>, CoreError> {
+    let file = Journal::file(data_dir);
+    let Some(bytes) = held(lane, &file)? else { return Ok(Vec::new()) };
+    let mut journal: Journal = serde_json::from_slice(&bytes).map_err(|error| failed(DOMAIN, format!("{}: {error}", file.display())))?;
+    if journal.ended(lane)? || (journal.stage == Stage::Config && journal.config.landed(doc)) {
+        return Ok(finalize_commit(lane, data_dir, &mut journal));
+    }
+    let warnings = finalize_rollback(lane, data_dir, true, &journal);
+    if there(lane, &file)? && !journal.ended(lane)? {
+        return Err(failed(DOMAIN, format!("an interrupted settings import could not be undone: {}", warnings.join("; "))));
+    }
+    Ok(warnings)
+}
+
+/// At start, before anything reads what an import writes: ends a settings import the last run left unfinished.
+pub async fn recover_settings_import(data_dir: PathBuf, config: &Config, tokens: &mixdog_rt::LaneTokens) -> Result<Vec<String>, CoreError> {
+    let doc = config.full();
+    on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        locked(&data_dir, || locked(&harness::harness_root(&data_dir), || recover(lane, &data_dir, &doc)))
+    })
+    .await?
+}
+
 struct FilesOutcome {
     archive: String,
-    ready_all: bool,
     stopped: Option<(String, String)>,
     warnings: Vec<String>,
-    journal: Vec<UndoStep>,
-    pending: Option<PendingArchive>,
-    staging_dirs: Vec<PathBuf>,
-    lkg_backups: Vec<PathBuf>,
+    /// The import still open, for its config update to land.
+    journal: Option<Journal>,
 }
 
-/// The archive, then each section's inert files until one fails; on any failure, rolls back all files and presets written so far.
+/// The archive, the journal, then each section's files until one fails; on any failure every change made so far is undone.
+/// With `config` the journal stays open: that update is the import's last write.
 fn apply_files(
     lane: &InLane<DurabilityIo>,
     paths: &InstructionPaths,
@@ -1005,59 +1071,60 @@ fn apply_files(
     work: &[Plan],
     undo: &[u8],
     mut warnings: Vec<String>,
-    defer_commit: bool,
+    config: Option<ConfigPart>,
 ) -> Result<FilesOutcome, CoreError> {
-    let mut archive = Archive::for_import(lane, &paths.data_dir, op);
+    let data_dir = &paths.data_dir;
+    let mut archive = Archive::for_import(lane, data_dir, op);
     archive.record("settings-bundle.json", undo)?;
-    let mut state = WriteState::default();
+    let name = archive.reported();
+    let defer_commit = config.is_some();
+    let mut journal = Journal { op: op.to_owned(), archive: archive.folder()?, stage: Stage::Files, config: config.unwrap_or_default(), steps: Vec::new() };
     let mut stopped = None;
     for plan in work {
-        if let Err(error) = write_files(lane, paths, &mut archive, plan, op, &mut state) {
+        if let Err(error) = prepare(lane, data_dir, &mut archive, plan, op, &mut journal.steps) {
             stopped = Some((plan.id.to_owned(), text_of(&error)));
             break;
         }
     }
-    let name = archive.reported();
-    let mut pending = archive.into_pending();
-    if stopped.is_some() {
-        rollback_steps(lane, &paths.data_dir, false, &mut pending, state.journal, &state.staging_dirs, &mut warnings);
-        if let Err(error) = Archive::write_meta(lane, &pending) {
-            warnings.push(format!("{name}/meta.json: not written ({})", text_of(&error)));
+    if stopped.is_none() {
+        journal.write(lane, data_dir)?;
+        for plan in work {
+            if let Err(error) = write_files(lane, paths, &mut archive, plan, &journal.steps) {
+                stopped = Some((plan.id.to_owned(), text_of(&error)));
+                break;
+            }
         }
-        return Ok(FilesOutcome {
-            archive: name,
-            ready_all: false,
-            stopped,
-            warnings,
-            journal: Vec::new(),
-            pending: None,
-            staging_dirs: Vec::new(),
-            lkg_backups: Vec::new(),
-        });
+    }
+    if stopped.is_none() {
+        let moved: Vec<&str> = journal
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                UndoStep::Preset { id, archived: Some(archived), .. } if mixdog_fsio::exists(lane, archived).unwrap_or(false) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !moved.is_empty()
+            && let Err(error) = put(lane, &journal.archive.join(harness::ARCHIVE_MOVED_FILE), &harness::preset_bytes(&json!(moved)))
+        {
+            stopped = Some((work.last().map_or("", |plan| plan.id).to_owned(), text_of(&error)));
+        }
+    }
+    if stopped.is_none() {
+        journal.stage = if defer_commit { Stage::Config } else { Stage::Done };
+        if let Err(error) = journal.write(lane, data_dir) {
+            stopped = Some((work.last().map_or("", |plan| plan.id).to_owned(), text_of(&error)));
+        }
+    }
+    if stopped.is_some() {
+        warnings.extend(finalize_rollback(lane, data_dir, false, &journal));
+        return Ok(FilesOutcome { archive: name, stopped, warnings, journal: None });
     }
     if !defer_commit {
-        warnings.extend(finalize_commit(lane, &name, &pending, &state.lkg_backups));
-        return Ok(FilesOutcome {
-            archive: name,
-            ready_all: true,
-            stopped: None,
-            warnings,
-            journal: Vec::new(),
-            pending: None,
-            staging_dirs: Vec::new(),
-            lkg_backups: Vec::new(),
-        });
+        warnings.extend(finalize_commit(lane, data_dir, &mut journal));
+        return Ok(FilesOutcome { archive: name, stopped: None, warnings, journal: None });
     }
-    Ok(FilesOutcome {
-        archive: name,
-        ready_all: true,
-        stopped: None,
-        warnings,
-        journal: state.journal,
-        pending: Some(pending),
-        staging_dirs: state.staging_dirs,
-        lkg_backups: state.lkg_backups,
-    })
+    Ok(FilesOutcome { archive: name, stopped: None, warnings, journal: Some(journal) })
 }
 
 fn arguments(input: &Value) -> &Value {
@@ -1082,12 +1149,14 @@ struct Job {
     cancel: tokio_util::sync::CancellationToken,
     changed: std::sync::Arc<dyn super::InstructionsChanged>,
     mode: std::sync::Arc<dyn super::InstructionFilesMode>,
+    importing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Job {
+    /// The revision after the import, which no cancelled call takes away.
     async fn revision(&self) -> Result<String, CoreError> {
         let (paths, doc, version) = (self.paths.clone(), self.config.full(), self.version.clone());
-        on_lane(self.interactive, &self.cancel, move |lane| current(lane, &paths, &doc, &version)).await
+        on_lane_wait(self.interactive, &tokio_util::sync::CancellationToken::new(), move |lane| current(lane, &paths, &doc, &version)).await
     }
 
     async fn run(self) -> Result<Value, CoreError> {
@@ -1133,7 +1202,19 @@ impl Job {
         }
 
         let writing: Vec<&Plan> = work.iter().filter(|plan| plan.config.writes_config()).collect();
-        let defer_commit = !writing.is_empty();
+        let config_part = (!writing.is_empty()).then(|| ConfigPart {
+            sections: writing
+                .iter()
+                .filter_map(|plan| {
+                    let mut section = self.bundle["sections"][plan.id].as_object()?.clone();
+                    section.shift_remove(cfg::FILES_KEY);
+                    Some((plan.id.to_owned(), Value::Object(section)))
+                })
+                .collect(),
+            relay: self.relay,
+            defaults: self.bundle["app"]["defaultsVersion"].as_i64(),
+        });
+        let importing = self.importing.clone().lock_owned().await;
         let outcome = {
             let (paths, config_for_files, version, expected, expected_plan, op, work) = (
                 self.paths.clone(),
@@ -1147,33 +1228,30 @@ impl Job {
             on_lane(self.durability, &self.cancel, move |lane| {
                 exclusive(&paths, || {
                     let doc = config_for_files.full();
+                    recover(lane, &paths.data_dir, &doc)?;
                     let (before, fresh_revision, export_warnings) = build_bundle(lane, &paths, &doc, &version);
                     InstructionsService::assert_current(expected.as_ref(), &json!({ "revision": fresh_revision }), STATE_ID)?;
                     if fresh_revision != expected_plan {
                         return Err(coded(DOMAIN, super::CONFLICT, format!("{}: \"{STATE_ID}\" changed since it was loaded", super::CONFLICT)));
                     }
                     let undo = serde_json::to_vec_pretty(&before).unwrap_or_default();
-                    apply_files(lane, &paths, &op, &work, &undo, export_warnings, defer_commit)
+                    apply_files(lane, &paths, &op, &work, &undo, export_warnings, config_part)
                 })
             })
             .await??
         };
         let mut stopped = outcome.stopped;
         let mut warnings = outcome.warnings;
-        let mut config_failed = false;
-        if outcome.ready_all
-            && let Some(pending) = outcome.pending
-        {
-            let archive_name = outcome.archive.clone();
+        if let Some(mut journal) = outcome.journal {
+            let data_dir = self.paths.data_dir.clone();
+            let paths = self.paths.clone();
             match self.config.apply_bundle_section(writing.iter().map(|plan| plan.config.clone()).collect()).await {
                 Ok(_) => {
                     if writing.iter().any(|plan| plan.config.touches_published()) {
                         self.mode.settings_imported().await;
                     }
-                    let paths = self.paths.clone();
-                    let lkg_backups = outcome.lkg_backups;
                     match on_lane(self.durability, &tokio_util::sync::CancellationToken::new(), move |lane| {
-                        exclusive(&paths, || finalize_commit(lane, &archive_name, &pending, &lkg_backups))
+                        exclusive(&paths, || finalize_commit(lane, &data_dir, &mut journal))
                     })
                     .await
                     {
@@ -1182,18 +1260,14 @@ impl Job {
                     }
                 }
                 Err((failing_section, error)) => {
-                    config_failed = true;
                     let section = failing_section.unwrap_or(writing[0].id).to_owned();
                     let message = match &error {
                         ConfigError::Rejected(core) => text_of(core),
                         other => other.node_message(),
                     };
                     stopped = Some((section, message));
-                    let paths = self.paths.clone();
-                    let steps = outcome.journal;
-                    let staging_dirs = outcome.staging_dirs;
                     match on_lane(self.durability, &tokio_util::sync::CancellationToken::new(), move |lane| {
-                        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+                        exclusive(&paths, || finalize_rollback(lane, &data_dir, true, &journal))
                     })
                     .await
                     {
@@ -1203,19 +1277,25 @@ impl Job {
                 }
             }
         }
-        let rolled_back = !outcome.ready_all || config_failed;
+        drop(importing);
+        let rolled_back = stopped.is_some();
         // A section is applied once everything its plan holds has landed: its files, its config keys, its active preset.
         let applied: Vec<&'static str> = if rolled_back { Vec::new() } else { wanted };
         let files_committed = !rolled_back && work.iter().any(|plan| !plan.files.is_empty() || !plan.presets.is_empty() || plan.active.is_some());
         if files_committed {
             self.changed.changed().await;
         }
+        // The import has ended, one way or the other: nothing from here on may answer that it failed.
+        let revision = self.revision().await.unwrap_or_else(|error| {
+            warnings.push(format!("the new revision could not be read ({})", text_of(&error)));
+            String::new()
+        });
         let mut result = json!({
             "group": "settings",
             "id": BUNDLE_ID,
             "applied": applied,
             "archive": outcome.archive,
-            "revision": self.revision().await?,
+            "revision": revision,
         });
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
@@ -1230,7 +1310,7 @@ impl Job {
 impl InstructionsService {
     /// Binds what the settings bundle reads and writes; until then the group answers that it is unavailable.
     pub fn bind_settings_bundle(&self, config: Config, app_version: impl Into<String>) {
-        let _ = self.bundle.set(Host { config, app_version: app_version.into() });
+        let _ = self.bundle.set(Host { config, app_version: app_version.into(), importing: Arc::default() });
     }
 
     fn bundle_host(&self) -> Result<&Host, CoreError> {
@@ -1258,7 +1338,11 @@ impl InstructionsService {
         Self::bundle_item(id)?;
         let host = self.bundle_host()?;
         let args = arguments(&req.params["input"]);
-        let bundle = args.get("bundle").cloned().unwrap_or(Value::Null);
+        // As text when it comes from the settings page: a blob reference, which one frame's size needs, stands for a text only.
+        let bundle = match args.get("bundle") {
+            Some(Value::String(text)) => serde_json::from_str(text).map_err(|error| refused(format!("the bundle is not valid JSON: {error}")))?,
+            other => other.cloned().unwrap_or(Value::Null),
+        };
         let relay = req.ctx.origin == mixdog_protocol::Origin::Relay;
         let (paths, doc, version) = (self.paths.clone(), host.config.full(), host.app_version.clone());
         if args.get("dryRun") != Some(&Value::Bool(false)) {
@@ -1293,6 +1377,7 @@ impl InstructionsService {
             cancel: req.ctx.cancel.clone(),
             changed: self.changed.clone(),
             mode: self.mode.clone(),
+            importing: host.importing.clone(),
         };
         let again = (self.paths.clone(), host.config.clone(), host.app_version.clone(), self.interactive, req.ctx.cancel.clone());
         self.ops_run(

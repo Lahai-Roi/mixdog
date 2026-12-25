@@ -170,41 +170,69 @@ pub(crate) struct Envelope<'a> {
     pub recipients: &'a [String],
 }
 
+/// A recipient the server refused, with its reply.
+pub(crate) struct Refused {
+    pub address: String,
+    pub reply: String,
+}
+
+pub(crate) enum SendFailure {
+    /// Nothing was sent.
+    NotSent(Failure),
+    /// Nothing was sent: the server refused every recipient.
+    AllRefused(Vec<Refused>),
+    /// The message went out and no verdict on it came back; the recipients refused before it did not get it either way.
+    Unclear(Failure, Vec<Refused>),
+}
+
+impl From<Failure> for SendFailure {
+    fn from(failure: Failure) -> Self {
+        Self::NotSent(failure)
+    }
+}
+
 /// `transport.sendMail()` after the login: MAIL FROM, one RCPT TO per recipient, DATA, the message with its dots
-/// stuffed, QUIT. A recipient the server refuses is skipped; the send fails when none is accepted.
-pub(crate) async fn send(leg: &Leg<'_>, name: &str, email: &str, password: &str, envelope: &Envelope<'_>, message: &[u8]) -> Result<(), Failure> {
+/// stuffed, QUIT. A recipient the server refuses is skipped and returned; the send fails when none is accepted.
+pub(crate) async fn send(leg: &Leg<'_>, name: &str, email: &str, password: &str, envelope: &Envelope<'_>, message: &[u8]) -> Result<Vec<Refused>, SendFailure> {
     let mut wire = open(leg, name, email, password).await?;
     wire.send(format!("MAIL FROM:<{}>\r\n", envelope.from).as_bytes()).await?;
     let from = reply(&mut wire).await?;
     if !from.starts_with('2') {
-        return Err(Failure::smtp("Mail command failed", "EENVELOPE", Some(&from)));
+        return Err(Failure::smtp("Mail command failed", "EENVELOPE", Some(&from)).into());
     }
-    let mut accepted = 0usize;
-    let mut refused = String::new();
+    let mut refused = Vec::new();
     for recipient in envelope.recipients {
         wire.send(format!("RCPT TO:<{recipient}>\r\n").as_bytes()).await?;
         let answer = reply(&mut wire).await?;
-        if answer.starts_with('2') {
-            accepted += 1;
-        } else {
-            refused = answer;
+        if !answer.starts_with('2') {
+            refused.push(Refused { address: recipient.clone(), reply: answer });
         }
     }
-    if accepted == 0 {
-        let message = if refused.is_empty() { "No recipients defined" } else { "Can't send mail - all recipients were rejected" };
-        return Err(Failure::smtp(message, "EENVELOPE", Some(&refused)));
+    if envelope.recipients.is_empty() {
+        return Err(Failure::smtp("No recipients defined", "EENVELOPE", None).into());
+    }
+    if refused.len() == envelope.recipients.len() {
+        return Err(SendFailure::AllRefused(refused));
     }
     wire.send(b"DATA\r\n").await?;
     let data = reply(&mut wire).await?;
     if !data.starts_with("354") {
-        return Err(Failure::smtp("Data command failed", "EPROTOCOL", Some(&data)));
+        return Err(Failure::smtp("Data command failed", "EPROTOCOL", Some(&data)).into());
     }
-    wire.send(&stuffed(message)).await?;
-    let done = reply(&mut wire).await?;
-    if !done.starts_with('2') {
-        return Err(Failure::smtp("Message failed", "EMESSAGE", Some(&done)));
-    }
-    wire.send(b"QUIT\r\n").await
+    let verdict = match wire.send(&stuffed(message)).await {
+        Ok(()) => reply(&mut wire).await,
+        Err(failure) => Err(failure),
+    };
+    let failure = match verdict {
+        Ok(done) if done.starts_with('2') => {
+            // The message is accepted: how the connection ends says nothing about it.
+            let _ = wire.send(b"QUIT\r\n").await;
+            return Ok(refused);
+        }
+        Ok(done) => Failure::smtp("Message failed", "EMESSAGE", Some(&done)),
+        Err(failure) => failure,
+    };
+    Err(if matches!(failure.response_code, Some(400..=599)) { SendFailure::NotSent(failure) } else { SendFailure::Unclear(failure, refused) })
 }
 
 /// The message as DATA carries it: a dot starting a line doubled, the terminating line added.

@@ -8,6 +8,7 @@ import {
   clientProfile,
   deviceIdForClientToken,
   listClients,
+  parseAllowedPcs,
   readDeviceCredentials,
   registerClient,
   registrableDeviceId,
@@ -26,11 +27,14 @@ import {
 
 import { deviceVersion, recordDesktopVersion } from './device-store-version.mjs';
 
-export { clientProfile, readDeviceCredentials, registrableDeviceId };
+export { clientProfile, parseAllowedPcs, readDeviceCredentials, registrableDeviceId };
 
 export class DeviceStore {
-  constructor(dataDir) {
+  /** `allowedPcs`: the ids that may register; null lets any PC. PCs already in
+   *  the store keep their registration either way. */
+  constructor(dataDir, { allowedPcs = null } = {}) {
     this.path = join(dataDir, 'devices.json');
+    this.allowedPcs = allowedPcs;
     this.devices = loadDeviceStore(this.path);
     ({ tokenIndex: this.tokenIndex, clientTokenIndex: this.clientTokenIndex } = buildTokenIndexes(this.devices));
     this.saveTimer = null;

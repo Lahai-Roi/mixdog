@@ -151,6 +151,43 @@ async fn a_failed_session_listing_fails_the_backfill_and_removes_no_rows() {
     assert_eq!(db.backfill_stamps().await.expect("stamps").get("kept").map(String::as_str), Some("s1"));
 }
 
+/// A conversation begun while the backfill reads the earlier ones keeps the rows its own turns wrote: it is missing from the
+/// listing the backfill started with, not from the store.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn a_conversation_begun_during_the_backfill_stays_found() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Growing {
+        db: SessionSearchDb,
+        begun: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl StoredSessions for Growing {
+        async fn session_ids(&self) -> crate::memory::error::Result<Vec<String>> {
+            let begun = self.begun.load(Ordering::SeqCst).then(|| "begun".to_owned());
+            Ok(std::iter::once("earlier".to_owned()).chain(begun).collect())
+        }
+        async fn record_stamp(&self, _: &str) -> crate::memory::error::Result<Option<String>> {
+            Ok(Some("s1".into()))
+        }
+        async fn read(&self, id: &str) -> Option<IngestSession> {
+            assert_eq!(id, "earlier", "the new conversation is indexed by its own turns");
+            self.begun.store(true, Ordering::SeqCst);
+            self.db.append("begun", &[json!({ "role": "user", "content": "a fresh cormorant conversation" })]).await.expect("its first turn");
+            Some(IngestSession { id: id.into(), messages: vec![json!({ "role": "user", "content": "indexed heron conversation" })], agent_only: false })
+        }
+    }
+
+    let pg = TestPg::start().await;
+    let db = SessionSearchDb::open(pg.db(Schema::SessionSearch).await).await.expect("open");
+    db.append("vanished", &[json!({ "role": "user", "content": "orphaned pelican conversation" })]).await.expect("append");
+    let ingest = SessionSearchIngest::new(db.clone(), Arc::new(NoSecrets));
+    ingest.backfill(&Growing { db: db.clone(), begun: AtomicBool::new(false) }).await.expect("backfill");
+    assert_eq!(db.search("cormorant", 10).await.expect("search").len(), 1, "the new conversation is found");
+    assert!(db.search("pelican", 10).await.expect("search").is_empty(), "a deleted one is still dropped");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
 async fn a_change_during_an_earlier_read_is_not_hidden_by_the_old_stamp() {
@@ -260,6 +297,70 @@ async fn ingest_search_redact_and_delete() {
     ingest.forget_session("s1").await;
     assert!(db.search("staging", 10).await.expect("after delete").is_empty());
     assert!(!db.session_ids().await.expect("ids").contains("s1"));
+}
+
+/// Korean queries as people type them: with particles or without, nouns of one or two syllables, spaces left out in the query or in the text.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn korean_words_are_found_as_a_reader_expects() {
+    let pg = TestPg::start().await;
+    let db = SessionSearchDb::open(pg.db(Schema::SessionSearch).await).await.expect("open");
+    let texts = [
+        ("deploy", "배포를 시작했다. 서버를 다시 켰다"),
+        ("apps", "앱을 켜면 화면이 느리다"),
+        ("search", "세션 검색을 고쳤다"),
+        ("search-joined", "어제부터 세션검색이 느리다"),
+        ("settings", "앱 설정을 바꿨다"),
+        ("settings-joined", "앱설정이 사라졌다"),
+        ("values", "값은 그대로 둔다"),
+        ("accurate", "정확한 답이 정확히 나왔다"),
+        ("accuracy", "정확도가 올랐다"),
+        ("verbs", "하지도 않았고 보기도 싫다"),
+        ("company", "회사 전체 사용 전 점검"),
+        ("result", "실행 결과를 저장했다"),
+        ("three", "기억 삭제 오류가 난다"),
+        ("repeated", "오류 오류 오류 오류 오류 로그"),
+        ("held", "로그 화면에서 삭제 오류가 난다"),
+        ("time", "시간과 시작 시스템"),
+        ("speed", "처리속도가 낮다"),
+        ("review", "PR리뷰를 끝냈다"),
+    ];
+    for (session, text) in texts {
+        db.append(session, &[json!({ "role": "user", "content": text })]).await.expect("append");
+    }
+    let found = async |query: &str| db.search(query, 10).await.expect("search").into_iter().map(|hit| hit.session_id).collect::<Vec<_>>();
+    for (query, expected) in [
+        ("배포", vec!["deploy"]),
+        ("배포는", vec!["deploy"]),
+        ("서버로", vec!["deploy"]),
+        ("서버도", vec!["deploy"]),
+        ("앱", vec!["apps", "settings"]),
+        ("앱이", vec!["apps", "settings"]),
+        ("값", vec!["values"]),
+        ("값을", vec!["values"]),
+        ("시", vec![]),
+        ("세션검색", vec!["search", "search-joined"]),
+        ("세션 검색", vec!["search", "search-joined"]),
+        ("앱설정", vec!["settings", "settings-joined"]),
+        ("실행결과", vec!["result"]),
+        ("기억삭제오류", vec!["three"]),
+        ("속도", vec!["speed"]),
+        ("리뷰", vec!["review"]),
+        ("정확도", vec!["accuracy"]),
+        ("사전", vec![]),
+        ("지도", vec![]),
+    ] {
+        let mut sessions = found(query).await;
+        sessions.sort();
+        assert_eq!(sessions, expected, "{query}");
+    }
+
+    assert_eq!(found("검색").await, ["search", "search-joined"], "the word itself comes before a longer word that holds it");
+    let hits = db.search("검색", 1).await.expect("search");
+    assert_eq!(hits.iter().map(|hit| hit.session_id.as_str()).collect::<Vec<_>>(), ["search"]);
+    let hits = db.search_excluding("검색", 10, &["search".to_owned()]).await.expect("search");
+    assert_eq!(hits.iter().map(|hit| hit.snippet.as_str()).collect::<Vec<_>>(), ["어제부터 세션검색이 느리다"]);
+    assert_eq!(found("로그 삭제 오류").await[0], "held", "the message with every word comes before one that repeats a word");
 }
 
 /// A search and an append arriving while a scrub's `VACUUM FULL` holds the table's exclusive lock wait for it past the

@@ -206,10 +206,14 @@ fn redact_pem_blocks(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn redact_secret_shapes(text: String) -> String {
+fn redact_secret_shapes_cow(text: Cow<'_, str>) -> Cow<'_, str> {
     let after_url =
         URL_CREDENTIALS.replace_all(&text, |caps: &Captures<'_>| if caps.get(2).is_some() { caps[0].to_owned() } else { format!("{}{REDACTED}@", &caps[1]) });
-    let after_auth = AUTH_SCHEME.replace_all(&after_url, |caps: &Captures<'_>| {
+    let s1: &str = match &after_url {
+        Cow::Owned(s) => s,
+        Cow::Borrowed(_) => &text,
+    };
+    let after_auth = AUTH_SCHEME.replace_all(s1, |caps: &Captures<'_>| {
         if is_wordy(&caps[1]) {
             caps[0].to_owned()
         } else {
@@ -217,25 +221,39 @@ fn redact_secret_shapes(text: String) -> String {
             format!("{}{REDACTED}", &full[..full.len() - caps[1].len()])
         }
     });
+    let s2: &str = match &after_auth {
+        Cow::Owned(s) => s,
+        Cow::Borrowed(_) => s1,
+    };
     // Only the two-letter prefixes double as ordinary kebab-case ids (`sk-learn-compatible-api`).
     let kebab_id = |token: &str| ["sk-", "rk-", "pk-"].iter().any(|prefix| token.starts_with(prefix)) && is_wordy(token);
-    BARE_SECRET.replace_all(&after_auth, |caps: &Captures<'_>| if kebab_id(&caps[0]) { caps[0].to_owned() } else { REDACTED.to_owned() }).into_owned()
+    let after_bare = BARE_SECRET.replace_all(s2, |caps: &Captures<'_>| if kebab_id(&caps[0]) { caps[0].to_owned() } else { REDACTED.to_owned() });
+    match after_bare {
+        Cow::Owned(s) => Cow::Owned(s),
+        Cow::Borrowed(_) => match after_auth {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => match after_url {
+                Cow::Owned(s) => Cow::Owned(s),
+                Cow::Borrowed(_) => text,
+            },
+        },
+    }
 }
 
-/// Redacts PEM private keys, `key: value` / `key=value` secret pairs, URL
-/// credentials, and bare provider/auth token shapes inside a raw string before
-/// any cut can split a secret across a boundary.
-pub fn redact_raw_secret_string(text: &str) -> String {
+pub(super) fn redact_raw_secret_cow(text: &str) -> Cow<'_, str> {
     if text.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     // Redact PEM blocks before key-value matching so `key=-----BEGIN ...` cannot leave body lines behind.
-    let mut value = redact_pem_blocks(text).into_owned();
+    let mut value = redact_pem_blocks(text);
     for key in RAW_KEYS.iter() {
+        let Some(first) = key.find_at(&value, 0) else {
+            continue;
+        };
         let mut out = String::with_capacity(value.len());
         let mut last = 0;
-        let mut search = 0;
-        while let Some(found) = key.find_at(&value, search) {
+        let mut next_match = Some(first);
+        while let Some(found) = next_match {
             let prefix_end = found.end;
             out.push_str(&value[last..prefix_end]);
             let rest = &value[prefix_end..];
@@ -256,12 +274,19 @@ pub fn redact_raw_secret_string(text: &str) -> String {
             }
             out.push_str(REDACTED);
             last = end;
-            search = end;
+            next_match = key.find_at(&value, end);
         }
         out.push_str(&value[last..]);
-        value = out;
+        value = Cow::Owned(out);
     }
-    redact_secret_shapes(value)
+    redact_secret_shapes_cow(value)
+}
+
+/// Redacts PEM private keys, `key: value` / `key=value` secret pairs, URL
+/// credentials, and bare provider/auth token shapes inside a raw string before
+/// any cut can split a secret across a boundary.
+pub fn redact_raw_secret_string(text: &str) -> String {
+    redact_raw_secret_cow(text).into_owned()
 }
 
 /// Redaction-only walk of an argument value: shape and key order stay;
@@ -274,14 +299,64 @@ fn redact_value(value: &mut JsonValue, key: &str) -> bool {
     }
     match value {
         JsonValue::String(text) => {
-            let redacted = redact_raw_secret_string(text);
-            let changed = redacted != *text;
-            *text = redacted;
+            let redacted = redact_raw_secret_cow(text);
+            let changed = redacted.as_ref() != text.as_str();
+            if changed {
+                *text = redacted.into_owned();
+            }
             changed
         }
         JsonValue::Array(items) => items.iter_mut().fold(false, |changed, item| redact_value(item, "") | changed),
         JsonValue::Object(map) => map.iter_mut().fold(false, |changed, (k, v)| redact_value(v, k) | changed),
         _ => false,
+    }
+}
+
+/// Copy-on-write redaction walk: allocates nothing when no field changes.
+fn redact_value_cow(value: &JsonValue, key: &str) -> Option<JsonValue> {
+    if is_sensitive_key(key) {
+        return (value.as_str() != Some(REDACTED)).then(|| JsonValue::String(REDACTED.to_owned()));
+    }
+    match value {
+        JsonValue::String(text) => {
+            let redacted = redact_raw_secret_cow(text);
+            (redacted.as_ref() != text.as_str()).then(|| JsonValue::String(redacted.into_owned()))
+        }
+        JsonValue::Array(items) => {
+            let mut out: Option<Vec<JsonValue>> = None;
+            for (i, item) in items.iter().enumerate() {
+                if let Some(changed) = redact_value_cow(item, "") {
+                    let vec = out.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(items.len());
+                        v.extend_from_slice(&items[..i]);
+                        v
+                    });
+                    vec.push(changed);
+                } else if let Some(vec) = &mut out {
+                    vec.push(item.clone());
+                }
+            }
+            out.map(JsonValue::Array)
+        }
+        JsonValue::Object(map) => {
+            let mut out: Option<serde_json::Map<String, JsonValue>> = None;
+            for (i, (k, v)) in map.iter().enumerate() {
+                if let Some(changed) = redact_value_cow(v, k) {
+                    let next = out.get_or_insert_with(|| {
+                        let mut m = serde_json::Map::with_capacity(map.len());
+                        for (pk, pv) in map.iter().take(i) {
+                            m.insert(pk.clone(), pv.clone());
+                        }
+                        m
+                    });
+                    next.insert(k.clone(), changed);
+                } else if let Some(next) = &mut out {
+                    next.insert(k.clone(), v.clone());
+                }
+            }
+            out.map(JsonValue::Object)
+        }
+        _ => None,
     }
 }
 
@@ -296,14 +371,30 @@ pub(super) fn redact_arguments(arguments: &JsonValue) -> Option<JsonValue> {
             {
                 return redact_value(&mut parsed, "").then(|| JsonValue::String(mixdog_js::json_stringify(&parsed)));
             }
-            let redacted = redact_raw_secret_string(raw);
-            (redacted != *raw).then_some(JsonValue::String(redacted))
+            let redacted = redact_raw_secret_cow(raw);
+            (redacted.as_ref() != raw.as_str()).then(|| JsonValue::String(redacted.into_owned()))
         }
-        JsonValue::Object(_) | JsonValue::Array(_) => {
-            let mut copy = arguments.clone();
-            redact_value(&mut copy, "").then_some(copy)
-        }
+        JsonValue::Object(_) | JsonValue::Array(_) => redact_value_cow(arguments, ""),
         _ => None,
+    }
+}
+
+/// Redacts tool-call arguments on `message`, borrowing unchanged messages without cloning.
+pub(super) fn redact_message_tool_calls_cow(message: &AgentMessage) -> Cow<'_, AgentMessage> {
+    let calls = &message.message.tool_calls;
+    if calls.is_empty() {
+        return Cow::Borrowed(message);
+    }
+    let mut owned: Option<AgentMessage> = None;
+    for (idx, call) in calls.iter().enumerate() {
+        if let Some(redacted) = redact_arguments(&call.arguments) {
+            let msg = owned.get_or_insert_with(|| message.clone());
+            msg.message.tool_calls[idx].arguments = redacted;
+        }
+    }
+    match owned {
+        Some(msg) => Cow::Owned(msg),
+        None => Cow::Borrowed(message),
     }
 }
 
@@ -335,10 +426,7 @@ mod tests {
         use serde_json::json;
 
         let call = |id: &str, arguments| ToolCall { id: id.into(), name: "read".into(), arguments, native_type: None };
-        let original = [super::AgentMessage::assistant(
-            "kept",
-            vec![call("a", json!({"nested":[{"password":null}]})), call("b", json!(" { \"safe\" : 1 } "))],
-        )];
+        let original = [super::AgentMessage::assistant("kept", vec![call("a", json!({"nested":[{"password":null}]})), call("b", json!(" { \"safe\" : 1 } "))])];
         let mut owned = original.clone();
         let calls = owned[0].tool_calls().as_ptr();
         super::redact_tool_call_secrets_in_place(&mut owned);
@@ -354,5 +442,63 @@ mod tests {
         assert_eq!(redact_raw_secret_string(r#"$env:GITHUB_TOKEN="gh-value-1"; npm publish"#), "$env:GITHUB_TOKEN=[redacted]; npm publish");
         assert_eq!(redact_raw_secret_string("$Env:API_KEY = abc123 ; deploy"), "$Env:API_KEY = [redacted] ; deploy");
         assert_eq!(redact_raw_secret_string(r#"$env:PATH = "C:\bin""#), r#"$env:PATH = "C:\bin""#, "a variable that names no secret stays");
+    }
+
+    #[test]
+    fn sound_precheck_matches_full_redaction_across_all_secret_families() {
+        use serde_json::json;
+        use std::borrow::Cow;
+
+        let fixed_samples = [
+            "plain text without secrets",
+            "short",
+            "myRefreshToken=abc123456",
+            "userApi_Key: xyz987",
+            "userApi-Key=xyz987",
+            "ba\u{017f}ic abcdef1234567890",
+            "Bearer abcdef1234567890",
+            "https://alice:hunter2@example.com/path",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----",
+            "token sk-ant-1234567890abcdef",
+            "key ghp_1234567890abcdef1234",
+            "aws AKIA1234567890ABCDEF",
+            "gcp AIzaSyD12345678901234567890123456789012",
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig12345678",
+        ];
+        let mut generated: Vec<String> = fixed_samples.iter().map(|s| (*s).to_owned()).collect();
+        for i in 0..8usize {
+            let tail = format!("{i:02}AbCdEf9876543210");
+            generated.push(format!("sk-ant-prod-{tail}"));
+            generated.push(format!("sk-proj-{tail}"));
+            generated.push(format!("rk-live-{tail}"));
+            generated.push(format!("pk-test-{tail}"));
+            generated.push(format!("gho_{tail}"));
+            generated.push(format!("github_pat_{tail}"));
+            generated.push(format!("xoxb-12345-{tail}"));
+            generated.push(format!("ASIA{i}234567890ABCDEF"));
+            generated.push(format!("AIza{:0<35}", format!("Sy{i}AbCdEf")));
+            generated.push(format!("eyJ{tail}.eyJ{tail}.sig{tail}"));
+            generated.push(format!("https://user{i}:pass{tail}@api.example.com/v1"));
+            generated.push(format!("Authorization: Bearer {tail}"));
+            generated.push(format!("$env:SECRET_TOKEN=\"{tail}\""));
+            generated.push(format!("-----BEGIN RSA PRIVATE KEY-----\nMIIE{tail}\n-----END RSA PRIVATE KEY-----"));
+            // Non-secret lookalikes must stay intact and borrow without allocating.
+            generated.push(format!("sk-learn-compatible-api-{i} ssh://git@host/repo img:tag@sha256:abcdef0123456789"));
+        }
+        for sample in &generated {
+            let full = redact_raw_secret_string(sample);
+            let cow = super::redact_raw_secret_cow(sample);
+            assert_eq!(cow.as_ref(), full.as_str(), "cow redaction diverged on {sample:?}");
+            if full == *sample {
+                assert!(matches!(cow, Cow::Borrowed(_)), "unchanged text should borrow without cloning: {sample:?}");
+            } else {
+                assert!(full.contains("[redacted]"), "secret family should redact: {sample:?}");
+            }
+        }
+        // Escaped JSON key and camelCase key must still redact.
+        let escaped = json!(r#"{"\u0070assword":"s3cret"}"#);
+        assert_eq!(super::redact_arguments(&escaped), Some(json!(r#"{"password":"[redacted]"}"#)));
+        let camel_refresh = json!({"myRefreshToken": "tok-123"});
+        assert_eq!(super::redact_arguments(&camel_refresh), Some(json!({"myRefreshToken": "[redacted]"})));
     }
 }

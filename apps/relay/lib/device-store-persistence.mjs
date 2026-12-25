@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import { replaceDurably } from './durable-file.mjs';
 import { isRoutingId } from './ids.mjs';
 import { clientProfile } from './device-store-auth.mjs';
 import { applyStoredVersion } from './device-store-version.mjs';
@@ -82,14 +83,9 @@ export function saveDeviceStore(store) {
   const temporary = join(directory, `.devices-${process.pid}-${randomUUID()}.tmp`);
   try {
     mkdirSync(directory, { recursive: true });
-    // Write-then-rename keeps the previous authentication database intact
-    // across interruption; the replacement itself is owner-only.
-    writeFileSync(temporary, JSON.stringify(plain, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, store.path);
+    // The relay refuses to start on a damaged authentication database, so a
+    // power cut must leave a complete one.
+    replaceDurably(temporary, store.path, JSON.stringify(plain, null, 2));
     // Past the rename the state IS committed. A chmod hiccup here (exotic fs,
     // Windows) must not be reported as a failed write: callers would roll
     // back live state that the next restart loads anyway.

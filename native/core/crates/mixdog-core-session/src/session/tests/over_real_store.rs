@@ -674,6 +674,86 @@ async fn a_fenced_op_is_refused_after_the_thread_reloads() {
     assert!(rows(&reopened).is_empty(), "the fenced turn ran nothing");
 }
 
+/// A client whose link drops while its fork runs is told that it still runs, and the request it sends again under the op gets
+/// the heir the first one makes, not a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_asked_for_again_under_its_op_makes_one_heir() {
+    use mixdog_core_api::ops::OpStatus;
+    use mixdog_core_base::ops::ThreadOpGates;
+
+    let data = tempfile::tempdir().expect("data dir");
+    let rig = Rig::new();
+    let directory = SessionDirectory::new(rig.deps_on(real_store(data.path()).await));
+    let ops = directory.thread_ops();
+    let source = start_thread(&directory).await;
+    give_conversation(&source).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *lock(&rig.compaction.hold) = Some(hold.clone());
+    *lock(&rig.inherit.budget) = Some(10_000);
+    *lock(&rig.compaction.heir_rows) = Some(vec![json!({ "role": "user", "content": "summary" }), json!({ "role": "assistant", "content": "ok" })]);
+    let op = "0190f0a0-1c2d-7e3f-8a4b-5c6d7e8f9a0b";
+    let fork = || {
+        let source = source.clone();
+        tokio::spawn(async move { source.request(request("thread/fork", json!({ "threadId": source.id, "opId": op, "compact": true }), op)).await })
+    };
+    let status = || async {
+        let gate = ops.gate(&source.id, &connection()).await.expect("gate");
+        gate.status(&[OpId::from(op)], true, &connection()).await.expect("status").remove(0)
+    };
+    let first = fork();
+    eventually_on!(&[&rig.compaction.called], || (!lock(&rig.compaction.heir_asked).is_empty()).then_some(())).await;
+    assert_eq!(status().await, OpStatus::InProgress);
+    let again = fork();
+    hold.notify_one();
+    let mut heirs = Vec::new();
+    for fork in [first, again] {
+        let Reply::Value(value) = fork.await.expect("joined").expect("thread/fork") else { panic!("thread/fork answers a value") };
+        heirs.push(value["thread"]["id"].as_str().expect("heir id").to_owned());
+    }
+    assert_eq!(heirs[0], heirs[1]);
+    assert_eq!(directory.loaded_ids().len(), 2, "the source and one heir");
+    assert!(matches!(status().await, OpStatus::Applied { result: Some(value), .. } if value["thread"]["id"] == heirs[0].as_str()));
+}
+
+/// A core that stops while a fork runs, its heir made and the op's receipt not written: the next one answers the op as of unknown
+/// outcome, and the request sent again under it makes no second heir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_the_core_stopped_in_is_of_unknown_outcome_and_makes_no_second_heir() {
+    use mixdog_core_api::ops::OpStatus;
+    use mixdog_core_base::ops::ThreadOpGates;
+
+    let data = tempfile::tempdir().expect("data dir");
+    let store = real_store(data.path()).await;
+    let rig = Rig::new();
+    let first = SessionDirectory::new(rig.deps_on(store.clone()));
+    let _ops = first.thread_ops();
+    let source = start_thread(&first).await;
+    let id = source.id.clone();
+    give_conversation(&source).await;
+    *lock(&rig.compaction.hold) = Some(Arc::new(tokio::sync::Notify::new()));
+    *lock(&rig.inherit.budget) = Some(10_000);
+    let op = "0190f0a0-1c2d-7e3f-8a4b-5c6d7e8f9a0b";
+    let fork = || request("thread/fork", json!({ "threadId": id, "opId": op, "compact": true }), op);
+    // Never answered: the summary is held for good, as in a process that ended meanwhile.
+    let running = tokio::spawn({
+        let fork = fork();
+        async move { source.request(fork).await }
+    });
+    eventually_on!(&[&rig.compaction.called], || (!lock(&rig.compaction.heir_asked).is_empty()).then_some(())).await;
+    assert_eq!(first.loaded_ids().len(), 2, "the heir is made");
+
+    let second = SessionDirectory::new(rig.deps_on(store));
+    let ops = second.thread_ops();
+    let gate = ops.gate(&id, &connection()).await.expect("gate");
+    let status = gate.status(&[OpId::from(op)], true, &connection()).await.expect("status").remove(0);
+    assert!(matches!(status, OpStatus::ExternalUnknown { .. }), "{status:?}");
+    let reopened = second.open_handle(&id, &CallContext::internal("test")).await.expect("open");
+    let again = reopened.request(fork()).await;
+    assert!(matches!(again, Err(CoreError::ExternalOutcomeUnknown { .. })), "the fork ran again");
+    assert_eq!(second.loaded_ids().len(), 1, "the source alone: no second heir");
+    running.abort();
+}
+
 /// The whole stored history reads every page of the lineage, oldest first, and a rewind's
 /// superseded rows are not part of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

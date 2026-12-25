@@ -611,14 +611,36 @@ async fn update_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Option
         on_write_lane!(io, |lane| decide_under_gate(lane, &dir, |_| confirm_current_with_proof(lane, &dir), |_| true))?;
         return Ok((active_binary.clone(), record.version.clone()));
     }
+    prepare_and_commit(bin_dir, http, io, installed, &basis, manifest, download_url).await
+}
 
+/// The part of [`update_from_manifest`] behind the manifest: gets the build it names, checks it and commits the switch.
+async fn prepare_and_commit(
+    bin_dir: &Path,
+    http: &reqwest::Client,
+    io: Option<CredentialIo>,
+    installed: Option<(InstallRecord, PathBuf)>,
+    basis: &UpdateBasis,
+    manifest: ReleaseManifest,
+    download_url: url::Url,
+) -> InFlightResult {
+    let version = manifest.version.clone();
     let target_binary = release_binary_path(bin_dir, &version);
     let (check, expected) = (target_binary.clone(), manifest.sha512.clone());
     if !on_read_lane!(io, |lane| staged_build_verified(lane, &check, &expected))? {
-        let payload = download_verified(http, &manifest.url, &manifest.sha512).await?;
-        let is_tar_gz = download_url.path().ends_with(".tar.gz");
-        let (staged, sha512) = (target_binary.clone(), manifest.sha512.clone());
-        on_write_lane!(io, |lane| stage_payload_with_proof(lane, &staged, payload, is_tar_gz, &sha512))?;
+        let staged = match download_verified(http, &manifest.url, &manifest.sha512).await {
+            Ok(payload) => {
+                let is_tar_gz = download_url.path().ends_with(".tar.gz");
+                let (staged, sha512) = (target_binary.clone(), manifest.sha512.clone());
+                on_write_lane!(io, |lane| stage_payload_with_proof(lane, &staged, payload, is_tar_gz, &sha512))
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = staged {
+            let (dir, note) = (bin_dir.to_path_buf(), err.clone());
+            let _ = on_write_lane!(io, |lane| with_binary_switch_gate(|_| reject_candidate_with_proof(lane, &dir, note)));
+            return Err(err);
+        }
     }
 
     if let Err(err) = validate_candidate(&target_binary, bin_dir, io).await {
@@ -630,6 +652,7 @@ async fn update_from_manifest(bin_dir: &Path, http: &reqwest::Client, io: Option
     on_write_lane!(io, |lane| record_handshake_with_proof(lane, &staged, Handshake::Passed))?;
 
     let (dir, staged_version) = (bin_dir.to_path_buf(), version.clone());
+    let basis = basis.clone();
     let outcome = on_write_lane!(io, |lane| commit_update_gated(lane, &dir, &staged_version, &basis))?;
     match (outcome, installed) {
         (SwitchOutcome::Activated, _) => Ok((target_binary, version)),
@@ -810,7 +833,8 @@ fn confirm_current_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path) -> Resul
     touch_install_record_with_proof(proof, bin_dir)
 }
 
-/// A build that failed its handshake stays inactive; the check counts as done so it is not retried on every launch.
+/// A build that could not be had, or failed its handshake, stays inactive; the check counts as done so it is not retried on
+/// every launch.
 fn reject_candidate_with_proof<P: WriteProof>(proof: &P, bin_dir: &Path, error: String) -> Result<(), String> {
     let mut control = read_control_with_proof(proof, bin_dir);
     control.last_error = Some(error);
@@ -1809,6 +1833,30 @@ mod tests {
         assert_eq!(control_of(&bin_dir).damaged, None);
         set_policy_with_proof(&Unlaned, &bin_dir, UpdatePolicy::Manual).unwrap();
         assert_eq!(control_of(&bin_dir).policy, UpdatePolicy::Manual, "the policy is persisted");
+    }
+
+    /// A build that could not be downloaded or staged is tried again with the next check, not with the next request.
+    #[tokio::test]
+    async fn a_failed_download_waits_for_the_next_check() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let serves_nothing = std::thread::spawn(move || drop(listener.accept()));
+        let (_tmp, bin_dir) = managed_dir_with(&["1.5.9"], "1.5.9");
+        let now = mixdog_rt::time::now_ms_u64();
+        assert!(background_update_due(UpdatePolicy::Auto, read_install_record_with_proof(&Unlaned, &bin_dir).unwrap().checked_at, now));
+
+        let url = format!("http://{address}/agy");
+        let manifest = ReleaseManifest { version: "1.6.0".to_owned(), url: url.clone(), sha512: "ab".repeat(64) };
+        let basis = basis(&bin_dir, UpdateIntent::Automatic).unwrap();
+        let installed = read_installed_record_with_proof(&Unlaned, &bin_dir);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let failed = prepare_and_commit(&bin_dir, &http, None, installed, &basis, manifest, url::Url::parse(&url).unwrap()).await.expect_err("no build came");
+        serves_nothing.join().unwrap();
+
+        let record = read_install_record_with_proof(&Unlaned, &bin_dir).unwrap();
+        assert!(!background_update_due(UpdatePolicy::Auto, record.checked_at, now), "the next request starts no download");
+        assert!(background_update_due(UpdatePolicy::Auto, record.checked_at, record.checked_at + UPDATE_INTERVAL_MS));
+        assert_eq!((active_of(&bin_dir), control_of(&bin_dir).last_error), ("1.5.9".to_owned(), Some(failed)));
     }
 
     #[test]

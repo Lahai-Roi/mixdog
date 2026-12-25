@@ -20,6 +20,7 @@ fn tab() -> Arc<Tab> {
         output: std::sync::OnceLock::new(),
         shell: "pwsh".to_owned(),
         cwd: None,
+        opener: None,
         state: Mutex::new(TabState {
             buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
             scanner: Some(MarkerScanner::default()),
@@ -193,4 +194,18 @@ async fn a_stale_callback_that_still_fires_never_dispatches_a_thread() {
         tokio::task::yield_now().await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the callback must check before OS-thread dispatch");
+}
+
+#[test]
+fn filter_cow_borrows_plain_chunks_without_copying() {
+    use std::borrow::Cow;
+
+    let tab = tab();
+    let mut filter = TabFilter::new(Arc::clone(&tab));
+    let chunk = b"\x1b[36mcompiling crate...\x1b[0m\r\n";
+    let filtered = filter.filter_cow(chunk);
+    assert!(matches!(filtered, Cow::Borrowed(_)), "TabFilter::filter_cow borrows plain/ANSI chunks with 0 copies");
+    assert_eq!(&*filtered, chunk);
+    assert!(!filter.admitted_bytes(&filtered));
+    assert_eq!(tab.lock().buffer.read(), std::str::from_utf8(chunk).unwrap());
 }

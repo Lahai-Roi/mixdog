@@ -10,6 +10,7 @@ export const DESKTOP_NOTICE_CODES = [
   'offload-prune-blocked',
   'memory-runtime-preparing',
   'remote-restore-declined',
+  'settings-import-unfinished',
 ] as const;
 export type DesktopNoticeCode = (typeof DESKTOP_NOTICE_CODES)[number];
 

@@ -354,7 +354,8 @@ export const CORE_PING_TIMEOUT_MS = 4_000;
  * gone (one started detached by the CLI) does not outlive its hang either.
  */
 const CORE_UNANSWERED_LIMIT_MS = 120_000;
-/** A look this much later than the interval says the machine slept: the time unanswered starts again. */
+/** An awake step of the watch (its wait, or one ask) that took this much longer than the interval says the machine slept: the time
+ *  unanswered starts again. */
 const CORE_SLEEP_GAP_MS = 5_000;
 
 /**
@@ -403,14 +404,18 @@ export function watchCore({
   let unansweredSince = null;
   let watched = null;
   let looked = now();
+  /** The machine slept (or this process was not scheduled) since the last call: what looks like a long silence is not the core's. */
+  const slept = () => {
+    const gap = now() - looked;
+    looked += gap;
+    return gap > intervalMs + CORE_SLEEP_GAP_MS;
+  };
   const done = (async () => {
     while (!stopped) {
       await sleep(intervalMs);
       if (stopped) break;
-      const at = now();
-      // The machine slept (or this process was not scheduled): what looks like a long silence is not the core's.
-      if (at - looked > intervalMs + CORE_SLEEP_GAP_MS) unansweredSince = null;
-      looked = at;
+      if (slept()) unansweredSince = null;
+      const at = looked;
       let discovery;
       try {
         discovery = await readDiscovery();
@@ -435,7 +440,7 @@ export function watchCore({
         unansweredSince = null;
       }
       const { answered, stalledMs } = await ping(discovery);
-      if (answered && stalledMs === 0) {
+      if (slept() || (answered && stalledMs === 0)) {
         unansweredSince = null;
         continue;
       }

@@ -9,9 +9,9 @@ import {
   PANE_SIDE_DOCK_MAX_WIDTH,
   PANE_SIDE_DOCK_MIN_WIDTH,
   readStoredWidth,
-  useRetainedDiff,
   type PaneSideDockDiff,
-} from './pane-side-dock';
+} from './pane-side-dock-model';
+import { useRetainedDiff } from './use-retained-diff';
 import { DeferredPersistentSurface } from './PaneSurfaceGate';
 import { DesktopLoadingSurface } from './RendererRecovery';
 import { NARROW_SHELL_QUERY } from './use-responsive-shell-bands';

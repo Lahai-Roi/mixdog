@@ -69,6 +69,8 @@ pub const MAX_ACCOUNTS: usize = 20;
 /// A refusal block is an avoidance hint for the roster, not the retry
 /// schedule: capped so a header asking for days cannot idle an account.
 pub const MAX_BLOCK_MS: i64 = 6 * 60 * 60_000;
+/// Longest named quota reset honored by the roster; guards against far-future server timestamps.
+pub const MAX_RESET_BLOCK_MS: i64 = 31 * 24 * 60 * 60_000;
 /// How far a meter's reset may sit past a refusal's named reset and still be the same cycle: the refusal states its
 /// reset as a countdown read at the refusal, the meter as a time read at the measurement.
 const RESET_MATCH_MS: i64 = 60_000;
@@ -846,7 +848,7 @@ impl AccountStore {
             let limit = js_trim(&options.limit).to_owned();
             let with_credits = options.quota && options.credit_measured && uses_credits && row.has_credits == Some(true);
             let block = Block {
-                blocked_until: if options.reset { until } else { until.min(now + MAX_BLOCK_MS) },
+                blocked_until: until.min(now.saturating_add(if options.reset { MAX_RESET_BLOCK_MS } else { MAX_BLOCK_MS })),
                 blocked_model: (!scope.is_empty()).then(|| scope.clone()),
                 blocked_limit: (!limit.is_empty()).then_some(limit),
                 blocked_source: options.server_scheduled.then(|| "retry-after".to_owned()),

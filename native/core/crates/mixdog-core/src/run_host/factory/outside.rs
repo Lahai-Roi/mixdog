@@ -665,7 +665,7 @@ fn acp_failover_error(error: &TurnError, agents: &dyn OutsideAgents, header: &He
             .data
             .pointer("/providerFacts/quotaExhausted/resetAt")
             .and_then(Value::as_u64)
-            .map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
+            .and_then(|ms| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms)));
     }
     Some(out)
 }

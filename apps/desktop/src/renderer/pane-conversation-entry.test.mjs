@@ -111,6 +111,33 @@ test('a pane going to its loading state, nothing of the conversation changed, do
   assert.equal(names.Conversation, undefined);
 });
 
+for (const [host, remote, asked] of [
+  ['the phone', true, 1],
+  ['the desktop, whose service lane opens it again by itself', false, 0],
+]) {
+  test(`Retry over the rows of a session the core let go of, on ${host}: ${asked} read asked for, and only its next live state takes the notice away`, async (t) => {
+    const id = `entry-ended-${asked}`;
+    const reads = [];
+    const view = await showPane(t, id, { reads });
+    if (remote) window.mixdogRemoteServer = 'https://mixdog.test';
+    const store = view.pane.defaultSessionLaneStore;
+    await act(async () => store.apply({ ...laneSnapshot(id), frameSource: 'live' }));
+    await view.settle();
+    await act(async () => store.apply({ sessionId: id, frameSource: 'live', snapshot: null, laneEnd: 'gone' }));
+    await view.settle();
+    assert.ok(view.retry(), 'the pane says the session cannot be read');
+    await act(async () => view.retry().click());
+    await view.settle();
+    assert.deepEqual(reads, Array(asked).fill([id, { retry: true }]));
+    await act(async () => store.apply({ ...laneSnapshot(id), frameSource: 'replay' }));
+    await view.settle();
+    assert.ok(view.retry(), 'a stored read of a session that may be deleted brings nothing back');
+    await act(async () => store.apply({ ...laneSnapshot(id), frameSource: 'live' }));
+    await view.settle();
+    assert.equal(view.retry(), null);
+    assert.ok(view.text().includes(`answer ${id}`));
+  });
+}
 test('a jump to a record a window paged by scroll offsets does not hold: the session is shown at its end', async (t) => {
   const id = 'entry-jump-offsets';
   const view = await showPane(t, id);

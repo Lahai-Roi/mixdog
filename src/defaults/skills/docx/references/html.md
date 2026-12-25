@@ -7,7 +7,7 @@ The default route for a new designed Word document: the model writes HTML/CSS fo
 `office action:'author' path:<file.docx> script:<html> [overwrite:true] [mode:'portable'|'background'] [render:false]`
 
 - Returns `session`, `audit`, `logs` (what could not be carried — each names its element), and unless `render:false` the rendered pages with `render.reviewToken` and `render.compare`: one image per page, the browser's print of the HTML on the left, the Word render on the right.
-- The HTML is kept as `<file>.docx.mixdog-source.html`. **Default — fix by editing that file** and calling `author path:<file.docx>` with no `script` (no `overwrite` needed).
+- The HTML is kept as `<file>.docx.mixdog-source.html`. **Default — fix by editing that file** and calling `author path:<file.docx>` with no `script` (no `overwrite` needed while the session that wrote the file is open and the file unchanged; otherwise pass `overwrite:true`).
 - Refusals land nothing: `html_failed` names the cause (a missing `@page` size, a browser that could not start).
 - After landing, the document is an ordinary session: `batch` edits, `render`, `qa`, `finalize` as SKILL.md describes. A `<!-- BRIEF … -->` comment (`subject/audience/action`, `sources`, `facts`, optionally `concept` as free text) holds the document to its facts and asks the scored critique at finalize, as `design.brief` does.
 

@@ -31,6 +31,12 @@ pub struct SnapshotEntry {
     pub updated_at: i64,
 }
 
+impl SnapshotEntry {
+    pub fn pool(&self) -> Pool<'_> {
+        Pool { project_id: self.project_id.as_deref(), agent_id: self.agent_id.as_deref() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -215,15 +221,15 @@ async fn write(lane: DurabilityIo, data_dir: &Path, snapshot: Snapshot) -> Resul
 /// What a new session injects: common entries, then those of the `project_id`
 /// project, then the agent's own. The caller's byte budget cuts from the end.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SessionPayload {
+pub struct SessionPayload<'a> {
     pub project_id: Option<String>,
     pub revision: u64,
-    pub user_lines: Vec<String>,
+    pub user_entries: Vec<&'a SnapshotEntry>,
     /// Always empty (`core-memory-file.mjs:156`): generated records stay searchable and are never injected.
     pub db_lines: Vec<String>,
 }
 
-pub fn session_payload(snapshot: &Snapshot, project_id: Option<&str>, agent_id: &str) -> SessionPayload {
+pub fn session_payload<'a>(snapshot: &'a Snapshot, project_id: Option<&str>, agent_id: &str) -> SessionPayload<'a> {
     let agent = Some(js_trim(agent_id)).filter(|a| !a.is_empty());
     let rank = |entry: &SnapshotEntry| -> Option<u8> {
         if let Some(own) = entry.agent_id.as_deref() {
@@ -239,7 +245,7 @@ pub fn session_payload(snapshot: &Snapshot, project_id: Option<&str>, agent_id: 
     SessionPayload {
         project_id: project_id.map(str::to_owned),
         revision: snapshot.revision,
-        user_lines: picked.into_iter().map(|(_, entry)| entry.summary.clone()).collect(),
+        user_entries: picked.into_iter().map(|(_, entry)| entry).collect(),
         db_lines: Vec::new(),
     }
 }

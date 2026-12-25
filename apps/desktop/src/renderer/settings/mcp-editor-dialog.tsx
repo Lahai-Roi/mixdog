@@ -250,6 +250,8 @@ interface McpPayloadInput {
   envVars: string[];
   headers: PairRow[];
   envHeaders: PairRow[];
+  /** Which stored config the editor shows: the host refuses a save once another device replaced it. */
+  revision: unknown;
 }
 
 /** Validates the form and shapes the save payload for the chosen transport; throws the message the form shows. */
@@ -257,7 +259,7 @@ function buildMcpPayload(data: FormData, input: McpPayloadInput): RecordValue {
   const { editing, transport } = input;
   const field = (key: string) => String(data.get(key) || '').trim();
   const payload: RecordValue = {
-    ...(editing ? { originalName: input.originalName } : {}),
+    ...(editing ? { originalName: input.originalName, expectedRevision: input.revision } : {}),
     name: field('mcp-name'),
     type: transport,
   };
@@ -381,6 +383,7 @@ export function McpEditorDialog({
         envVars,
         headers,
         envHeaders,
+        revision: server?.revision,
       });
       setFormError('');
       void Promise.resolve(onSave(payload))

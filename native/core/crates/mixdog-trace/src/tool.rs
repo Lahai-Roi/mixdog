@@ -28,12 +28,41 @@ macro_rules! re {
 
 re!(REDACT_KEY, r"token|secret|password|passwd|credential|authorization|api[_-]?key", "i");
 re!(BODY_KEY, r"content|old_string|new_string|patch|rewrite", "i");
-re!(SECRET_ASSIGNMENT, r"((?:PASSWORD|SECRET|TOKEN|API_KEY|APIKEY)\s*=\s*)\S+", "gi");
-re!(BEARER_HEADER, r"(Authorization:\s*Bearer\s+)\S+", "gi");
-re!(SECRET_QUERY_PARAM, r"([?&](?:token|api[-_]?key|access[-_]?token|auth|password|secret)=)[^&\s#]+", "gi");
-re!(SECRET_LONG_FLAG, r"(--(?:password|token|secret|api[-_]?key)(?:\s+|=))\S+", "gi");
+// The engine backtracks: each pattern below starts at most one long scan per run of characters, so none takes quadratic time.
+// A comparison, an arrow and, after `= `, a call with only names in it and the like are code and stay; every other value may be a
+// secret, a literal in a call included.
+re!(
+    SECRET_ASSIGNMENT,
+    r#"((?:PASSWORD|SECRET|TOKEN|API_KEY|APIKEY)\s*=(?![=>])\s*)(?!\[redacted\](?:[&\s;,)'"]|$))(?!(?<=\s)(?:(?:await|new)\s+)?[A-Za-z_$][\w$]*(?:(?:\.|::)[\w$]+)*(?:\((?:[A-Za-z_$][\w$.]*(?:,\s*[A-Za-z_$][\w$.]*)*)?\)(?:\.await)?|\[(?:"[\w-]+"|'[\w-]+')\])[;,)?]*(?:\s|$)|(?:(?:process|self|this|import|os)\.|(?:null|undefined|none|true|false)(?![\w-])))\S+"#,
+    "gi"
+);
+re!(
+    BEARER_HEADER,
+    r"(Authorization:\s*(?:Bearer|Basic)\s+|\bAPI[-_]?KEY:\s*(?!(?:string|str|number|boolean|bool|any|unknown|null|undefined|none)(?![\w-])|(?:Option|Optional)[<\[]))\S+",
+    "gi"
+);
+re!(SECRET_QUERY_PARAM, r"([?&](?:[\w-]*(?:token|api[-_]?key|password|passwd|secret|signature)|auth|key|sig)=)[^&\s#]+", "gi");
+re!(ENCODED_QUERY_PARAM, r"([?&]([\w-]*%[\w%-]*)=)[^&\s#]+", "g");
+re!(SECRET_LONG_FLAG, r"((?<![\w-])--(?:[\w-]*[-_])?(?:password|token|secret|api[-_]?key|bearer|pat)(?:\s+|=))\S+", "gi");
+// Only known sign-in modes stay readable after `--auth`, and `--no-auth` takes no value.
+static SECRET_AUTH_FLAG: LazyLock<JsRegex> = LazyLock::new(|| {
+    const MODES: &str = r"none|anon|anonymous|basic|digest|ntlm|kerberos|negotiate|oauth(?:[0-9](?:\.[0-9])?)?|oidc|openid|pkce|saml(?:[0-9](?:\.[0-9])?)?|sso|mtls|tls|iam|sigv4|adc|interactive|browser|device(?:[-_]code)?|headless|default|auto|local|login|prompt|keychain|system|os|env|cli|stdin|netrc|azure[-_]cli|az[-_]cli|gcloud|aws[-_]sso|aws[-_]cli|gh[-_]cli|github[-_]cli|managed[-_]identity|workload[-_]identity|service[-_]account|service[-_]principal|client[-_]credentials|cert|certificate|ssh|gpg|cookie|cookies|session|passkey|webauthn";
+    let pattern = format!(
+        r#"((?<![\w-])--(?!no-)(?:[\w-]*[-_])?auth(?:\s+|=))(?!-)(?!(?:"(?:{MODES})"|'(?:{MODES})'|(?:{MODES}))(?:[\s;,)]|$))(?:"(?:\\.|[^"\\])*"[^\s;,)]*|'[^']*'[^\s;,)]*|\S+)"#
+    );
+    JsRegex::new_static(&pattern, "gi")
+});
 re!(SECRET_SHORT_FLAG, r"((?:^|\s)-p(?:\s+|=))\S+", "g");
-re!(URL_USERINFO, r"(:\/\/[^:/\s@]+:)[^@\s]+(@)", "g");
+re!(URL_USERINFO, r"(:\/\/[^:/\s@]*:)(?:(?!:\/\/)[^@\s])+(@)", "g");
+// The same in an address, where digits up to a slash are a port: the `@` of `http://localhost:3000/@vite/client` ends no password.
+re!(URL_ADDRESS_USERINFO, r"(:\/\/[^:/\s@\[]*:)(?!\d+[/?#])(?:(?!:\/\/)[^@\s])+(@)", "g");
+// A web address needs no user name, so a lone one is a token.
+re!(URL_LONE_USER, r"(https?:\/\/)[^:/\s@?#]+(:?@)", "gi");
+re!(
+    BARE_TOKEN,
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})|(?<![\w-])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}",
+    "g"
+);
 re!(ERROR_PREFIX, r"^Error:\s*", "i");
 
 /// `text.replace(re, '$1[redacted]')`.
@@ -41,28 +70,55 @@ fn redact_with(text: &str, re: &JsRegex) -> String {
     re.replace_all_with(text, |c| format!("{}[redacted]", c.get(1).unwrap_or("")))
 }
 
-fn redact_userinfo(text: &str) -> String {
-    URL_USERINFO.replace_all_with(text, |c| format!("{}[redacted]{}", c.get(1).unwrap_or(""), c.get(2).unwrap_or("")))
+fn redact_userinfo(text: &str, re: &JsRegex) -> String {
+    re.replace_all_with(text, |c| format!("{}[redacted]{}", c.get(1).unwrap_or(""), c.get(2).unwrap_or("")))
 }
 
-/// `_redactShellCommand`.
+fn redact_bare_tokens(text: &str) -> String {
+    BARE_TOKEN.replace_all_with(text, |_| "[redacted]".to_owned())
+}
+
+/// The credential-named query parameters, a name written with percent escapes included.
+fn redact_query(text: &str) -> String {
+    ENCODED_QUERY_PARAM.replace_all_with(&redact_with(text, &SECRET_QUERY_PARAM), |c| {
+        let (whole, start) = (c.get(0).unwrap_or(""), c.get(1).unwrap_or(""));
+        let named = format!("?{}=x", percent_decoded(c.get(2).unwrap_or("")));
+        if SECRET_QUERY_PARAM.is_match(&named) { format!("{start}[redacted]") } else { whole.to_owned() }
+    })
+}
+
+fn percent_decoded(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let escaped = after.get(..2).filter(|_| first == b'%').and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        out.push(escaped.unwrap_or(first));
+        rest = if escaped.is_some() { &after[2..] } else { after };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `_redactShellCommand`. The query parameters go first: an assignment (`token=`) runs to the next space, over the parameters behind it.
 pub fn redact_shell_command(cmd: &str) -> String {
-    let mut out = redact_with(cmd, &SECRET_ASSIGNMENT);
+    let mut out = redact_with(&redact_query(cmd), &SECRET_ASSIGNMENT);
     out = redact_with(&out, &BEARER_HEADER);
-    out = redact_with(&out, &SECRET_LONG_FLAG);
+    out = redact_with(&redact_with(&out, &SECRET_LONG_FLAG), &SECRET_AUTH_FLAG);
     out = redact_with(&out, &SECRET_SHORT_FLAG);
-    out = redact_userinfo(&out);
-    redact_with(&out, &SECRET_QUERY_PARAM)
+    redact_bare_tokens(&redact_userinfo(&redact_userinfo(&out, &URL_USERINFO), &URL_LONE_USER))
 }
 
 /// `_redactLogText` (a non-string is the empty text).
 pub fn redact_log_text(text: &str) -> String {
+    redact_userinfo(&redact_with(&redact_argument(text), &SECRET_SHORT_FLAG), &URL_USERINFO)
+}
+
+/// The credentials of an argument that is no command line: a bare `-p` there is text like any other.
+fn redact_argument(text: &str) -> String {
     let mut out = redact_with(text, &BEARER_HEADER);
-    out = redact_with(&out, &SECRET_QUERY_PARAM);
+    out = redact_query(&out);
     out = redact_with(&out, &SECRET_ASSIGNMENT);
-    out = redact_with(&out, &SECRET_LONG_FLAG);
-    out = redact_with(&out, &SECRET_SHORT_FLAG);
-    redact_userinfo(&out)
+    out = redact_with(&redact_with(&out, &SECRET_LONG_FLAG), &SECRET_AUTH_FLAG);
+    redact_bare_tokens(&redact_userinfo(&redact_userinfo(&out, &URL_ADDRESS_USERINFO), &URL_LONE_USER))
 }
 
 fn tool_arg_keys(tool: &str) -> Option<&'static [&'static str]> {
@@ -102,6 +158,9 @@ fn own_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
+/// How much of a text argument is redacted: far more than the part shown of it, so that a long file text costs no more.
+const REDACTED_HEAD: usize = 4096;
+
 /// `compactTraceArgValue`.
 fn compact_arg_value(value: &Value, key: &str, depth: usize) -> Value {
     if REDACT_KEY.is_match(key) {
@@ -110,9 +169,11 @@ fn compact_arg_value(value: &Value, key: &str, depth: usize) -> Value {
     match value {
         Value::Null | Value::Number(_) | Value::Bool(_) => value.clone(),
         Value::String(s) => {
-            let text = if key == "command" { redact_shell_command(s) } else { s.clone() };
+            let head = slice_utf16(s, REDACTED_HEAD);
+            let text = if key == "command" { redact_shell_command(&head) } else { redact_argument(&head) };
             let limit = if BODY_KEY.is_match(key) { 60 } else { 180 };
-            if mixdog_js::utf16_len(&text) > limit { Value::String(format!("{}...", slice_utf16(&text, limit))) } else { Value::String(text) }
+            let cut = head.len() < s.len() || mixdog_js::utf16_len(&text) > limit;
+            if cut { Value::String(format!("{}...", slice_utf16(&text, limit))) } else { Value::String(text) }
         }
         Value::Array(list) => {
             if depth >= 2 {

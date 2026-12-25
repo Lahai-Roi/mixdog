@@ -5,6 +5,7 @@ mod content_ops;
 mod forms;
 mod links;
 mod ocr;
+mod page_files;
 mod pixels;
 mod written;
 

@@ -12,12 +12,13 @@ async function settle() {
   for (let index = 0; index < 8; index++) await flush();
 }
 
-function fixture(t, { tabs, dialog, leave, pixelRatio, screenshot, video } = {}) {
+function fixture(t, { tabs, dialog, leave, pixelRatio, cssLayout, screenshot, video } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const state = new BrowserGuestStateStore();
   const changes = [];
   const frames = [];
   const calls = [];
+  const counts = { waitForInitialDocument: 0, guestDebugger: 0 };
   const dispatched = [];
   const geometries = [];
   const pictures = [];
@@ -52,8 +53,11 @@ function fixture(t, { tabs, dialog, leave, pixelRatio, screenshot, video } = {})
     cdp: {
       bounded: (promise) => promise,
       waitForIdle: async () => {},
-      waitForInitialDocument: async () => {},
+      waitForInitialDocument: async () => {
+        counts.waitForInitialDocument += 1;
+      },
       guestDebugger: async (guest) => {
+        counts.guestDebugger += 1;
         await gates.debugger;
         return ports.get(guest);
       },
@@ -62,7 +66,11 @@ function fixture(t, { tabs, dialog, leave, pixelRatio, screenshot, video } = {})
         await gates.call?.(guest, method, params);
         // The page's layout metrics: its device pixel ratio, when a test sets one.
         if (method === 'Page.getLayoutMetrics' && pixelRatio) {
-          return { cssVisualViewport: { clientWidth: 100 }, visualViewport: { clientWidth: 100 * pixelRatio } };
+          const width = cssLayout?.width ?? 100;
+          return {
+            cssVisualViewport: cssLayout ? { clientWidth: width, clientHeight: cssLayout.height } : { clientWidth: width },
+            visualViewport: { clientWidth: width * pixelRatio },
+          };
         }
         if (method === 'Page.captureScreenshot' && screenshot) return { data: screenshot };
         return {};
@@ -139,6 +147,7 @@ function fixture(t, { tabs, dialog, leave, pixelRatio, screenshot, video } = {})
     changes,
     frames,
     calls,
+    counts,
     dispatched,
     viewports,
     gates,
@@ -1489,4 +1498,126 @@ test('input for a superseded document is rejected, current input is dispatched',
     f.remote.remoteBrowserControl('s', { ...wheel, documentId: browserDocumentId(f.state, f.a) }),
     /page changed/
   );
+});
+
+test('B3: idle watch ticks skip redundant reconcile and debugger lookup while focus reads continue under non-blocking prompts', async (t) => {
+  const shown = { dialog: undefined };
+  let answer = '1:';
+  const f = fixture(t, { dialog: () => shown.dialog });
+  pageFocus(f.portOf(f.a), () => ({ result: { value: answer } }));
+  await f.remote.remoteBrowserStream('s', SIZE);
+  f.screencastFrame(f.a);
+  await f.advance(150);
+  assert.equal(f.frames.at(-1).focusedField.secret, false);
+  const waitsBefore = f.counts.waitForInitialDocument;
+  const dbgBefore = f.counts.guestDebugger;
+  // 15 idle watch ticks (2.25 s): no redundant waitForInitialDocument or guestDebugger calls.
+  await f.advance(2_250);
+  assert.equal(f.counts.waitForInitialDocument - waitsBefore, 0, 'idle ticks skip waitForInitialDocument');
+  assert.equal(f.counts.guestDebugger - dbgBefore, 0, 'idle ticks skip guestDebugger');
+
+  // A permission request does not stop the page: focus moving to a password field must still mask immediately.
+  shown.dialog = {
+    id: 'perm_1',
+    type: 'permission',
+    message: '',
+    permission: { origin: 'https://a.test', kind: 'notifications' },
+  };
+  await f.remote.remoteBrowserStream('s', SIZE);
+  answer = '2:password';
+  await f.advance(200);
+  assert.equal(f.frames.at(-1).focusedField.secret, true, 'password field is masked under a permission request');
+
+  // A dismissed notice does not stop the page either: focus moving to a new password field must still mask immediately.
+  shown.dialog = { id: 'prompt_2', type: 'dismissed', message: '' };
+  answer = '3:';
+  await f.advance(200);
+  await f.advance(200);
+  assert.equal(f.frames.at(-1).focusedField.secret, false);
+  answer = '4:password';
+  await f.advance(200);
+  await f.advance(200);
+  assert.equal(f.frames.at(-1).focusedField.secret, true, 'password field is masked under a dismissed notice');
+});
+
+test('B5: HiDPI screenshot mode keeps full-size screencast so a small repaint after a screenshot is not lost as identical bytes', async (t) => {
+  let shotCount = 0;
+  let startedParams = null;
+  const f = fixture(t, {
+    pixelRatio: 2.625,
+    cssLayout: { width: 411, height: 782 },
+    screenshot: 'SHOT',
+  });
+  const baseCall = f.gates.call;
+  f.gates.call = async (guest, method, params) => {
+    if (method === 'Page.startScreencast') startedParams = params;
+    if (method === 'Page.captureScreenshot') shotCount += 1;
+    await baseCall?.(guest, method, params);
+  };
+  await f.remote.remoteBrowserStream('s', { maxWidth: 1080, maxHeight: 2100 });
+  assert.deepEqual(startedParams, { format: 'jpeg', quality: 50, maxWidth: 1080, maxHeight: 2100 });
+
+  // Fake screencast encoder: at a small size (< 411 px) a small typed character compresses to the exact same bytes;
+  // at full size it produces distinct bytes.
+  const encodeScreencast = (revision) =>
+    startedParams.maxWidth < 411 || startedParams.maxHeight < 411 ? 'TINY_SAME' : `FULL_REV_${revision}`;
+
+  f.screencastFrame(f.a, 1, { deviceWidth: 411, deviceHeight: 782 }, encodeScreencast(1));
+  await f.advance(100);
+  assert.equal(shotCount, 1, 'initial paint captured by screenshot');
+
+  // After the screenshot (`run.refreshed === true`), a small page change paints (e.g. one typed character).
+  f.screencastFrame(f.a, 2, { deviceWidth: 411, deviceHeight: 782 }, encodeScreencast(2));
+  await f.advance(100);
+  assert.equal(shotCount, 2, 'small change after screenshot must not be dropped as identical screencast bytes');
+});
+
+test('late pacing restart rejection behind an open dialog keeps the run alive so the next tick masks a password field', async (t) => {
+  const shown = { dialog: undefined };
+  let answer = '1:';
+  let rejectRestart = null;
+  let blockStart = false;
+  const f = fixture(t, { dialog: () => shown.dialog });
+  pageFocus(f.portOf(f.a), () => ({ result: { value: answer } }));
+  const baseCall = f.gates.call;
+  let startCount = 0;
+  f.gates.call = async (guest, method, params) => {
+    if (method === 'Page.startScreencast') {
+      startCount += 1;
+      if (startCount === 2) {
+        await new Promise((_resolve, reject) => {
+          rejectRestart = reject;
+        });
+        return;
+      }
+      if (blockStart) throw new Error('blocked behind open dialog');
+    }
+    await baseCall?.(guest, method, params);
+  };
+
+  await f.remote.remoteBrowserStream('s', SIZE);
+  await f.advance(200);
+  await f.advance(200);
+  assert.equal(f.frames.at(-1).focusedField.secret, false);
+
+  // Trigger a 4-frame burst so pace.full becomes true and releaseFrames starts a pacing restart.
+  for (let i = 1; i <= 4; i += 1) {
+    f.screencastFrame(f.a, i, { deviceWidth: 800, deviceHeight: 600 }, `FRAME_${i}`);
+  }
+  shown.dialog = { id: 'dlg_1', type: 'alert', message: 'Hold' };
+  blockStart = true;
+  await f.advance(100);
+  await f.advance(100);
+  assert.ok(rejectRestart, 'pacing restart is in flight behind the dialog');
+
+  // The restart rejects late (e.g. after 12 s timeout behind the dialog): the run must stay alive.
+  rejectRestart(new Error('CDP request timed out'));
+  await settle();
+
+  // Focus moves to a password field: because the run stayed attached, the next tick reads and masks it.
+  answer = '2:password';
+  await f.advance(200);
+  await f.advance(200);
+  assert.equal(startCount, 2, 'run stayed attached without restarting screencast');
+  assert.equal(f.frames.at(-1).focusedField.secret, true, 'masked password field is reported at the next tick');
 });

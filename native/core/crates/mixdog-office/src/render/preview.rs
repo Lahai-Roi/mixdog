@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
+use mixdog_fsio::Unlaned;
 use mixdog_js::{json_number, json_stringify, to_number_of, value_to_string};
 use mixdog_office_base::data_dir::resolve_path;
 use mixdog_office_base::values::{sha256, truthy};
@@ -18,12 +20,20 @@ use serde_json::{Map, Value, json};
 use super::RenderEngine;
 use super::page_cache::{PageSignature, complete_page_coverage, reusable_pptx_pages};
 use crate::session::registry::lock;
+use crate::session::working_copy::{holds_own_file, note_own_write};
 use crate::session::{Backend, Mode, SessionHandle};
 
 /// A deck draws at most this many explicit pages.
 const MAX_DECK_PAGES: usize = 12;
 const DEFAULT_MAX_WIDTH: f64 = 1400.0;
 const ABORTED: &str = "This operation was aborted";
+
+/// What a drawing wrote into the document itself (the page numbers of a contents field): the fingerprints of the file right before and
+/// of what was written.
+pub struct Rewritten {
+    pub before: Option<String>,
+    pub after: String,
+}
 
 /// The facts of a session a render reads, taken once under the session's lock (the lock is never held across an engine call).
 pub struct View {
@@ -34,9 +44,13 @@ pub struct View {
     pub target: String,
     pub data_dir: PathBuf,
     pub snapshot_version: u64,
+    /// The target is the user's own file: a drawing leaves nothing in it.
+    pub reads_source: bool,
     pub cancel: Option<CancellationToken>,
     /// `cacheable(session)`: owned and not on screen, so a render of an unchanged version is still true.
     pub cacheable: bool,
+    /// Set by the drawing, whether it then succeeds or not.
+    pub rewritten: Mutex<Option<Rewritten>>,
 }
 
 impl View {
@@ -50,11 +64,13 @@ impl View {
             target: session.target.clone(),
             data_dir: session.data_dir.clone(),
             snapshot_version: session.snapshot_version,
+            reads_source: session.reads_source,
             cancel: session.active_signal.clone(),
             cacheable: session.mode != Mode::Visible
                 && session.mode != Mode::Attach
                 && session.com.ownership.as_deref() == Some("owned")
                 && session.com.visible != Some(true),
+            rewritten: Mutex::default(),
         }
     }
 
@@ -262,16 +278,17 @@ pub async fn render_office_preview<E: RenderEngine>(
         }
         _ => None,
     };
-    let output_path = Path::new(&requested.output);
-    if let Some(parent) = output_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    let asked = Path::new(&requested.output);
+    if let Some(parent) = asked.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         engine.make_directory(parent).await?;
     }
     clear_review(handle);
-    export_if_stale(engine, handle, &view, &requested, incremental).await?;
+    // The file really written: `output` keeps the name asked for, which is what a later call is compared with.
+    let written = export_if_stale(engine, handle, &view, asked, incremental).await?;
     let rendered = match &by_page {
-        Some(deck) => rasterize_deck(engine, &view, &requested, deck, &mut retained).await?,
+        Some(deck) => rasterize_deck(engine, &view, &written, requested.max_width, deck, &mut retained).await?,
         None => {
-            let drawn = engine.rasterize(output_path, requested.pages.as_deref(), requested.max_width, view.cancel.clone()).await?;
+            let drawn = engine.rasterize(&written, requested.pages.as_deref(), requested.max_width, view.cancel.clone()).await?;
             Rendered {
                 page_count: drawn.get("pageCount").cloned().unwrap_or(Value::Null),
                 images: drawn.get("images").and_then(Value::as_array).cloned().unwrap_or_default(),
@@ -281,7 +298,7 @@ pub async fn render_office_preview<E: RenderEngine>(
     };
     let version = lock(handle).snapshot_version;
     let token = review_token(&view, version, &rendered.page_count, rendered.coverage.as_ref(), &rendered.images);
-    let result = preview_result(&view, &requested, &rendered, &token, by_page.as_ref());
+    let result = preview_result(&view, &written, &rendered, &token, by_page.as_ref());
     record_review(handle, &view, &requested, &rendered, version, token, &result);
     if let Some(signatures) = &signatures {
         remember_pages(handle, &view, &requested, signatures, &mut retained, &rendered.images);
@@ -313,33 +330,48 @@ fn clear_review(handle: &SessionHandle) {
     session.caches.page_render = None;
 }
 
-async fn export_if_stale<E: RenderEngine>(engine: &E, handle: &SessionHandle, view: &View, requested: &Request, incremental: bool) -> Result<(), String> {
-    let output_path = Path::new(&requested.output);
-    let export_key = format!("{}\0{}\0{}", view.target, view.snapshot_version, requested.output);
+/// The PDF of the document as it is now: the one drawn before while nothing changed, else a new one.
+async fn export_if_stale<E: RenderEngine>(engine: &E, handle: &SessionHandle, view: &View, asked: &Path, incremental: bool) -> Result<PathBuf, String> {
+    let export_key = |written: &Path| format!("{}\0{}\0{}", view.target, view.snapshot_version, written.display());
+    let expected = engine.render_target(view, asked).await?;
     let previous_key = lock(handle).caches.preview_export_key.clone();
-    if !incremental || previous_key.as_deref() != Some(export_key.as_str()) || !engine.exists(output_path).await {
-        lock(handle).caches.preview_export_key = None;
-        engine.note().note_write(output_path);
-        engine.export_document(view, output_path).await?;
-        if incremental {
-            lock(handle).caches.preview_export_key = Some(export_key);
-        }
+    if incremental && previous_key == Some(export_key(&expected)) && engine.exists(&expected).await {
+        return Ok(expected);
     }
-    Ok(())
+    lock(handle).caches.preview_export_key = None;
+    engine.note().note_write(&expected);
+    // PowerPoint saves the deck to export it again, and nobody else writes a file Office holds.
+    let office_own = view.backend == Backend::MicrosoftOfficeCom && view.cacheable && holds_own_file(&Unlaned, handle);
+    let exported = engine.export_document(view, asked).await;
+    let rewritten = view.rewritten.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(Rewritten { before, after }) = rewritten {
+        let mut session = lock(handle);
+        // The session's own file is so still; one somebody saved while the document was drawn is theirs.
+        session.written = if session.written == before { session.written.as_ref().map(|_| after) } else { None };
+    }
+    let written = exported?;
+    if office_own {
+        note_own_write(&Unlaned, handle);
+    }
+    if incremental {
+        lock(handle).caches.preview_export_key = Some(export_key(&written));
+    }
+    Ok(written)
 }
 
 /// Draws the wanted pages of a deck that are not already retained from the render before, and adds them to `retained`.
 async fn rasterize_deck<E: RenderEngine>(
     engine: &E,
     view: &View,
-    requested: &Request,
+    written: &Path,
+    max_width: f64,
     deck: &ByPage<'_>,
     retained: &mut HashMap<usize, Value>,
 ) -> Result<Rendered, String> {
     let fresh = if deck.missing.is_empty() {
         json!({ "pageCount": deck.signatures.len(), "images": [] })
     } else {
-        engine.rasterize(Path::new(&requested.output), Some(deck.missing.as_slice()), requested.max_width, view.cancel.clone()).await?
+        engine.rasterize(written, Some(deck.missing.as_slice()), max_width, view.cancel.clone()).await?
     };
     if fresh.get("pageCount").and_then(Value::as_f64) != Some(deck.signatures.len() as f64) {
         return Err("Rendered page count differs from the current presentation".to_owned());
@@ -405,12 +437,12 @@ fn remember_pages(
 
 /// The result a render returns: the drawn pages (with their pixels kept aside under `_images`), and for a deck drawn page by page
 /// which slides were redrawn, reused and identified.
-fn preview_result(view: &View, requested: &Request, rendered: &Rendered, token: &str, by_page: Option<&ByPage<'_>>) -> Value {
+fn preview_result(view: &View, written: &Path, rendered: &Rendered, token: &str, by_page: Option<&ByPage<'_>>) -> Value {
     let Rendered { page_count, images: rendered_images, coverage } = rendered;
     let mut result = Map::new();
     result.insert("session".to_owned(), Value::String(view.id.clone()));
     result.insert("backend".to_owned(), Value::String(view.backend.as_str().to_owned()));
-    result.insert("output".to_owned(), Value::String(requested.output.clone()));
+    result.insert("output".to_owned(), Value::String(written.to_string_lossy().into_owned()));
     result.insert("format".to_owned(), Value::String("pdf".to_owned()));
     if let Some(renderer) = renderer_name(view) {
         result.insert("renderer".to_owned(), Value::String(renderer.to_owned()));

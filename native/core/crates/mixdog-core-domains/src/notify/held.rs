@@ -38,14 +38,15 @@ pub fn held_request_push_text(agent_name: &str) -> String {
 
 /// The desktop service's held-request notifier: asks who is listening, plans the push and hands it to the
 /// relay. A device whose PC-in-use preference holds it waits `DESKTOP_HOLD_MS`, then gets it unless
-/// the notifier was switched off meanwhile; a request is never "seen on screen", so nothing else
-/// cancels the hold.
+/// the notifier was switched off or the request was answered meanwhile.
 pub struct HeldPushNotifier {
     engine: Arc<NotificationEngine>,
     audience: Arc<dyn AudienceSource>,
     sink: Arc<dyn PushSink>,
     /// `isEnabled`: off once the host is closing.
     enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether the request with this id still waits for an answer.
+    pending: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// `onError`: `[mixdog-remote-push] <detail>` in the daemon log.
     log: Arc<dyn Fn(&str) + Send + Sync>,
@@ -57,10 +58,11 @@ impl HeldPushNotifier {
         audience: Arc<dyn AudienceSource>,
         sink: Arc<dyn PushSink>,
         enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+        pending: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Arc<Self> {
-        Arc::new(Self { engine, audience, sink, enabled, now_ms, log })
+        Arc::new(Self { engine, audience, sink, enabled, pending, now_ms, log })
     }
 
     /// `onHeldRequest`: the push runs on its own task, so the hold never waits for a phone. Called
@@ -79,6 +81,11 @@ impl HeldPushNotifier {
         }
     }
 
+    /// Asked before every push: a push takes a while, and the request may be answered during the one before.
+    fn due(&self, held: &HeldRequestEvent) -> bool {
+        (self.enabled)() && (self.pending)(&held.request_id)
+    }
+
     async fn deliver(&self, held: &HeldRequestEvent) {
         let conversation = Conversation::of(&held.session_id, &SessionFields::default());
         let audience = self.audience.audience(&held.session_id).await;
@@ -86,7 +93,12 @@ impl HeldPushNotifier {
         let mut waiting = HashSet::new();
         for request in &plan.pushes {
             match request.schedule {
-                PushSchedule::Now => self.send(request).await,
+                PushSchedule::Now => {
+                    if !self.due(held) {
+                        return;
+                    }
+                    self.send(request).await;
+                }
                 PushSchedule::HoldUntil(_) => {
                     waiting.insert(request.device_id.clone());
                 }
@@ -96,14 +108,14 @@ impl HeldPushNotifier {
             return;
         }
         mixdog_rt::time::sleep(Duration::from_millis(DESKTOP_HOLD_MS)).await;
-        if !(self.enabled)() {
-            return;
-        }
         // The second look asks nothing of this PC's activity: the held devices hear it now.
         let mut audience = self.audience.audience(&held.session_id).await;
         audience.desktop_active = false;
         let plan = self.engine.on_held_request(held, &conversation, &audience, (self.now_ms)());
         for request in plan.pushes.iter().filter(|request| waiting.contains(&request.device_id)) {
+            if !self.due(held) {
+                return;
+            }
             self.send(request).await;
         }
     }
@@ -140,6 +152,8 @@ mod tests {
     struct Relay {
         sent: Mutex<Vec<PushRequest>>,
         fail: AtomicBool,
+        /// The request is answered on the PC while a push is on its way.
+        answered_by_push: Mutex<Option<Arc<AtomicBool>>>,
     }
 
     #[async_trait]
@@ -149,6 +163,9 @@ mod tests {
                 return Err("The relay is not connected right now.".to_owned());
             }
             self.sent.lock().unwrap().push(request.clone());
+            if let Some(pending) = self.answered_by_push.lock().unwrap().as_ref() {
+                pending.store(false, Ordering::SeqCst);
+            }
             Ok(())
         }
 
@@ -160,6 +177,7 @@ mod tests {
     struct Rig {
         relay: Arc<Relay>,
         on: Arc<AtomicBool>,
+        pending: Arc<AtomicBool>,
         logs: Arc<Mutex<Vec<String>>>,
         notifier: Arc<HeldPushNotifier>,
     }
@@ -170,6 +188,7 @@ mod tests {
         let listeners = Arc::new(Listeners(Mutex::new(audience)));
         let relay = Arc::new(Relay::default());
         let on = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicBool::new(true));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let notifier = HeldPushNotifier::new(
             Arc::new(engine()),
@@ -179,13 +198,17 @@ mod tests {
                 let on = on.clone();
                 move || on.load(Ordering::SeqCst)
             }),
+            Arc::new({
+                let pending = pending.clone();
+                move |id: &str| id == "held_1" && pending.load(Ordering::SeqCst)
+            }),
             Arc::new(|| 1_800_000_000_000),
             Arc::new({
                 let logs = logs.clone();
                 move |line: &str| logs.lock().unwrap().push(line.to_owned())
             }),
         );
-        Rig { relay, on, logs, notifier }
+        Rig { relay, on, pending, logs, notifier }
     }
 
     fn phone(id: &str) -> PairedDevice {
@@ -248,6 +271,30 @@ mod tests {
         tokio::time::advance(Duration::from_millis(DESKTOP_HOLD_MS)).await;
         run_tasks().await;
         assert!(rig.relay.sent.lock().unwrap().is_empty(), "the hold ended with the notifier off");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_is_not_asked_for_a_request_the_pc_answered_during_the_hold() {
+        let rig = rig_held();
+        rig.notifier.notify(held());
+        run_tasks().await;
+        rig.pending.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_millis(DESKTOP_HOLD_MS)).await;
+        run_tasks().await;
+        assert!(rig.relay.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_during_the_first_push_spares_the_other_phones() {
+        for desktop_active in [false, true] {
+            let rig = rig(vec![phone("phone-a"), phone("phone-b")], desktop_active);
+            *rig.relay.answered_by_push.lock().unwrap() = Some(rig.pending.clone());
+            rig.notifier.notify(held());
+            run_tasks().await;
+            tokio::time::advance(Duration::from_millis(DESKTOP_HOLD_MS)).await;
+            run_tasks().await;
+            assert_eq!(rig.relay.sent.lock().unwrap().len(), 1, "the PC in use: {desktop_active}");
+        }
     }
 
     fn rig_held() -> Rig {

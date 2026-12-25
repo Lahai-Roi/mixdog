@@ -1,6 +1,6 @@
 import { requiredProjectRecoveryRequest } from '../shared/project-recovery';
 import { requiredString } from '../shared/remote-arguments';
-import { joinPages, rpc } from './remote-protocol-files';
+import { joinPages, rpc } from './remote-rpc-helpers';
 import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
 
 /** `LOCAL_PATH_CONCURRENCY` and `LOCAL_PATH_TIMEOUT_MS` (remote-methods.ts:646-647): paths are described a few at a time, each with its

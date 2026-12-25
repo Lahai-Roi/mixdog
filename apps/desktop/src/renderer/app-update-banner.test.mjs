@@ -239,6 +239,12 @@ test('settings view mirrors the host updater rows', () => {
   assert.deepEqual(view(null), ['0.1.17', '0.1.17', null, 'Check for update', false]);
   assert.deepEqual(view({ ...base, status: 'up-to-date' }), ['1.3.2', '1.4.0', null, 'Up to date', false]);
   assert.deepEqual(view({ ...base, status: 'checking' }), ['1.3.2', '1.4.0', null, 'Checking for update…', true]);
+  assert.deepEqual(
+    view({ ...base, status: 'available', auto: true, waiting: true }),
+    ['1.3.2', '1.4.0', 'start', 'Update to v1.4.0', false],
+    'an automatic download that waits for Wi-Fi can be started over mobile data'
+  );
+  assert.equal(appUpdateView({ ...base, status: 'available', auto: true, waiting: true }), null, 'and shows no toast');
   // dismissed is ignored: the update can always be started from settings
   assert.deepEqual(view({ ...base, status: 'available', dismissed: true }), [
     '1.3.2',
@@ -276,6 +282,33 @@ test('settings view mirrors the host updater rows', () => {
     "Couldn't check for updates"
   );
   assert.equal(phoneAppUpdateView({ ...base, status: 'up-to-date' }).note, '');
+});
+
+test('an update that waits for Wi-Fi: Check now works, and the rail offers it instead of a download at 0%', async (t) => {
+  const waits = { ...base, status: 'available', auto: true, waiting: true, receivedBytes: 0, totalBytes: 4 };
+  const calls = [];
+  const native = {
+    platform: 'android',
+    version: '1.3.2',
+    call: (method, args) => {
+      calls.push([method, args]);
+      return Promise.resolve(method === 'startAppUpdate' ? { ...base, status: 'downloading' } : waits);
+    },
+  };
+  const { root, document } = mount(t, native);
+  let rail;
+  function Both() {
+    rail = useRailUpdate(undefined, undefined, () => {});
+    return React.createElement(PhoneUpdatePanel);
+  }
+  await act(async () => root.render(React.createElement(Both)));
+  assert.equal(rail.kind, 'available');
+  const check = document.querySelector('.settings-resource-actions button');
+  assert.equal(check.disabled, false);
+  await act(async () => check.click());
+  assert.deepEqual(calls.at(-1), ['getAppUpdate', { check: true }]);
+  await act(async () => rail.press());
+  assert.equal(calls.at(-1)[0], 'startAppUpdate');
 });
 
 for (const [name, native] of [

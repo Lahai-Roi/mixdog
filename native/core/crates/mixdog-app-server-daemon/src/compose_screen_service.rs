@@ -2,16 +2,22 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::poll_fn;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::Weak;
+use std::task::Poll;
+use std::time::Duration;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use mixdog_app_protocol::v2::screen_indicator::ScreenIndicatorParams;
 use mixdog_app_protocol::v2::screen_indicator::ScreenIndicatorState;
 use mixdog_core::run_host::native_tools::ComputerSessionPool;
@@ -63,12 +69,18 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::PcHelper;
+use crate::connection_close::ConnectionOwner;
 use crate::live_view::PhoneScreens;
 use crate::live_view::ScreenEnd;
 
 /// The widest picture asked of the desktop for the phone's screen, and its JPEG quality.
 const PIXELS_MAX_WIDTH: u32 = 1_920;
 const PIXELS_QUALITY: u32 = 70;
+
+const INDICATOR: Method = Method("host/screen/indicator");
+/// The longest a session goes on while the desktop has not said that it shows its pill: as long as the desktop leaves one without a pill
+/// that died (`retryMs` in `remote-screen/screen-indicator-core.ts`).
+const SHOW_ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -117,6 +129,8 @@ pub(super) struct ScreenService {
     registry: Arc<DeviceRegistry>,
     /// The connections granted now: a grant is made once however many screen signals the connection sends.
     granted: Mutex<HashSet<u64>>,
+    /// The desktop that shows the pill.
+    host: Arc<dyn HostChannel>,
     stops: Arc<IndicatorStops>,
     /// Where the sessions report to the live view, once it binds them.
     sink: Arc<SinkCell>,
@@ -140,11 +154,11 @@ impl ScreenService {
                 Arc::new(move || Arc::new(DesktopIndicator::new(host.clone(), stops.clone())) as Arc<dyn ScreenIndicatorPort>)
             },
             pc_access: Some(Arc::new(CorePcAccess { service: pc_access, admin: Arc::new(AccountAdmin::default()) })),
-            pixels: Some(Arc::new(HostPixels { desktop: host, blobs, origin: Instant::now() })),
+            pixels: Some(Arc::new(HostPixels { desktop: host.clone(), blobs, origin: Instant::now() })),
             sink: sink.clone(),
             log: Arc::new(screen_log),
         }));
-        Arc::new(Self { sources, registry, granted: Mutex::default(), stops, sink })
+        Arc::new(Self { sources, registry, granted: Mutex::default(), host, stops, sink })
     }
 
     pub(super) async fn stop_for_quit(&self) {
@@ -240,100 +254,185 @@ impl ScreenEvents for ScreenService {
     }
 }
 
+impl ConnectionOwner for ScreenService {
+    /// The desktop closes the pill with its connection: a session it showed there would go on with no Stop at this PC, so it ends.
+    fn connection_closed(&self, _connection: ConnectionId) {
+        self.stops.detached(self.host.claim_generation(HostCapability::Browser, INDICATOR));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The pill
 
-/// The Stop of each session's place on the pill, by the display it shows (one session per display).
+type OnStop = Arc<dyn Fn() + Send + Sync>;
+
+struct Place {
+    stop: OnStop,
+    /// The desktop's claim that shows it, once it said so ([`HostChannel::claim_generation`]).
+    claim: Option<Option<u64>>,
+}
+
+/// One request to the desktop, a `show` with its session's Stop.
+type PillRequest = (ScreenIndicatorParams, Option<OnStop>);
+
+/// The Stop of each session's place on the pill, by the display it shows (one session per display), and the requests of every session:
+/// the desktop knows a place by its display only, so they go out in the order made, whichever session made them.
 #[derive(Default)]
 pub(super) struct IndicatorStops {
-    stops: Mutex<HashMap<String, Arc<dyn Fn() + Send + Sync>>>,
+    stops: Mutex<HashMap<String, Place>>,
+    queue: Mutex<Option<mpsc::UnboundedSender<PillRequest>>>,
 }
 
 impl IndicatorStops {
-    fn set(&self, screen_id: &str, stop: Arc<dyn Fn() + Send + Sync>) {
-        lock(&self.stops).insert(screen_id.to_owned(), stop);
+    /// The session of `stop` takes the display's place and has it shown.
+    fn show(self: &Arc<Self>, host: &Arc<dyn HostChannel>, params: ScreenIndicatorParams, stop: OnStop) {
+        let mut stops = lock(&self.stops);
+        stops.insert(params.screen_id.clone(), Place { stop: stop.clone(), claim: None });
+        self.send(host, (params, Some(stop)));
     }
 
-    /// Forgets `stop` of `screen_id`, unless a newer session took the display since.
-    fn clear(&self, screen_id: &str, stop: &Arc<dyn Fn() + Send + Sync>) {
+    /// `params` of the session of `stop`, dropped once a newer session has the display's place: it would change that one's pill.
+    fn change(self: &Arc<Self>, host: &Arc<dyn HostChannel>, params: ScreenIndicatorParams, stop: &OnStop) {
         let mut stops = lock(&self.stops);
-        if stops.get(screen_id).is_some_and(|held| Arc::ptr_eq(held, stop)) {
-            stops.remove(screen_id);
+        if !stops.get(&params.screen_id).is_some_and(|held| Arc::ptr_eq(&held.stop, stop)) {
+            return;
+        }
+        if matches!(params.state, ScreenIndicatorState::Hide) {
+            stops.remove(&params.screen_id);
+        }
+        self.send(host, (params, None));
+    }
+
+    /// Called with `stops` held, so the requests are queued in the order the places changed.
+    fn send(self: &Arc<Self>, host: &Arc<dyn HostChannel>, request: PillRequest) {
+        let mut queue = lock(&self.queue);
+        let sender = queue.get_or_insert_with(|| {
+            let (sender, mut requests) = mpsc::unbounded_channel::<PillRequest>();
+            // Weak: the queue ends with its owner.
+            let (host, places) = (host.clone(), Arc::downgrade(self));
+            mixdog_rt::spawn("screen-indicator", TaskClass::Work, async move {
+                let mut unanswered = FuturesUnordered::new();
+                loop {
+                    let request = tokio::select! {
+                        request = requests.recv() => request,
+                        Some(()) = unanswered.next() => continue,
+                    };
+                    let Some((params, show)) = request else { return };
+                    let mut asked: BoxFuture<'static, ()> = Box::pin(ask_desktop(host.clone(), places.clone(), params, show));
+                    // The first poll sends the request: they leave in the order made, and none waits for the answer to another.
+                    if poll_fn(|cx| Poll::Ready(asked.as_mut().poll(cx))).await.is_pending() {
+                        unanswered.push(asked);
+                    }
+                }
+            });
+            sender
+        });
+        let _ = sender.send(request);
+    }
+
+    /// The desktop of `claim` shows `stop`'s place, unless a newer session took the display since.
+    fn shown(&self, screen_id: &str, stop: &OnStop, claim: Option<u64>) {
+        if let Some(place) = lock(&self.stops).get_mut(screen_id).filter(|place| Arc::ptr_eq(&place.stop, stop)) {
+            place.claim = Some(claim);
+        }
+    }
+
+    /// `serving` is the claim that shows the pill now: every session shown by another ends.
+    fn detached(&self, serving: Option<u64>) {
+        let gone: Vec<OnStop> =
+            lock(&self.stops).values().filter(|place| place.claim.is_some_and(|claim| claim != serving)).map(|place| place.stop.clone()).collect();
+        for stop in gone {
+            stop();
         }
     }
 
     /// The pill's Stop for `screen_id`: its session ends. None shown: nothing to end.
     pub(super) fn stopped(&self, screen_id: &str) {
-        let stop = lock(&self.stops).get(screen_id).cloned();
+        let stop = lock(&self.stops).get(screen_id).map(|place| place.stop.clone());
         if let Some(stop) = stop {
             stop();
         }
     }
 }
 
+/// Sends one request to the desktop. A `show` it refuses, or does not answer in time, ends its session, whose `hide` takes down a pill
+/// that still comes.
+async fn ask_desktop(host: Arc<dyn HostChannel>, places: Weak<IndicatorStops>, params: ScreenIndicatorParams, show: Option<OnStop>) {
+    let Ok(value) = serde_json::to_value(&params) else { return };
+    let claim = host.claim_generation(HostCapability::Browser, INDICATOR);
+    let request = host.request(HostCapability::Browser, INDICATOR, value);
+    let Some(on_stop) = show else {
+        if let Err(error) = request.await {
+            tracing::debug!(?error, "the desktop did not take the screen indicator");
+        }
+        return;
+    };
+    let answer = mixdog_rt::time::timeout(SHOW_ANSWER_LIMIT, request).await;
+    let taken = matches!(answer, Ok(Ok(_)));
+    if !taken {
+        tracing::debug!(?answer, "the desktop does not show the screen indicator");
+    }
+    let Some(places) = places.upgrade() else { return };
+    places.shown(&params.screen_id, &on_stop, claim);
+    // Nobody at this PC could see or stop a session that no desktop shows (none connected, one that cannot or does not say, or one that
+    // left as it answered): it ends.
+    if !taken || host.claim_generation(HostCapability::Browser, INDICATOR) != claim {
+        on_stop();
+    }
+}
+
 struct Shown {
     screen_id: String,
     label: String,
-    on_stop: Arc<dyn Fn() + Send + Sync>,
+    on_stop: OnStop,
 }
 
-/// One session's place on the desktop's pill: `host/screen/indicator` requests in the order the session made them, one at a time.
+/// One session's place on the desktop's pill (`host/screen/indicator`).
 pub(super) struct DesktopIndicator {
     host: Arc<dyn HostChannel>,
     stops: Arc<IndicatorStops>,
     shown: Mutex<Option<Shown>>,
-    queue: Mutex<Option<mpsc::UnboundedSender<ScreenIndicatorParams>>>,
 }
 
 impl DesktopIndicator {
     pub(super) fn new(host: Arc<dyn HostChannel>, stops: Arc<IndicatorStops>) -> Self {
-        Self { host, stops, shown: Mutex::new(None), queue: Mutex::new(None) }
-    }
-
-    fn send(&self, params: ScreenIndicatorParams) {
-        let mut queue = lock(&self.queue);
-        let sender = queue.get_or_insert_with(|| {
-            let (sender, mut requests) = mpsc::unbounded_channel::<ScreenIndicatorParams>();
-            let host = self.host.clone();
-            mixdog_rt::spawn("screen-indicator", TaskClass::Work, async move {
-                while let Some(params) = requests.recv().await {
-                    let Ok(params) = serde_json::to_value(&params) else { continue };
-                    // A desktop that serves no pill (not connected, an older one) shows none: the session goes on.
-                    if let Err(error) = host.request(HostCapability::Browser, Method("host/screen/indicator"), params).await {
-                        tracing::debug!(?error, "the desktop did not take the screen indicator");
-                    }
-                }
-            });
-            sender
-        });
-        let _ = sender.send(params);
+        Self { host, stops, shown: Mutex::new(None) }
     }
 }
 
 impl ScreenIndicatorPort for DesktopIndicator {
     fn show(&self, state: IndicatorState) {
         let IndicatorState { client_label, controlling, screen_id, on_stop } = state;
-        self.stops.set(&screen_id, on_stop.clone());
-        *lock(&self.shown) = Some(Shown { screen_id: screen_id.clone(), label: client_label.clone(), on_stop });
-        self.send(ScreenIndicatorParams { state: ScreenIndicatorState::Show, screen_id, client_label: Some(client_label), controlling: Some(controlling) });
+        *lock(&self.shown) = Some(Shown { screen_id: screen_id.clone(), label: client_label.clone(), on_stop: on_stop.clone() });
+        self.stops.show(
+            &self.host,
+            ScreenIndicatorParams { state: ScreenIndicatorState::Show, screen_id, client_label: Some(client_label), controlling: Some(controlling) },
+            on_stop,
+        );
     }
 
     fn update(&self, controlling: bool) {
         let shown = lock(&self.shown);
-        if let Some(shown) = shown.as_ref() {
-            self.send(ScreenIndicatorParams {
+        let Some(shown) = shown.as_ref() else { return };
+        self.stops.change(
+            &self.host,
+            ScreenIndicatorParams {
                 state: ScreenIndicatorState::Update,
                 screen_id: shown.screen_id.clone(),
                 client_label: Some(shown.label.clone()),
                 controlling: Some(controlling),
-            });
-        }
+            },
+            &shown.on_stop,
+        );
     }
 
     fn hide(&self) {
         let Some(shown) = lock(&self.shown).take() else { return };
-        self.stops.clear(&shown.screen_id, &shown.on_stop);
-        self.send(ScreenIndicatorParams { state: ScreenIndicatorState::Hide, screen_id: shown.screen_id, client_label: None, controlling: None });
+        self.stops.change(
+            &self.host,
+            ScreenIndicatorParams { state: ScreenIndicatorState::Hide, screen_id: shown.screen_id, client_label: None, controlling: None },
+            &shown.on_stop,
+        );
     }
 }
 

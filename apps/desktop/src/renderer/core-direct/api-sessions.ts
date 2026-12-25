@@ -121,8 +121,8 @@ export function createSessionsApi(ctx: DirectContext): SessionsApi {
       withDirectErrors(capability.setSessionProject(trimmed(sessionId), projectPath)),
     // A session the core does not have is a no-op in the lane, as in Node. (The browser session the thread held is released by the
     // main process, which sees the thread leave the app feed.)
-    deleteSession: (sessionId) =>
-      withDirectErrors(capability.deleteSession(trimmed(sessionId))) as unknown as Promise<SessionSnapshot>,
+    deleteSession: (sessionId, options) =>
+      withDirectErrors(capability.deleteSession(trimmed(sessionId), options)) as unknown as Promise<SessionSnapshot>,
     continueSessionInModel: (sessionId, route) => svc('continueSessionInModel', [trimmed(sessionId), route]),
     scheduleQuotaResume: (sessionId) => svc('scheduleQuotaResume', [trimmed(sessionId)]),
     cancelQuotaResume: (sessionId) => svc('cancelQuotaResume', [trimmed(sessionId)]),

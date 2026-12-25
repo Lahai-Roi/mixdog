@@ -16,6 +16,7 @@ import { publishAgentModeSessions, seedAgentModeSessions } from './agent-chat-mo
 import { publishCatalogApprovalSessions } from './session-catalog-approvals';
 import { publishSessionGlances, seedSessionGlances } from './session-glance-store';
 import { readCachedSessionCatalog, scheduleCachedSessionCatalogWrite } from './session-catalog-cache';
+import { isRemoteConnectionInterruptedError } from './remote-connection-state';
 import { readShowAgents } from './session-sidebar-show-agents';
 
 /** Sessions the core announced deleted (`thread/deleted`) and no catalog since has listed again: not openable. */
@@ -127,7 +128,9 @@ interface SessionCatalog {
 export function useSessionCatalog(
   reconcileUnreadSessions: (rows: DesktopSessionSummary[]) => void,
   promoteUnreadSessions?: () => void,
-  forgetUnreadSession?: (sessionId: string) => void
+  forgetUnreadSession?: (sessionId: string) => void,
+  /** A whole list was committed; `sessions` carries it with whatever state this sets. Stable. */
+  onListed?: () => void
 ): SessionCatalog {
   // Paint the durable presentation cache on the first render. It never makes
   // a session addressable: pane/session reads still validate the exact record,
@@ -294,13 +297,22 @@ export function useSessionCatalog(
     };
   }, []);
 
+  /** Whole lists taken so far: a read that fails after a newer one came has been answered by it. */
+  const wholeLists = useRef(0);
+  const noteListed = useCallback(() => {
+    wholeLists.current += 1;
+    startTransition(() => onListed?.());
+  }, [onListed]);
+
   const refreshSessions = useCallback(
     async (lowPriority = false) => {
       const host = window.mixdogDesktop;
       if (!host?.listSessions) return [];
       const version = ++refreshVersion.current;
-      let next = await host.listSessions();
-      if (isPartialCatalog(next)) {
+      const listsBefore = wholeLists.current;
+      const readWhole = async () => {
+        let next = await host.listSessions();
+        if (!isPartialCatalog(next)) return next;
         // The host's first page paints at once; the list itself is the read that follows. A partial answer is never the list: the
         // caller's refresh does not finish (and the catalog is not ready) until a whole one arrives, or this throws.
         if (version === refreshVersion.current) commitProjectedRows(projectSessionRows(next), lowPriority, true);
@@ -310,9 +322,19 @@ export function useSessionCatalog(
           throw new IncompleteCatalogError({ cause: error });
         }
         if (isPartialCatalog(next)) throw new IncompleteCatalogError();
+        return next;
+      };
+      let answered: DesktopSessionSummary[];
+      try {
+        const rows = projectSessionRows(await readWhole());
+        const current = version === refreshVersion.current;
+        answered = current ? commitProjectedRows(rows, lowPriority) : rows;
+        if (current) noteListed();
+      } catch (error) {
+        // A read lost with the connection is asked again on the next one.
+        if (wholeLists.current === listsBefore || isRemoteConnectionInterruptedError(error)) throw error;
+        answered = sessionsRef.current;
       }
-      const rows = projectSessionRows(next);
-      const answered = version === refreshVersion.current ? commitProjectedRows(rows, lowPriority) : rows;
       // A push may already hold this list in a transition that has not rendered (a late subscriber's replay, one
       // that superseded this read): whatever the caller renders on this answer, it renders with that list and its
       // matching unread revision in the same commit.
@@ -322,7 +344,7 @@ export function useSessionCatalog(
       }
       return answered;
     },
-    [commitProjectedRows, projectSessionRows, promoteUnreadSessions]
+    [commitProjectedRows, noteListed, projectSessionRows, promoteUnreadSessions]
   );
 
   useEffect(() => {
@@ -354,8 +376,9 @@ export function useSessionCatalog(
     return host.subscribeSessions((next) => {
       refreshVersion.current += 1; // in-flight polls must not overwrite
       commitProjectedRows(projectSessionRows(next), true);
+      if (!isPartialCatalog(next)) noteListed();
     });
-  }, [commitProjectedRows, projectSessionRows]);
+  }, [commitProjectedRows, noteListed, projectSessionRows]);
 
   useEffect(() => {
     const host = window.mixdogDesktop;

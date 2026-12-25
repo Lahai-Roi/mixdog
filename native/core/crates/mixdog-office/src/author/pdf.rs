@@ -5,14 +5,18 @@ use mixdog_js::{JsRegex, json_number, to_number_of, value_to_string};
 use mixdog_office_author::brief::{facts_gate, html_brief_script, parse_authoring_brief, review_brief_promises, review_source_grounding};
 use mixdog_office_author::pdf_print::pdf_html_source_path;
 use mixdog_office_author::pptx_html_runner::has_slide_sections;
+use mixdog_office_base::working_copy::Replace;
 use serde_json::{Map, Value, json};
 
 use super::pptx::{Gate, facts_gate_result, gate_staged_deck, geometry_gate_result, plan_gate_result};
-use super::pptx_session::{AuthorError, land_staged_deck, release_existing_session, release_staging_target, staging_target, throw_if_authoring_cancelled};
+use super::pptx_session::{
+    AuthorError, Landing, land_staged_deck, release_existing_session, release_staging_target, staging_target, throw_if_authoring_cancelled,
+};
+use super::sidecars::Sidecars;
 use super::{
     AuthorCall, AuthorHost, HTML_FAILED_NEXT_ACTION, audit_failed, audit_next_action, failed_audit_after_render, flag_is, html_failed_result,
     mark_authored_from_html, opens_with_markup, pick, render_args, render_images, replaced_edits_of, requested_path, script_of, script_source, session_result,
-    target_exists,
+    target_to_replace,
 };
 use crate::session::SessionHandle;
 use crate::session::registry::lock;
@@ -58,13 +62,14 @@ async fn frame_designed_pages_in<H: AuthorHost>(
     html: &str,
     target: &str,
     pictures: &Path,
+    sidecars: &Sidecars,
     deck: &Path,
     brief: &Value,
     args: &Value,
     call: &AuthorCall<'_>,
     prior_audit: Option<Value>,
 ) -> Result<Frame, AuthorError> {
-    let run = host.run_pptx_html(html, deck, Path::new(target), pictures, call.signal, true).await?;
+    let run = host.run_pptx_html(html, deck, Path::new(target), pictures, sidecars, call.signal, true).await?;
     throw_if_authoring_cancelled(call.signal, None)?;
     if run.get("ok") != Some(&Value::Bool(true)) {
         return Ok(Frame::Refused(html_failed_result(target, None, run.get("error"), run.get("elapsedMs"))));
@@ -112,6 +117,7 @@ async fn frame_designed_pages<H: AuthorHost>(
     html: &str,
     target: &str,
     pictures: &Path,
+    sidecars: &Sidecars,
     brief: &Value,
     args: &Value,
     call: &AuthorCall<'_>,
@@ -120,7 +126,7 @@ async fn frame_designed_pages<H: AuthorHost>(
     let folder = Path::new(target).parent().filter(|parent| !parent.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let scratch = host.make_directory(&folder, ".mixdog-pdf-frame-").await?;
     let deck = scratch.join("frame.pptx");
-    let framed = frame_designed_pages_in(host, html, target, pictures, &deck, brief, args, call, prior_audit).await;
+    let framed = frame_designed_pages_in(host, html, target, pictures, sidecars, &deck, brief, args, call, prior_audit).await;
     let _ = release_existing_session(host, &deck.to_string_lossy(), None).await;
     host.remove_dir_all(&scratch).await;
     framed
@@ -180,34 +186,41 @@ async fn stage_print_and_land<H: AuthorHost>(
     staging: &Path,
     html_source: &Path,
     pictures: &Path,
+    sidecars: &Sidecars,
     brief: &Value,
     frame: bool,
-    target_existed: bool,
     framed: &mut Option<Box<Framed>>,
     prior_audit: Option<Value>,
+    landing: &mut Landing,
 ) -> Result<Printed, AuthorError> {
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     if frame {
-        match frame_designed_pages(host, html, target, pictures, brief, args, call, prior_audit).await? {
+        match frame_designed_pages(host, html, target, pictures, sidecars, brief, args, call, prior_audit).await? {
             Frame::Refused(answer) => return Ok(Printed::Refused(answer)),
             Frame::Read(read) => *framed = Some(read),
         }
     }
     let properties = args.get("properties").cloned().unwrap_or(Value::Null);
-    let run = host.print_pdf(html, staging, html_source, &properties, frame, signal).await?;
+    let run = host.print_pdf(html, staging, sidecars.source(), &properties, frame, signal).await?;
     throw_if_authoring_cancelled(signal, None)?;
     let source_text = html_source.to_string_lossy().into_owned();
-    let has_source = host.exists(html_source).await;
-    let source_ref = has_source.then_some(source_text.as_str());
     if run.get("ok") != Some(&Value::Bool(true)) {
+        let source_ref = sidecars.keep_source(host).await.then_some(source_text.as_str());
         return Ok(Printed::Refused(print_failed_result(target, source_ref, &run)));
     }
-    if frame && let Some(refused) = sheet_count_refusal(target, source_ref, framed.as_deref(), &run) {
-        return Ok(Printed::Refused(refused));
+    if frame && sheet_count_refusal(target, None, framed.as_deref(), &run).is_some() {
+        let source_ref = sidecars.keep_source(host).await.then_some(source_text.as_str());
+        if let Some(refused) = sheet_count_refusal(target, source_ref, framed.as_deref(), &run) {
+            return Ok(Printed::Refused(refused));
+        }
     }
+    let replace = target_to_replace(host, args, target).await?;
+    let target_existed = replace != Replace::Nothing;
+    sidecars.land(host, args, landing).await?;
+    landing.keep(host, Path::new(target), &replace).await?;
     host.release_overwritten_session(target).await?;
-    land_staged_deck(host, staging, Path::new(target), signal).await?;
+    land_staged_deck(host, staging, Path::new(target), landing, signal).await?;
     let receipt =
         json!({ "pageCount": run.get("pageCount").cloned().unwrap_or(Value::Null), "printableArea": run.get("area").cloned().unwrap_or(Value::Null) });
     let session = host.register_html_pdf_session(args, target, target_existed, receipt)?;
@@ -318,7 +331,7 @@ fn printed_result(
 }
 
 /// The `author` action for a `.pdf` target (`authorPdf`).
-pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, pictures: &Path) -> Result<Value, AuthorError> {
+pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, pictures: &Path, landing: &mut Landing) -> Result<Value, AuthorError> {
     let target = full_path(&requested_path(args), call.cwd)?;
     // Without a script the PDF is authored again from the HTML kept beside it, so a fix is an edit to that file rather than the
     // whole document sent again.
@@ -331,13 +344,11 @@ pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall
     if !opens_with_markup(&html) {
         return Err("author writes a PDF from an HTML document only (a source that opens with <).".into());
     }
-    let target_existed = host.exists(Path::new(&target)).await;
     let held = host.session_for_document(&target);
     let replaced_edits = replaced_edits_of(held.as_ref());
-    // Its own source names its own output: re-authoring from it replaces the file without overwrite:true.
-    if target_existed && held.is_none() && !from_source && !flag_is(args, "overwrite", true) {
-        return Err(target_exists(&target));
-    }
+    target_to_replace(host, args, &target).await?;
+    let sidecars = Sidecars::new(&target, &html);
+    sidecars.assert_replaceable(host, args, false).await?;
     // The browser prints beside the target: a failed print or a refused layout leaves the file on disk and any session holding
     // it untouched.
     let staging = staging_target(host, Path::new(&target)).await?;
@@ -346,8 +357,13 @@ pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall
     let prior_audit = held.as_ref().and_then(|held| lock(held).caches.inline_audit.clone()).filter(mixdog_office_base::values::truthy);
     let mut framed: Option<Box<Framed>> = None;
     let outcome =
-        stage_print_and_land(host, call, args, &html, &target, &staging, &html_source, pictures, &brief, frame, target_existed, &mut framed, prior_audit).await;
+        stage_print_and_land(host, call, args, &html, &target, &staging, &html_source, pictures, &sidecars, &brief, frame, &mut framed, prior_audit, landing)
+            .await;
     release_staging_target(host, &staging).await;
+    if matches!(outcome, Ok(Printed::Refused(_))) {
+        sidecars.keep_source(host).await;
+    }
+    sidecars.release(host).await;
     let (run, session) = match outcome? {
         Printed::Refused(answer) => return Ok(answer),
         Printed::Landed { run, session } => (run, session),

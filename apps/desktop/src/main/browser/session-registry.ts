@@ -57,6 +57,8 @@ export class BrowserSessionRegistry {
   private readonly activeBySession = new Map<string, WebContents>();
   private readonly waitersBySession = new Map<string, Set<GuestWaiter>>();
   private readonly agentPageBySession = new Map<string, { guest: WebContents; turn: number }>();
+  private readonly livePagesListeners = new Set<(hasPages: boolean) => void>();
+  private lastHasLivePages = false;
   /** The turn whose agent page the user stopped the panels from following. */
   private readonly followPausedTurn = new Map<string, number>();
   private readonly backgroundsBySession = new Map<string, Map<string, BackgroundPage>>();
@@ -156,6 +158,24 @@ export class BrowserSessionRegistry {
     this.lastPageGoneListeners.add(listener);
   }
 
+  hasLivePages(): boolean {
+    return this.visibleOrder.length > 0 || this.backgroundsBySession.size > 0;
+  }
+
+  onLivePagesChange(listener: (hasPages: boolean) => void): () => void {
+    this.livePagesListeners.add(listener);
+    return () => {
+      this.livePagesListeners.delete(listener);
+    };
+  }
+
+  private syncLivePages(): void {
+    const hasPages = this.hasLivePages();
+    if (hasPages === this.lastHasLivePages) return;
+    this.lastHasLivePages = hasPages;
+    for (const listener of this.livePagesListeners) listener(hasPages);
+  }
+
   private notifyIfLastPageGone(sessionId: string): void {
     if (this.visibleGuests(sessionId).length) return;
     for (const page of this.backgroundPages(sessionId).values()) {
@@ -170,7 +190,10 @@ export class BrowserSessionRegistry {
   }
 
   registerVisibleGuest(guest: WebContents): void {
-    if (!this.visibleOrder.includes(guest)) this.visibleOrder.push(guest);
+    if (!this.visibleOrder.includes(guest)) {
+      this.visibleOrder.push(guest);
+      this.syncLivePages();
+    }
   }
 
   unregisterVisibleGuest(guest: WebContents): void {
@@ -179,7 +202,10 @@ export class BrowserSessionRegistry {
     const sessionId = this.sessionByGuest.get(guest);
     this.sessionByGuest.delete(guest);
     this.forgetAgentPage(guest);
-    if (!sessionId) return;
+    if (!sessionId) {
+      this.syncLivePages();
+      return;
+    }
     this.forgetOpener(guest, sessionId);
     if (this.activeBySession.get(sessionId) === guest) {
       const fallback =
@@ -188,6 +214,7 @@ export class BrowserSessionRegistry {
       this.setActiveGuest(sessionId, fallback);
     }
     this.notifyIfLastPageGone(sessionId);
+    this.syncLivePages();
   }
 
   bindVisibleGuest(sessionId: string, webContentsId: number, active: boolean): WebContents | null {
@@ -396,6 +423,7 @@ export class BrowserSessionRegistry {
     } else if (opener !== undefined) {
       page.opener = undefined;
     }
+    this.syncLivePages();
   }
 
   deleteBackgroundPage(sessionId: string, name: string, page?: BackgroundPage): void {
@@ -404,7 +432,10 @@ export class BrowserSessionRegistry {
     if (page && pages.get(name) !== page) return;
     const removed = pages.get(name);
     if (!removed) {
-      if (!pages.size) this.backgroundsBySession.delete(sessionId);
+      if (!pages.size) {
+        this.backgroundsBySession.delete(sessionId);
+        this.syncLivePages();
+      }
       return;
     }
     const opener = this.liveOpener(sessionId, removed.guest);
@@ -424,6 +455,7 @@ export class BrowserSessionRegistry {
     }
     if (!pages.size) this.backgroundsBySession.delete(sessionId);
     this.notifyIfLastPageGone(sessionId);
+    this.syncLivePages();
   }
 
   backgroundCount(): number {

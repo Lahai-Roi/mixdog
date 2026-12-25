@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { ApprovalOpenSessionContext } from './approval-prompt';
+import { ApprovalOpenSessionContext } from './approval-state';
 import { deferredModule, useDeferredModule } from './deferred-module';
 import { IslandSegmentPending } from './composer-island-state';
 import {

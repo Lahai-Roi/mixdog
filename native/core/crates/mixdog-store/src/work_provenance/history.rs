@@ -20,7 +20,7 @@ struct Text<'a> {
 struct Header<'a> {
     task_id: String,
     origin_thread: String,
-    turn_id: Option<Box<str>>,
+    turn_id: Option<String>,
     parent_task_id: Option<Box<str>>,
     operation: Option<String>,
     #[serde(default)]
@@ -59,7 +59,7 @@ struct Page {
 
 impl Page {
     fn pack(bytes: &[u8]) -> Arc<Self> {
-        let packed = zstd::bulk::compress(bytes, 1).ok().filter(|packed| packed.len() < bytes.len());
+        let packed = zstd::bulk::compress(bytes, 3).ok().filter(|packed| packed.len() < bytes.len());
         Arc::new(Self { bytes: packed.map_or_else(|| bytes.into(), Vec::into_boxed_slice), original_len: bytes.len() })
     }
 
@@ -75,14 +75,16 @@ impl Page {
 #[derive(Clone)]
 pub(super) struct Row {
     page: Arc<Page>,
-    range: Range<usize>,
+    start: u32,
+    end: u32,
 }
 
 impl Row {
     pub(super) fn settled(record: &LaunchProvenance) -> Self {
         // The existing pretty-printed file nests each row inside the records array.
         let json = serde_json::to_string_pretty(record).expect("serializable launch record").replace('\n', "\n    ");
-        Self { page: Page::pack(json.as_bytes()), range: 0..json.len() }
+        let len = u32::try_from(json.len()).expect("settled record fits u32");
+        Self { page: Page::pack(json.as_bytes()), start: 0, end: len }
     }
 
     #[cfg(test)]
@@ -106,7 +108,7 @@ impl<'a> Reader<'a> {
             self.bytes = row.page.unpack();
             self.current = Some(&row.page);
         }
-        &self.bytes[row.range.clone()]
+        &self.bytes[row.start as usize..row.end as usize]
     }
 }
 
@@ -120,27 +122,33 @@ impl Loader {
     pub(super) fn push(&mut self, state: &mut StoreState, json: &RawValue) -> serde_json::Result<()> {
         let header: Header<'_> = serde_json::from_str(json.get())?;
         let runtime_id = state.name(&header.runtime_id);
-        let at = state.alive.entry(runtime_id.clone()).or_default();
+        let at = state.alive.entry(runtime_id).or_default();
         *at = (*at).max(header.admitted_at_ms);
         if !header.state.is_terminal() {
-            state.put(serde_json::from_str(json.get())?);
+            let rec: LaunchProvenance = serde_json::from_str(json.get())?;
+            let id = rec.task_id.clone();
+            state.put_base(rec);
+            if let Some(kept) = state.records.get_mut(&id) {
+                kept.set_in_journal(false);
+                kept.set_unsaved(false);
+            }
+            state.unsaved_records.remove(&id);
+            state.in_journal_records.remove(&id);
             return Ok(());
         }
         let start = self.bytes.len();
         self.bytes.extend_from_slice(json.get().as_bytes());
-        let kept = Kept {
-            origin_thread: state.name(&header.origin_thread),
-            runtime_id,
-            operation: header.operation.as_deref().map(|op| state.name(op)),
-            turn_id: header.turn_id,
-            parent_task_id: header.parent_task_id,
-            settled_at_ms: header.settled_at_ms,
-            released_at: None,
-            payload: Payload::Pending,
-            unsaved: false,
-        };
+        let origin_thread = state.name(&header.origin_thread);
+        let operation = header.operation.as_deref().map_or(0, |op| state.name(op));
+        let turn_id = header.turn_id.as_deref().map_or(0, |turn| state.turn_id(turn));
+        if let Some(parent) = header.parent_task_id {
+            state.parents.insert(header.task_id.clone().into_boxed_str(), parent);
+        } else {
+            state.parents.remove(header.task_id.as_str());
+        }
+        let kept = Kept::new(header.settled_at_ms, origin_thread, runtime_id, operation, turn_id, Payload::Pending, false);
         self.rows.push((header.task_id.clone(), start..self.bytes.len()));
-        state.records.insert(header.task_id, kept);
+        state.records.insert_base(header.task_id.into_boxed_str(), kept);
         if self.bytes.len() >= zstd::zstd_safe::DCtx::out_size() {
             self.finish(state);
         }
@@ -153,9 +161,11 @@ impl Loader {
         }
         let page = Page::pack(&self.bytes);
         for (id, range) in self.rows.drain(..).rev() {
-            let kept = &mut state.records[&id];
+            let kept = state.records.get_mut(&id).expect("pending row exists");
             if matches!(kept.payload, Payload::Pending) {
-                kept.payload = Payload::Archived(Row { page: page.clone(), range });
+                let start = u32::try_from(range.start).expect("page offset fits u32");
+                let end = u32::try_from(range.end).expect("page offset fits u32");
+                kept.payload = Payload::Archived(Row { page: page.clone(), start, end });
             }
         }
         self.bytes.clear();

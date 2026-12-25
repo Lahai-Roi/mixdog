@@ -17,6 +17,7 @@
 //! Every view belongs to one window of the clock (`State::window_at`): a release marker or a
 //! tombstone that ends, or a tombstone stamped in the future, starts the views over.
 
+use std::borrow::Cow;
 use std::cell::RefMut;
 use std::cmp::Ordering;
 use std::cmp::Reverse;
@@ -28,12 +29,17 @@ use std::sync::Arc;
 
 use mixdog_agent::agent_tool::scope::Scope;
 use mixdog_agent::agent_tool::scope::clean;
+use mixdog_store::compact_json::CompactRow;
+use mixdog_store::compact_json::SlabPacker;
+use mixdog_store::compact_json::SlabReader;
+use mixdog_store::compact_json::SlabRow;
 use serde_json::Value;
 
 use super::State;
 use super::Window;
 use super::identity;
 use super::is_legacy;
+use super::restart::is_unnotified_restart_failure;
 use super::rows::*;
 
 /// A clock instant as a key.
@@ -81,10 +87,62 @@ impl Place {
     }
 }
 
+/// Borrowed-or-decoded option view of a worker map (`State::map`), preserving `.cloned()` and
+/// `.is_some_and(...)` ergonomics for callers and existing tests.
+pub(super) struct MapOpt<'a>(Option<Cow<'a, Row>>);
+
+impl<'a> MapOpt<'a> {
+    pub(super) fn from_cow(row: Option<Cow<'a, Row>>) -> Self {
+        Self(row)
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn cloned(self) -> Option<Row> {
+        self.0.map(Cow::into_owned)
+    }
+
+    pub(super) fn is_some_and(self, f: impl FnOnce(&Row) -> bool) -> bool {
+        self.0.as_deref().is_some_and(f)
+    }
+
+    pub(super) fn map<U>(self, f: impl FnOnce(&Row) -> U) -> Option<U> {
+        self.0.as_deref().map(f)
+    }
+
+    pub(super) fn and_then<U>(self, f: impl FnOnce(&Row) -> Option<U>) -> Option<U> {
+        self.0.as_deref().and_then(f)
+    }
+
+    pub(super) fn filter(self, f: impl FnOnce(&Row) -> bool) -> Self {
+        match self.0 {
+            Some(row) if f(&row) => Self(Some(row)),
+            _ => Self(None),
+        }
+    }
+
+    pub(super) fn eq_row(&self, other: Option<&Row>) -> bool {
+        self.0.as_deref() == other
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by this crate's unit tests"))]
+    pub(super) fn expect(self, msg: &str) -> Cow<'a, Row> {
+        self.0.expect(msg)
+    }
+}
+
 /// The worker maps in index order (newest session first), each found by its session at once.
+/// Bulk-loaded maps are stored in shared 128 KiB zstd slabs so finished workers keep ~80 B heap each.
 #[derive(Default)]
 pub(super) struct Maps {
-    by_id: HashMap<String, (Place, Row)>,
+    by_id: HashMap<String, (Place, CompactRow, bool)>,
     order: BTreeMap<Place, String>,
     /// The order key of the last session added in front.
     front: i64,
@@ -94,12 +152,19 @@ impl Maps {
     /// The maps at the places given; the first of a session counts.
     pub(super) fn from_entries(maps: Vec<(String, Place, Row)>, front: i64) -> Self {
         let mut out = Maps { front, ..Maps::default() };
+        let mut packer: SlabPacker<(String, Place, bool)> = SlabPacker::with_capacity(maps.len());
+        let mut seen_ids = HashSet::with_capacity(maps.len());
         for (id, place, map) in maps {
-            if out.by_id.contains_key(&id) || out.order.contains_key(&place) {
+            if seen_ids.contains(&id) || out.order.contains_key(&place) {
                 continue;
             }
+            seen_ids.insert(id.clone());
+            let has_sid = !clean(map.get("sessionId")).is_empty();
             out.order.insert(place.clone(), id.clone());
-            out.by_id.insert(id, (place, map));
+            packer.push((id, place, has_sid), &map);
+        }
+        for ((id, place, has_sid), slab) in packer.finish() {
+            out.by_id.insert(id, (place, CompactRow::cold(slab), has_sid));
         }
         #[cfg(any(test, feature = "test-support"))]
         work::note(|c| c.maps_rebuilt += out.len());
@@ -115,52 +180,71 @@ impl Maps {
         self.order.contains_key(place)
     }
 
-    pub(super) fn get(&self, id: &str) -> Option<&Row> {
-        self.by_id.get(id).map(|(_, map)| map)
+    pub(super) fn get(&self, id: &str) -> Option<Cow<'_, Row>> {
+        self.by_id.get(id).map(|(_, map, _)| map.to_cow())
     }
 
     /// The session's place in the order.
     pub(super) fn key(&self, id: &str) -> Option<&Place> {
-        self.by_id.get(id).map(|(key, _)| key)
+        self.by_id.get(id).map(|(key, _, _)| key)
     }
 
-    /// The session's place and map.
-    pub(super) fn entry(&self, id: &str) -> Option<(&Place, &Row)> {
-        self.by_id.get(id).map(|(key, map)| (key, map))
+    pub(super) fn matches_entry(&self, id: &str, place: &Place, map: &Row) -> bool {
+        self.by_id.get(id).is_some_and(|(held, row, _)| held == place && row.to_cow().as_ref() == map)
     }
 
     /// The session's map at `place` (moved there when it was elsewhere).
     pub(super) fn place(&mut self, id: &str, place: Place, map: Row) {
-        if let Some((held, _)) = self.by_id.remove(id) {
+        if let Some((held, _, _)) = self.by_id.remove(id) {
             self.order.remove(&held);
         }
+        let has_sid = !clean(map.get("sessionId")).is_empty();
+        let stored = if is_terminal_row(&map) { CompactRow::cold(SlabRow::pack_one(&map)) } else { CompactRow::hot(map) };
         self.order.insert(place.clone(), id.to_owned());
-        self.by_id.insert(id.to_owned(), (place, map));
+        self.by_id.insert(id.to_owned(), (place, stored, has_sid));
     }
 
     pub(super) fn len(&self) -> usize {
         self.by_id.len()
     }
 
-    /// `(session, map)` in index order.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Row)> + '_ {
-        self.order.values().map(move |id| (id, &self.by_id[id].1))
+    /// Session ids in index order without decompressing maps.
+    pub(super) fn ids(&self) -> impl Iterator<Item = &String> + '_ {
+        self.order.values()
+    }
+
+    /// Session ids whose map carries a non-empty `sessionId`, without decompressing maps.
+    pub(super) fn wanted_ids(&self) -> impl Iterator<Item = &String> + '_ {
+        self.by_id.iter().filter(|(_, (_, _, has_sid))| *has_sid).map(|(id, _)| id)
+    }
+
+    /// `(session, map)` in index order, reusing decompressed slab pages sequentially.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&String, Row)> + '_ {
+        let mut reader = SlabReader::default();
+        self.order.values().map(move |id| (id, self.by_id[id].1.decode_with(&mut reader).into_owned()))
     }
 
     /// The session's map replaced in place, removed, or added in front.
     pub(super) fn set(&mut self, id: &str, map: Option<Row>) {
         match map {
-            Some(map) => match self.by_id.get_mut(id) {
-                Some(entry) => entry.1 = map,
-                None => {
-                    self.front -= 1;
-                    let key = Place::At(self.front);
-                    self.order.insert(key.clone(), id.to_owned());
-                    self.by_id.insert(id.to_owned(), (key, map));
+            Some(map) => {
+                let has_sid = !clean(map.get("sessionId")).is_empty();
+                let stored = if is_terminal_row(&map) { CompactRow::cold(SlabRow::pack_one(&map)) } else { CompactRow::hot(map) };
+                match self.by_id.get_mut(id) {
+                    Some(entry) => {
+                        entry.1 = stored;
+                        entry.2 = has_sid;
+                    }
+                    None => {
+                        self.front -= 1;
+                        let key = Place::At(self.front);
+                        self.order.insert(key.clone(), id.to_owned());
+                        self.by_id.insert(id.to_owned(), (key, stored, has_sid));
+                    }
                 }
-            },
+            }
             None => {
-                if let Some((key, _)) = self.by_id.remove(id) {
+                if let Some((key, _, _)) = self.by_id.remove(id) {
                     self.order.remove(&key);
                 }
             }
@@ -169,12 +253,24 @@ impl Maps {
 
     /// The same sessions at the same places with the same maps.
     pub(super) fn same_as(&self, other: &Maps) -> bool {
-        self.len() == other.len()
-            && self.order.iter().zip(other.order.iter()).all(|((pa, a), (pb, b))| {
-                #[cfg(any(test, feature = "test-support"))]
-                work::note(|c| c.maps_compared += 1);
-                pa == pb && a == b && self.get(a) == other.get(b)
-            })
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut r_a = SlabReader::default();
+        let mut r_b = SlabReader::default();
+        self.order.iter().zip(other.order.iter()).all(|((pa, a), (pb, b))| {
+            #[cfg(any(test, feature = "test-support"))]
+            work::note(|c| c.maps_compared += 1);
+            if pa != pb || a != b {
+                return false;
+            }
+            let ma = &self.by_id[a].1;
+            let mb = &other.by_id[b].1;
+            match (ma, mb) {
+                (CompactRow::Cold(sa), CompactRow::Cold(sb)) if sa.same_slice(sb) => true,
+                _ => ma.decode_with(&mut r_a).as_ref() == mb.decode_with(&mut r_b).as_ref(),
+            }
+        })
     }
 
     /// The same sessions at the same places.
@@ -263,8 +359,8 @@ type Moved = (String, Option<Derived>, Option<Derived>);
 pub(super) struct Derived {
     /// The session's place in the index order.
     key: Place,
-    row: Option<Arc<Row>>,
-    tombstone: Option<Arc<Row>>,
+    row: Option<CompactRow>,
+    tombstone: Option<CompactRow>,
 }
 
 /// The tombstone reads: the stored tombstones (newest first, capped), with the owners recovered so
@@ -284,30 +380,126 @@ pub(super) struct Listed {
     pub(super) session: Arc<Row>,
 }
 
-impl Listed {
-    fn of(row: &Arc<Row>) -> Listed {
+const ENTRY_ACTIVE: u8 = 1 << 0;
+const ENTRY_TERMINAL: u8 = 1 << 1;
+const ENTRY_LEAD_POOL: u8 = 1 << 2;
+const ENTRY_UNNOTIFIED_RESTART: u8 = 1 << 3;
+
+/// Compact per-entry state kept inside [`ScopeView`]: shares `CompactRow` with [`Derived`]
+/// without pinning parsed `Arc<Row>` / `row_to_session` maps for finished workers.
+#[derive(Clone)]
+struct ScopeEntry {
+    row: CompactRow,
+    tag: String,
+    session_id: String,
+    provider: Box<str>,
+    settling: Option<Ms>,
+    deadline_time: f64,
+    reap_at: f64,
+    flags: u8,
+}
+
+impl ScopeEntry {
+    fn from_decoded(row: &CompactRow, decoded: &Row) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         work::note(|c| c.rows_visited += 1);
-        Listed { row: row.clone(), tag: clean(row.get("tag")), session: Arc::new(row_to_session(row)) }
+        let tag = clean(decoded.get("tag"));
+        let session_id = clean(decoded.get("sessionId"));
+        let terminal = is_terminal_row(decoded);
+        let settling = if terminal { settling_from(decoded) } else { None };
+        let mut flags = 0u8;
+        if listed_active_row(decoded) {
+            flags |= ENTRY_ACTIVE;
+        }
+        if terminal {
+            flags |= ENTRY_TERMINAL;
+            if is_unnotified_restart_failure(decoded) {
+                flags |= ENTRY_UNNOTIFIED_RESTART;
+            }
+        }
+        if is_lead_pool_agent(decoded.get("agent")) {
+            flags |= ENTRY_LEAD_POOL;
+        }
+        let deadline_time = if terminal { session_activity_at(decoded) } else { worker_row_time(decoded) };
+        let reap_at = if terminal { stamp_ms(decoded.get("reapAt")) } else { 0.0 };
+        let provider = if terminal && reap_at > 0.0 { Box::from("") } else { clean(decoded.get("provider")).into_boxed_str() };
+        Self { row: row.clone(), tag, session_id, provider, settling, deadline_time, reap_at, flags }
+    }
+
+    fn of(row: &CompactRow) -> Self {
+        let decoded = row.to_cow();
+        Self::from_decoded(row, &decoded)
+    }
+
+    #[inline]
+    fn active(&self) -> bool {
+        (self.flags & ENTRY_ACTIVE) != 0
+    }
+
+    #[inline]
+    fn terminal(&self) -> bool {
+        (self.flags & ENTRY_TERMINAL) != 0
+    }
+
+    /// Exact equivalent of [`AgentRegistry::next_stale_row_deadline`]'s per-row calculation without decoding slabs.
+    fn next_deadline(&self, reap_ms: &dyn Fn(&str) -> f64) -> Option<f64> {
+        if (self.flags & ENTRY_LEAD_POOL) != 0 {
+            return None;
+        }
+        if self.terminal() {
+            if (self.flags & ENTRY_UNNOTIFIED_RESTART) != 0 {
+                return None;
+            }
+            if self.deadline_time <= 0.0 {
+                return Some(f64::INFINITY);
+            }
+            let floor = self.deadline_time + SETTLED_ROW_RETENTION_MS;
+            if self.reap_at > 0.0 {
+                return Some(floor.max(self.reap_at));
+            }
+            let end = self.deadline_time + reap_ms(&self.provider);
+            Some(if end.is_nan() { f64::INFINITY } else { floor.max(end) })
+        } else {
+            if self.deadline_time <= 0.0 {
+                return Some(0.0);
+            }
+            Some(self.deadline_time + reap_ms(&self.provider))
+        }
+    }
+
+    fn to_listed<'a>(&'a self, reader: &mut SlabReader<'a>) -> Listed {
+        let row = self.decode_row(reader);
+        let session = Arc::new(row_to_session(&row));
+        Listed { row, tag: self.tag.clone(), session }
+    }
+
+    fn decode_row<'a>(&'a self, reader: &mut SlabReader<'a>) -> Arc<Row> {
+        match &self.row {
+            CompactRow::Hot(arc) => arc.clone(),
+            CompactRow::Cold(slab) => Arc::new(slab.decode_with(reader)),
+        }
     }
 }
 
-/// `readWorkerRows(context)`: the rows of one scope no tombstone blocks, in index order, shared by
-/// every reader until a write changes them.
+/// Exact equivalent of `listed_active(&row_to_session(row))` without allocating a `Row`.
+fn listed_active_row(row: &Row) -> bool {
+    let text = |key: &str| row.get(key).filter(|v| truthy(Some(v))).map(mixdog_js::value_to_string);
+    let status = text("status").unwrap_or_else(|| "idle".to_owned());
+    let stage = text("stage").unwrap_or_else(|| status.clone());
+    mixdog_agent::agent_tool::views::is_active_worker(&status, &stage)
+}
+
+/// `readWorkerRows(context)`: the rows of one scope no tombstone blocks, in index order.
 #[derive(Clone, Default)]
-pub(super) struct RowsView(Arc<BTreeMap<Place, Listed>>);
+pub(super) struct RowsView(Arc<Vec<Listed>>);
 
 impl RowsView {
     pub(super) fn iter(&self) -> impl Iterator<Item = &Row> + '_ {
-        self.0.values().map(|listed| &*listed.row)
+        self.0.iter().map(|listed| &*listed.row)
     }
 
     pub(super) fn listed(&self) -> impl Iterator<Item = &Listed> + '_ {
-        self.0.values()
-    }
-
-    fn contains(&self, key: &Place) -> bool {
-        self.0.contains_key(key)
+        self.0.iter()
     }
 }
 
@@ -319,21 +511,7 @@ impl IntoIterator for RowsView {
     fn into_iter(self) -> Self::IntoIter {
         #[cfg(any(test, feature = "test-support"))]
         work::note(|c| c.rows_copied += self.0.len());
-        self.0.values().map(|listed| (*listed.row).clone()).collect::<Vec<_>>().into_iter()
-    }
-}
-
-/// What the agent status lists of a row by itself: `isActiveWorkerRow` over the `rowState` of the
-/// session the row stands for. That session always has a stage of its own, so the live runtime's
-/// never decides.
-fn listed_active(session: &Row) -> bool {
-    let text = |key: &str| session.get(key).filter(|v| truthy(Some(v))).map(mixdog_js::value_to_string);
-    match text("stage") {
-        Some(stage) => {
-            let status = text("status").unwrap_or_else(|| "idle".to_owned());
-            mixdog_agent::agent_tool::views::is_active_worker(&status, &stage)
-        }
-        None => true,
+        self.0.iter().map(|listed| (*listed.row).clone()).collect::<Vec<_>>().into_iter()
     }
 }
 
@@ -347,7 +525,7 @@ fn settling_from(row: &Row) -> Option<Ms> {
 /// One scope's rows, with what a refresh and the status read look at in them kept apart.
 struct ScopeView {
     scope: Scope,
-    rows: RowsView,
+    entries: BTreeMap<Place, ScopeEntry>,
     /// The rows not settled: a refresh checks each for staleness.
     working: BTreeSet<Place>,
     /// The settled rows, by the instant each can first be stale.
@@ -366,7 +544,7 @@ impl ScopeView {
     fn new(scope: Scope) -> Self {
         ScopeView {
             scope,
-            rows: RowsView::default(),
+            entries: BTreeMap::new(),
             working: BTreeSet::new(),
             settling: BTreeSet::new(),
             active: BTreeSet::new(),
@@ -376,39 +554,42 @@ impl ScopeView {
         }
     }
 
-    fn insert(&mut self, key: Place, listed: Listed) {
-        if is_terminal_row(&listed.row) {
-            if let Some(from) = settling_from(&listed.row) {
+    fn insert(&mut self, key: Place, entry: ScopeEntry) {
+        if entry.terminal() {
+            if let Some(from) = entry.settling {
                 self.settling.insert((from, key.clone()));
             }
         } else {
             self.working.insert(key.clone());
         }
-        if listed_active(&listed.session) {
+        if entry.active() {
             self.active.insert(key.clone());
         }
-        self.rebind.insert(listed.tag.clone());
-        self.by_tag.entry(listed.tag.clone()).or_default().insert(key.clone());
-        Arc::make_mut(&mut self.rows.0).insert(key, listed);
+        self.rebind.insert(entry.tag.clone());
+        self.by_tag.entry(entry.tag.clone()).or_default().insert(key.clone());
+        self.entries.insert(key, entry);
     }
 
     fn remove(&mut self, key: &Place) {
-        if !self.rows.0.contains_key(key) {
-            return;
-        }
-        let Some(listed) = Arc::make_mut(&mut self.rows.0).remove(key) else { return };
+        let Some(entry) = self.entries.remove(key) else { return };
         self.working.remove(key);
-        if let Some(from) = settling_from(&listed.row) {
+        if let Some(from) = entry.settling {
             self.settling.remove(&(from, key.clone()));
         }
         self.active.remove(key);
-        if let Some(keys) = self.by_tag.get_mut(&listed.tag) {
+        if let Some(keys) = self.by_tag.get_mut(&entry.tag) {
             keys.remove(key);
             if keys.is_empty() {
-                self.by_tag.remove(&listed.tag);
+                self.by_tag.remove(&entry.tag);
             }
         }
-        self.rebind.insert(listed.tag);
+        self.rebind.insert(entry.tag);
+    }
+
+    fn materialize_rows(&self) -> RowsView {
+        let mut reader = SlabReader::default();
+        let out: Vec<Listed> = self.entries.values().map(|e| e.to_listed(&mut reader)).collect();
+        RowsView(Arc::new(out))
     }
 }
 
@@ -463,7 +644,7 @@ impl Facts {
 #[derive(Clone)]
 enum KeptSession {
     None,
-    Read(Arc<Row>),
+    Read(CompactRow),
     Published(super::Published),
 }
 
@@ -475,11 +656,20 @@ struct KeptFacts {
 }
 
 impl KeptFacts {
-    fn of(facts: &Facts, published: Option<super::Published>) -> Self {
+    fn of(st: &State, session_id: &str, facts: &Facts, published: Option<super::Published>) -> Self {
         let session = match (&facts.session, published) {
             (None, _) => KeptSession::None,
             (Some(_), Some(published)) => KeptSession::Published(published),
-            (Some(row), None) => KeptSession::Read(row.clone()),
+            (Some(row), None) => {
+                // Reuse the already-compressed `st.held` slab handle whenever unchanged to keep 0 extra heap.
+                let compact = st
+                    .held
+                    .get_compact(session_id)
+                    .flatten()
+                    .filter(|held| held.to_cow().as_ref() == row.as_ref())
+                    .unwrap_or_else(|| CompactRow::cold(SlabRow::pack_one(row)));
+                KeptSession::Read(compact)
+            }
         };
         Self { session, blocks: facts.blocks }
     }
@@ -494,7 +684,7 @@ impl KeptFacts {
     fn facts(&self, registry: &super::AgentRegistry, st: &State, session: &str) -> Option<Facts> {
         let row = match &self.session {
             KeptSession::None => None,
-            KeptSession::Read(row) => Some(row.clone()),
+            KeptSession::Read(row) => Some(row.to_arc()),
             KeptSession::Published(published) => {
                 let header = published.header.upgrade()?;
                 Some(if published.overlay { Arc::new(registry.overlaid(st, session, &header)) } else { header })
@@ -646,9 +836,33 @@ impl State {
         let mut views = self.views.borrow_mut();
         if !views.window.is_some_and(|(epoch, window)| epoch == self.epoch && window.holds(now)) {
             *views = Views { window: Some((self.epoch, self.window_at(now))), ..Views::default() };
+            let mut row_packer: SlabPacker<String> = SlabPacker::with_capacity(self.maps.len());
+            let mut tomb_packer: SlabPacker<String> = SlabPacker::default();
             for (id, map) in self.maps.iter() {
-                let derived = self.derive(id, map, now);
-                views.derived.insert(id.clone(), derived);
+                let (row, tombstone) = super::read_map(id, &map, now);
+                let key = self.maps.key(id).cloned().unwrap_or(Place::At(0));
+                let hot_row = match row {
+                    Some(r) if is_terminal_row(&r) => {
+                        row_packer.push(id.clone(), &r);
+                        None
+                    }
+                    Some(r) => Some(CompactRow::hot(r)),
+                    None => None,
+                };
+                if let Some(t) = tombstone {
+                    tomb_packer.push(id.clone(), &t);
+                }
+                views.derived.insert(id.clone(), Derived { key, row: hot_row, tombstone: None });
+            }
+            for (id, slab) in row_packer.finish() {
+                if let Some(d) = views.derived.get_mut(&id) {
+                    d.row = Some(CompactRow::cold(slab));
+                }
+            }
+            for (id, slab) in tomb_packer.finish() {
+                if let Some(d) = views.derived.get_mut(&id) {
+                    d.tombstone = Some(CompactRow::cold(slab));
+                }
             }
         } else if !views.dirty.is_empty() {
             self.catch_up(&mut views, now);
@@ -658,7 +872,9 @@ impl State {
 
     fn derive(&self, id: &str, map: &Row, now: f64) -> Derived {
         let (row, tombstone) = super::read_map(id, map, now);
-        Derived { key: self.maps.key(id).cloned().unwrap_or(Place::At(0)), row: row.map(Arc::new), tombstone: tombstone.map(Arc::new) }
+        let row = row.map(|r| if is_terminal_row(&r) { CompactRow::cold(SlabRow::pack_one(&r)) } else { CompactRow::hot(r) });
+        let tombstone = tombstone.map(|t| CompactRow::cold(SlabRow::pack_one(&t)));
+        Derived { key: self.maps.key(id).cloned().unwrap_or(Place::At(0)), row, tombstone }
     }
 
     /// The written sessions read again: a changed tombstone rebuilds the tombstone reads (and the
@@ -692,8 +908,8 @@ impl State {
         let mut moved = Vec::new();
         for id in dirty {
             let next = self.maps.get(&id).map(|map| {
-                constrain(window, map, now);
-                self.derive(&id, map, now)
+                constrain(window, &map, now);
+                self.derive(&id, &map, now)
             });
             let prev = views.derived.remove(&id);
             if let Some(next) = &next {
@@ -713,16 +929,16 @@ impl State {
     fn rescope(views: &mut Views, index: &HashMap<String, Row>, moved: Vec<Moved>) {
         for (_, prev, next) in moved {
             let row = next.as_ref().and_then(|d| d.row.clone().map(|row| (d.key.clone(), row)));
-            let listed = row.as_ref().filter(|(_, row)| !blocked(row, index)).map(|(key, row)| (key.clone(), Listed::of(row)));
+            let listed = row.as_ref().filter(|(_, row)| !blocked(&row.to_cow(), index)).map(|(key, row)| (key.clone(), ScopeEntry::of(row)));
             for view in views.scoped.values_mut() {
                 if let Some(prev) = &prev {
                     view.remove(&prev.key);
                 }
-                if let Some((key, listed)) = &listed {
+                if let Some((key, entry)) = &listed {
                     #[cfg(any(test, feature = "test-support"))]
                     work::note(|c| c.rows_scoped += 1);
-                    if matches_scope(&listed.row, &view.scope) {
-                        view.insert(key.clone(), listed.clone());
+                    if matches_scope(&entry.row.to_cow(), &view.scope) {
+                        view.insert(key.clone(), entry.clone());
                     }
                 }
             }
@@ -731,7 +947,12 @@ impl State {
 
     fn tombs<'a>(&self, views: &'a mut Views) -> &'a Tombs {
         if views.tombs.is_none() {
-            let rows: Vec<Row> = self.maps.iter().filter_map(|(id, _)| views.derived.get(id).and_then(|d| d.tombstone.as_deref()).cloned()).collect();
+            let mut reader = SlabReader::default();
+            let rows: Vec<Row> = self
+                .maps
+                .ids()
+                .filter_map(|id| views.derived.get(id).and_then(|d| d.tombstone.as_ref()).map(|t| t.decode_with(&mut reader).into_owned()))
+                .collect();
             let stored = order_tombstones(rows);
             let tombstones: Vec<Row> = stored
                 .iter()
@@ -779,13 +1000,15 @@ impl State {
         if !views.scoped.contains_key(&key) {
             let index = self.tombs(views).index.clone();
             let mut view = ScopeView::new(scope.clone());
-            for (id, _) in self.maps.iter() {
+            let mut reader = SlabReader::default();
+            for id in self.maps.ids() {
                 let Some(derived) = views.derived.get(id) else { continue };
-                let Some(row) = &derived.row else { continue };
+                let Some(row_compact) = &derived.row else { continue };
                 #[cfg(any(test, feature = "test-support"))]
                 work::note(|c| c.rows_scoped += 1);
-                if matches_scope(row, scope) && !blocked(row, &index) {
-                    view.insert(derived.key.clone(), Listed::of(row));
+                let decoded = row_compact.decode_with(&mut reader);
+                if matches_scope(&decoded, scope) && !blocked(&decoded, &index) {
+                    view.insert(derived.key.clone(), ScopeEntry::from_decoded(row_compact, &decoded));
                 }
             }
             if views.scoped.len() >= SCOPED_VIEWS_MAX {
@@ -799,13 +1022,29 @@ impl State {
     /// `readWorkerRows(context)`: a row a tombstone still blocks never reads as work.
     pub(super) fn rows(&self, scope: &Scope, now: f64) -> RowsView {
         let mut views = self.views(now);
-        self.scope_view(&mut views, scope).rows.clone()
+        self.scope_view(&mut views, scope).materialize_rows()
+    }
+
+    /// Zero-allocation exact equivalent of scanning `self.rows(&Scope::default(), now)` for `next_stale_row_deadline`.
+    pub(super) fn next_stale_row_deadline(&self, reap_ms: &dyn Fn(&str) -> f64, since: f64, now: f64) -> f64 {
+        let mut views = self.views(now);
+        let view = self.scope_view(&mut views, &Scope::default());
+        let mut next = f64::INFINITY;
+        for entry in view.entries.values() {
+            if let Some(due) = entry.next_deadline(reap_ms)
+                && due > since
+                && due < next
+            {
+                next = due;
+            }
+        }
+        next
     }
 
     /// The session's row, when no tombstone blocks it (the one row of `rows(all)` it can have).
     pub(super) fn indexed_row(&self, session: &str, now: f64) -> Option<Arc<Row>> {
         let mut views = self.views(now);
-        let row = views.derived.get(session)?.row.clone()?;
+        let row = views.derived.get(session)?.row.as_ref()?.to_arc();
         let index = self.tombs(&mut views).index.clone();
         (!blocked(&row, &index)).then_some(row)
     }
@@ -818,7 +1057,14 @@ impl State {
         let mut keys: Vec<&Place> = view.working.iter().collect();
         keys.extend(view.settling.iter().take_while(|(from, _)| *from <= Ms(now)).map(|(_, key)| key));
         keys.sort_unstable();
-        keys.into_iter().filter_map(|key| view.rows.0.get(key)).map(|listed| listed.row.clone()).collect()
+        let mut reader = SlabReader::default();
+        keys.into_iter()
+            .filter_map(|key| view.entries.get(key))
+            .map(|e| match &e.row {
+                CompactRow::Hot(arc) => arc.clone(),
+                CompactRow::Cold(slab) => Arc::new(slab.decode_with(&mut reader)),
+            })
+            .collect()
     }
 
     /// The scope's rows a refresh binds (`refreshTagsFromIndex`): all of them the first time, and
@@ -830,18 +1076,29 @@ impl State {
         let view = self.scope_view(&mut views, scope);
         let all = view.bound != Some(generation);
         let rebind = std::mem::take(&mut view.rebind);
-        let visit = |listed: &Listed| {
-            #[cfg(any(test, feature = "test-support"))]
-            work::note(|c| c.rows_visited += 1);
-            listed.row.clone()
-        };
+        let mut reader = SlabReader::default();
         if all {
-            return view.rows.listed().map(visit).collect();
+            return view
+                .entries
+                .values()
+                .map(|entry| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    work::note(|c| c.rows_visited += 1);
+                    entry.decode_row(&mut reader)
+                })
+                .collect();
         }
         // The rows of different tags are different rows: sorting the keys gives index order.
         let mut keys: Vec<&Place> = rebind.iter().filter_map(|tag| view.by_tag.get(tag)).flatten().collect();
         keys.sort_unstable();
-        keys.into_iter().filter_map(|key| view.rows.0.get(key)).map(visit).collect()
+        keys.into_iter()
+            .filter_map(|key| view.entries.get(key))
+            .map(|entry| {
+                #[cfg(any(test, feature = "test-support"))]
+                work::note(|c| c.rows_visited += 1);
+                entry.decode_row(&mut reader)
+            })
+            .collect()
     }
 
     /// The scope's rows were bound: the tags stand as they did after it.
@@ -856,21 +1113,22 @@ impl State {
         let Some(key) = self.maps.key(session).cloned() else { return false };
         let mut views = self.views(now);
         let view = self.scope_view(&mut views, scope);
-        view.rows.0.get(&key).is_some_and(|listed| listed.tag == tag && clean(listed.row.get("sessionId")) == session)
+        view.entries.get(&key).is_some_and(|entry| entry.tag == tag && entry.session_id == session)
     }
 
     /// Whether the scope lists `session` from its rows (`agentSessionEntries` `seen`).
     pub(super) fn lists_row(&self, scope: &Scope, session: &str, now: f64) -> bool {
         let Some(key) = self.maps.key(session).cloned() else { return false };
         let mut views = self.views(now);
-        self.scope_view(&mut views, scope).rows.contains(&key)
+        self.scope_view(&mut views, scope).entries.contains_key(&key)
     }
 
     /// The scope's rows the agent status lists, in index order.
     pub(super) fn active_listed(&self, scope: &Scope, now: f64) -> Vec<Listed> {
         let mut views = self.views(now);
         let view = self.scope_view(&mut views, scope);
-        view.active.iter().filter_map(|key| view.rows.0.get(key)).cloned().collect()
+        let mut reader = SlabReader::default();
+        view.active.iter().filter_map(|key| view.entries.get(key)).map(|e| e.to_listed(&mut reader)).collect()
     }
 }
 
@@ -1040,7 +1298,7 @@ impl super::AgentRegistry {
             let hidden = row.as_ref().is_some_and(|row| owner_key(row) == owner);
             (!hidden).then_some(owner)
         });
-        let memo = Memo { session_id: session.to_owned(), facts: KeptFacts::of(&facts, published), from, until, guard, lists_for };
+        let memo = Memo { session_id: session.to_owned(), facts: KeptFacts::of(st, session, &facts, published), from, until, guard, lists_for };
         (memo, facts)
     }
 
@@ -1125,5 +1383,131 @@ impl super::AgentRegistry {
             }
         }
         out.into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod deadline_equivalence_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A map whose place another session holds is left out, and does not bar the session's next one.
+    #[test]
+    fn a_session_barred_from_one_place_is_taken_at_its_next() {
+        let map = |tag: &str| json!({ "tag": tag }).as_object().cloned().unwrap();
+        let entries = vec![
+            ("sess_a".to_owned(), Place::At(0), map("a")),
+            ("sess_b".to_owned(), Place::At(0), map("b-barred")),
+            ("sess_b".to_owned(), Place::At(1), map("b")),
+            ("sess_b".to_owned(), Place::At(2), map("b-again")),
+        ];
+        let maps = Maps::from_entries(entries, 0);
+        let held: Vec<(String, Row)> = maps.iter().map(|(id, map)| (id.clone(), map)).collect();
+        assert_eq!(held, [("sess_a".to_owned(), map("a")), ("sess_b".to_owned(), map("b"))]);
+    }
+
+    #[test]
+    fn next_stale_row_deadline_matches_full_row_scan_across_all_row_kinds() {
+        let mut st = State::default();
+        let now = 1_760_000_000_000.0_f64;
+        let mk = |v: Value| v.as_object().cloned().unwrap();
+        let rows = vec![
+            (
+                "sess_term_reap".to_owned(),
+                Place::At(0),
+                mk(json!({
+                    "tag": "w-term-reap", "sessionId": "sess_term_reap", "agent": "worker",
+                    "status": "completed", "stage": "completed", "provider": "openai",
+                    "updatedAt": "2025-10-01T00:00:00.000Z", "reapAt": "2025-10-10T00:00:00.000Z"
+                })),
+            ),
+            (
+                "sess_term_prov".to_owned(),
+                Place::At(1),
+                mk(json!({
+                    "tag": "w-term-prov", "sessionId": "sess_term_prov", "agent": "worker",
+                    "status": "failed", "stage": "failed", "provider": "custom-slow",
+                    "finishedAt": "2025-10-02T00:00:00.000Z"
+                })),
+            ),
+            (
+                "sess_term_nan".to_owned(),
+                Place::At(2),
+                mk(json!({
+                    "tag": "w-term-nan", "sessionId": "sess_term_nan", "agent": "worker",
+                    "status": "idle", "stage": "idle", "provider": "nan-prov",
+                    "updatedAt": "2025-10-02T00:00:00.000Z"
+                })),
+            ),
+            (
+                "sess_restart_unnotified".to_owned(),
+                Place::At(3),
+                mk(json!({
+                    "tag": "w-restart", "sessionId": "sess_restart_unnotified", "agent": "worker",
+                    "ownerSessionId": "sess_owner_1", "status": "failed", "stage": "failed",
+                    "failureReason": "process-restart", "updatedAt": "2025-10-01T00:00:00.000Z"
+                })),
+            ),
+            (
+                "sess_running".to_owned(),
+                Place::At(4),
+                mk(json!({
+                    "tag": "w-run", "sessionId": "sess_running", "agent": "worker",
+                    "status": "running", "stage": "running", "provider": "openai",
+                    "updatedAt": "2025-10-05T12:00:00.000Z"
+                })),
+            ),
+            (
+                "sess_running_zero".to_owned(),
+                Place::At(5),
+                mk(json!({
+                    "tag": "w-run-zero", "sessionId": "sess_running_zero", "agent": "worker",
+                    "status": "running", "stage": "running", "provider": "openai"
+                })),
+            ),
+            (
+                "sess_lead".to_owned(),
+                Place::At(6),
+                mk(json!({
+                    "tag": "w-lead", "sessionId": "sess_lead", "agent": "lead",
+                    "status": "running", "stage": "running", "updatedAt": "2025-10-01T00:00:00.000Z"
+                })),
+            ),
+        ];
+        st.maps = Maps::from_entries(rows, 0);
+        st.epoch += 1;
+
+        let reap = |provider: &str| match provider {
+            "custom-slow" => 72.0 * 3_600_000.0,
+            "nan-prov" => f64::NAN,
+            _ => 3_600_000.0,
+        };
+        let brute_force = |since: f64| {
+            let mut next = f64::INFINITY;
+            for row in st.rows(&Scope::default(), now) {
+                if is_lead_pool_agent(row.get("agent")) {
+                    continue;
+                }
+                let due = if is_terminal_row(&row) {
+                    if is_unnotified_restart_failure(&row) {
+                        continue;
+                    }
+                    settled_retention_deadline(&reap, &row)
+                } else {
+                    nonterminal_reap_deadline(&reap, &row)
+                };
+                if due > since && due < next {
+                    next = due;
+                }
+            }
+            next
+        };
+
+        let probes = [-1.0, 0.0, 1_759_276_800_000.0, 1_759_665_600_000.0, 1_759_669_200_000.0, 1_759_669_200_001.0, 1_760_054_400_000.0, now * 2.0];
+        for since in probes {
+            let expected = brute_force(since);
+            let actual = st.next_stale_row_deadline(&reap, since, now);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "mismatch at since={since}: actual={actual}, expected={expected}");
+        }
     }
 }

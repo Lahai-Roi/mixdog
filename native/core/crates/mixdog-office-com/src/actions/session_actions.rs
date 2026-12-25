@@ -1,12 +1,14 @@
+use std::cell::Cell;
+
 use mixdog_fsio::WriteProof;
 
 use super::Actions;
 use super::apply::Batch;
 use super::apply::apply_operations;
 use super::document::render_document;
-use super::document::restore_excel_checkpoint;
 use super::document::rollback_live_document;
 use super::document::save_document_copy;
+use super::document::take_back_workbook;
 use super::empty_payload;
 use super::import::replace_presentation_from_source;
 use super::null_call;
@@ -116,6 +118,7 @@ fn run_batch<P: WriteProof>(
     document: &Obj,
     format: &str,
     request: &Value,
+    changed: &Cell<bool>,
 ) -> std::result::Result<Value, String> {
     let background = state.mode == Mode::Background;
     let operations = payload::property(request, "operations");
@@ -124,6 +127,7 @@ fn run_batch<P: WriteProof>(
         live: true,
         require_changes: convert::to_bool(&payload::property(request, "requireChanges")),
         allow_ui_activation: !background,
+        changed,
     };
     let applied = apply_operations(actions, &mut state.chart_excel, document, format, &spec)?;
     let should_save = background || convert::to_bool(&payload::property(request, "save"));
@@ -140,7 +144,7 @@ fn run_batch<P: WriteProof>(
 
 /// `batch`: a workbook is checkpointed (a copy in the temporary directory) for any mode, and so is the deck of an owned
 /// background PowerPoint session, whose Undo command needs a window it does not have. A batch that fails puts the checkpoint
-/// back, and the copies are always removed.
+/// back; the copies are removed, but for one that could not be put back.
 fn batch<P: WriteProof>(
     actions: &Actions<'_, P>,
     out: &mut Emitter,
@@ -150,7 +154,9 @@ fn batch<P: WriteProof>(
 ) -> std::result::Result<Value, String> {
     let format = state.format.clone();
     let mut excel_checkpoint = String::new();
+    let mut was_saved = false;
     if format == "xlsx" {
+        was_saved = !owned_background(state) && saved(&document).unwrap_or(false);
         excel_checkpoint = actions.temporary_name("mixdog-excel-batch", path_extension(&state.path));
         save_document_copy(&document, &format, &excel_checkpoint).map_err(text)?;
     }
@@ -159,29 +165,35 @@ fn batch<P: WriteProof>(
         deck_checkpoint = actions.temporary_name("mixdog-pptx-batch", path_extension(&state.path));
         save_document_copy(&document, &format, &deck_checkpoint).map_err(text)?;
     }
-    let outcome = run_batch(actions, state, &document, &format, request);
-    if outcome.is_err() {
-        if !excel_checkpoint.is_empty() {
-            let _ = if owned_background(state) {
-                reopen_background_excel_session(actions, state, "")
-            } else {
-                restore_excel_checkpoint(actions, &document, &excel_checkpoint).map_err(text)
-            };
+    let changed = Cell::new(false);
+    let failure = match run_batch(actions, state, &document, &format, request, &changed) {
+        Ok(answer) => {
+            for checkpoint in [&excel_checkpoint, &deck_checkpoint] {
+                if !checkpoint.is_empty() {
+                    actions.remove_quietly(checkpoint);
+                }
+            }
+            return Ok(answer);
         }
-        // This handle is the reference the batch took to the deck. A reload that falls back to a full reopen quits the
-        // application and waits for its process to end, and an application that something still holds a reference to does
-        // not end: the handle is released before the reload, as the PowerShell host's collection of garbage did.
-        drop(document);
-        if !deck_checkpoint.is_empty() {
-            let _ = reload_session_document(actions, out, state, &deck_checkpoint);
-        }
+        Err(failure) => failure,
+    };
+    if !excel_checkpoint.is_empty() {
+        let put_back = if owned_background(state) {
+            reopen_background_excel_session(actions, state, "")
+        } else {
+            take_back_workbook(&document, was_saved, changed.get(), &excel_checkpoint).map_err(text)
+        };
+        return Err(actions.settle_failed_batch(failure, put_back, &excel_checkpoint));
     }
-    for checkpoint in [&excel_checkpoint, &deck_checkpoint] {
-        if !checkpoint.is_empty() {
-            actions.remove_quietly(checkpoint);
-        }
+    // This handle is the reference the batch took to the deck. A reload that falls back to a full reopen quits the
+    // application and waits for its process to end, and an application that something still holds a reference to does
+    // not end: the handle is released before the reload, as the PowerShell host's collection of garbage did.
+    drop(document);
+    if !deck_checkpoint.is_empty() {
+        let put_back = reload_session_document(actions, out, state, &deck_checkpoint, "").map(|_| ());
+        return Err(actions.settle_failed_batch(failure, put_back, &deck_checkpoint));
     }
-    outcome
+    Err(failure)
 }
 
 /// `post_save_validate`: the document saved, read back from disk for an owned background session (a new document of the
@@ -206,7 +218,7 @@ fn post_save_validate<P: WriteProof>(
                 // A reload that falls back to a full reopen quits the application and waits for its process: this handle
                 // to the old deck is released first.
                 drop(document);
-                reload_session_document(actions, out, state, "")?;
+                reload_session_document(actions, out, state, "", "")?;
             }
             _ => {}
         }
@@ -324,7 +336,8 @@ pub fn invoke_session_action<P: WriteProof>(
             session_response(state, &actions.env, &fields(vec![("output", Value::String(output)), ("saved", Value::Bool(document_saved))]))
         }
         "reload_document" => {
-            reload_session_document(actions, out, state, &convert::to_ps_string(&payload::property(request, "source")))?;
+            let named = |name: &str| convert::to_ps_string(&payload::property(request, name));
+            reload_session_document(actions, out, state, &named("source"), &named("replaces"))?;
             let answer = fields(vec![
                 ("reloaded", Value::Bool(true)),
                 ("path", Value::string(&state.path)),
@@ -346,7 +359,7 @@ pub fn invoke_session_action<P: WriteProof>(
                 document = document_of(state)?;
             } else {
                 let undo_units = convert::to_int(&payload::property(request, "undoUnits"))?;
-                rollback_live_document(actions, &document, &format, &checkpoint, undo_units).map_err(text)?;
+                rollback_live_document(&document, &format, &checkpoint, undo_units).map_err(text)?;
             }
             let value = actions.session_snapshot(&document, &format, request).map_err(text)?;
             if state.mode == Mode::Background {

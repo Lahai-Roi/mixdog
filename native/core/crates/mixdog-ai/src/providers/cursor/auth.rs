@@ -904,12 +904,13 @@ async fn exchange_stored(http: &dyn HttpSend, file: &CredentialFile, old: Stored
     file.keep(&[&next.access_token, next.refresh_token.as_deref().unwrap_or(&refresh_token)]);
     let (access, refresh) = (latest.access_token.clone(), refresh_token);
     let published = file
-        .replace_if(
+        .replace_renewed(
             move |doc| {
                 doc.get("access_token").and_then(Value::as_str) == Some(access.as_str())
                     && doc.get("refresh_token").and_then(Value::as_str) == Some(refresh.as_str())
             },
             document(&next)?,
+            &[],
         )
         .await
         .map_err(|error| Unusable::from(&error).provider_error("The refreshed Cursor OAuth tokens could not be stored"))?;

@@ -49,7 +49,7 @@ impl RoutineRuntime {
     pub async fn run_schedule(&self, schedule: &Schedule, opts: ScheduleRunOpts) -> Result<OwnedOutcome, String> {
         let body = opts.prompt.as_deref().unwrap_or(&schedule.prompt);
         let body = mixdog_js::js_trim(body).to_string();
-        let run_opts = RunOpts { attended: opts.attended, reserved: opts.reserved, cancel: opts.cancel };
+        let run_opts = RunOpts { attended: opts.attended, reserved: opts.reserved, waited: false, cancel: opts.cancel };
         self.run_owned(RoutineKind::Schedule, &schedule.name, &schedule.owner_agent_id, &run_opts, |cancel| async move {
             self.run_routine_turn(
                 TurnArgs {
@@ -82,9 +82,12 @@ impl RoutineRuntime {
     /// endpoint is still going is skipped (and stamped), and every outcome is stamped on the
     /// endpoint.
     pub async fn run_webhook(&self, run: WebhookRun, attended: bool, cancel: CancelView) -> Result<OwnedOutcome, String> {
+        self.run_webhook_with(run, RunOpts { attended, cancel, ..RunOpts::default() }).await
+    }
+
+    pub(super) async fn run_webhook_with(&self, run: WebhookRun, opts: RunOpts) -> Result<OwnedOutcome, String> {
         let name = mixdog_js::js_trim(&run.name).to_string();
         let owner = run.owner_agent_id.clone().unwrap_or_default();
-        let opts = RunOpts { attended, reserved: false, cancel };
         let (name_ref, run_ref) = (&name, &run);
         let outcome = self
             .run_owned(RoutineKind::Webhook, &name, &owner, &opts, |cancel| async move {

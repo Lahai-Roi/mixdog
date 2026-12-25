@@ -83,7 +83,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
     }
   };
 
-  const ensureClientRegistration = (): Promise<void> => {
+  const ensureClientRegistration = (signal?: AbortSignal): Promise<void> => {
     if (ctx.clientRegistered) return Promise.resolve();
     // Single flight: the app fires several RPCs at startup and every one dials
     // connect(). Parallel registrations would each rotate this browser's
@@ -104,6 +104,7 @@ export const installRemotePairing = (ctx: RemoteShimContext): void => {
           ...(auth ? { Authorization: `Bearer ${auth}` } : {}),
         },
         body: JSON.stringify({ clientId: ctx.browserId, ...(await browserProfile()) }),
+        ...(signal ? { signal } : {}),
       });
       if (!response.ok) {
         const failure: Error & { status?: number } = new Error(

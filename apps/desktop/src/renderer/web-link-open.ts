@@ -1,4 +1,4 @@
-import { showErrorToast } from './desktop-toasts';
+import { showErrorToast } from './desktop-toast-emit';
 import { t } from './i18n';
 import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page-request';
 import { linkOpenTarget } from './link-open-target';

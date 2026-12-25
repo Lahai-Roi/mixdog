@@ -348,3 +348,23 @@ async fn a_persisted_gemini_window_keeps_its_except_and_spares_argon() {
     assert!(policy::account_exhausted(&row, now, "gemini-3.8-flash", false));
     assert!(!policy::account_exhausted(&row, now, "gemini-4-argon", false));
 }
+
+#[tokio::test]
+async fn implausible_reset_blocks_are_bounded_while_normal_resets_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_700_000_000_000_i64;
+    let clock = Arc::new(crate::oauth::pace::FakePace::default());
+    clock.now.store(now as u64, std::sync::atomic::Ordering::SeqCst);
+    let s = store(&dir).with_clock(clock);
+    s.register(PROVIDER, ID_A, "A", false).await.unwrap();
+    let weekly = now + 7 * 24 * 60 * 60_000;
+    let reset = BlockOptions { reset: true, quota: true, server_scheduled: true, ..BlockOptions::default() };
+    let pool = s.block(PROVIDER, ID_A, weekly, "m1", reset.clone()).await.unwrap();
+    assert_eq!(pool.accounts[0].blocks()[0].blocked_until, weekly, "a weekly reset is preserved");
+
+    let year_9999 = 253_402_300_799_000_i64;
+    let pool = s.block(PROVIDER, ID_A, year_9999, "m1", reset).await.unwrap();
+    let until = pool.accounts[0].blocks()[0].blocked_until;
+    assert_eq!(until, now.saturating_add(MAX_RESET_BLOCK_MS), "far-future reset must be capped to MAX_RESET_BLOCK_MS");
+    assert!(until > weekly, "capped to MAX_RESET_BLOCK_MS, not collapsed");
+}

@@ -61,8 +61,8 @@ async function mountDeletedBot(t) {
         async onArchiveSession(id, archived) {
           calls.push(`archive:${id}:${archived}`);
         },
-        async onDeleteSession(id) {
-          calls.push(`delete:${id}`);
+        async onDeleteSession(id, options) {
+          calls.push(['delete', id, options]);
         },
       })
     )
@@ -131,7 +131,56 @@ test("a deleted bot's archived chat is deleted only for good, after a plain ques
   await press('Delete');
   await settle();
   assert.equal(dialog(), null);
-  assert.deepEqual(calls, ['delete:sess_home_probe']);
+  assert.deepEqual(
+    calls,
+    [['delete', 'sess_home_probe', { ifRetired: true }]],
+    'only while the bot is still a deleted one: it may have been restored while the question was open'
+  );
+});
+
+test('Delete all names the deleted bots that go for good with it', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  const { SessionSidebar } = await import('./session-sidebar.tsx');
+  stubDesktop(document.defaultView);
+  const calls = [];
+  const plain = { ...BOT, id: 'plain', title: 'Plain', agentHome: undefined, agentDeleted: undefined };
+  await act(async () =>
+    root.render(
+      React.createElement(SessionSidebar, {
+        open: true,
+        sessions: [BOT, plain],
+        sessionsReady: true,
+        selection: { kind: 'new' },
+        onNewTask() {},
+        onResumeSession() {},
+        async onRenameSession() {},
+        async onFavoriteSession() {},
+        async onArchiveSession() {},
+        async onDeleteSession() {},
+        onDeleteArchivedSessions: async (...args) => calls.push(args),
+      })
+    )
+  );
+  const deleteAll = async () => {
+    await act(async () => document.querySelector('.sidebar-archived .row-overflow-trigger').click());
+    await act(async () => document.querySelector('[data-action-id="delete-all-archived"]').click());
+    await act(async () => document.querySelector('[data-action-id="confirm-delete-all-archived"]').click());
+    await settle();
+  };
+  const dialog = () => document.querySelector('.settings-confirm-dialog[role="alertdialog"]');
+  const press = (label) =>
+    act(async () => [...dialog().querySelectorAll('button')].find((el) => el.textContent === label).click());
+  await deleteAll();
+  assert.match(dialog().textContent, /Probe/);
+  assert.match(dialog().textContent, /schedules and webhooks/);
+  await press('Cancel');
+  await settle();
+  assert.deepEqual(calls, []);
+  await deleteAll();
+  await press('Delete');
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.deepEqual([...calls[0][0]].sort(), ['plain', 'sess_home_probe']);
 });
 
 async function mountWatcherMenu(t) {

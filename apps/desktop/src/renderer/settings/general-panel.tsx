@@ -215,6 +215,8 @@ function MarkdownDefaultViewChoice({ pending }: Pick<PanelContext, 'pending'>) {
     <>
       <SelectRow
         title={t('Markdown default view')}
+        description={t('This setting can be changed on the PC.')}
+        showDescription={!api?.writeMarkdownDefaultView}
         value={view}
         disabled={Boolean(pending) || !api?.writeMarkdownDefaultView}
         options={[
@@ -482,6 +484,7 @@ export function WorkPanel({ data, pending, run }: PanelContext) {
       <ToggleRow
         title={t('Web search')}
         description={t('Expose web search and web fetch tools to new sessions.')}
+        showDescription
         checked={webSearchModule.enabled !== false}
         disabled={busy}
         onChange={(enabled) => void run('setWebSearchEnabled', [enabled])}
@@ -491,6 +494,7 @@ export function WorkPanel({ data, pending, run }: PanelContext) {
         description={t(
           'Automatically include AGENTS.md / CLAUDE.md rules from your home folder and the project folder in new sessions. Enabled files are trusted as instructions, so only enable this for repositories you trust.'
         )}
+        showDescription
         value={instructionFilesMode}
         disabled={busy}
         options={[

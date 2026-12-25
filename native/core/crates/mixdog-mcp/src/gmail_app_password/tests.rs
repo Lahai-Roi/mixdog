@@ -105,9 +105,13 @@ struct Server {
 }
 
 async fn server(store: Arc<dyn SecretStore>) -> Server {
+    server_sending_through(store, Smtp::gmail()).await
+}
+
+async fn server_sending_through(store: Arc<dyn SecretStore>, smtp: Smtp) -> Server {
     let mut imap = Imap::gmail();
     imap.extra = Some(Arc::new(gmail) as Extra);
-    let rig = rig(imap, Smtp::gmail(), quick()).await;
+    let rig = rig(imap, smtp, quick()).await;
     Server {
         mcp: GmailMcp::new(Arc::new(rig.verifier), store),
         imap_log: rig.imap_log,
@@ -350,6 +354,54 @@ async fn send_email_talks_smtp_stuffs_dots_and_reports_the_message_id() {
     assert_eq!(server.error("send_email", json!({ "subject": "x", "body": "y" })).await, "to is required");
     assert_eq!(server.error("send_email", json!({ "to": "a@x.org\nb@x.org", "subject": "x", "body": "y" })).await, "to must be one line");
     assert_eq!(server.error("send_email", json!({ "to": "a@x.org", "subject": "x\ny", "body": "y" })).await, "subject must be one line");
+}
+
+/// The number of messages the SMTP server was sent.
+fn sends(server: &Server) -> usize {
+    lines(&server.smtp_log).iter().filter(|line| *line == "DATA").count()
+}
+
+#[tokio::test]
+async fn a_mail_whose_verdict_never_came_may_have_been_sent_and_is_not_sent_again() {
+    for verdict in [None, Some("399 what".to_owned())] {
+        let server = server_sending_through(stored().await, Smtp { verdict, ..Smtp::gmail() }).await;
+        let text = server.text("send_email", json!({ "to": "a@x.org", "subject": "Hi", "body": "one" })).await;
+        assert!(text.starts_with("[status: outcome-unknown]\nThe mail may have been sent. Look in Sent before trying again."), "{text}");
+        assert_eq!(sends(&server), 1);
+    }
+}
+
+/// One recipient is refused, the other accepted, and the connection ends after the message: both facts are told.
+#[tokio::test]
+async fn a_refused_recipient_is_named_although_the_verdict_never_came() {
+    let refused = vec![("b@y.org".to_owned(), "550 5.1.1 No such user".to_owned())];
+    let server = server_sending_through(stored().await, Smtp { refused, verdict: None, ..Smtp::gmail() }).await;
+    let text = server.text("send_email", json!({ "to": "a@x.org, b@y.org", "subject": "Hi", "body": "one" })).await;
+    assert!(text.starts_with("[status: outcome-unknown]\nThe mail may have been sent. Look in Sent before trying again."), "{text}");
+    assert!(text.ends_with("Gmail had refused these recipients, and they did not get it: b@y.org (550 5.1.1 No such user)"), "{text}");
+    assert!(!text.contains("a@x.org"), "{text}");
+    assert_eq!(sends(&server), 1);
+}
+
+#[tokio::test]
+async fn a_mail_the_server_refused_is_a_failure() {
+    let smtp = Smtp { verdict: Some("552 5.7.0 This message was blocked".to_owned()), ..Smtp::gmail() };
+    let server = server_sending_through(stored().await, smtp).await;
+    let text = server.error("send_email", json!({ "to": "a@x.org", "subject": "Hi", "body": "one" })).await;
+    assert!(text.contains("552 5.7.0 This message was blocked") && !text.contains("may have been sent"), "{text}");
+}
+
+#[tokio::test]
+async fn a_refused_recipient_is_named_with_the_reply() {
+    let refused = vec![("b@y.org".to_owned(), "550 5.1.1 No such user".to_owned())];
+    let server = server_sending_through(stored().await, Smtp { refused, ..Smtp::gmail() }).await;
+    let text = server.text("send_email", json!({ "to": "a@x.org, b@y.org", "subject": "Hi", "body": "one" })).await;
+    assert!(text.starts_with("Sent (message <"), "{text}");
+    assert!(text.ends_with("but not to every recipient. Gmail refused these, and they did not get it: b@y.org (550 5.1.1 No such user)."), "{text}");
+
+    let text = server.error("send_email", json!({ "to": "b@y.org", "subject": "Hi", "body": "one" })).await;
+    assert_eq!(text, "Not sent. Gmail refused every recipient: b@y.org (550 5.1.1 No such user).");
+    assert_eq!(sends(&server), 1);
 }
 
 #[tokio::test]

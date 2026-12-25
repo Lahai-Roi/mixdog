@@ -259,8 +259,32 @@ impl<E: ViewerEffects> Machine<'_, E> {
     fn close_connection(&mut self, reason: CloseReason) {
         self.i.retry_allowed |= self.e.phone_away();
         let connection = self.connection_ref();
-        self.e.signal(&DesktopSignal::Close { connection, reason, retry_after_ms: self.i.retry_allowed.then_some(0) });
+        self.e.signal(&DesktopSignal::Close { connection, reason, retry_after_ms: self.i.retry_allowed.then_some(0), viewer_attempt: None });
         self.i.connection = None;
+    }
+
+    /// The viewer is over, for `reason`.
+    fn end(&mut self, reason: CloseReason, viewer_attempt: Option<u64>) -> Step {
+        if self.i.state == TransportState::Closed {
+            return Ok(());
+        }
+        self.clear_timer();
+        // Leaving while the channel owned input hands it back like a demotion, without one:
+        // the viewer is closed, not demoted.
+        if matches!(self.i.state, TransportState::Promoting | TransportState::Webrtc) {
+            self.hand_back();
+        } else {
+            self.i.held.clear();
+            self.i.epoch += 1;
+        }
+        if let Some(id) = self.i.connection.as_ref().map(|c| c.id.clone()) {
+            self.e.close(&id);
+            let connection = self.connection_ref();
+            self.e.signal(&DesktopSignal::Close { connection, reason, retry_after_ms: None, viewer_attempt });
+            self.i.connection = None;
+        }
+        self.i.pending_ready = None;
+        self.move_to(TransportState::Closed)
     }
 
     /// Input leaves the channel (demotion, or the viewer leaving while it owned input): a new
@@ -676,27 +700,19 @@ impl<E: ViewerEffects> Viewer<E> {
 
     /// The viewer left: everything ends.
     pub fn stop(&self) -> Step {
+        self.with(|m| m.end(CloseReason::ViewerLeft, None))
+    }
+
+    /// This PC refuses the viewer from now on: everything ends, and the phone is told which of its attempts was refused even where none
+    /// runs (under an id of its own), since it would otherwise try again by itself.
+    pub fn refuse(&self, viewer_attempt: Option<u64>) -> Step {
         self.with(|m| {
-            if m.i.state == TransportState::Closed {
-                return Ok(());
+            if m.i.state != TransportState::Closed && m.i.connection.is_none() {
+                m.i.generation += 1;
+                m.i.connection =
+                    Some(Connection { id: m.e.new_connection_id(), generation: m.i.generation, ice_servers: Vec::new(), offered: false, answer: None });
             }
-            m.clear_timer();
-            // Leaving while the channel owned input hands it back like a demotion, without one:
-            // the viewer is closed, not demoted.
-            if matches!(m.i.state, TransportState::Promoting | TransportState::Webrtc) {
-                m.hand_back();
-            } else {
-                m.i.held.clear();
-                m.i.epoch += 1;
-            }
-            if let Some(id) = m.i.connection.as_ref().map(|c| c.id.clone()) {
-                m.e.close(&id);
-                let connection = m.connection_ref();
-                m.e.signal(&DesktopSignal::Close { connection, reason: CloseReason::ViewerLeft, retry_after_ms: None });
-                m.i.connection = None;
-            }
-            m.i.pending_ready = None;
-            m.move_to(TransportState::Closed)
+            m.end(CloseReason::Unauthorized, viewer_attempt)
         })
     }
 

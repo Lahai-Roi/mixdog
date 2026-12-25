@@ -112,6 +112,7 @@ export function ReplySelectionMenu({
     document.addEventListener('dragstart', onDragStart);
     document.addEventListener('dragend', onDragEnd, true);
     document.addEventListener('click', clicked, true);
+    read();
     return () => {
       document.removeEventListener('click', clicked, true);
       document.removeEventListener('dragend', onDragEnd, true);

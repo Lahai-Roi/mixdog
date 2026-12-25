@@ -656,10 +656,17 @@ fn transient_recover_after_ms(error: &ProviderError, now_ms: u64) -> Option<u64>
     Some(now_ms.saturating_add(TRANSIENT_RECOVERY_COOLDOWN_MS))
 }
 
-/// A quota stop recorded with the instant its quota resets, and that instant passed: what a reading would say of it once
-/// no reading is left to ask (a restart forgets an agent's reported stops), the record still tells.
-fn quota_reset_passed(failure: &Value, now_ms: u64) -> bool {
-    failure.get("kind").and_then(Value::as_str) == Some("quota_exhausted") && failure.get("resetAt").and_then(Value::as_u64).is_some_and(|at| now_ms >= at)
+/// Whether a recorded quota stop is over, for want of a reading that tells (a restart forgets an agent's reported stops,
+/// and some providers tell no quota): the reset it was recorded with passed, or, when none was stated, as long as the
+/// account store keeps an account out for such a refusal. An entry that does not say when it was made counts from the
+/// session's last update, as [`transient_cooldown_expired`] does.
+fn quota_stop_over(failure: &Value, session: &Value, now_ms: u64) -> bool {
+    let at = |row: &Value, key: &str| row.get(key).and_then(Value::as_u64);
+    let held = mixdog_ai::accounts::MAX_BLOCK_MS.unsigned_abs();
+    failure.get("kind").and_then(Value::as_str) == Some("quota_exhausted")
+        && at(failure, "resetAt")
+            .or_else(|| at(failure, "failedAt").or_else(|| at(session, "updatedAt")).map(|since| since.saturating_add(held)))
+            .is_some_and(|until| now_ms >= until)
 }
 
 fn transient_cooldown_expired(failure: &Value, session: &Value, now_ms: u64) -> bool {
@@ -774,6 +781,9 @@ impl RouteHop {
 
     // An outside runner rebuilds RouteHop without `failed_here`: only the stamp keeps the route out for the rest of the turn.
     fn track_failure(&self, mut failure: Value) -> Value {
+        if failure.get("kind").and_then(Value::as_str) == Some("quota_exhausted") {
+            failure["failedAt"] = json!(self.host.now_ms());
+        }
         if let Some(turn) = &self.turn {
             failure["turnId"] = json!(turn);
         }
@@ -1062,14 +1072,15 @@ impl RouteHop {
     /// - `auth` clears for ACP once `agent_ready` succeeds, and for HTTP/OAuth ONLY when the credential fingerprint
     ///   genuinely changes (or becomes absent on logout, or is an unobservable remote proxy route on a new turn) —
     ///   never from quota `Eligible` and never from an unreadable local credential file.
-    /// - `quota_exhausted` clears on explicit `Eligible`, or, with no reading either way, once the reset it was recorded
-    ///   with has passed.
+    /// - `quota_exhausted` clears on explicit `Eligible`, or, with no reading either way, once it is over
+    ///   ([`quota_stop_over`]). The primary's is judged on the account the session was pinned to there.
     /// - transient 429/overload/5xx clears once its cooldown has expired and its runner is present.
     async fn standing_failures_cancellable(&self, session: &Value) -> Result<Vec<Value>, ()> {
         if self.is_cancelled() {
             return Err(());
         }
         let now = self.host.now_ms();
+        let primary = session_route_primary(session);
         let mut standing = Vec::new();
         for failure in session.get("routeFallbackFailures").and_then(Value::as_array).into_iter().flatten() {
             if self.is_cancelled() {
@@ -1093,11 +1104,14 @@ impl RouteHop {
                     Ok(Some(Runner::Loop(_))) | Ok(None) => self.run_cancellable(self.auth_credentials_changed(failure, &provider)).await?,
                     Err(_) => false,
                 },
-                Some("quota_exhausted") => match self.run_cancellable(self.host.route_eligibility(failure)).await? {
-                    RouteEligibility::Eligible => true,
-                    RouteEligibility::Exhausted => false,
-                    RouteEligibility::Unknown => quota_reset_passed(failure, now),
-                },
+                Some("quota_exhausted") => {
+                    let route = if same_route_model(Some(failure), Some(&primary)) { &primary } else { failure };
+                    match self.run_cancellable(self.host.route_eligibility(route)).await? {
+                        RouteEligibility::Eligible => true,
+                        RouteEligibility::Exhausted => false,
+                        RouteEligibility::Unknown => quota_stop_over(failure, session, now),
+                    }
+                }
                 k if is_transient_failure_kind(k) => transient_cooldown_expired(failure, session, now) && self.present_cancellable(&provider, &model).await?,
                 _ => false,
             };
@@ -1824,11 +1838,11 @@ impl RouteHop {
                 && !standing.iter().any(|f| same_route_model(Some(f), Some(route)) && f.get("kind").and_then(Value::as_str) == Some("auth"))
         };
         let now = self.host.now_ms();
-        // A route with no reading either way is eligible again once the reset its quota stop was recorded with passed.
+        // A route with no reading either way is eligible again once its recorded quota stop is over.
         let eligible_again = |route: &Value, eligibility: RouteEligibility| {
             eligibility == RouteEligibility::Eligible
                 || (eligibility == RouteEligibility::Unknown
-                    && recorded_failures.iter().rev().find(|f| same_route_model(Some(f), Some(route))).is_some_and(|f| quota_reset_passed(f, now)))
+                    && recorded_failures.iter().rev().find(|f| same_route_model(Some(f), Some(route))).is_some_and(|f| quota_stop_over(f, session, now)))
         };
         // When the session's current route vanished from `order`, check exhaustion first so an exhausted
         // route diverts (recording its quota failure) rather than being treated as a recovery.
@@ -2293,8 +2307,11 @@ mod reconsider_tests {
 
     #[async_trait]
     impl HopHost for Host {
+        /// The reading of the route's account (`<model>@<account>`) when it is pinned to one that has its own, else the model's.
         async fn route_eligibility(&self, route: &Value) -> RouteEligibility {
-            self.evidence.get(text(route.get("model")).as_str()).copied().unwrap_or(RouteEligibility::Unknown)
+            let model = text(route.get("model"));
+            let own = self.evidence.get(format!("{model}@{}", text(route.get("account"))).as_str());
+            own.or_else(|| self.evidence.get(model.as_str())).copied().unwrap_or(RouteEligibility::Unknown)
         }
         async fn route_quota_exhaustion_info(&self, route: &Value) -> Option<mixdog_core_api::domain::provider::QuotaExhaustionInfo> {
             self.exhaustion_info.get(text(route.get("model")).as_str()).cloned()
@@ -3009,13 +3026,103 @@ mod reconsider_tests {
         assert_eq!(back.model, "fable");
     }
 
-    /// While the primary is proven exhausted the healthy fallback stays; no evidence (`Unknown`) moves nothing either way.
+    /// While the primary is proven exhausted the healthy fallback stays; no evidence (`Unknown`) moves nothing either way
+    /// while the stop it was left on may still hold.
     #[tokio::test]
     async fn a_primary_not_proven_eligible_leaves_the_session_where_it_is() {
         for primary in [Exhausted, Unknown] {
             let (hop, host) = hop(session("openai-oauth", "astra", "quota_exhausted"), &[("fable", primary), ("astra", Eligible)]);
             assert!(hop.reconsider(None).await.unwrap().is_none(), "{primary:?}");
             assert!(host.writes.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A quota stop whose reset nobody told, on a provider whose quota nobody can read, does not hold for good: it is
+    /// believed as long as the account store keeps an account out for a refusal that states no reset. Before, the session
+    /// never went back to its first model.
+    #[tokio::test]
+    async fn a_quota_stop_without_a_reset_is_believed_no_longer_than_an_account_is_kept_out() {
+        const LEFT_AT: u64 = 1_000_000;
+        let held = u64::try_from(mixdog_ai::accounts::MAX_BLOCK_MS).unwrap();
+        // Left mid-turn on the refusal, before a turn, and between two model calls: each records when.
+        for way in 0..3 {
+            let mut host = stub(fresh(), &[], &[]);
+            host.mutate_session_on_hop = true;
+            host.clock_ms = std::sync::atomic::AtomicU64::new(LEFT_AT);
+            if way == 2 {
+                host.evidence = HashMap::from([("fable", Exhausted), ("astra", Eligible)]);
+            }
+            let (route, host) = hop_over(host);
+            match way {
+                0 => assert!(matches!(route.decide(quota_out(), None).await, RouteDecision::Switch(_))),
+                1 => {
+                    let reason = PreflightReason::QuotaExhausted { refusal: "out".to_owned(), reset_at: None, scope: None, hold: None };
+                    assert!(route.preflight_select(reason).await.unwrap().is_some());
+                }
+                _ => assert!(route.reconsider(None).await.unwrap().is_some()),
+            }
+            let written = host.session.lock().unwrap().clone();
+            let later = |now: u64, primary: RouteEligibility| {
+                let mut host = stub(written.clone(), &[], &[]);
+                host.evidence = HashMap::from([("fable", primary), ("astra", Eligible)]);
+                host.clock_ms = std::sync::atomic::AtomicU64::new(now);
+                hop_over(host).0
+            };
+            assert!(later(LEFT_AT + held - 1, Unknown).reconsider(None).await.unwrap().is_none(), "{way}: still held");
+            assert!(later(LEFT_AT + held, Exhausted).reconsider(None).await.unwrap().is_none(), "{way}: a reading that says exhausted holds");
+            let back = later(LEFT_AT + held, Unknown).reconsider(None).await.unwrap().expect("back at the bound");
+            assert_eq!(back.model, "fable", "{way}");
+        }
+    }
+
+    /// A session goes back to the route it left as it left it: its own effort, speed and account, not the ones the settings
+    /// give a new conversation on that model.
+    #[tokio::test]
+    async fn a_session_goes_back_to_the_effort_speed_and_account_it_had() {
+        let mut own = fresh();
+        own["effort"] = json!("low");
+        own["fast"] = json!(true);
+        own["account"] = json!("work");
+        let mut host = stub(own, &[], &[]);
+        host.evidence = HashMap::from([("fable", Exhausted), ("astra", Eligible)]);
+        host.mutate_session_on_hop = true;
+        let (route, host) = hop_over(host);
+        assert!(route.reconsider(None).await.unwrap().is_some(), "diverted");
+        let diverted = host.session.lock().unwrap().clone();
+        assert_eq!((diverted["effort"].as_str(), diverted["account"].as_str()), (Some("high"), None), "the fallback runs on its own route");
+
+        let mut host = stub(diverted, &[], &[]);
+        host.evidence = HashMap::from([("fable", Eligible), ("astra", Eligible)]);
+        host.mutate_session_on_hop = true;
+        let (route, host) = hop_over(host);
+        assert!(route.reconsider(None).await.unwrap().is_some(), "back");
+        let mut back = host.session.lock().unwrap().clone();
+        assert_eq!(
+            (back["model"].as_str(), back["effort"].as_str(), back["fast"].as_bool(), back["account"].as_str()),
+            (Some("fable"), Some("low"), Some(true), Some("work"))
+        );
+
+        // The user turns the effort down on the model it came back to: the next diversion keeps that one.
+        back["effort"] = json!("minimal");
+        let mut host = stub(back, &[], &[]);
+        host.evidence = HashMap::from([("fable", Exhausted), ("astra", Eligible)]);
+        host.mutate_session_on_hop = true;
+        let (route, host) = hop_over(host);
+        assert!(route.reconsider(None).await.unwrap().is_some(), "diverted again");
+        assert_eq!(host.session.lock().unwrap()["routeFallbackPrimary"]["effort"], json!("minimal"));
+    }
+
+    /// A session pinned to an account is judged on that account: another account with room does not call it back to a route
+    /// it would be refused on again.
+    #[tokio::test]
+    async fn a_pinned_primary_is_judged_on_its_own_account() {
+        let mut diverted = session("openai-oauth", "astra", "quota_exhausted");
+        diverted["routeFallbackPrimary"]["account"] = json!("work");
+        for (own, expected) in [(Exhausted, None), (Eligible, Some("fable"))] {
+            let others = if own == Eligible { Exhausted } else { Eligible };
+            let (hop, _) = hop(diverted.clone(), &[("fable", others), ("fable@work", own), ("astra", Eligible)]);
+            let back = hop.reconsider(None).await.unwrap();
+            assert_eq!(back.map(|switch| switch.model).as_deref(), expected, "{own:?}");
         }
     }
 

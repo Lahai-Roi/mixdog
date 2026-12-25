@@ -588,3 +588,30 @@ export function ConversationFindBar({ find, docked = false }: { find: Conversati
     </div>
   );
 }
+
+export function ConversationFindHost({
+  docked,
+  openNonce,
+  onQueryChange,
+  ...options
+}: Parameters<typeof useConversationFind>[0] & {
+  docked: boolean;
+  openNonce: number;
+  onQueryChange: (query: string) => void;
+}) {
+  const find = useConversationFind(options);
+  const openFindRef = useRef(find.openFind);
+  openFindRef.current = find.openFind;
+  const lastNonceRef = useRef(0);
+  useLayoutEffect(() => {
+    if (openNonce > lastNonceRef.current) {
+      lastNonceRef.current = openNonce;
+      openFindRef.current();
+    }
+  }, [openNonce]);
+  const activeQuery = find.open ? find.query : '';
+  useEffect(() => {
+    onQueryChange(activeQuery);
+  }, [activeQuery, onQueryChange]);
+  return find.open ? <ConversationFindBar find={find} docked={docked} /> : null;
+}

@@ -2,6 +2,7 @@ import { Blocks, ChevronDown, ChevronRight, Plug } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { t } from '../i18n';
 import { CapabilityIcon } from '../CapabilityIcon';
+import { ErrorNotice } from '../ErrorNotice';
 import { skillDisplayDescription } from '../skill-presentation';
 import { showDesktopToast } from '../notifications';
 import { record } from '../record-utils';
@@ -393,6 +394,8 @@ export function SkillsPanel({
   const status = record(data.skills);
   const all = skillSourceRows(status);
   const shared = sharedSkillNames(all);
+  // A skill file that is no skill as it stands has no row.
+  const invalid = rows(status, 'invalid').map((skill) => `${String(skill.filePath)}: ${String(skill.reason)}`);
   const busy = Boolean(pending);
   const [sameNamesOnly, setSameNamesOnly] = useState(false);
   const filtering = sameNamesOnly && shared.size > 0;
@@ -516,6 +519,9 @@ export function SkillsPanel({
                 {t('Same names only')}
               </button>
             </div>
+          )}
+          {invalid.length > 0 && (
+            <ErrorNotice summary={t('Some skills could not be loaded.')} errors={invalid} role="status" />
           )}
           {categories.map((category) => {
             const name = sourceLabel(category.sourceKey);

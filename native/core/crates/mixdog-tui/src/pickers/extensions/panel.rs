@@ -131,6 +131,7 @@ pub enum Handler {
     Plugins,
     InstalledPlugins,
     PluginDetail(Value),
+    PluginUninstallConfirm(Value),
     /// The Memory root, also its loading frame.
     MemoryRoot,
     /// The stored-memory list, also its loading frame.

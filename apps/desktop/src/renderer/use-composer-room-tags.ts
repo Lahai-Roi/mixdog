@@ -1,15 +1,7 @@
 // Agent mode's `@` in a room: pick members, who then answer the message once
 // each in pick order (sent on the room's `/ask` path). A 1:1 thread's `@`
 // opens nothing yet.
-import {
-  useEffect,
-  useRef,
-  useState,
-  type Dispatch,
-  type KeyboardEvent,
-  type RefObject,
-  type SetStateAction,
-} from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
 import { isInMarkdownCode } from '../../../../packages/protocol-client/src/rows/skill-mentions.mjs';
 import type { RoomMemberLabel } from './agent-room-parts';
@@ -38,7 +30,7 @@ export function useComposerRoomTags({
   roomMembers: RoomMemberLabel[] | null;
   draft: string;
   draftRef: { current: string };
-  setDraft: Dispatch<SetStateAction<string>>;
+  setDraft(next: string): void;
   textarea: RefObject<HTMLTextAreaElement | null>;
   setCaretOffset(offset: number): void;
   mention: { match: { start: number; end: number; query: string } | null; signature: string };

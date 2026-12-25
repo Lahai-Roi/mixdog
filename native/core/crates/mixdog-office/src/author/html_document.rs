@@ -7,10 +7,14 @@ use mixdog_office_base::values::truthy;
 use mixdog_raster::{Blend, Fit, Image, Overlay, Placement, ResizeOptions, composite, ops};
 use serde_json::{Map, Value, json};
 
-use super::pptx_session::{AuthorError, land_staged_deck, release_existing_session, release_staging_target, staging_target, throw_if_authoring_cancelled};
+use super::pptx_session::{
+    AuthorError, Landing, land_staged_deck, release_existing_session, release_staging_target, staging_target, throw_if_authoring_cancelled,
+};
+use super::sidecars::Sidecars;
 use super::{
     AuthorCall, AuthorHost, audit_failed, audit_next_action, failed_audit_after_render, flag_is, html_failed_result, mark_authored_from_html,
-    opens_with_markup, pick, render_args, render_images, replaced_edits_of, requested_path, script_of, script_source, session_result, target_exists, with_mode,
+    opens_with_markup, pick, render_args, render_images, replaced_edits_of, requested_path, script_of, script_source, session_result, target_to_replace,
+    with_mode,
 };
 use crate::session::mode::validate_author_mode;
 use crate::session::registry::lock;
@@ -152,7 +156,13 @@ fn written_result(
 }
 
 /// The `author` action for a `.docx` or `.xlsx` target (`authorHtmlDocument`).
-pub async fn author_html_document<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, pictures: &Path) -> Result<Value, AuthorError> {
+pub async fn author_html_document<H: AuthorHost>(
+    host: &H,
+    args: &Value,
+    call: &AuthorCall<'_>,
+    pictures: &Path,
+    landing: &mut Landing,
+) -> Result<Value, AuthorError> {
     let target = full_path(&requested_path(args), call.cwd)?;
     let format = document_format(&target)?;
     let Some(kind) = kind_of(format) else { return Err("author writes .pptx, .pdf, .docx, and .xlsx targets only".into()) };
@@ -171,12 +181,13 @@ pub async fn author_html_document<H: AuthorHost>(host: &H, args: &Value, call: &
     let mode = validate_author_mode(args.get("mode"))?;
     let held = host.session_for_document(&target);
     let replaced_edits = replaced_edits_of(held.as_ref());
-    if host.exists(Path::new(&target)).await && held.is_none() && !from_source && !flag_is(args, "overwrite", true) {
-        return Err(target_exists(&target));
-    }
+    target_to_replace(host, args, &target).await?;
+    let sidecars = Sidecars::new(&target, &html);
+    sidecars.assert_replaceable(host, args, format == "docx").await?;
     let staging = staging_target(host, Path::new(&target)).await?;
-    let landed = stage_and_land(host, args, call, &html, format, &mode, &target, &staging, &source_path, pictures).await;
+    let landed = stage_and_land(host, args, call, &html, format, &mode, &target, &staging, &source_path, pictures, &sidecars, landing).await;
     release_staging_target(host, &staging).await;
+    sidecars.release(host).await;
     let (run, session) = match landed? {
         Landed::Refused(answer) => return Ok(answer),
         Landed::Opened { run, session } => (run, session),
@@ -257,21 +268,26 @@ async fn stage_and_land<H: AuthorHost>(
     staging: &Path,
     source_path: &str,
     pictures: &Path,
+    sidecars: &Sidecars,
+    landing: &mut Landing,
 ) -> Result<Landed, AuthorError> {
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     let run = if format == "docx" {
-        host.run_docx_html(html, staging, Path::new(target), pictures, signal).await
+        host.run_docx_html(html, staging, Path::new(target), pictures, sidecars, signal).await
     } else {
-        host.run_xlsx_html(html, staging, Path::new(target), pictures, signal).await
+        host.run_xlsx_html(html, staging, Path::new(target), pictures, sidecars, signal).await
     }?;
     throw_if_authoring_cancelled(signal, None)?;
     if run.get("ok").is_none_or(|ok| !truthy(ok)) {
-        let html_source = host.exists(Path::new(source_path)).await.then_some(source_path);
+        let html_source = sidecars.keep_source(host).await.then_some(source_path);
         return Ok(Landed::Refused(html_failed_result(target, html_source, run.get("error"), run.get("elapsedMs"))));
     }
+    let replace = target_to_replace(host, args, target).await?;
+    sidecars.land(host, args, landing).await?;
+    landing.keep(host, Path::new(target), &replace).await?;
     release_existing_session(host, target, signal).await?;
-    land_staged_deck(host, staging, Path::new(target), signal).await?;
+    land_staged_deck(host, staging, Path::new(target), landing, signal).await?;
     let session = host.create_authored_session(&with_mode(args, mode), target, signal).await?;
     Ok(Landed::Opened { run, session })
 }

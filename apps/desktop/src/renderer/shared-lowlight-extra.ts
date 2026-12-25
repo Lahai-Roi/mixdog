@@ -13,6 +13,7 @@ const EXTRA_LANGUAGE_LOADERS: Record<string, GrammarLoader> = {
   apache: () => import('highlight.js/lib/languages/apache'),
   applescript: () => import('highlight.js/lib/languages/applescript'),
   arcade: () => import('highlight.js/lib/languages/arcade'),
+  arduino: () => import('highlight.js/lib/languages/arduino'),
   armasm: () => import('highlight.js/lib/languages/armasm'),
   asciidoc: () => import('highlight.js/lib/languages/asciidoc'),
   aspectj: () => import('highlight.js/lib/languages/aspectj'),
@@ -24,6 +25,7 @@ const EXTRA_LANGUAGE_LOADERS: Record<string, GrammarLoader> = {
   basic: () => import('highlight.js/lib/languages/basic'),
   bnf: () => import('highlight.js/lib/languages/bnf'),
   brainfuck: () => import('highlight.js/lib/languages/brainfuck'),
+  c: () => import('highlight.js/lib/languages/c'),
   cal: () => import('highlight.js/lib/languages/cal'),
   capnproto: () => import('highlight.js/lib/languages/capnproto'),
   ceylon: () => import('highlight.js/lib/languages/ceylon'),
@@ -34,8 +36,10 @@ const EXTRA_LANGUAGE_LOADERS: Record<string, GrammarLoader> = {
   coffeescript: () => import('highlight.js/lib/languages/coffeescript'),
   coq: () => import('highlight.js/lib/languages/coq'),
   cos: () => import('highlight.js/lib/languages/cos'),
+  cpp: () => import('highlight.js/lib/languages/cpp'),
   crmsh: () => import('highlight.js/lib/languages/crmsh'),
   crystal: () => import('highlight.js/lib/languages/crystal'),
+  csharp: () => import('highlight.js/lib/languages/csharp'),
   csp: () => import('highlight.js/lib/languages/csp'),
   d: () => import('highlight.js/lib/languages/d'),
   dart: () => import('highlight.js/lib/languages/dart'),
@@ -64,8 +68,10 @@ const EXTRA_LANGUAGE_LOADERS: Record<string, GrammarLoader> = {
   gherkin: () => import('highlight.js/lib/languages/gherkin'),
   glsl: () => import('highlight.js/lib/languages/glsl'),
   gml: () => import('highlight.js/lib/languages/gml'),
+  go: () => import('highlight.js/lib/languages/go'),
   golo: () => import('highlight.js/lib/languages/golo'),
   gradle: () => import('highlight.js/lib/languages/gradle'),
+  graphql: () => import('highlight.js/lib/languages/graphql'),
   groovy: () => import('highlight.js/lib/languages/groovy'),
   haml: () => import('highlight.js/lib/languages/haml'),
   handlebars: () => import('highlight.js/lib/languages/handlebars'),
@@ -75,19 +81,37 @@ const EXTRA_LANGUAGE_LOADERS: Record<string, GrammarLoader> = {
   http: () => import('highlight.js/lib/languages/http'),
   hy: () => import('highlight.js/lib/languages/hy'),
   inform7: () => import('highlight.js/lib/languages/inform7'),
+  ini: () => import('highlight.js/lib/languages/ini'),
   irpf90: () => import('highlight.js/lib/languages/irpf90'),
   isbl: () => import('highlight.js/lib/languages/isbl'),
+  java: () => import('highlight.js/lib/languages/java'),
   'jboss-cli': () => import('highlight.js/lib/languages/jboss-cli'),
   julia: () => import('highlight.js/lib/languages/julia'),
   'julia-repl': () => import('highlight.js/lib/languages/julia-repl'),
+  kotlin: () => import('highlight.js/lib/languages/kotlin'),
   lasso: () => import('highlight.js/lib/languages/lasso'),
   latex: () => import('highlight.js/lib/languages/latex'),
   ldif: () => import('highlight.js/lib/languages/ldif'),
   leaf: () => import('highlight.js/lib/languages/leaf'),
+  less: () => import('highlight.js/lib/languages/less'),
   lisp: () => import('highlight.js/lib/languages/lisp'),
   livecodeserver: () => import('highlight.js/lib/languages/livecodeserver'),
   livescript: () => import('highlight.js/lib/languages/livescript'),
   llvm: () => import('highlight.js/lib/languages/llvm'),
+  lua: () => import('highlight.js/lib/languages/lua'),
+  makefile: () => import('highlight.js/lib/languages/makefile'),
+  objectivec: () => import('highlight.js/lib/languages/objectivec'),
+  perl: () => import('highlight.js/lib/languages/perl'),
+  php: () => import('highlight.js/lib/languages/php'),
+  'php-template': () => import('highlight.js/lib/languages/php-template'),
+  'python-repl': () => import('highlight.js/lib/languages/python-repl'),
+  r: () => import('highlight.js/lib/languages/r'),
+  ruby: () => import('highlight.js/lib/languages/ruby'),
+  rust: () => import('highlight.js/lib/languages/rust'),
+  scss: () => import('highlight.js/lib/languages/scss'),
+  swift: () => import('highlight.js/lib/languages/swift'),
+  vbnet: () => import('highlight.js/lib/languages/vbnet'),
+  wasm: () => import('highlight.js/lib/languages/wasm'),
   lsl: () => import('highlight.js/lib/languages/lsl'),
   mathematica: () => import('highlight.js/lib/languages/mathematica'),
   matlab: () => import('highlight.js/lib/languages/matlab'),
@@ -276,6 +300,44 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, string> = {
   xq: 'xquery',
   xqm: 'xquery',
   zep: 'zephir',
+  ino: 'arduino',
+  h: 'c',
+  cc: 'cpp',
+  'c++': 'cpp',
+  'h++': 'cpp',
+  hpp: 'cpp',
+  hh: 'cpp',
+  hxx: 'cpp',
+  cxx: 'cpp',
+  cs: 'csharp',
+  'c#': 'csharp',
+  golang: 'go',
+  gql: 'graphql',
+  toml: 'ini',
+  jsp: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  ktm: 'kotlin',
+  ktx: 'kotlin',
+  pluto: 'lua',
+  mk: 'makefile',
+  mak: 'makefile',
+  make: 'makefile',
+  mm: 'objectivec',
+  objc: 'objectivec',
+  'obj-c': 'objectivec',
+  'obj-c++': 'objectivec',
+  'objective-c++': 'objectivec',
+  pl: 'perl',
+  pm: 'perl',
+  pycon: 'python-repl',
+  rb: 'ruby',
+  gemspec: 'ruby',
+  podspec: 'ruby',
+  thor: 'ruby',
+  irb: 'ruby',
+  rs: 'rust',
+  vb: 'vbnet',
 };
 
 const hljsDefineVue: LanguageFn = (hljs) => ({
@@ -367,6 +429,19 @@ export function resolveDiffHighlightLanguage(lang?: string | null, fileName?: st
   return null;
 }
 
+/** The on-demand grammars a grammar colours parts of its code with. Registered without them it would leave those parts
+ *  plain for good, as a registered grammar is not loaded again. */
+const GRAMMAR_DEPENDENCIES: Record<string, readonly string[]> = {
+  'clojure-repl': ['clojure'],
+  erb: ['ruby'],
+  haml: ['ruby'],
+  'julia-repl': ['julia'],
+  mojolicious: ['perl'],
+  'php-template': ['php'],
+  'vbscript-html': ['vbscript'],
+  vue: ['scss', 'stylus'],
+};
+
 const loadingLanguages = new Map<string, Promise<boolean>>();
 
 /** Loads and registers a single non-`common` highlight.js grammar onto the shared lowlight instance on demand. */
@@ -378,8 +453,10 @@ export function ensureSharedLowlightLanguage(lang?: string | null, fileName?: st
   const existing = loadingLanguages.get(canonical);
   if (existing) return existing;
   const pending = (async () => {
+    const needed = GRAMMAR_DEPENDENCIES[canonical] ?? [];
+    await Promise.all(needed.map((name) => ensureSharedLowlightLanguage(name)));
+    if (!needed.every((name) => lowlight.registered(name))) return false;
     if (canonical === 'vue') {
-      await ensureSharedLowlightLanguage('stylus').catch(() => false);
       if (!lowlight.registered('vue')) lowlight.register('vue', hljsDefineVue);
       return true;
     }

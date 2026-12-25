@@ -963,3 +963,81 @@ async fn in_flight_policy_change_or_cancel_blocks_checkpoint_authorization_and_p
 
     world.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_retention_picks_same_conversations_as_lead_page_including_external_v158_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_path = tmp.path().join("mixdog-config.json");
+    write_config(&config_path, default_config_doc(30, false));
+    let review = Arc::new(SpyReview::default());
+    let held = Arc::new(Mutex::new(HashSet::new()));
+    let world = RealWorld::open(data_dir, config_path, review, held).await;
+    world.config.write("desktop.sessionAutoArchiveDays", json!(30), ConfigWriteMode::Replace).await.unwrap();
+    world.config.write("desktop.sessionAutoDeleteDays", json!(30), ConfigWriteMode::Replace).await.unwrap();
+
+    world.create_idle_unarchived("sess_old_ordinary", 45.0).await;
+    world.create_idle_unarchived("sess_recent_ordinary", 5.0).await;
+    world.create_archived("sess_old_archived", 45.0, false).await;
+    world.create_archived("sess_fav_archived", 45.0, true).await;
+
+    // Seed an agent-only session that lead_page would include but judge skips.
+    let worker_hdr = json!({
+        "id": "sess_agent_child",
+        "owner": "agent",
+        "agent": "worker",
+        "visibility": "agent-only",
+        "ownerSessionId": "sess_recent_ordinary",
+        "parentSessionId": "sess_recent_ordinary",
+        "title": "child",
+        "createdAt": days_ago(60.0) as i64,
+        "lastUsedAt": days_ago(50.0) as i64,
+        "updatedAt": days_ago(50.0) as i64
+    });
+    world.create_logged_session("sess_agent_child", "log-agent", None, worker_hdr, Vec::new()).await;
+
+    let policy = world.host.policy().expect("policy");
+    let record = world.host.record().await.expect("record");
+    let fast_listing = world.host.sessions().await.expect("fast sessions");
+    let fast_plan = plan(world.host.as_ref(), &fast_listing, NOW, policy, &record).await;
+
+    // Compare against a reference Listing built from direct paginated `lead_page`.
+    let page = world.index.lead_page(None, LeadFilter::default(), 500).await.expect("lead_page");
+    let flight = world.directory.in_flight();
+    let (stamps, _) = world.host.stamps(&page.rows, &fast_listing.agent_rows.rows).await;
+    let ref_sessions = page.rows.iter().zip(stamps).map(|(listed, stamp)| world.host.facts(listed, &flight, stamp)).collect();
+    let ref_listing = Listing { sessions: ref_sessions, agent_rows: fast_listing.agent_rows.clone() };
+    let ref_plan = plan(world.host.as_ref(), &ref_listing, NOW, policy, &record).await;
+    assert_eq!(fast_plan, ref_plan);
+    assert_eq!(fast_plan.archive, ["sess_old_ordinary"]);
+    assert_eq!(fast_plan.delete, ["sess_old_archived"]);
+
+    // Simulate an older v1.5.8 process inserting another stale ordinary session directly into SQLite.
+    let old_ts = days_ago(50.0) as i64;
+    let ext_hdr = json!({
+        "id": "sess_v158_stale",
+        "owner": "user",
+        "title": "from v158",
+        "createdAt": old_ts,
+        "lastUsedAt": old_ts,
+        "updatedAt": old_ts,
+        "messageCount": 2,
+        "desktopSession": { "classification": "task", "projectPath": "/p" }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    world.index.upsert_session_elsewhere(mixdog_store::summary::CatalogHead {
+        session: "sess_v158_stale".into(),
+        log_id: "log_v158".into(),
+        base_session: None,
+        header: ext_hdr.into(),
+    });
+
+    let after_listing = world.host.sessions().await.expect("after external insert");
+    let after_plan = plan(world.host.as_ref(), &after_listing, NOW, policy, &record).await;
+    assert_eq!(after_plan.archive, ["sess_v158_stale", "sess_old_ordinary"]);
+    assert_eq!(after_plan.delete, ["sess_old_archived"]);
+
+    world.shutdown().await;
+}

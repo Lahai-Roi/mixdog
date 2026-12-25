@@ -6,6 +6,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
 } from 'react';
+import { cardSettling, noteApprovalDecision } from './approval-prompt';
 import { ErrorNotice } from './ErrorNotice';
 import { HeightSeat } from './transcript-height-motion';
 import { t } from './i18n';
@@ -42,11 +43,13 @@ interface CardKeyContext {
   stateRef: MutableRefObject<QuestionState>;
   rowRefs: MutableRefObject<Array<HTMLElement | null>>;
   inputRef: MutableRefObject<HTMLInputElement | null>;
+  shownAt: MutableRefObject<number>;
   apply(action: QuestionAction): void;
 }
 
 /** The card's keyboard shortcuts: Esc, Enter, number picks, arrows and Space. */
-function routeCardKey(event: globalThis.KeyboardEvent, { live, stateRef, rowRefs, inputRef, apply }: CardKeyContext) {
+function routeCardKey(event: globalThis.KeyboardEvent, context: CardKeyContext) {
+  const { live, stateRef, rowRefs, inputRef, shownAt, apply } = context;
   const { advance: advanceCard, choose: chooseOption, close: closeCard, questions: all } = live.current;
   const { index: at, multi: multiFlags } = stateRef.current;
   const target = event.target;
@@ -62,7 +65,10 @@ function routeCardKey(event: globalThis.KeyboardEvent, { live, stateRef, rowRefs
     event.preventDefault();
     event.stopPropagation();
   };
-  if (event.key === 'Escape') {
+  const decides = event.key === 'Escape' || (event.key === 'Enter' && !onButton) || /^[1-9]$/.test(event.key);
+  if (decides && cardSettling(shownAt.current)) {
+    handled();
+  } else if (event.key === 'Escape') {
     handled();
     void closeCard();
   } else if (event.key === 'Enter') {
@@ -123,6 +129,12 @@ export function QuestionCard({
   // The ref is advanced with the same transition as the state, so a second
   // click or key before React re-renders still builds on the first one.
   const stateRef = useRef(state);
+  // When the question on screen came up: the second press of a double one must not answer what the first brought up, the
+  // next question of this card or the card after it.
+  const shownAt = useRef(Date.now());
+  const onPress = (press: () => void) => () => {
+    if (!cardSettling(shownAt.current)) press();
+  };
   // Enter / ← are keyboard hints; a touch-only phone has the buttons instead.
   const phone = usePhoneSurfaceMarked();
   if (draftsRef) draftsRef.current = stateRef.current.drafts;
@@ -133,7 +145,9 @@ export function QuestionCard({
   useUnsentInput(answered);
   const apply = useCallback(
     (action: QuestionAction) => {
+      const { index: before } = stateRef.current;
       stateRef.current = questionReducer(stateRef.current, action);
+      if (stateRef.current.index !== before) shownAt.current = Date.now();
       if (draftsRef) draftsRef.current = stateRef.current.drafts;
       setState(stateRef.current);
     },
@@ -156,6 +170,7 @@ export function QuestionCard({
     async (decision: QuestionDecision) => {
       if (resolvingRef.current) return;
       resolvingRef.current = true;
+      noteApprovalDecision();
       setError('');
       setResolving(true);
       try {
@@ -213,13 +228,16 @@ export function QuestionCard({
   useEffect(() => {
     const card = cardRef.current;
     if (!card || !surfaceActive) return;
-    return bindCardKeys(card, (event) => routeCardKey(event, { live, stateRef, rowRefs, inputRef, apply }));
+    return bindCardKeys(card, (event) => routeCardKey(event, { live, stateRef, rowRefs, inputRef, shownAt, apply }));
   }, [apply, surfaceActive]);
 
   const moveFromInput = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (composingRef.current || isImeKey(event.nativeEvent)) return;
     const optionCount = question.options.length;
-    if (event.key === 'Enter') {
+    if ((event.key === 'Enter' || event.key === 'Escape') && cardSettling(shownAt.current)) {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (event.key === 'Enter') {
       event.preventDefault();
       advance();
     } else if (event.key === 'Escape') {
@@ -268,7 +286,12 @@ export function QuestionCard({
           {question.header && <strong>{question.header}</strong>}
           {meta && <span className="question-meta">{meta}</span>}
         </span>
-        <button type="button" className="question-close" aria-label={t('Close question')} onClick={() => void close()}>
+        <button
+          type="button"
+          className="question-close"
+          aria-label={t('Close question')}
+          onClick={onPress(() => void close())}
+        >
           ✕
         </button>
       </div>
@@ -293,7 +316,7 @@ export function QuestionCard({
                 aria-checked={on}
                 data-selected={on || undefined}
                 disabled={resolving}
-                onClick={() => choose(i)}
+                onClick={onPress(() => choose(i))}
               >
                 <span className="question-box" data-kind={multi ? 'check' : 'radio'} aria-hidden="true">
                   {multi && on ? '✓' : ''}
@@ -358,7 +381,7 @@ export function QuestionCard({
           data-primary
           data-action={primary}
           disabled={resolving}
-          onClick={advance}
+          onClick={onPress(advance)}
         >
           {primaryLabel}
         </button>

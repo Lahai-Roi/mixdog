@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { projectSessionOrdering, rowsOfIds, type SessionOrderingProjection } from './session-sidebar-ordering';
 import { projectIdentity } from './project-catalog-cache';
-import type { DesktopProjectSummary, DesktopSessionSummary } from '../shared/contract';
+import type { DesktopProjectSummary, DesktopSessionDeleteOptions, DesktopSessionSummary } from '../shared/contract';
 import { confirmAction } from './app-confirm';
 import { t } from './i18n';
 import { isMobileDeviceSurface, usePhoneSurfaceMarked } from './mobile-surface';
@@ -46,7 +46,7 @@ import {
   restingRows,
   type SidebarStatusPlacement,
 } from './session-sidebar-status-groups';
-import { permanentBotDeleteMessage, sessionLabel } from './session-sidebar-rows';
+import { permanentBotDeleteMessage, permanentBotsDeleteMessage, sessionLabel } from './session-sidebar-rows';
 import {
   MIN_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -90,8 +90,17 @@ import {
   type SessionOrderPrefs,
 } from './session-order';
 import { ScmContextMenu } from './ScmContextMenu';
-import { SettingsConfirmDialog } from './settings/capability-controls';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import type { SettingsConfirmation } from './settings/capability-data';
 import { useStableEvent } from './use-stable-event';
+
+const sidebarConfirmDialogModule = deferredModule(() => import('./settings/capability-controls'));
+function LazySidebarConfirmDialog(props: { options: SettingsConfirmation; portal?: boolean; onClose(): void }) {
+  const mod = useDeferredModule(sidebarConfirmDialogModule, { retry: true });
+  if (!mod) return null;
+  const Dialog = mod.SettingsConfirmDialog;
+  return <Dialog {...props} />;
+}
 import { useSidebarAgents, type SidebarRoomRow } from './session-sidebar-agents';
 import type { AgentContact } from './agent-contacts-model';
 import { agentContactMenuItems, agentRoomMenuItems, restoreAgent } from './agent-profile-actions';
@@ -152,7 +161,7 @@ function useBusyGuardedActions({
   attentionIndex: ReturnType<typeof useSessionAttentionIndex>;
   editor: ReturnType<typeof useSessionEditor>;
   onArchiveSession(sessionId: string, archived: boolean): Promise<void>;
-  onDeleteSession(sessionId: string): Promise<void>;
+  onDeleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
 }) {
   // Busy = the same signals the row status shows: a running turn, a turn
   // waiting on the user, or a session waiting on background work.
@@ -191,7 +200,8 @@ function useBusyGuardedActions({
         danger: true,
         confirmLabel: t('Delete'),
       }).then((approved) => {
-        if (approved) return onDeleteSession(sessionId).catch(() => {});
+        // It may have been restored while the question was open.
+        if (approved) return onDeleteSession(sessionId, { ifRetired: true }).catch(() => {});
       });
       return;
     }
@@ -283,13 +293,17 @@ function useSessionEditor(
 ) {
   const [editingSessionId, setEditingSessionId] = useState('');
   const [sessionTitleDraft, setSessionTitleDraft] = useState('');
+  const sessionTitleDraftRef = useRef(sessionTitleDraft);
+  sessionTitleDraftRef.current = sessionTitleDraft;
+  const openedTitle = useRef('');
   const [sessionTitleInvalid, setSessionTitleInvalid] = useState(false);
   const [confirmingSessionId, setConfirmingSessionId] = useState('');
   const [deletingSessionId, setDeletingSessionId] = useState('');
   const openSessionEditor = useCallback((session: DesktopSessionSummary) => {
     setConfirmingSessionId('');
     setEditingSessionId(session.id);
-    setSessionTitleDraft(sessionLabel(session));
+    openedTitle.current = sessionLabel(session);
+    setSessionTitleDraft(openedTitle.current);
     setSessionTitleInvalid(false);
   }, []);
   const closeSessionEditor = useCallback(() => {
@@ -299,17 +313,18 @@ function useSessionEditor(
   }, []);
   const commitSessionEditor = useCallback(
     (session: DesktopSessionSummary, fromBlur = false) => {
-      const title = sessionTitleDraft.trim();
+      const title = sessionTitleDraftRef.current.trim();
       if (!title) {
         setSessionTitleInvalid(true);
         if (fromBlur) closeSessionEditor();
         return;
       }
       closeSessionEditor();
-      if (title === sessionLabel(session)) return;
+      // An untouched draft is no rename, even when the title changed under the open field.
+      if (sessionTitleDraftRef.current === openedTitle.current || title === sessionLabel(session)) return;
       void onRenameSession(session.id, title);
     },
-    [closeSessionEditor, onRenameSession, sessionTitleDraft]
+    [closeSessionEditor, onRenameSession]
   );
   useEffect(() => {
     if (confirmingSessionId && !sessions.some((session) => session.id === confirmingSessionId)) {
@@ -406,6 +421,7 @@ function useSessionOrdering(
     });
   }, []);
   return {
+    sessionsById,
     allRows,
     activityOrder: projection.allIds,
     orderPrefs,
@@ -427,7 +443,7 @@ function useBulkArchiveActions(
   archivedRows: readonly DesktopSessionSummary[],
   onArchiveSession: (sessionId: string, archived: boolean) => Promise<void>,
   restoreSession: (sessionId: string, archived: false) => Promise<void>,
-  onDeleteSession: (sessionId: string) => Promise<void>,
+  onDeleteArchivedSessions: (sessionIds: readonly string[]) => Promise<void>,
   guardBusy: BusyGuard
 ) {
   const [bulkAction, setBulkAction] = useState<'' | 'archive-recent' | 'restore' | 'delete'>('');
@@ -462,26 +478,23 @@ function useBulkArchiveActions(
   );
   const deleteAllArchived = useCallback(async () => {
     if (bulkAction || archivedRows.length === 0) return;
-    const run = async () => {
-      setBulkAction('delete');
-      try {
-        for (const session of archivedRows) {
-          try {
-            await onDeleteSession(session.id);
-          } catch {
-            // Failed rows stay archived; continue deleting the remaining rows.
-          }
-        }
-      } finally {
-        setBulkAction('');
-      }
-    };
-    guardBusy(
-      'delete',
-      archivedRows.map((session) => session.id),
-      () => void run()
-    );
-  }, [bulkAction, archivedRows, guardBusy, onDeleteSession]);
+    const bots = archivedRows.filter((session) => session.agentDeleted === true);
+    if (bots.length > 0) {
+      const approved = await confirmAction(permanentBotsDeleteMessage(bots.map(sessionLabel)), {
+        key: 'bot-delete-forever:all-archived',
+        danger: true,
+        confirmLabel: t('Delete'),
+      });
+      if (!approved) return;
+    }
+    // Nothing is asked about work in progress: a conversation at work is kept.
+    setBulkAction('delete');
+    try {
+      await onDeleteArchivedSessions(archivedRows.map((session) => session.id));
+    } finally {
+      setBulkAction('');
+    }
+  }, [bulkAction, archivedRows, onDeleteArchivedSessions]);
   return { bulkAction, updateSessionArchives, deleteAllArchived };
 }
 
@@ -490,7 +503,7 @@ function useBulkArchiveActions(
  *  group (즐겨찾기, a status group) shows. With `noProject`, the sessions
  *  outside every project form the No project folder among them. */
 function useProjectGroups({
-  allRows,
+  liveRows,
   projects,
   noProject,
   revealedProject,
@@ -500,7 +513,7 @@ function useProjectGroups({
   statusPlacement,
   folderShown,
 }: {
-  allRows: readonly DesktopSessionSummary[];
+  liveRows: readonly DesktopSessionSummary[];
   projects: readonly DesktopProjectSummary[];
   noProject: boolean;
   revealedProject: { path: string; nonce: number } | undefined;
@@ -514,15 +527,8 @@ function useProjectGroups({
   // Membership holds every unarchived session of the project (drops, menus,
   // the custom order); the folder shows only the ones resting there.
   const activityProjectGroups = useMemo(
-    () =>
-      projects.length === 0
-        ? []
-        : groupProjectSessions(
-            projects,
-            allRows.filter((session) => !session.archived),
-            noProject
-          ),
-    [allRows, projects, noProject]
+    () => (projects.length === 0 ? [] : groupProjectSessions(projects, liveRows, noProject)),
+    [liveRows, projects, noProject]
   );
   // No project keeps its place in the order while hidden (Show sections), so
   // a drop made then does not forget where the user put it.
@@ -839,7 +845,7 @@ function useRowOrder(
  *  the reader scrolls. */
 function useSidebarStatusPlacement({
   liveRows,
-  allRows,
+  sessionsById,
   attentionIndex,
   workingSessionIds,
   unreadSessionIds,
@@ -849,7 +855,7 @@ function useSidebarStatusPlacement({
   selectedId,
 }: {
   liveRows: ReturnType<typeof useSessionOrdering>['liveRows'];
-  allRows: ReturnType<typeof useSessionOrdering>['allRows'];
+  sessionsById: ReadonlyMap<string, DesktopSessionSummary>;
   attentionIndex: ReturnType<typeof useSessionAttentionIndex>;
   workingSessionIds: ReadonlySet<string> | undefined;
   unreadSessionIds: ReadonlySet<string> | undefined;
@@ -894,8 +900,7 @@ function useSidebarStatusPlacement({
   }, [graceDeadline, graceTick]);
   // Like the catalog: a session changes group once the reader's scroll is over.
   const statusPlacement = scrollHold.hold('placement', statusPlacementRef.current);
-  const rowsById = useMemo(() => new Map(allRows.map((session) => [session.id, session])), [allRows]);
-  const statusRows = useCallback((ids: readonly string[]) => ids.flatMap((id) => rowsById.get(id) ?? []), [rowsById]);
+  const statusRows = useCallback((ids: readonly string[]) => ids.flatMap((id) => sessionsById.get(id) ?? []), [sessionsById]);
   const needsRows = useMemo(() => statusRows(statusPlacement.needs), [statusRows, statusPlacement.needs]);
   const workingRows = useMemo(() => statusRows(statusPlacement.working), [statusRows, statusPlacement.working]);
   return { attentionOf, statusPlacement, needsRows, workingRows };
@@ -998,10 +1003,101 @@ interface SessionSidebarProps {
   onArchiveSession(sessionId: string, archived: boolean): Promise<void>;
   /** Favorite: the row is pinned to the Favorites section above Recent. */
   onFavoriteSession(sessionId: string, favorite: boolean): Promise<void>;
-  onDeleteSession(sessionId: string): Promise<void>;
+  onDeleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
+  /** Those of them still archived and with no work in progress. */
+  onDeleteArchivedSessions(sessionIds: readonly string[]): Promise<void>;
 }
 
-export const SessionSidebar = React.memo(function SessionSidebar({
+const NO_ORDER_MENU_ITEMS: Parameters<typeof sessionPanelHeader>[0]['orderMenuItems'] = [];
+const NO_NEW_TASK = () => {};
+
+/** Auxiliary rail destination shell: chrome, header slot and resize handle only,
+ *  without subscribing to or ordering the session catalog. */
+export const SessionSidebarPanelShell = React.memo(function SessionSidebarPanelShell({
+  open,
+  panelTitle = '',
+  panelTitleDragProps,
+  children,
+}: {
+  open: boolean;
+  panelTitle?: string;
+  panelTitleDragProps?: React.HTMLAttributes<HTMLSpanElement>;
+  children?: React.ReactNode;
+}) {
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const panelsScrollerRef = useRef<HTMLDivElement | null>(null);
+  const phone = usePhoneSurfaceMarked();
+  useScrollProgress(panelsScrollerRef, ':scope > .session-panel-header');
+  useSidebarBootSurface(open, false);
+  const [panelActionSlot, setPanelActionSlot] = useState<HTMLDivElement | null>(null);
+  const { sidebarWidth, resizeStart, updateSidebarWidth, finishSidebarResize } = useSidebarWidth();
+  const displayedSidebarWidth = resizeStart.current?.pendingWidth ?? sidebarWidth;
+  return (
+    <aside
+      id="session-sidebar"
+      ref={sidebarRef}
+      className={`sidebar session-sidebar ${open ? 'open' : ''}`}
+      data-state={open ? 'open' : 'closed'}
+      inert={phone ? undefined : !open}
+      aria-hidden={!open}
+      aria-label={t('Session manager')}
+      style={
+        {
+          '--session-sidebar-width': `${displayedSidebarWidth}px`,
+          '--session-sidebar-min-width': `${MIN_SIDEBAR_WIDTH}px`,
+          '--session-sidebar-max-width': `${MAX_SIDEBAR_WIDTH}px`,
+          maxWidth: open ? MAX_SIDEBAR_WIDTH : 0,
+          flexShrink: open ? 1 : 0,
+        } as React.CSSProperties
+      }
+    >
+      {sessionPanelHeader({
+        panelActive: true,
+        panelTitle,
+        panelTitleDragProps,
+        setPanelActionSlot,
+        orderMenuItems: NO_ORDER_MENU_ITEMS,
+        onNewTask: NO_NEW_TASK,
+      })}
+      <div
+        ref={panelsScrollerRef}
+        className="session-sidebar-scroll session-sidebar-panels session-sidebar-surface"
+        data-surface-active="true"
+      >
+        <SidebarPanelHeaderSlot.Provider value={panelActionSlot}>{children}</SidebarPanelHeaderSlot.Provider>
+      </div>
+      {sidebarResizeHandle({
+        width: displayedSidebarWidth,
+        sidebarWidth,
+        resizeStart,
+        updateSidebarWidth,
+        onFinishResize: finishSidebarResize,
+      })}
+    </aside>
+  );
+});
+
+export const SessionSidebar = React.memo(function SessionSidebar(props: SessionSidebarProps) {
+  // Each rail destination owns its own sidebar shell. Auxiliary destinations
+  // must not build duplicate session lists; once a shell has actually shown
+  // Sessions, however, retain that list through panel switches and collapse.
+  const sessionsMounted = useRef(!props.panelActive);
+  if (!props.panelActive) sessionsMounted.current = true;
+  if (!sessionsMounted.current) {
+    return (
+      <SessionSidebarPanelShell
+        open={props.open}
+        panelTitle={props.panelTitle}
+        panelTitleDragProps={props.panelTitleDragProps}
+      >
+        {props.children}
+      </SessionSidebarPanelShell>
+    );
+  }
+  return <SessionSidebarSessions {...props} />;
+});
+
+const SessionSidebarSessions = React.memo(function SessionSidebarSessions({
   open,
   panelActive = false,
   panelTitle = '',
@@ -1030,13 +1126,9 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   onArchiveSession,
   onFavoriteSession,
   onDeleteSession,
+  onDeleteArchivedSessions,
 }: SessionSidebarProps) {
-  // Each rail destination owns its own sidebar shell. Auxiliary destinations
-  // must not build duplicate session lists; once a shell has actually shown
-  // Sessions, however, retain that list through panel switches and collapse.
-  const sessionsMounted = useRef(!panelActive);
-  if (!panelActive) sessionsMounted.current = true;
-  const hasSessionSurface = sessionsMounted.current;
+  const hasSessionSurface = true;
   const recentScrollerRef = useRef<HTMLDivElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const panelsScrollerRef = useRef<HTMLDivElement | null>(null);
@@ -1077,6 +1169,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     contactHomeIds: scrollHold.hold('contactHomeIds', liveAgents.contactHomeIds),
   };
   const {
+    sessionsById,
     allRows,
     activityOrder,
     orderPrefs,
@@ -1092,7 +1185,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   const archivedRows = useMemo(() => allRows.filter((session) => session.archived), [allRows]);
   const { attentionOf, statusPlacement, needsRows, workingRows } = useSidebarStatusPlacement({
     liveRows,
-    allRows,
+    sessionsById,
     attentionIndex,
     workingSessionIds,
     unreadSessionIds,
@@ -1117,7 +1210,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
   // Beside the project folders, the sessions outside them sit in a No project
   // folder among them instead of 최근; hiding 최근 (Show sections) hides it.
   const { activityProjectGroups, projectOrder, projectGroups, projectOrders } = useProjectGroups({
-    allRows,
+    liveRows,
     projects,
     noProject: projectsShown && !hiddenSections.has('recent'),
     revealedProject,
@@ -1173,7 +1266,13 @@ export const SessionSidebar = React.memo(function SessionSidebar({
     [needsRows, workingRows, liveRows, statusPlacement]
   );
   const [archivedRowLimit, setArchivedRowLimit] = useState(RECENT_SESSION_INITIAL_ROWS);
-  const bulk = useBulkArchiveActions(archivedRows, onArchiveSession, archiveSession, onDeleteSession, guardBusy);
+  const bulk = useBulkArchiveActions(
+    archivedRows,
+    onArchiveSession,
+    archiveSession,
+    onDeleteArchivedSessions,
+    guardBusy
+  );
   const { visibleRecentRows, revealMoreRecentRows } = useRecentRowLimit(recentRows, selection);
   const sessionReorder = useSessionRowReorder({
     favoriteRows,
@@ -1414,7 +1513,7 @@ export const SessionSidebar = React.memo(function SessionSidebar({
       </div>
       <ScmContextMenu state={contextMenu} onClose={closeContextMenu} />
       {busyPrompt && (
-        <SettingsConfirmDialog portal options={busyPromptOptions(busyPrompt)} onClose={() => setBusyPrompt(null)} />
+        <LazySidebarConfirmDialog portal options={busyPromptOptions(busyPrompt)} onClose={() => setBusyPrompt(null)} />
       )}
       {sidebarResizeHandle({
         width: displayedSidebarWidth,

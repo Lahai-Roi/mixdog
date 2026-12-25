@@ -1,17 +1,18 @@
 // /btw card: docked directly above the composer, transient, never part of the
 // transcript. State comes from btw-side-question.ts.
 import { ArrowUp, Check, Copy, RotateCcw, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { type BtwCardState, createBtwController } from './btw-side-question';
+import { useEffect, useRef, useState } from 'react';
+import type { BtwCardState } from './btw-side-question';
 import { errorMessageText } from './ErrorNotice';
 import { t } from './i18n';
-import { useMobileBack } from './mobile-back';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import { ProgressSpinner } from './ProgressSpinner';
 import { copyTextToClipboard } from './text-format';
 import MarkdownBody from './MarkdownBody';
 import { parseStreamingMarkdownAst } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
+
+export { useBtwCard } from './btw-card-hook';
 
 /** The answer is revealed only once its AST is cached, so it opens styled in
  *  one paint instead of flashing source Markdown or an empty body first. */
@@ -57,47 +58,6 @@ function useMoreBelow() {
     };
   }, []);
   return ref;
-}
-
-const OVERLAY_SELECTOR = '[role="dialog"], [role="menu"], [role="listbox"]';
-
-/** One card per session surface. `blocked` = a composer palette owns Esc. */
-export function useBtwCard(sessionId: string | undefined, active: boolean, blocked: boolean) {
-  const [card, setCard] = useState<BtwCardState | null>(null);
-  const controller = useRef<ReturnType<typeof createBtwController> | null>(null);
-  controller.current ||= createBtwController((request) => window.mixdogDesktop.invokeCapability(request), setCard);
-  const api = controller.current;
-  // Leaving the session (or unmounting) cancels a pending ask and drops the card.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the reset trigger; the body does not read it
-  useEffect(() => api.close, [api, sessionId]);
-  const open = card !== null;
-  useMobileBack(open && active, api.close);
-  useEffect(() => {
-    if (!open || !active || blocked) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
-      // Kept-mounted surfaces (model picker, settings) stay in the DOM hidden.
-      const overlays = document.querySelectorAll(OVERLAY_SELECTOR);
-      if ([...overlays].some((node) => node.getClientRects().length > 0)) return;
-      // Capture phase: the composer's own Esc would interrupt the running turn.
-      event.preventDefault();
-      event.stopPropagation();
-      api.close();
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [api, open, active, blocked]);
-  const ask = useCallback((id: string, question: string, quote?: string) => void api.ask(id, question, quote), [api]);
-  const followUp = useCallback(
-    (question: string) => {
-      if (sessionId) void api.followUp(sessionId, question);
-    },
-    [api, sessionId]
-  );
-  const retry = useCallback(() => {
-    if (sessionId) void api.retry(sessionId);
-  }, [api, sessionId]);
-  return { card, ask, followUp, retry, close: api.close };
 }
 
 const NO_REQUEST_NOTICE = 'Send a message first, then try /btw.';

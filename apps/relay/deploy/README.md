@@ -33,6 +33,33 @@ and the renderer (`renderer/`, or the delta cache from `renderer-delta`).
 unit; `deploy-release.sh` stages and swaps a release. The unit's `MemoryMax=800M`
 bounds the process.
 
+## A private relay behind a reverse proxy
+
+Two optional environment variables of the Node relay (`node server.mjs`). Both
+are off when unset, and the relay then behaves as before. The `mixdog-relay`
+binary does not read them yet.
+
+- `TRUST_LOCAL_PROXY=1`: a proxy on this same machine (Caddy, nginx) stands in
+  front of the relay. Per-caller limits then use the last address of
+  `X-Forwarded-For`, and only on connections that come from loopback. Without
+  it every caller behind the proxy shares one limit, so a stranger can use it up
+  for everybody. Set it only if the proxy writes or appends that header itself
+  (Caddy's `reverse_proxy` does; nginx needs
+  `proxy_set_header X-Forwarded-For $remote_addr`): a proxy that passes the
+  client's header through would let callers choose their address. IPv6 callers
+  are counted per /56.
+- `ALLOWED_PC_IDS=<id>,<id>`: only these PCs may register. The id is the part
+  after `/d/` in the PC's connection link. PCs already in `devices.json` stay
+  registered whether listed or not, and phones are not listed. The webhook
+  tunnel registers with an id of its own, so a new one must be listed too.
+  A PC gets a new id when its pairing is reset, by hand or by the app itself
+  when its record of unpaired devices is damaged. The PC then stays offline for
+  phones until you replace the old id with the new one and restart the relay.
+  Do not leave the old id in the list: the PC deletes that registration, and
+  whoever knows an old link could then register a PC under it. The log names the
+  first 8 characters of a refused id. An entry that is no id allows nothing. With a list, wrong pairing codes sent by others no longer hold
+  back a source that has not been blocked for its own.
+
 ## Connection tracking
 
 Every flow through the host holds one netfilter connection-tracking entry; past

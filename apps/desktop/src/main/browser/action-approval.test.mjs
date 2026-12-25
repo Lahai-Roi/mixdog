@@ -1217,6 +1217,38 @@ test('the shared classification corpus asks the same kinds for the same commands
   }
 });
 
+test('the shared control names ask as a post, as a submit or not at all', async () => {
+  const { controlNames } = JSON.parse(
+    readFileSync(new URL('./fixtures/approval-classification.json', import.meta.url), 'utf8')
+  );
+  const kindsOf = async (name, native) => {
+    let kinds = null;
+    const approval = createBrowserActionApproval({
+      ask: async (request) => {
+        kinds = request.kinds;
+        return true;
+      },
+    });
+    const dom = { resolved: true, text: name, label: name, isButtonLike: true, isSubmitControl: native };
+    const clear = async () => false;
+    await approval.approve({ action: 'click', dom }, target, undefined, undefined, undefined, clear);
+    return kinds;
+  };
+  const expected = {
+    publish: [['post'], ['post']],
+    send: [['post'], ['post']],
+    submit: [['post'], ['submit']],
+    harmless: [null, ['submit']],
+  };
+  for (const [group, [plain, native]] of Object.entries(expected)) {
+    assert.ok(controlNames[group].length > 5, group);
+    for (const name of controlNames[group]) {
+      assert.deepEqual(await kindsOf(name, false), plain, `${group}: ${name}`);
+      assert.deepEqual(await kindsOf(name, true), native, `${group}, native submit: ${name}`);
+    }
+  }
+});
+
 test('click-only submit forwards masked formFields and targetBox to lazy captureCard', async () => {
   let asked;
   let capturedBox;
@@ -1355,6 +1387,39 @@ test('approval-inspect.js reads labels from enclosing button overlays, aria-labe
   const shadowOut = dom.window.eval(approvalInspectExpression([{ selector: '#shadow-btn' }]));
   assert.equal(shadowOut[0].role, 'button');
   assert.equal(shadowOut[0].label, '동의');
+});
+
+test('approval-inspect.js names a button by its words, by its title when it only shows a picture, and a field by the button Enter presses', async () => {
+  const { JSDOM } = await import('jsdom');
+  const { approvalInspectRefFunction } = await import('./approval-inspect');
+  const dom = new JSDOM(
+    `<!doctype html><style>.mi { font-family: 'Material Symbols Outlined', sans-serif }</style><body>
+      <button id="icon-word" type="button"><span class="mi">edit</span><span>등록</span></button>
+      <button id="icon-title" type="button" title="보내기"><span class="mi">arrow_upward</span></button>
+      <button id="sign-title" type="button" title="보내기">➤</button>
+      <button id="icon-only" type="button"><span class="mi">send</span></button>
+      <button id="sign-only" type="button">➤</button>
+      <form>
+        <input id="comment"><textarea id="long"></textarea><button type="button">취소</button><button>댓글 등록</button>
+      </form>
+      <form><input id="form-pw" type="password"><div id="form-login" role="button">로그인</div></form>
+      <section><input id="pw" type="password"><button id="login" type="button">로그인</button></section>
+    </body>`,
+    { url: 'https://shop.example/', runScripts: 'dangerously' }
+  );
+  const read = (id) =>
+    dom.window.eval(`(${approvalInspectRefFunction()})`).call(dom.window.document.getElementById(id));
+  const names = ['icon-word', 'icon-title', 'sign-title', 'icon-only', 'sign-only'].map((id) => read(id).text);
+  assert.deepEqual(names, ['등록', '보내기', '보내기', 'send', '➤']);
+  assert.deepEqual(
+    ['comment', 'long', 'form-pw', 'login'].map((id) => read(id).submitterName),
+    ['댓글 등록', '', '', '']
+  );
+  assert.deepEqual([read('form-login').hasCredentialField, read('login').hasCredentialField], [true, true]);
+  dom.window.document.getElementById('pw').remove();
+  assert.equal(read('login').hasCredentialField, true, 'the other form still shows one');
+  dom.window.document.getElementById('form-pw').remove();
+  assert.equal(read('login').hasCredentialField, false, 'it only opens the sign-in');
 });
 
 test('approval-inspect.js ignores style and hidden text in labels and prefers perceived accessible names (Finding B)', async () => {
@@ -2181,7 +2246,11 @@ test('failed payment read fails closed on non-sending button clicks in attended 
     ),
     paymentCheckFailedPattern
   );
-  assert.equal(asked.length, 0, 'failed payment read on JS type=button must report read failure instead of asking as payment');
+  assert.equal(
+    asked.length,
+    0,
+    'failed payment read on JS type=button must report read failure instead of asking as payment'
+  );
 
   await assert.rejects(
     approval.approve(
@@ -2239,8 +2308,14 @@ test('right click on a commit or send control does not probe payment or ask', as
   assert.equal(asked.length, 0);
 });
 
-test('stale ref recovers during payment check for an ordinary toggle button while a recovered payment button still asks as payment', async () => {
-  const runCase = async ({ label, commitLabel }) => {
+test('a stale link recovers during the payment check and still asks as payment, a stale button is never clicked again by its name', async () => {
+  const runCase = async ({
+    label,
+    commitLabel,
+    role = 'link',
+    href = 'http://127.0.0.1:4173/open',
+    named = { ref: 'p1-s1-e5' },
+  }) => {
     const sessions = new BrowserSessionRegistry();
     const guest = {
       id: 1,
@@ -2255,7 +2330,7 @@ test('stale ref recovers during payment check for an ordinary toggle button whil
       url: 'http://127.0.0.1:4173/chart',
       viewportWidth: 1280,
       viewportHeight: 800,
-      elements: [{ ref: `${sid}-e5`, role: 'button', name: label }],
+      elements: [{ ref: `${sid}-e5`, role, name: label, ...(href ? { href } : {}) }],
       totalElements: 1,
     });
     let currentRefSet = createBrowserRefSet(makePayload('p1-s1'));
@@ -2313,10 +2388,14 @@ test('stale ref recovers during payment check for an ordinary toggle button whil
         },
         reply: {
           dialogResult: () => null,
-          refRecoveryFor: (g) => refRecoveryFor(state, g),
+          refRecoveryFor: (g, command) => refRecoveryFor(state, g, command),
           withRefRecovery,
           decorateRecovery: (result) => result,
           snapshotResult: async () => ({ text: 'clicked' }),
+        },
+        targets: {
+          resolveTargetRefs: async (_g, targets) =>
+            targets.map((target) => ({ ref: 'p1-s1-e5', description: target.selector })),
         },
         settle: {},
         input: {
@@ -2361,7 +2440,7 @@ test('stale ref recovers during payment check for an ordinary toggle button whil
     let error = null;
     let reply = null;
     try {
-      reply = await run({ action: 'click', ref: 'p1-s1-e5', session_id: 'sess_home_bot' });
+      reply = await run({ action: 'click', ...named, session_id: 'sess_home_bot' });
     } catch (err) {
       error = err;
     }
@@ -2379,6 +2458,33 @@ test('stale ref recovers during payment check for an ordinary toggle button whil
   assert.equal(payment.asked.length, 1);
   assert.equal(payment.asked[0].payment, true);
   assert.deepEqual(payment.dispatched, []);
+
+  // The row the agent looked at is gone, and the one control named the same now belongs to another item.
+  const acting = [
+    { role: 'button', href: '' },
+    { role: 'checkbox', href: '' },
+    { role: 'menuitem', href: '' },
+    { role: 'link', href: '' },
+    { role: 'link', href: 'http://127.0.0.1:4173/chart#' },
+    { role: 'link', href: 'javascript:void(0)' },
+  ];
+  for (const control of acting) {
+    for (const label of ['삭제', '결제하기']) {
+      const replaced = await runCase({ label, commitLabel: label === '결제하기', ...control });
+      const named = `${control.role} ${control.href} ${label}`;
+      assert.match(replaced.error?.message ?? '', /ref p1-s1-e5 became stale; .*another item.*\n\nsnapshot$/s, named);
+      assert.deepEqual([replaced.asked.length, replaced.dispatched.length], [0, 0], named);
+    }
+  }
+  const row = { named: { target: { selector: '#row-1 button' } }, commitLabel: false };
+  const bySelector = await runCase({ ...row, label: '삭제', role: 'button', href: '' });
+  assert.match(bySelector.error?.message ?? '', /became stale; .*another item/s);
+  assert.deepEqual(bySelector.dispatched, []);
+  const linkBySelector = await runCase({ ...row, label: '시계열' });
+  assert.deepEqual([linkBySelector.error, linkBySelector.guardedRefs], [null, ['p1-s2-e5']]);
+
+  const field = await runCase({ label: '검색', commitLabel: false, role: 'searchbox', href: '' });
+  assert.deepEqual([field.error, field.guardedRefs], [null, ['p1-s2-e5']]);
 });
 
 test('sequence with a stale step ref recovers consistently across pinning, approval recheck, and step dispatch', async () => {
@@ -2388,6 +2494,9 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
     allowApproval,
     step2MissingInS2 = false,
     detachStep2AfterStep1 = false,
+    step2Role = 'link',
+    replacedStep = 2,
+    bySelector = false,
   }) => {
     const sessions = new BrowserSessionRegistry();
     const guest = {
@@ -2400,10 +2509,16 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
     sessions.bindVisibleGuest('sess_home_bot', 1, true);
     let snapshotSeq = 1;
     const makePayload = (sid, seq) => {
-      const elements = [{ ref: `${sid}-e4`, role: 'button', name: 'Filter' }];
+      const href = (name) => ({ href: `http://127.0.0.1:4173/${name}` });
+      const elements = [{ ref: `${sid}-e4`, role: 'link', name: 'Filter', ...href('filter') }];
       const omitStep2 = (seq >= 2 && step2MissingInS2) || (seq >= 3 && detachStep2AfterStep1);
       if (!omitStep2) {
-        elements.push({ ref: `${sid}-e5`, role: 'button', name: step2Label });
+        elements.push({
+          ref: `${sid}-e5`,
+          role: step2Role,
+          name: step2Label,
+          ...(step2Role === 'link' && href('step2')),
+        });
       }
       return {
         snapshotId: sid,
@@ -2414,8 +2529,17 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
         totalElements: elements.length,
       };
     };
+    const node = (step, seq) => ({ backendNodeId: step * 100 + (step === replacedStep ? seq : 0) });
+    const nodesOf = (sid, seq) => ({
+      snapshotId: sid,
+      refs: new Map([
+        [`${sid}-e4`, node(1, seq)],
+        [`${sid}-e5`, node(2, seq)],
+      ]),
+    });
     const guestState = {
       refSet: createBrowserRefSet(makePayload('p1-s1', 1)),
+      accessibilityRefs: nodesOf('p1-s1', 1),
       documentGeneration: 1,
       pendingDialog: null,
       cdpSessions: new Map(),
@@ -2437,6 +2561,7 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
           snapshotSeq += 1;
           const payload = makePayload(`p1-s${snapshotSeq}`, snapshotSeq);
           guestState.refSet = createBrowserRefSet(payload);
+          guestState.accessibilityRefs = nodesOf(`p1-s${snapshotSeq}`, snapshotSeq);
           return payload;
         },
       },
@@ -2447,13 +2572,20 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
     );
     const services = {
       state,
+      targets: {
+        resolveTargetRefs: async (_g, targets) =>
+          targets.map(({ selector }) => ({
+            ref: selector === '#filter' ? 'p1-s1-e4' : 'p1-s1-e5',
+            description: selector,
+          })),
+      },
       cdp: {
         waitForIdle: async () => {},
         evaluate: async () => ({ pageCardEvidence: false, resolved: [] }),
       },
       reply: {
         dialogResult: () => null,
-        refRecoveryFor: (g) => refRecoveryFor(state, g),
+        refRecoveryFor: (g, command) => refRecoveryFor(state, g, command),
         withRefRecovery,
         decorateRecovery: (result) => result,
         snapshotResult: async () => ({ text: 'snapshot' }),
@@ -2477,7 +2609,7 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
         prepareRef: async (_g, ref) => ref,
         callRef: async (_g, ref, declaration) => {
           const isStale =
-            ref === 'p1-s1-e5' ||
+            ref === (replacedStep === 1 ? 'p1-s1-e4' : 'p1-s1-e5') ||
             (snapshotSeq >= 2 && ref.startsWith('p1-s1-')) ||
             (detachStep2AfterStep1 && dispatched.length >= 1 && ref === 'p1-s2-e5');
           if (isStale) {
@@ -2542,10 +2674,15 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
       reply = await run({
         action: 'sequence',
         session_id: 'sess_home_bot',
-        steps: [
-          { action: 'click', ref: 'p1-s1-e4' },
-          { action: 'click', ref: 'p1-s1-e5' },
-        ],
+        steps: bySelector
+          ? [
+              { action: 'click', target: { selector: '#filter' } },
+              { action: 'click', target: { selector: '#row-1 button' } },
+            ]
+          : [
+              { action: 'click', ref: 'p1-s1-e4' },
+              { action: 'click', ref: 'p1-s1-e5' },
+            ],
       });
     } catch (err) {
       error = err;
@@ -2597,6 +2734,38 @@ test('sequence with a stale step ref recovers consistently across pinning, appro
   assert.match(lostMidSeq.error.message, /became stale; automatic recovery stopped because/);
   assert.equal(lostMidSeq.asked.length, 0);
   assert.deepEqual(lostMidSeq.dispatched, ['click']);
+
+  // 5. A step whose button was replaced stops the sequence before step 1.
+  const replacedBefore = await runCase({
+    step2Label: '삭제',
+    commitLabel: false,
+    allowApproval: true,
+    step2Role: 'button',
+  });
+  assert.match(replacedBefore.error?.message ?? '', /ref p1-s1-e5 became stale; .*another item/);
+  assert.deepEqual(replacedBefore.dispatched, []);
+
+  // 6. The same for a button the step names by a selector.
+  const replacedByName = await runCase({
+    step2Label: '삭제',
+    commitLabel: false,
+    allowApproval: true,
+    step2Role: 'button',
+    bySelector: true,
+  });
+  assert.match(replacedByName.error?.message ?? '', /ref p1-s1-e5 became stale; .*another item/);
+  assert.deepEqual(replacedByName.dispatched, []);
+
+  // 7. A replaced link of step 1 brings a new snapshot; the button of step 2 is still the same element and is clicked.
+  const intactButton = await runCase({
+    step2Label: '적용',
+    commitLabel: false,
+    allowApproval: false,
+    step2Role: 'button',
+    replacedStep: 1,
+  });
+  assert.equal(intactButton.error, null, intactButton.error?.message);
+  assert.deepEqual(intactButton.guardedRefs, ['p1-s2-e4', 'p1-s2-e5']);
 });
 
 test('sequence and single click refuse recovery when a duplicate sibling disappears while repeated unique refs map together', async () => {
@@ -2613,7 +2782,7 @@ test('sequence and single click refuse recovery when a duplicate sibling disappe
     let snapshotSeq = 1;
     const makePayload = (sid, seq) => {
       const elements = [
-        { ref: `${sid}-e1`, role: 'button', name: 'Filter' },
+        { ref: `${sid}-e1`, role: 'link', name: 'Filter', href: 'http://127.0.0.1:4173/filter' },
         { ref: `${sid}-e4`, role: 'button', name: 'Follow' },
       ];
       if (seq === 1) {
@@ -2666,7 +2835,7 @@ test('sequence and single click refuse recovery when a duplicate sibling disappe
       },
       reply: {
         dialogResult: () => null,
-        refRecoveryFor: (g) => refRecoveryFor(state, g),
+        refRecoveryFor: (g, command) => refRecoveryFor(state, g, command),
         withRefRecovery,
         decorateRecovery: (result) => result,
         snapshotResult: async () => ({ text: 'snapshot' }),

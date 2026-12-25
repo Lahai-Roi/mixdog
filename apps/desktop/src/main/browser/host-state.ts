@@ -61,7 +61,15 @@ export class BrowserGuestStateStore {
   /** A person, on this PC or a paired client, presses, taps or types in the page, or moves it on. Scrolling it is only
    *  looking. */
   personActed(guest: WebContents): void {
+    this.for(guest).agentAction = undefined;
     this.emit(guest, { kind: 'personActed' });
+  }
+
+  /** The agent is about to do something in the page, not only look at it. Returns the action's own number. */
+  agentActs(guest: WebContents): number {
+    const action = this.issue();
+    this.for(guest).agentAction = action;
+    return action;
   }
 
   /** The next notification number of the page. */

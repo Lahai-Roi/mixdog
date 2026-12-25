@@ -21,6 +21,11 @@ use crate::memory::schema::{get_meta, set_meta};
 const MAX_SESSIONS: usize = 2048;
 const KEY_PREFIX: &str = "state.session_ingest_ordinals.";
 
+/// The `meta` key of a session's durable high-water.
+pub(crate) fn meta_key(session_id: &str) -> String {
+    format!("{KEY_PREFIX}{session_id}")
+}
+
 /// Short content-derived key of the durable map: a fixed-width hash per
 /// duplicate identity instead of raw message text.
 pub fn identity_hash(occurrence_key: &str) -> String {
@@ -64,7 +69,7 @@ impl SessionState {
             return;
         }
         self.durable.clear();
-        if let Ok(Some(Value::Object(map))) = get_meta(db, &format!("{KEY_PREFIX}{session_id}")).await {
+        if let Ok(Some(Value::Object(map))) = get_meta(db, &meta_key(session_id)).await {
             for (key, value) in map {
                 let n = to_number(&value);
                 if n.is_finite() && n > 0.0 {
@@ -83,7 +88,7 @@ impl SessionState {
         }
         self.dirty = false;
         let map: serde_json::Map<String, Value> = self.durable.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect();
-        let saved: Result<()> = set_meta(db, &format!("{KEY_PREFIX}{session_id}"), &Value::Object(map)).await;
+        let saved: Result<()> = set_meta(db, &meta_key(session_id), &Value::Object(map)).await;
         if let Err(error) = saved {
             mixdog_rt::memory_stderr!("[ingest] untimestamped high-water persist failed: {error}");
         }

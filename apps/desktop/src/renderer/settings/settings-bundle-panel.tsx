@@ -14,6 +14,7 @@ import {
   changeText,
   clientStorageChanged,
   clientValues,
+  coreBundleText,
   defaultSelection,
   isConflict,
   isConflictFailure,
@@ -23,6 +24,7 @@ import {
   parseExportResult,
   parsePreview,
   previewClientSection,
+  refusesBundleText,
   selectable,
   serializeExportBundle,
   snapshotClientStorage,
@@ -32,6 +34,7 @@ import {
   type BundlePreview,
   type BundleSectionPreview,
   type ClientStorageSnapshot,
+  type ClientValues,
   type SettingsBundle,
 } from './settings-bundle-contract';
 import './settings-bundle-panel.css';
@@ -44,7 +47,7 @@ interface Review {
   preview: BundlePreview;
   /** Core sections and this device's `client`, in display order. */
   sections: BundleSectionPreview[];
-  client: Record<string, string>;
+  client: ClientValues;
   clientSnapshot: ClientStorageSnapshot | null;
   selected: string[];
 }
@@ -178,7 +181,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
       try {
         const value = await run(
           'saveInstructionFile',
-          [{ group: 'settings', id: 'bundle', bundle, dryRun: true }],
+          [{ group: 'settings', id: 'bundle', bundle: coreBundleText(bundle), dryRun: true }],
           'settings-bundle-preview',
           false,
           true,
@@ -187,7 +190,11 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
         if (value === undefined) return;
         preview = parsePreview(value);
       } catch (reason) {
-        setError(t('Could not preview the import: {{message}}', { message: errorMessage(reason) }));
+        setError(
+          refusesBundleText(reason)
+            ? t('The core on the PC cannot import settings yet. Update Freedog on the PC.')
+            : t('Could not preview the import: {{message}}', { message: errorMessage(reason) })
+        );
         return;
       }
       if (!preview) {
@@ -273,7 +280,7 @@ export function SettingsBundleGroup({ context }: { context: BundleContext }) {
               {
                 group: 'settings',
                 id: 'bundle',
-                bundle: current.bundle,
+                bundle: coreBundleText(current.bundle),
                 dryRun: false,
                 sections: core,
                 expectedRevision: current.preview.revision,

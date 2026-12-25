@@ -80,7 +80,8 @@ impl Worktrees {
         if !merges.success() || merges.stdout_text().trim().parse::<u64>().unwrap_or(1) != 0 {
             return Ok(false);
         }
-        let merged = git.outcome(cancel, cwd, &["merge-tree", "--write-tree", reference, tip], &RunOptions::default()).await?;
+        let merged =
+            git.outcome(cancel, cwd, &["merge-tree", "--write-tree", reference, tip], &RunOptions { read_limit: false, ..RunOptions::listing() }).await?;
         if !merged.success() {
             return Ok(false);
         }
@@ -103,7 +104,11 @@ impl Worktrees {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let status = self.scm().git.read(cancel, &path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
+        let status = self
+            .scm()
+            .git
+            .text(cancel, &path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], &RunOptions::listing())
+            .await?;
         let identity = Self::identity_path(record);
         let includes = self.include_roots(record);
         let mut paths: Vec<String> = parse_status_entries(&status)

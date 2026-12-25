@@ -195,6 +195,11 @@ impl PdfStream {
         &self.data[self.start.min(self.data.len())..self.end.min(self.data.len())]
     }
 
+    /// Where [`Self::raw`] ends in the data the stream was read from.
+    pub(crate) fn end(&self) -> usize {
+        self.end
+    }
+
     /// The filter chain (`/Filter` with `/DecodeParms`).
     pub fn chain(&self) -> &[FilterSpec] {
         &self.chain

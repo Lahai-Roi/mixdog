@@ -40,8 +40,9 @@ export const FILE_DOWNLOAD_PURPOSES: readonly FileDownloadPurpose[] = ['save', '
 /** Which file the device asks for. The device names records, never host
  *  paths: the host resolves each kind from its own state. */
 export type FileDownloadSource =
-  /** A file of the session's registered project, project-relative. */
-  | { kind: 'project'; sessionId: string; relPath: string }
+  /** A file by its path in `projectPath`, the project or worktree the device
+   *  shows it in; without one, in the session's registered project. */
+  | { kind: 'project'; sessionId: string; projectPath?: string; relPath: string }
   /** A local link the session shows: `href` is the link target exactly as
    *  the markdown wrote it (an absolute path, a `file:` URL, or a path
    *  relative to the session's folder; a `:line`/`#L` suffix is ignored).

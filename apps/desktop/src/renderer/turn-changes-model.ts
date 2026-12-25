@@ -33,6 +33,8 @@ export type TurnChangesFile = {
   outside?: true;
   /** Changed during the turn outside file tools (e.g. a shell command); undone with the turn when `revertable`. */
   outsideTools?: true;
+  /** File tools changed it, but their record does not account for the whole change: something else may have too. */
+  mixedWithToolEdit?: true;
 };
 /** What turn undo never restores (the core's `NotCoveredScope`). */
 export type NotCoveredScope =
@@ -42,7 +44,8 @@ export type NotCoveredScope =
   | 'nested_repositories_and_submodules'
   | 'special_files_and_metadata_only_contents'
   | 'background_changes_after_seal'
-  | 'git_directory';
+  | 'git_directory'
+  | 'shared_folder_command_changes';
 /** One path's outcome of an undo or reapply (the core's `TurnUndoPathStatus`). */
 export type TurnUndoPathStatus =
   | 'restored_in_place'
@@ -148,6 +151,7 @@ const NOT_COVERED_SCOPES: ReadonlySet<string> = new Set<NotCoveredScope>([
   'special_files_and_metadata_only_contents',
   'background_changes_after_seal',
   'git_directory',
+  'shared_folder_command_changes',
 ]);
 const UNDO_PATH_STATUSES: ReadonlySet<string> = new Set<TurnUndoPathStatus>([
   'restored_in_place',
@@ -231,6 +235,7 @@ export function decodeTurnChangesReply(value: unknown): TurnChangesReply | null 
         ...(file.ignored === true ? { ignored: true as const } : {}),
         ...(file.outside === true ? { outside: true as const } : {}),
         ...(file.outsideTools === true ? { outsideTools: true as const } : {}),
+        ...(file.mixedWithToolEdit === true ? { mixedWithToolEdit: true as const } : {}),
         state: file.state === 'reverted' ? 'reverted' : file.state === 'unknown' ? 'unknown' : 'applied',
         revertable: file.revertable === true,
         ...(typeof file.reason === 'string' && file.reason ? { reason: file.reason } : {}),
@@ -290,6 +295,13 @@ export function decodeTurnEndChanges(
   return { status: 'ready', checkpointId, revision: 0, root, files, canUndo: false, canReapply: false };
 }
 
+/** Where a file's change came from when the agent's edits do not account for all of it; the turn's undo takes that back
+ *  too. The record cannot tell a command the agent ran from another program or the user. */
+export function changeOriginLabel(file: { outsideTools?: boolean; mixedWithToolEdit?: boolean }): string | undefined {
+  if (file.outsideTools) return t('Command, app or by hand');
+  return file.mixedWithToolEdit ? t('May include other changes') : undefined;
+}
+
 /** What the card says after an undo or reapply: the outcome, the files left as they were and why (the core's own
  *  `detail` beside a reason it gave no code for), a failed snapshot of the turn that the headline does not already
  *  name, and what undo never covers ('' for a complete one, or when the core named nothing). */
@@ -308,7 +320,7 @@ function formatList(items: readonly string[]): string {
 function excludedReasonLabel(reason: string | undefined): string {
   switch (reason) {
     case 'over_size_limit':
-      return t('over the 2 MiB file limit');
+      return t('over the 10 MiB file limit');
     case 'ignored_rule_changed':
       return t('ignore rules changed during the turn');
     case 'unreadable':
@@ -348,7 +360,7 @@ function notCoveredLabel(scope: NotCoveredScope): string {
     case 'ignored_files':
       return t('ignored files');
     case 'untracked_over_limit':
-      return t('new files over 2 MiB');
+      return t('new files over 10 MiB');
     case 'non_git_folders':
       return t('non-Git folders');
     case 'nested_repositories_and_submodules':
@@ -359,6 +371,8 @@ function notCoveredLabel(scope: NotCoveredScope): string {
       return t('changes after the turn ended');
     case 'git_directory':
       return t('the .git folder');
+    case 'shared_folder_command_changes':
+      return t('Shared-folder command changes');
   }
 }
 
@@ -399,14 +413,29 @@ function summaryText(
   return reapply ? t('Nothing reapplied') : t('Nothing undone');
 }
 
-/** The card's account of an undo or reapply reply. `success` is the action's own line for a complete one; a reply
- *  without `undoResult` (an older core) reads as complete, as it did before. */
-export function turnUndoSummary(reply: TurnChangesReply, reapply: boolean, success: string): TurnUndoSummary {
+/** The card's account of an undo or reapply reply. `success` is the action's own line for a complete one, which a
+ *  whole turn's undo in a shared folder is not: what its commands changed there was never recorded. A reply without
+ *  `undoResult` (an older core) reads as complete, as it did before. */
+export function turnUndoSummary(
+  reply: TurnChangesReply,
+  reapply: boolean,
+  success: string,
+  wholeTurn = false
+): TurnUndoSummary {
   const result = reply.undoResult;
+  const scopes = result?.notCoveredScopes.length ? result.notCoveredScopes : (reply.notCoveredScopes ?? []);
   if (!result || result.status === 'complete') {
+    if (wholeTurn && !reapply && scopes.includes('shared_folder_command_changes')) {
+      return {
+        tone: 'warn',
+        text: t('Edits undone · command changes not tracked'),
+        leftAlone: [],
+        snapshotFailed: '',
+        notCovered: t('Command changes in a folder shared with another session were not tracked and are not undone.'),
+      };
+    }
     return { tone: 'done', text: success, leftAlone: [], snapshotFailed: '', notCovered: '' };
   }
-  const scopes = result.notCoveredScopes.length ? result.notCoveredScopes : (reply.notCoveredScopes ?? []);
   const notCovered = scopes.length
     ? t('Not covered by undo: {{scopes}}', { scopes: formatList(scopes.map(notCoveredLabel)) })
     : '';

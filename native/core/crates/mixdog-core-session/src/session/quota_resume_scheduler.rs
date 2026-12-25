@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_core_base::quota_resume::{Entry, QuotaError, QuotaResumeStore};
 use mixdog_js::json_number;
 use mixdog_rt::CancellationToken;
@@ -20,7 +21,8 @@ use serde_json::json;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
-/// A still-exhausted reading is re-taken once, this much later.
+/// A reading that does not let the turn resume (still exhausted, a refused sign-in or question) is re-taken once, this much
+/// later.
 pub const QUOTA_RESUME_RETRY_MS: f64 = 5.0 * 60_000.0;
 /// A busy session is re-checked this much later, without spending an attempt.
 pub const QUOTA_RESUME_BUSY_RECHECK_MS: f64 = 30_000.0;
@@ -64,16 +66,6 @@ impl ResumeClock for SystemResumeClock {
     }
 }
 
-/// Why a usage reading failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UsageError {
-    /// `MODEL_PROXY_UNAVAILABLE`: a disconnected PC supplies no reading. The pass defers the entry
-    /// without spending an exhaustion attempt.
-    ProxyUnavailable(String),
-    /// Any other failure: logged, and the reading counts as exhausted.
-    Failed(String),
-}
-
 /// What `runtime.fireQuotaResume({ generation })` answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FireOutcome {
@@ -103,6 +95,8 @@ impl FireOutcome {
 pub struct SessionRoute {
     pub provider: String,
     pub model: String,
+    /// The account the route is pinned to; empty for any of the roster's.
+    pub account: String,
 }
 
 /// What the scheduler asks of the daemon: `materializeSession`, the session's state, its
@@ -115,7 +109,12 @@ pub trait ResumeHost: Send + Sync {
     async fn route(&self, session_id: &str) -> SessionRoute;
     /// `isAgentOnlySession` of the loaded session.
     fn agent_only(&self, session_id: &str) -> bool;
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, UsageError>;
+    /// Whether the loaded session is archived.
+    fn archived(&self, session_id: &str) -> bool;
+    /// Whether `route` can serve now, by a reading of its usage. An error is a reading that could not be taken, and why.
+    async fn usable(&self, route: &SessionRoute) -> Result<bool, Unread>;
+    /// Tells the user in the session that its resume ended because the sign-in of `provider` is gone or refused.
+    async fn sign_in_needed(&self, session_id: &str, provider: &str) -> Result<(), String>;
     /// The session's own lane runs the retry; an error is the rejection the lane raised.
     async fn fire(&self, session_id: &str, generation: u64) -> Result<FireOutcome, String>;
 }
@@ -125,9 +124,12 @@ enum Outcome {
     Unavailable,
     Cancelled,
     AgentOnly,
+    Archived,
     RouteChanged,
     ExhaustedRetry,
     Exhausted,
+    SignedOut,
+    Refused,
     Fire(FireOutcome),
 }
 
@@ -138,9 +140,12 @@ impl Outcome {
             Self::Unavailable => "unavailable",
             Self::Cancelled => "cancelled",
             Self::AgentOnly => "agent-only",
+            Self::Archived => "archived",
             Self::RouteChanged => "route-changed",
             Self::ExhaustedRetry => "exhausted-retry",
             Self::Exhausted => "exhausted",
+            Self::SignedOut => "signed-out",
+            Self::Refused => "refused",
             Self::Fire(outcome) => outcome.as_str(),
         }
     }
@@ -240,8 +245,21 @@ impl Pass {
         }
     }
 
+    /// How `entry` ended before it ran: cancelled or replaced, or dropped here because the user archived its session.
+    async fn ended(&self, entry: &Entry) -> Result<Option<Outcome>, String> {
+        if !self.is_current(entry) {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        if !self.host.archived(&entry.session_id) {
+            return Ok(None);
+        }
+        self.store.cancel(&entry.session_id, Some(entry.generation)).await.map_err(message)?;
+        Ok(Some(Outcome::Archived))
+    }
+
     /// One due entry: load its session, take the fresh reading, then fire, re-check later, or
-    /// clear it. The error is a failure the pass defers the entry for.
+    /// clear it. The error is a failure the pass defers the entry for, a reading nobody answered among them: it uses no
+    /// attempt.
     async fn resume_due(&self, entry: &Entry) -> Result<Outcome, String> {
         let id = entry.session_id.as_str();
         let generation = entry.generation;
@@ -253,8 +271,8 @@ impl Pass {
             self.store.cancel(id, Some(generation)).await.map_err(message)?;
             return Ok(Outcome::Unavailable);
         }
-        if !self.is_current(entry) {
-            return Ok(Outcome::Cancelled);
+        if let Some(ended) = self.ended(entry).await? {
+            return Ok(ended);
         }
         if !entry.manual && self.host.agent_only(id) {
             // A delegated agent's stop is its Lead's to retry; an entry queued before that rule
@@ -262,37 +280,48 @@ impl Pass {
             self.store.cancel(id, Some(generation)).await.map_err(message)?;
             return Ok(Outcome::AgentOnly);
         }
-        let route = bounded!(self, "route", self.host.route(id));
         let pick = |own: String, entry: &str| if own.is_empty() { entry.to_owned() } else { own };
-        let (provider, model) = (pick(route.provider, &entry.provider), pick(route.model, &entry.model));
-        let usable = match bounded!(self, "usable", self.host.usable(&provider, &model)) {
-            Ok(usable) => usable,
-            Err(UsageError::ProxyUnavailable(error)) => return Err(error),
-            Err(UsageError::Failed(error)) => {
-                (self.log)(&format!("quota resume usage reading failed provider={provider}: {error}"));
-                false
-            }
+        let own = |route: SessionRoute| SessionRoute {
+            provider: pick(route.provider, &entry.provider),
+            model: pick(route.model, &entry.model),
+            account: route.account,
         };
-        if !self.is_current(entry) {
-            return Ok(Outcome::Cancelled);
+        let route = own(bounded!(self, "route", self.host.route(id)));
+        let read = match bounded!(self, "usable", self.host.usable(&route)) {
+            Err(Unread::Unreached(error)) => return Err(error),
+            read => read,
+        };
+        if let Some(ended) = self.ended(entry).await? {
+            return Ok(ended);
         }
-        let selected = bounded!(self, "route", self.host.route(id));
-        let (selected_provider, selected_model) = (pick(selected.provider, &entry.provider), pick(selected.model, &entry.model));
-        if selected_provider != provider || selected_model != model {
+        if own(bounded!(self, "route", self.host.route(id))) != route {
             // The reading belongs to the old route. Preserve the reservation and check the
             // selected route on the normal busy-recheck cadence.
             self.defer(entry, self.clock.now_ms() + QUOTA_RESUME_BUSY_RECHECK_MS, entry.attempts).await.map_err(message)?;
             return Ok(Outcome::RouteChanged);
         }
-        if !usable {
+        if let Err(unread) = &read {
+            (self.log)(&format!("quota resume could not read the usage session={id}: {unread}"));
+        }
+        if read != Ok(true) {
             // One more reading five minutes on; after that the session falls back to the user's
             // own choice.
             if entry.attempts < 1 {
                 self.defer(entry, self.clock.now_ms() + QUOTA_RESUME_RETRY_MS, entry.attempts + 1).await.map_err(message)?;
                 return Ok(Outcome::ExhaustedRetry);
             }
+            let ended = match read {
+                Ok(_) => Outcome::Exhausted,
+                Err(Unread::SignedOut(_)) => {
+                    if let Err(error) = bounded!(self, "sign_in_needed", self.host.sign_in_needed(id, &route.provider)) {
+                        (self.log)(&format!("quota resume could not ask for the sign-in session={id}: {error}"));
+                    }
+                    Outcome::SignedOut
+                }
+                Err(_) => Outcome::Refused,
+            };
             self.store.cancel(id, Some(generation)).await.map_err(message)?;
-            return Ok(Outcome::Exhausted);
+            return Ok(ended);
         }
         let outcome = bounded!(self, "fire", self.host.fire(id, generation))?;
         if matches!(outcome, FireOutcome::Busy | FireOutcome::Rejected) {

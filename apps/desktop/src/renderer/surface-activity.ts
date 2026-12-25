@@ -1,5 +1,11 @@
 import { createContext, useContext, useLayoutEffect, useRef } from 'react';
-import { PaneHandOverContext } from './session-rail-layout';
+
+/** A conversation's part in its pane's hand-over (pane-surface-model.ts): the
+ *  one switched to, laid out unseen until it can be shown (`incoming`), or the
+ *  one the pane still shows meanwhile (`outgoing`). */
+export type PaneHandOver = 'incoming' | 'outgoing' | null;
+
+export const PaneHandOverContext = createContext<PaneHandOver>(null);
 
 /** True outside a retained-surface owner: standalone mounts stay active. */
 export const SurfaceActiveContext = createContext(true);

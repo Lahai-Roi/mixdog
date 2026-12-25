@@ -1607,7 +1607,11 @@ pub(crate) fn required_download_id(value: Option<&serde_json::Value>, name: &str
 /// What a phone's authorize names, checked as Node's `requiredFileDownloadRequest` checks each kind (the core's kinds: `file` is Node's
 /// `project`, `sessionFile` its `session`, `mediaAsset` its `media`); any other kind is `download source is invalid.`.
 pub(crate) enum DownloadRequest {
-    Project(String),
+    /// `root` is the Project the device shows the file of; without one it is the conversation's.
+    Project {
+        root: Option<String>,
+        rel: String,
+    },
     Session(String),
     Media(String),
     /// The `href` of a link the conversation shows (its `itemId` is checked and not used, as Node's).
@@ -1627,7 +1631,8 @@ impl DownloadRequest {
                 if is_absolute_path(&rel) {
                     return Err(WsError::invalid("relPath must be project-relative."));
                 }
-                Ok(Self::Project(rel))
+                let root = source.get("root").map(|root| required_text(Some(root), "root", 4_096)).transpose()?;
+                Ok(Self::Project { root, rel })
             }
             Some("sessionFile") => Ok(Self::Session(required_text(source.get("path"), "path", 4_096)?)),
             Some("folder") => Ok(Self::Folder(required_text(source.get("path"), "path", 4_096)?)),

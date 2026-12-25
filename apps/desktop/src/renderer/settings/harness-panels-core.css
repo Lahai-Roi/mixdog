@@ -284,3 +284,18 @@ html[data-mixdog-mobile-tabs] .harness-core-tool-row .harness-row-trigger {
 html[data-mixdog-mobile-tabs] .harness-core-tool-row .harness-row-trigger .harness-row-code {
   margin-left: 0;
 }
+
+.harness-preset-reach {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.harness-preset-reach p {
+  flex: 1 1 240px;
+  margin: 0;
+}

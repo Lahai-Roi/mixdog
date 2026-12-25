@@ -357,6 +357,8 @@ impl SettingsSource for OverThreshold {
 #[derive(Default)]
 pub struct HostState {
     pub workspace: Option<Value>,
+    /// What the last move told the session.
+    pub moved: Option<Move>,
     pub cwd: String,
     pub turn_running: bool,
     pub fail_apply: bool,
@@ -443,6 +445,7 @@ impl WorkspaceHost for FakeHost {
         let prior = (state.cwd.clone(), state.workspace.clone(), state.desktop.clone());
         state.cwd = change.cwd;
         state.workspace = Some(change.workspace);
+        state.moved = change.moved;
         if change.desktop_session.is_some() {
             state.desktop = change.desktop_session;
         }
@@ -771,6 +774,56 @@ async fn a_refused_restore_keeps_the_worktree_and_the_recovery_ref() {
     assert!(std::path::Path::new(rows[0]["path"].as_str().unwrap()).exists());
     assert!(carry_refs.contains("refs/mixdog/carry"), "{carry_refs}");
 }
+/// The process ended after the carry and before the session moved: the branch menu and its next move say where the changes
+/// are, that one once, also when the recovery ref cannot be deleted. The worktree may be entered as such or by its branch.
+#[tokio::test]
+async fn changes_carried_without_the_session_are_told_on_its_next_move() {
+    use super::worktree_ops::TxScope;
+    for by_branch in [false, true] {
+        let rig = rig();
+        let cancel = CancellationToken::new();
+        let menu_warnings = async || rig.ws.branch_menu("lead", &cancel).await.unwrap()["warnings"].clone();
+        let enter = |call: &str| {
+            let mut op = enter("feat", call);
+            if let SessionOp::Enter { name, branch, .. } = &mut op
+                && by_branch
+            {
+                *branch = name.take();
+            }
+            op
+        };
+        std::fs::write(rig.repo.join("f.txt"), "changed\n").unwrap();
+        let ops = &rig.ws.inner.ops;
+        let project = ops.inspect(&rig.repo.to_string_lossy(), &cancel).await.unwrap();
+        ops.create_for_session(&project, TxScope { session: "lead", tx_id: "tx1" }, "feat", Some("carry"), false, &cancel).await.unwrap();
+        assert_eq!(menu_warnings().await, json!(["carried-changes"]), "the session has not moved yet");
+        let reference = git(&rig.repo, &["for-each-ref", "--format=%(refname)", "refs/mixdog/carry"]);
+        std::fs::write(rig.repo.join(".git").join(format!("{}.lock", reference.trim())), "").unwrap();
+        let entered = run(&rig, enter("c1")).await.unwrap();
+        assert_eq!(entered["changes"], json!({"mode": "carried", "count": 1}), "by its branch: {by_branch}");
+        assert!(!entered["warnings"].to_string().contains("carried-changes"));
+        let told = rig.state.lock().unwrap().moved.take();
+        assert_eq!(told.and_then(|moved| moved.changes).as_deref(), Some("carried"), "by its branch: {by_branch}");
+        run(&rig, SessionOp::Return { session_id: None, tx_id: "c2:return".into() }).await.unwrap();
+        assert_eq!(menu_warnings().await, json!([]), "by its branch: {by_branch}");
+        assert_eq!(run(&rig, enter("c3")).await.unwrap().get("changes"), None, "told once");
+    }
+}
+/// Committed or discarded by hand in the kept worktree, the changes are no longer there to be told of.
+#[tokio::test]
+async fn the_branch_menu_names_carried_changes_only_while_their_worktree_has_uncommitted_ones() {
+    use super::worktree_ops::TxScope;
+    let rig = rig();
+    let cancel = CancellationToken::new();
+    let menu_warnings = async || rig.ws.branch_menu("lead", &cancel).await.unwrap()["warnings"].clone();
+    std::fs::write(rig.repo.join("f.txt"), "changed\n").unwrap();
+    let ops = &rig.ws.inner.ops;
+    let project = ops.inspect(&rig.repo.to_string_lossy(), &cancel).await.unwrap();
+    let made = ops.create_for_session(&project, TxScope { session: "lead", tx_id: "tx1" }, "feat", Some("carry"), false, &cancel).await.unwrap();
+    assert_eq!(menu_warnings().await, json!(["carried-changes"]));
+    git(Path::new(&made.record.path), &["commit", "-qam", "by hand"]);
+    assert_eq!(menu_warnings().await, json!([]));
+}
 /// A carry clears the project folder, so another session working in it (a running turn, or a background shell) refuses it before
 /// anything moves (`withProjectFolder` + `assertCheckoutQuiet`); once the folder is quiet the carry goes through.
 #[tokio::test]
@@ -800,6 +853,7 @@ async fn a_carry_refuses_while_another_session_works_in_the_project_folder() {
     rig.state.lock().unwrap().sharing_shell_jobs = 0;
     let carried = run(&rig, carry("c3")).await.unwrap();
     assert_eq!(carried["changes"]["mode"], "carried");
+    assert_eq!(git(&rig.repo, &["for-each-ref", "refs/mixdog/carry"]), "", "the session is there, nothing needs the ref");
     assert_eq!(std::fs::read_to_string(rig.repo.join("f.txt")).unwrap(), "a\nb\nc\n");
 }
 /// `retargetWorkers`: the Lead's open workers move into the worktree with it (not a closed one, nor another session's).

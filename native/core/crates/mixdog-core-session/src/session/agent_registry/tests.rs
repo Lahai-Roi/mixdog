@@ -990,6 +990,8 @@ struct ParkWorld {
     loaded: Arc<crate::session::SessionHandle>,
     sessions: AgentSessions,
     workers: super::workers::AgentWorkers,
+    directory: Arc<crate::session::SessionDirectory>,
+    shells: Arc<ClosedShells>,
 }
 
 async fn park_world() -> ParkWorld {
@@ -1020,17 +1022,18 @@ async fn park_world() -> ParkWorld {
     rig.store.touch_sessions();
     registry.refresh_tags_from_sessions(false, &lead("lead")).await.unwrap();
     let threads = Arc::new(SessionThreads::new(directory.clone()));
+    let shells = Arc::new(ClosedShells::default());
     let sessions = AgentSessions::new(
         directory.clone(),
         threads.clone(),
         registry.clone(),
         Arc::new(Statusline::default()),
         rig.clock.clone(),
-        Arc::new(ClosedShells::default()),
+        shells.clone(),
         Arc::new(mixdog_tools::fs::ReadState::default()),
     );
-    let workers = super::workers::AgentWorkers::new(directory, threads, registry.clone(), Arc::new(NoJobs), rig.clock.clone());
-    ParkWorld { _srig: srig, registry, loaded, sessions, workers }
+    let workers = super::workers::AgentWorkers::new(directory.clone(), threads, registry.clone(), Arc::new(NoJobs), rig.clock.clone());
+    ParkWorld { _srig: srig, registry, loaded, sessions, workers, directory, shells }
 }
 
 /// A cleanup over a tree of the first worker and a descendant `sess_kid` (whose header stamp `refused_stamp` names, if any is

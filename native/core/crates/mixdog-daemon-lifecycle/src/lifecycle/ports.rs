@@ -37,6 +37,11 @@ pub trait CorePort: Send + Sync {
     /// The drain of the stop request that cut the new-task attempts was cancelled: attempts start again, and each request the cut left
     /// unanswered is made again (`NewTaskReceipts::reopen`). Default: the port cuts nothing.
     fn reopen_new_tasks(&self) {}
+    /// The programs the user started from terminals that end with the core (`TerminalTabs::programs`), for the status a
+    /// launcher reads before it asks the core to stop; `None` when they cannot be told. Default: there are none.
+    fn terminal_programs(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
     /// The user's `release{pid}` decision on an undecidable prior owner.
     fn release_decision(&self, pid: u32);
     /// The release begins, before its first step: `reason` is the text Node's `shutdown(reason)` carries for this stop (`daemon.mjs:272`), which the stop steps

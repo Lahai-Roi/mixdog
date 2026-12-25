@@ -3,8 +3,9 @@
 //! window metadata only: the window set in z-order, the foreground window and
 //! each window's title, state and bounds.
 
-use super::super::{Host, Res, sleep_ms};
+use super::super::{Host, Res};
 use crate::obj;
+use crate::port::Scope;
 use crate::protocol::{Obj, Req, round_half_even};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -20,16 +21,18 @@ trait Clock {
     fn sleep_until(&self, until_ms: f64);
 }
 
-struct Wall(Instant);
+/// The time since the wait began; a revocation of the scope ends its sleeps.
+struct Wall<'a>(Instant, &'a Scope);
 
-impl Clock for Wall {
+impl Clock for Wall<'_> {
     fn elapsed_ms(&self) -> f64 {
         self.0.elapsed().as_secs_f64() * 1000.0
     }
     fn sleep_until(&self, until_ms: f64) {
         let ms = until_ms - self.elapsed_ms();
         if ms > 0.0 {
-            std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
+            // The next sample answers the refusal.
+            let _ = self.1.pause(Duration::from_secs_f64(ms / 1000.0));
         }
     }
 }
@@ -44,10 +47,11 @@ struct Outcome {
 /// ends once the window layer stops changing; any other is a fixed pause.
 pub(super) fn wait(host: &Host, req: &Req, seconds: f64) -> Res<Obj> {
     if req.bool_true("quiet") && seconds > 0.0 {
-        let outcome = until_quiet(seconds, &mut || sample(host), &Wall(Instant::now()))?;
+        let mut sample = || host.authority.check().and_then(|()| sample(host));
+        let outcome = until_quiet(seconds, &mut sample, &Wall(Instant::now(), &host.authority))?;
         return Ok(obj! { "text" => report(&outcome, seconds).to_string() });
     }
-    sleep_ms((seconds * 1000.0) as u64);
+    host.authority.pause(Duration::from_secs_f64(seconds))?;
     Ok(obj! { "text" => format!("waited {seconds}s") })
 }
 

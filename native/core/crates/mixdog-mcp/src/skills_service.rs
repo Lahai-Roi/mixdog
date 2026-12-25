@@ -234,7 +234,8 @@ impl SkillsService {
     /// (`hiddenBy`), what turns it off (`offBy`: its own key `source`, a bare `name` entry, a
     /// missing `feature`, or the project `scope` of `cwd`), and whether it is in use in place of a
     /// built-in of its name (`replacesBuiltin`), and whether the disabled list can switch it
-    /// (`switchable`). Unscoped: the winner of a name is chosen without regard to project scope.
+    /// (`switchable`). `invalid` lists the documents that are no skills as they stand, each with the `reason`. Unscoped: the
+    /// winner of a name is chosen without regard to project scope.
     pub async fn status(&self, cwd: &Path) -> Result<Value, Failure> {
         self.status_in(cwd, false).await
     }
@@ -242,17 +243,18 @@ impl SkillsService {
     /// [`status`](Self::status); `scoped`, the winner of a name is chosen as for a session in `cwd`: among the skills its
     /// project scope admits there, the others reporting `offBy: "scope"`.
     async fn status_in(&self, cwd: &Path, scoped: bool) -> Result<Value, Failure> {
-        let skills = self.every_skill().await?;
+        let installed = self.catalog.installed().await.map_err(|e| e.to_string())?;
+        let skills = &installed.skills;
         let settings = self.settings.current();
         let gate = &settings.gate;
-        let states = gate.states_where(&skills, |s| !scoped || settings.scopes.skill_allowed_for_cwd(s, cwd));
+        let states = gate.states_where(skills, |s| !scoped || settings.scopes.skill_allowed_for_cwd(s, cwd));
         let tools: Vec<Value> = self.host.tool_names().await?.into_iter().map(|name| json!({"name": name})).collect();
         let rows: Vec<Value> = skills
             .iter()
             .enumerate()
             .map(|(index, skill)| {
                 let state = states[index];
-                let off_by = (state == SkillState::Off).then(|| gate.off_by(&skills, index));
+                let off_by = (state == SkillState::Off).then(|| gate.off_by(skills, index));
                 let enabled = state != SkillState::Off && gate.refusal(skill).is_none();
                 // A built-in that follows its feature has no key the gate reads; a row off for its feature or scope is
                 // not the list's to switch.
@@ -297,7 +299,19 @@ impl SkillsService {
                 })
             })
             .collect();
-        Ok(json!({"cwd": path_text(cwd), "count": rows.len(), "tools": tools, "skills": rows}))
+        let invalid: Vec<Value> = installed
+            .invalid
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.file_path.parent().and_then(Path::file_name).map(|folder| folder.to_string_lossy()),
+                    "sourceKey": source_key(skill.source, skill.plugin.as_deref()),
+                    "filePath": path_text(&skill.file_path),
+                    "reason": skill.reason,
+                })
+            })
+            .collect();
+        Ok(json!({"cwd": path_text(cwd), "count": rows.len(), "tools": tools, "skills": rows, "invalid": invalid}))
     }
 
     async fn current_cwd(&self, params: &Value) -> Result<PathBuf, Failure> {

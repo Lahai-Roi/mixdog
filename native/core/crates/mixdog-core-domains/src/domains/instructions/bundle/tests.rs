@@ -475,9 +475,10 @@ async fn an_archive_that_moved_a_folder_back_does_not_list_it_as_moved() {
         let mut archive = Archive::for_import(lane, &root, "op");
         let moved = archive.take_to(&folder).unwrap().unwrap();
         assert!(!folder.exists());
-        archive.untake(&moved, &folder).unwrap();
         let name = archive.reported();
-        archive.finish().unwrap();
+        let mut pending = archive.into_pending();
+        pending.untake(lane, &moved, &folder).unwrap();
+        Archive::write_meta(lane, &pending).unwrap();
         std::fs::read_to_string(root.join(name).join("meta.json")).unwrap()
     })
     .await
@@ -546,12 +547,12 @@ async fn a_config_conflict_rolls_back_written_files_presets_and_lkg_and_reports_
     let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
         let paths = paths.clone();
         let work = work.clone();
-        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), Some(ConfigPart::default())))
     })
     .await
     .unwrap()
     .unwrap();
-    assert!(outcome.ready_all);
+    assert!(outcome.stopped.is_none());
     assert!(target.data.path().join("output-styles/mine.md").exists());
     assert!(target.data.path().join("harness/lkg/my-lite/preset.json").exists());
     assert!(!target.data.path().join(&outcome.archive).join("meta.json").exists(), "meta.json is deferred until commit or rollback");
@@ -561,12 +562,9 @@ async fn a_config_conflict_rolls_back_written_files_presets_and_lkg_and_reports_
     let (failing_section, _) = target.config.apply_bundle_section(writing).await.unwrap_err();
     assert_eq!(failing_section, Some("general"), "reports the actual conflicting section instead of writing[0]");
 
-    let pending = outcome.pending.unwrap();
-    let archive_name = outcome.archive.clone();
-    let steps = outcome.journal;
-    let staging_dirs = outcome.staging_dirs;
+    let journal = outcome.journal.unwrap();
     let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
-        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, true, &journal))
     })
     .await
     .unwrap();
@@ -824,19 +822,16 @@ async fn concurrent_edit_during_rollback_is_preserved() {
     let work: Vec<Plan> = plans.into_iter().filter(|plan| plan.id == "style" && plan.status == cfg::Status::Change).collect();
     let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
         let paths = paths.clone();
-        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), Some(ConfigPart::default())))
     })
     .await
     .unwrap()
     .unwrap();
 
     std::fs::write(&balanced, "Concurrent save\n").unwrap();
-    let pending = outcome.pending.unwrap();
-    let archive_name = outcome.archive;
-    let steps = outcome.journal;
-    let staging_dirs = outcome.staging_dirs;
+    let journal = outcome.journal.unwrap();
     let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
-        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, true, &journal))
     })
     .await
     .unwrap();
@@ -971,21 +966,18 @@ async fn rollback_after_concurrent_selection(active: &str, lkg: &str) -> (Rig, V
     assert_eq!(work.len(), 1);
     let outcome = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
         let paths = paths.clone();
-        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), true))
+        move |lane| exclusive(&paths, || apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), Some(ConfigPart::default())))
     })
     .await
     .unwrap()
     .unwrap();
-    assert!(outcome.ready_all);
+    assert!(outcome.stopped.is_none());
 
     std::fs::write(target.data.path().join("harness/active.json"), active).unwrap();
     std::fs::write(target.data.path().join("harness/lkg/active.json"), lkg).unwrap();
-    let pending = outcome.pending.unwrap();
-    let archive_name = outcome.archive;
-    let steps = outcome.journal;
-    let staging_dirs = outcome.staging_dirs;
+    let journal = outcome.journal.unwrap();
     let warnings = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
-        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, &archive_name, pending, steps, &staging_dirs))
+        exclusive(&paths, || finalize_rollback(lane, &paths.data_dir, true, &journal))
     })
     .await
     .unwrap();
@@ -998,4 +990,280 @@ async fn source_like() -> Rig {
     rig.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "mixdog", "label": "Lite" })).await.unwrap();
     rig.save(json!({ "group": "harness", "id": "active", "presetId": "my-lite" })).await.unwrap();
     rig
+}
+fn paths_of(rig: &Rig) -> InstructionPaths {
+    let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+    InstructionPaths {
+        shipped_orchestration: shipped.join("orchestration"),
+        shipped_output_styles: shipped.join("output-styles"),
+        shipped_rules: shipped.join("rules"),
+        shipped_harness: harness::shipped_presets_dir(&shipped),
+        data_dir: rig.data.path().to_owned(),
+    }
+}
+
+/// Every file and folder an import writes, by path below the data folder.
+fn written_state(rig: &Rig) -> BTreeMap<String, String> {
+    fn walk(root: &Path, path: &Path, out: &mut BTreeMap<String, String>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                walk(root, &entry.unwrap().path(), out);
+            }
+        }
+        if path.exists() {
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            out.insert(rel, std::fs::read_to_string(path).unwrap_or_default());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for part in ["orchestration", "output-styles", "workflows", "harness/presets", "harness/lkg", "harness/active.json", "harness/import-journal.json"] {
+        walk(rig.data.path(), &rig.data.path().join(part), &mut out);
+    }
+    out
+}
+
+/// Where a run was cut short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    Listed,
+    SomeFiles,
+    Staged,
+    LkgMoved,
+    OldPresetMoved,
+    Published,
+    AllFiles,
+    ConfigLanded,
+}
+
+/// An install that already holds other files under the names of the import, and the import of `bundle` into it cut at `cut`.
+async fn cut_import(bundle: &Value, cut: Cut) -> (Rig, BTreeMap<String, String>) {
+    let mut target = rig(json!({ "defaultsVersion": 3, "agent": { "default": "old-default" } })).await;
+    let data = target.data.path().to_owned();
+    std::fs::create_dir_all(data.join("orchestration")).unwrap();
+    std::fs::write(data.join("orchestration/balanced.md"), "Old balanced text\n").unwrap();
+    target.save(json!({ "group": "harness", "id": "my-lite", "cloneFrom": "mixdog", "label": "Old lite" })).await.unwrap();
+    target.save(json!({ "group": "harness", "id": "active", "presetId": "freedog" })).await.unwrap();
+    let before = written_state(&target);
+    let (paths, doc) = (paths_of(&target), target.config.full());
+    let parsed_bundle = bundle.clone();
+    let writing = on_lane(mixdog_rt::testing::tokens().durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+        let parsed = parse_bundle(&parsed_bundle).unwrap();
+        let work: Vec<Plan> = plan_all(lane, &paths, &doc, &parsed, false).into_iter().filter(|plan| plan.status == cfg::Status::Change).collect();
+        let writing: Vec<cfg::SectionPlan> = work.iter().filter(|plan| plan.config.writes_config()).map(|plan| plan.config.clone()).collect();
+        let mut sections = parsed.sections.clone();
+        sections.values_mut().for_each(|section| drop(section.as_object_mut().unwrap().shift_remove(cfg::FILES_KEY)));
+        let config = ConfigPart { sections, relay: false, defaults: parsed.defaults };
+        if matches!(cut, Cut::AllFiles | Cut::ConfigLanded) {
+            assert!(apply_files(lane, &paths, "op", &work, b"{}", Vec::new(), Some(config)).unwrap().journal.is_some());
+            return writing;
+        }
+        let mut archive = Archive::for_import(lane, &paths.data_dir, "op");
+        archive.record("settings-bundle.json", b"{}").unwrap();
+        let mut journal = Journal { op: "op".into(), archive: archive.folder().unwrap(), stage: Stage::Files, config, steps: Vec::new() };
+        for plan in &work {
+            prepare(lane, &paths.data_dir, &mut archive, plan, "op", &mut journal.steps).unwrap();
+        }
+        journal.write(lane, &paths.data_dir).unwrap();
+        if cut == Cut::Listed {
+            return writing;
+        }
+        for plan in work.iter().filter(|plan| plan.id != "harness") {
+            write_files(lane, &paths, &mut archive, plan, &journal.steps).unwrap();
+        }
+        if cut == Cut::SomeFiles {
+            return writing;
+        }
+        let preset = &work.iter().find(|plan| plan.id == "harness").unwrap().presets[0];
+        let (staging, backup) = journal
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                UndoStep::Preset { staging, lkg_backup, .. } => Some((staging.clone(), lkg_backup.clone().unwrap())),
+                UndoStep::File { .. } => None,
+            })
+            .unwrap();
+        if cut == Cut::Published {
+            publish_preset(lane, &paths, &mut archive, preset, &staging, Some(&backup)).unwrap();
+            return writing;
+        }
+        put(lane, &staging.join(PRESET_FILE), b"half").unwrap();
+        if cut == Cut::Staged {
+            return writing;
+        }
+        move_to(lane, &harness::lkg_root(&paths.data_dir).join("my-lite"), &backup).unwrap();
+        if cut == Cut::LkgMoved {
+            return writing;
+        }
+        archive.take_to(&harness::user_presets_dir(&paths.data_dir).join("my-lite")).unwrap();
+        writing
+    })
+    .await
+    .unwrap();
+    if cut == Cut::ConfigLanded {
+        target.config.apply_bundle_section(writing).await.unwrap();
+    }
+    (target, before)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_a_crash_cut_short_is_undone_or_whole_at_the_next_start() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    for cut in [Cut::Listed, Cut::SomeFiles, Cut::Staged, Cut::LkgMoved, Cut::OldPresetMoved, Cut::Published, Cut::AllFiles] {
+        let (target, before) = cut_import(&exported["bundle"], cut).await;
+        assert!(target.data.path().join("harness/import-journal.json").exists(), "{cut:?}");
+        let warnings = recover_settings_import(target.data.path().to_owned(), &target.config, &mixdog_rt::testing::tokens()).await.unwrap();
+        assert!(warnings.is_empty(), "{cut:?}: {warnings:?}");
+        assert_eq!(written_state(&target), before, "{cut:?}");
+        assert_eq!(target.config.get("agent.default"), Some(json!("old-default")), "{cut:?}");
+        assert!(target.archives().iter().any(|archive| archive.join("settings-bundle.json").exists() && archive.join("meta.json").exists()), "{cut:?}");
+    }
+
+    let (mut target, _) = cut_import(&exported["bundle"], Cut::ConfigLanded).await;
+    let warnings = recover_settings_import(target.data.path().to_owned(), &target.config, &mixdog_rt::testing::tokens()).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let state = written_state(&target);
+    assert!(state.keys().all(|rel| !rel.contains("import-journal") && !rel.contains(".lkg-bak-") && !rel.contains(".staging-")), "{:?}", state.keys());
+    for id in ["routes", "workflow", "style", "harness", "general"] {
+        assert_eq!(status_of(&target.preview(&exported["bundle"]).await, id).0, "same", "{id}");
+    }
+}
+
+/// The journal of an import that landed could not be removed, or not even written again (`stale`): what is changed since does not
+/// make it an import to undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_landed_is_not_undone_when_its_journal_stayed_and_a_setting_changed() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    for stale in [false, true] {
+        let (mut target, _) = cut_import(&exported["bundle"], Cut::ConfigLanded).await;
+        let (data, tokens) = (target.data.path().to_owned(), mixdog_rt::testing::tokens());
+        let file = data.join("harness/import-journal.json");
+        let left = std::fs::read(&file).unwrap();
+        let mut journal: Journal = serde_json::from_slice(&left).unwrap();
+        let root = data.clone();
+        let done = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), move |lane| {
+            assert!(finalize_commit(lane, &root, &mut journal).is_empty());
+            serde_json::to_vec(&journal).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(serde_json::from_slice::<Journal>(&done).unwrap().stage == Stage::Done);
+        let landed = written_state(&target);
+        if stale {
+            std::fs::write(&file, left).unwrap();
+        } else {
+            std::fs::write(&file, done).unwrap();
+            for archive in target.archives() {
+                let _ = std::fs::remove_file(archive.join("meta.json"));
+            }
+        }
+        target.save(json!({ "group": "harness", "id": "active", "presetId": "mixdog" })).await.unwrap();
+        let mut changed = target.export().await["bundle"].clone();
+        changed["sections"]["routes"]["agent"]["default"] = json!("newer-default");
+        let writing = on_lane(tokens.durability_io, &tokio_util::sync::CancellationToken::new(), {
+            let (paths, doc, changed) = (paths_of(&target), target.config.full(), changed.clone());
+            move |lane| {
+                let parsed = parse_bundle(&changed).unwrap();
+                plan_all(lane, &paths, &doc, &parsed, false).into_iter().filter(|plan| plan.config.writes_config()).map(|plan| plan.config).collect::<Vec<_>>()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!writing.is_empty());
+        target.config.apply_bundle_section(writing).await.unwrap();
+
+        let warnings = recover_settings_import(data.clone(), &target.config, &tokens).await.unwrap();
+        assert!(warnings.is_empty(), "stale {stale}: {warnings:?}");
+        assert!(!file.exists());
+        let mut now = written_state(&target);
+        let mut then = landed;
+        for state in [&mut now, &mut then] {
+            state.retain(|path, _| !path.contains("active.json"));
+        }
+        assert_eq!(now, then, "stale {stale}");
+    }
+}
+
+/// A recovery is itself cut short: what it did not reach is undone by the next one, what it did is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_that_is_cut_short_is_ended_by_the_next_one() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let (target, before) = cut_import(&exported["bundle"], Cut::AllFiles).await;
+    let journal = std::fs::read(target.data.path().join("harness/import-journal.json")).unwrap();
+    let tokens = mixdog_rt::testing::tokens();
+    recover_settings_import(target.data.path().to_owned(), &target.config, &tokens).await.unwrap();
+    std::fs::write(target.data.path().join("harness/import-journal.json"), journal).unwrap();
+    for archive in target.archives() {
+        let _ = std::fs::remove_file(archive.join("meta.json"));
+    }
+    let warnings = recover_settings_import(target.data.path().to_owned(), &target.config, &tokens).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(written_state(&target), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_first_ends_the_one_a_stopped_run_left() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let (mut target, _) = cut_import(&exported["bundle"], Cut::SomeFiles).await;
+    let stale = target.apply_as(&exported["bundle"], None, None, Origin::Local).await.unwrap_err();
+    assert_eq!(refusal(stale).0.as_deref(), Some("INSTRUCTION_FILE_CONFLICT"), "the undone files are not those that were planned over");
+    let result = target.apply(&exported["bundle"]).await;
+    assert_eq!(result["applied"], json!(["routes", "workflow", "style", "harness", "general"]));
+    assert!(!target.data.path().join("harness/import-journal.json").exists());
+}
+
+/// The settings page sends the bundle as text, which a blob reference can stand for; a file of the version before is an object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_given_as_text_is_the_bundle() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let mut target = rig(json!({ "defaultsVersion": 3 })).await;
+    let text = Value::String(serde_json::to_string(&exported["bundle"]).unwrap());
+    assert_eq!(target.preview(&text).await["preview"], target.preview(&exported["bundle"]).await["preview"]);
+    let result = target.apply(&text).await;
+    assert_eq!(result["applied"], json!(["routes", "workflow", "style", "harness", "general"]));
+    assert_eq!(sections_of(&target.export().await), sections_of(&exported));
+    let broken = target.preview_as(&json!("{ not json"), Origin::Local).await.unwrap_err();
+    assert_eq!(refusal(broken).0.as_deref(), Some("SETTINGS_BUNDLE_REFUSED"));
+}
+
+/// Cancels the call once its settings have landed.
+struct CancelOnLanding(tokio_util::sync::CancellationToken);
+
+#[async_trait]
+impl InstructionsChanged for CancelOnLanding {
+    async fn changed(&self) {
+        self.0.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_landed_is_not_reported_failed_when_its_call_is_cancelled() {
+    let mut source = source().await;
+    let exported = source.export().await;
+    let target = rig(json!({ "defaultsVersion": 3 })).await;
+    let tokens = mixdog_rt::testing::tokens();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let job = Job {
+        paths: paths_of(&target),
+        config: target.config.clone(),
+        version: "9.9.9".into(),
+        bundle: exported["bundle"].clone(),
+        selected: None,
+        expected: None,
+        relay: false,
+        op: "op".into(),
+        interactive: tokens.interactive_io,
+        durability: tokens.durability_io,
+        cancel: cancel.clone(),
+        changed: Arc::new(CancelOnLanding(cancel)),
+        mode: Arc::new(Modes::default()),
+        importing: Arc::default(),
+    };
+    let result = job.run().await.unwrap();
+    assert_eq!(result["applied"], json!(["routes", "workflow", "style", "harness", "general"]));
+    assert!(result["revision"].as_str().is_some_and(|revision| revision.len() == 24));
 }

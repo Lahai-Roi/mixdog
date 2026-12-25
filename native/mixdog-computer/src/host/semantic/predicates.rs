@@ -1,8 +1,8 @@
 //! Read-only window state: the texts a predicate waits on and whether the
 //! window exposes any interactive element.
 
-use super::source_or;
-use crate::a11y::PredicateObservation;
+use super::{SECRET, source_or};
+use crate::a11y::{PredicateObservation, observation_text};
 use crate::host::{Host, Res};
 use crate::obj;
 use crate::platform::WindowInfo;
@@ -53,6 +53,24 @@ fn probe_reply(source: Option<&'static str>, desktop: &'static str) -> Obj {
     }
 }
 
+/// Replaces each text of the observations that is one of `texts`, or a line of one, in a control of its role: a predicate read tells no
+/// control from another one of its role with the same text, so both are hidden.
+fn hide_texts(observations: &mut [PredicateObservation], texts: &[(String, String)]) {
+    for seen in observations {
+        let hidden = |shown: &str| {
+            let reads = |text: &str| observation_text(text, 200) == shown;
+            !shown.is_empty() && texts.iter().any(|(role, text)| *role == seen.role && (reads(text) || text.lines().any(reads)))
+        };
+        let (name, value) = (hidden(&seen.name), hidden(&seen.value));
+        if name {
+            seen.name = SECRET.into();
+        }
+        if value {
+            seen.value = SECRET.into();
+        }
+    }
+}
+
 impl Host {
     /// Read-only predicate state. It leaves refs and generation untouched so
     /// waiting for a condition never invalidates what the caller holds.
@@ -85,8 +103,11 @@ impl Host {
             if !(1..=1000).contains(&max) {
                 return Err("max_elements must be 1..1000".into());
             }
-            let read = self.accessibility()?.predicate_read(&info, max as usize)?;
-            predicate_reply(info, Some(read))
+            let a11y = self.accessibility()?;
+            let texts = self.secret_texts(req, &info, a11y)?;
+            let (mut observations, complete) = a11y.predicate_read(&info, max as usize)?;
+            hide_texts(&mut observations, &texts);
+            predicate_reply(info, Some((observations, complete)))
         };
         if no_page {
             reply.insert("browser_frame".into(), json!(false));
@@ -162,6 +183,52 @@ mod tests {
         assert_eq!(keys, ["text", "window_id", "title", "exists", "returned", "elements"]);
         assert_eq!(reply["returned"], 0);
         assert_eq!(reply["elements"], json!([]));
+    }
+
+    /// A predicate read names no control, so the field a secret went into is told by its role and its text, cut as the read cuts it.
+    #[test]
+    fn a_predicate_read_does_not_show_the_value_of_a_secret_field() {
+        use crate::host::semantic::tests::{host, named, part_node};
+        let valued = |name, identity, value: &str| {
+            let mut field = part_node(named("Edit", name, identity));
+            field.value = value.into();
+            field
+        };
+        let (host, _) = host(vec![valued("Code", "a", &"made \"up\"\n4821 ".repeat(20)), valued("Note", "b", "plain")]);
+        let read = |fields: Value| host.window_predicates(&Req(json!({ "secret_fields": fields }))).expect("a read")["elements"].clone();
+        assert!(read(json!([])).to_string().contains("4821"));
+        let hidden = read(json!(["hwnd:0x1|a"]));
+        assert_eq!([&hidden[0]["value"], &hidden[1]["value"]], [SECRET, "plain"]);
+        assert!(!hidden.to_string().contains("4821"), "{hidden}");
+    }
+
+    /// A field without a value pattern is read by its visible lines, each a text of its role, and a page draws a field's text as one
+    /// more element: those are hidden too, and the same words in a control of another role are not.
+    #[test]
+    fn the_lines_and_names_that_show_a_secret_are_hidden() {
+        let seen = |role: &str, name: &str, value: &str| PredicateObservation { role: role.into(), name: name.into(), value: value.into(), enabled: true };
+        let mut read =
+            [seen("Document", "made up", ""), seen("Document", "48", ""), seen("Document", "Code", ""), seen("Text", "4821", ""), seen("Button", "4821", "")];
+        hide_texts(&mut read, &[("Document".into(), "made up\n48".into()), ("Text".into(), "4821".into())]);
+        let names: Vec<&str> = read.iter().map(|seen| seen.name.as_str()).collect();
+        assert_eq!(names, [SECRET, SECRET, "Code", SECRET, "4821"]);
+    }
+
+    /// A text surface is read by its lines: a long text's first ones, which its value no longer has, and the ones a wrapped text breaks
+    /// into are the field's as well.
+    #[test]
+    fn every_line_of_a_secret_text_surface_is_hidden() {
+        use crate::host::semantic::tests::{Part, host, named, part_node};
+        let mut field = part_node(Part { lines: &["the first line", "made up", "48 21"], ..named("Document", "Code", "a") });
+        field.extra.text_surface = true;
+        field.value = "\u{2026}up\n48 21".into();
+        let (host, _) = host(vec![field]);
+        let info = host.resolve_window(&Req(json!({ "window_id": "hwnd:0x1" }))).expect("the window");
+        let texts = host.secret_texts(&Req(json!({ "secret_fields": ["hwnd:0x1|a"] })), &info, host.accessibility().expect("a tree")).expect("a read");
+        let line = |name: &str| PredicateObservation { role: "Document".into(), name: name.into(), value: String::new(), enabled: true };
+        let mut read = ["the first line", "made up", "48 21", "Code"].map(line);
+        hide_texts(&mut read, &texts);
+        assert_eq!(read.map(|seen| seen.name), [SECRET, SECRET, SECRET, "Code"]);
     }
 
     #[test]

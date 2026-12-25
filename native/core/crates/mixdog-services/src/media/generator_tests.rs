@@ -19,6 +19,7 @@ use super::download::{AdapterError, PublicFetch, PublicResponse};
 use super::generator::{GeneratorParts, StudioGenerator};
 use super::jobs::{GenerationRequest, MediaGenerator, Reference, ResolvedMedia};
 use super::probe::{AccountedProbe, AgentKeys, AgentSettings, FileAccountProbe, ProbeParts, ProviderAuth};
+use super::provider_run::{ProviderRun, RunSlot};
 use super::xai::Pacer;
 
 struct Keys;
@@ -244,6 +245,44 @@ fn request(lane: &str, kind: &str, model: &str, account: &str) -> GenerationRequ
         session_id: "s".into(),
         source_type: "lead".into(),
         progress: Arc::new(|_| {}),
+        run: Arc::default(),
+    }
+}
+
+/// A run a job already has is asked about, whatever it was started with: no lane starts it again.
+#[tokio::test]
+async fn a_run_the_job_already_has_is_asked_about_and_never_started_again() {
+    /// Each GET is answered 404: the provider no longer has the run.
+    #[derive(Default)]
+    struct Gone(Mutex<Vec<String>>);
+    #[async_trait]
+    impl JsonPost for Gone {
+        async fn post(&self, url: &str, _: &[(String, String)], _: &Value, _: Duration, _: &CancellationToken) -> Result<PostReply, HttpFailure> {
+            panic!("a second paid start: {url}")
+        }
+        async fn get(&self, url: &str, _: &[(String, String)], _: Duration, _: &CancellationToken) -> Result<PostReply, HttpFailure> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(PostReply { status: 404, headers: Vec::new(), body: "gone".to_owned() })
+        }
+        async fn post_for_bytes(&self, url: &str, _: &[(String, String)], _: &Value, _: Duration, _: &CancellationToken) -> Result<BytesReply, HttpFailure> {
+            panic!("a second paid start: {url}")
+        }
+    }
+    for (lane, model, asked) in [
+        ("xai", "grok-imagine-video", "https://api.x.ai/v1/videos/run-1"),
+        ("openrouter", "google/veo-3.1", "https://openrouter.ai/api/v1/videos/run-1"),
+        ("gemini", "veo-3.1", "https://generativelanguage.googleapis.com/v1beta/run-1"),
+    ] {
+        let mut rig = rig();
+        let wire = Arc::new(Gone::default());
+        rig.generator = rig.generator.with_http(wire.clone());
+        let mut request = request(lane, "video", model, "");
+        let run = ProviderRun { id: "run-1".into(), seconds: Some(8.0), resolution: None, paid_in_usd: true };
+        request.run = Arc::new(RunSlot::new(Some(run), Box::new(|_| Box::pin(async {}))));
+        let slot = request.run.clone();
+        rig.generator.generate(request).await.unwrap_err();
+        assert_eq!(*wire.0.lock().unwrap(), vec![asked.to_owned()], "{lane}");
+        assert!(!slot.open(), "{lane}: nothing more can come of a run the provider no longer has");
     }
 }
 

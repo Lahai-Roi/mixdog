@@ -68,6 +68,13 @@ fn request_error(error: reqwest::Error) -> TransportError {
     }
 }
 
+/// [`request_error`] of a posted message, saying whether it was sent.
+fn post_error(error: reqwest::Error) -> TransportError {
+    let left = !crate::transport::never_left(&error);
+    let failed = request_error(error);
+    if left { failed } else { failed.before_send() }
+}
+
 impl HttpTransport {
     pub fn new(url: Url, headers: &BTreeMap<String, String>, auth: Option<Arc<dyn Authorizer>>) -> Result<(Self, IncomingRx), TransportError> {
         let mut map = HeaderMap::new();
@@ -78,7 +85,7 @@ impl HttpTransport {
             map.insert(name, value);
         }
         let (incoming, rx) = mpsc::unbounded_channel();
-        let client = reqwest::Client::builder().build().map_err(request_error)?;
+        let client = reqwest::Client::builder().redirect(crate::transport::resent_redirects()).build().map_err(request_error)?;
         // `*.mixdog.invalid` never resolves: the built-in Google connectors are answered here (`connectors/google-mcp.mjs`).
         let google = match crate::google_mcp::service(&url) {
             Some(_) => Some(Arc::new(NetworkFetch::new().map_err(TransportError::Request)?) as Arc<dyn GoogleFetch>),
@@ -123,7 +130,8 @@ impl HttpTransport {
     async fn post_gmail(&self, gmail: &crate::gmail_app_password::GmailMcp, message: &Value) -> Result<(), TransportError> {
         let account = self.headers.get(crate::connector_model::GMAIL_ACCOUNT_HEADER).and_then(|value| value.to_str().ok());
         let text = message.to_string();
-        let answer = gmail.answer(&self.url, "POST", account, text.as_bytes()).await.map_err(TransportError::Request)?;
+        // It fails only on the keychain, before any mail server is asked.
+        let answer = gmail.answer(&self.url, "POST", account, text.as_bytes()).await.map_err(|error| TransportError::Request(error).before_send())?;
         if !(200..300).contains(&answer.status) {
             let body: String = answer.body.map(|b| b.to_string()).unwrap_or_default().chars().take(ERROR_BODY_CHARS).collect();
             return Err(TransportError::Http { status: answer.status, body });
@@ -394,6 +402,96 @@ mod tests {
             seen.push(event);
         }
         assert_eq!(seen, ["renew old", "refused again old with Bearer error=\"insufficient_scope\", scope=\"second\""]);
+    }
+
+    /// Which failures say that the server did nothing with the message: no connection to it, its refusal (4xx), no token to send it
+    /// with, no renewed one after its 401. A lost answer, a 408 or a 5xx leaves it open, and so does a 301, 302 or 303, wherever it
+    /// points; a 307 or 308 passes the message on, so the next address decides.
+    #[tokio::test]
+    async fn a_message_that_never_left_or_was_refused_is_told_apart_from_one_without_an_answer() {
+        struct Faulty(&'static str);
+        #[async_trait::async_trait]
+        impl Authorizer for Faulty {
+            async fn token(&self) -> Result<Option<String>, TransportError> {
+                if self.0 == "token" { Err(TransportError::Other("keychain locked".into())) } else { Ok(Some("old".into())) }
+            }
+            async fn renew(&self, _: Option<String>, _: Option<String>) -> Result<(), TransportError> {
+                Err(TransportError::Request("sign-in server unreachable".into()))
+            }
+        }
+        async fn answering(reply: String) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/mcp")
+        }
+        async fn failure(url: &str, auth: Option<&'static str>) -> TransportError {
+            let auth = auth.map(|fault| Arc::new(Faulty(fault)) as Arc<dyn Authorizer>);
+            let (transport, _rx) = HttpTransport::new(Url::parse(url).unwrap(), &BTreeMap::new(), auth).unwrap();
+            transport.post_message(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})).await.unwrap_err()
+        }
+        let ends = |head: &str| format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let closed = {
+            let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            format!("http://127.0.0.1:{port}/")
+        };
+        let redirect = |status: u16, to: &str| ends(&format!("{status} Redirect\r\nlocation: {to}"));
+        let refusing = answering(ends("401 Unauthorized")).await;
+        let (unauthorized, forbidden) = (refusing.clone(), answering(ends("403 Forbidden")).await);
+        let failing = answering(ends("502 Bad Gateway")).await;
+        for (url, auth, never) in [
+            (closed.clone(), None, true),
+            (answering(ends("403 Forbidden")).await, None, true),
+            (refusing.clone(), None, true),
+            (refusing.clone(), Some("token"), true),
+            (refusing, Some("renewal"), true),
+            ("https://gmail.mixdog.invalid/mcp".to_owned(), Some("token"), true),
+            (answering(String::new()).await, None, false),
+            (answering(ends("408 Request Timeout")).await, None, false),
+            (answering(ends("502 Bad Gateway")).await, None, false),
+            (answering(redirect(303, &closed)).await, None, false),
+            (answering(redirect(301, "ftp://h.example/")).await, None, false),
+            (answering(redirect(302, &forbidden)).await, None, false),
+            (answering(redirect(302, &unauthorized)).await, Some("renewal"), false),
+            (answering(redirect(307, &closed)).await, None, true),
+            (answering(redirect(308, &forbidden)).await, None, true),
+            (answering(redirect(307, &failing)).await, None, false),
+            (answering("HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{".to_owned()).await, None, false),
+        ] {
+            let failed = failure(&url, auth).await;
+            assert_eq!(failed.never_acted(), never, "{url} {auth:?}: {failed:?}");
+        }
+    }
+
+    /// A server that answered with a 302 may have acted: the 401 of the address it names does not send the message again.
+    #[tokio::test]
+    async fn a_message_answered_with_a_redirect_to_a_sign_in_page_is_posted_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (asked, mut requests) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..read]).lines().next().unwrap_or_default().to_owned();
+                let head = if line.contains("/login") { "401 Unauthorized" } else { "302 Found\r\nlocation: /login" };
+                let _ = asked.send(line);
+                let _ = socket.write_all(format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        let (events, _reports) = unbounded_channel();
+        let auth = Arc::new(Recording { token: Mutex::new("old".to_owned()), renewal: Renewal::Renews, events });
+        let (transport, _rx) = HttpTransport::new(Url::parse(&format!("http://{addr}/mcp")).unwrap(), &BTreeMap::new(), Some(auth)).unwrap();
+        let failed = transport.post_message(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})).await.unwrap_err();
+        assert!(matches!(failed, TransportError::Http { status: 302, .. }) && !failed.never_acted(), "{failed:?}");
+        assert_eq!(requests.try_recv().unwrap(), "POST /mcp HTTP/1.1");
+        assert!(requests.try_recv().is_err(), "nothing follows the 302");
     }
 
     /// The session a signed-in request opened is ended as the same sign-in: a server that asks every request for its
@@ -708,22 +806,26 @@ impl HttpTransport {
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let text = message.to_string();
         let body = text.as_bytes();
+        // A tool's request Google may have carried out is answered as such, never as an `Err`.
         let ask = |token: Option<String>| {
             let authorization = token.map(|token| format!("Bearer {token}"));
-            async move { crate::google_mcp::answer(&self.url, "POST", authorization.as_deref(), body, google, now_ms).await }
+            async move {
+                let answered = crate::google_mcp::answer(&self.url, "POST", authorization.as_deref(), body, google, now_ms).await;
+                answered.map_err(|error| TransportError::Request(error).before_send())
+            }
         };
         let attempted = match &self.auth {
-            Some(auth) => auth.token().await?,
+            Some(auth) => auth.token().await.map_err(TransportError::before_send)?,
             None => None,
         };
         let mut sent = attempted.clone();
-        let mut answer = ask(attempted.clone()).await.map_err(TransportError::Request)?;
+        let mut answer = ask(attempted.clone()).await?;
         if let Some(auth) = &self.auth
             && crate::transport::refused(answer.status, answer.www_authenticate.as_deref())
         {
-            auth.renew(attempted.clone(), answer.www_authenticate.clone()).await?;
-            let fresh = auth.token().await?;
-            answer = ask(fresh.clone()).await.map_err(TransportError::Request)?;
+            auth.renew(attempted.clone(), answer.www_authenticate.clone()).await.map_err(TransportError::before_send)?;
+            let fresh = auth.token().await.map_err(TransportError::before_send)?;
+            answer = ask(fresh.clone()).await?;
             if crate::transport::refused(answer.status, answer.www_authenticate.as_deref()) {
                 auth.refused_after_renewal(attempted.as_deref(), answer.www_authenticate.as_deref());
                 return Err(TransportError::AuthRequired);
@@ -745,7 +847,7 @@ impl HttpTransport {
 
     async fn post_message(&self, message: Value) -> Result<(), TransportError> {
         if self.shutdown.is_cancelled() {
-            return Err(TransportError::Closed);
+            return Err(TransportError::Closed.before_send());
         }
         if let Some(google) = &self.google {
             return self.post_reserved(google.as_ref(), &message).await;
@@ -762,18 +864,18 @@ impl HttpTransport {
             request
         };
         let attempted = match &self.auth {
-            Some(auth) => auth.token().await?,
+            Some(auth) => auth.token().await.map_err(TransportError::before_send)?,
             None => None,
         };
         let mut sent = attempted.clone();
-        let mut response = post(attempted.clone()).send().await.map_err(request_error)?;
+        let mut response = post(attempted.clone()).send().await.map_err(post_error)?;
         if let Some(auth) = &self.auth
             && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
         {
             // The token was refused: renew it once and replay; a second refusal needs the user.
-            auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await?;
-            let fresh = auth.token().await?;
-            response = post(fresh.clone()).send().await.map_err(request_error)?;
+            auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.map_err(TransportError::before_send)?;
+            let fresh = auth.token().await.map_err(TransportError::before_send)?;
+            response = post(fresh.clone()).send().await.map_err(post_error)?;
             let challenge = crate::transport::challenge_of(&response);
             if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
                 auth.refused_after_renewal(attempted.as_deref(), challenge.as_deref());
@@ -796,10 +898,18 @@ impl HttpTransport {
         if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
             return Ok(());
         }
+        // A notification and a reply to the server are not answered, whatever the body of the success holds.
+        let asked = message.get("method").and(message.get("id")).cloned();
         let is_sse = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
         if is_sse {
-            mixdog_rt::spawn("mcp.http.sse", mixdog_rt::TaskClass::Work, pump_sse(response, self.incoming.clone(), self.shutdown.clone()));
-        } else {
+            let (tx, shutdown) = (self.incoming.clone(), self.shutdown.clone());
+            mixdog_rt::spawn("mcp.http.sse", mixdog_rt::TaskClass::Work, async move {
+                pump_sse(response, tx.clone(), shutdown.clone()).await;
+                if let Some(id) = asked.filter(|_| !shutdown.is_cancelled()) {
+                    let _ = tx.send(Incoming::Unanswered { id, reason: "the reply stream ended without the answer".to_owned() });
+                }
+            });
+        } else if asked.is_some() {
             let value: Value = response.json().await.map_err(request_error)?;
             self.deliver(value);
         }

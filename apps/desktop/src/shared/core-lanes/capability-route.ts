@@ -14,6 +14,7 @@ import type {
   DesktopCapabilityReadRequest,
   DesktopCapabilityReadResult,
   DesktopCapabilityResult,
+  DesktopSessionDeleteOptions,
   DesktopShellJobOutput,
   DesktopShellStopResult,
   SessionSnapshot,
@@ -22,6 +23,7 @@ import type { DesktopSectionsSnapshot } from '../contract-sections';
 import { remoteSessionIdOf, withRemoteSession } from '../blank-snapshot';
 import { isOutcomeUnknown } from '../outcome-unknown';
 import { SCHEDULE_RENAME_UNCERTAIN } from '../schedule-error-codes';
+import { SESSION_AT_WORK, SESSION_NOT_ARCHIVED } from '../session-delete-codes';
 import { normalizeSessionTitle } from '../session-title.mjs';
 import { isSessionId } from '../desktop-state';
 import { coreErrorForWindow } from './core-error';
@@ -182,8 +184,10 @@ export interface CapabilityLane {
   setSessionProject(sessionId: string, projectPath: string): Promise<void>;
   setSessionArchived(sessionId: string, archived: boolean): Promise<void>;
   /** `thread/delete`. A session the core does not have is a no-op, as in Node (`deleteSessionLocked`: deleting a missing session is
-   *  never an error surfaced to the UI); the harness case `deleteSession-missing` records Node ok / Rust `threadNotFound`. */
-  deleteSession(sessionId: string): Promise<void>;
+   *  never an error surfaced to the UI); the harness case `deleteSession-missing` records Node ok / Rust `threadNotFound`.
+   *  With `ifArchived` a session that is not archived (SESSION_NOT_ARCHIVED) or is at work (SESSION_AT_WORK) rejects and stays; so
+   *  does the chat of a deleted bot that was restored (SESSION_BOT_RESTORED). */
+  deleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
   /** `thread/backgroundTerminals/terminate` | `release`, answered as the host did: a failed call is `{stopped|released: false, error}`. */
   stopShellJob(sessionId: string, taskId: string): Promise<DesktopShellStopResult>;
   releaseShellJob(sessionId: string, taskId: string): Promise<{ released: boolean; error?: string }>;
@@ -469,12 +473,23 @@ export function createCapabilityLane({ protocol }: { protocol: CapabilityProtoco
     async setSessionArchived(sessionId, archived) {
       await request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: sessionIdOf(sessionId) });
     },
-    async deleteSession(sessionId) {
+    async deleteSession(sessionId, options) {
+      let reply: unknown;
       try {
-        await request('thread/delete', { threadId: sessionIdOf(sessionId) });
+        reply = await request('thread/delete', {
+          threadId: sessionIdOf(sessionId),
+          ...(options?.ifArchived ? { ifArchived: true } : {}),
+          ...(options?.ifRetired ? { ifRetired: true } : {}),
+        });
       } catch (error) {
         if (isThreadNotFound(error)) return;
         throw error;
+      }
+      const kept = reply as { deleted?: unknown; reason?: unknown } | null;
+      if (kept?.deleted === false) {
+        throw kept.reason === 'busy'
+          ? Object.assign(new Error('The session has work in progress.'), { code: SESSION_AT_WORK })
+          : Object.assign(new Error('The session is not archived.'), { code: SESSION_NOT_ARCHIVED });
       }
     },
     async stopShellJob(sessionId, taskId) {

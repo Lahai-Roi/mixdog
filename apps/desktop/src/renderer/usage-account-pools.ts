@@ -5,7 +5,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { parseQuotaLimitScope, type QuotaLimitScope } from './quota-continue';
 import { record } from './record-utils';
 import { invokeOrHeld } from './section-capabilities';
-import { getUsageDashboardSnapshot, subscribeUsageDashboardCache, type UsageApi } from './usage-dashboard-store';
+import { getUsageDashboardSnapshot, subscribeUsageDashboardCache, type UsageApi } from './usage-dashboard-bridge';
 
 export const PROVIDER_ACCOUNTS_CHANGED = 'mixdog:provider-accounts-changed';
 

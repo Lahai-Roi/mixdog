@@ -895,6 +895,11 @@ impl HostEnv for LiveEnv {
         let Some(inner) = self.inner() else { return false };
         inner.presence.get().zip(client_connection(client)).is_some_and(|(registry, connection)| registry.peer_away(connection.0))
     }
+
+    fn phone(&self, client: &str) -> String {
+        let described = self.inner().and_then(|inner| inner.presence.get()?.describe(client_connection(client)?.0));
+        described.map(|phone| phone.credential).filter(|credential| !credential.is_empty()).unwrap_or_else(|| client.to_owned())
+    }
 }
 
 pub struct LiveViewService {

@@ -27,7 +27,7 @@ import {
   useVisualizeUpdatedTabs,
   visualizeTabTooltip,
   visualizeVersionPosition,
-} from './visualize-store';
+} from './visualize-store-bridge';
 import './session-rail-outputs.css';
 
 const KIND_ICONS: Record<VisualizeCardKind, LucideIcon> = {

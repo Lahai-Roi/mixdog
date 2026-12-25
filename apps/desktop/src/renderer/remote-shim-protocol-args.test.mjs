@@ -88,3 +88,52 @@ test("identical coalesced reads still share one request: the read key is the sam
   assert.deepEqual(await first, { settings: true });
   assert.deepEqual(seen, [[null]]);
 });
+
+test('L6: relayed normalizes arguments without JSON.stringify/JSON.parse round-trips while isolating caller mutations and rejecting cycles', async () => {
+  const { router, seen, fired, nextFire } = routerSeeing();
+  const largeText = 'A'.repeat(128 * 1024);
+  const inputObj = { text: largeText, keep: 1, drop: undefined, nested: [undefined, -0, Number.POSITIVE_INFINITY] };
+  const origStringify = JSON.stringify;
+  const origParse = JSON.parse;
+  let stringifyCalls = 0;
+  let parseCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return origStringify(...args);
+  };
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return origParse(...args);
+  };
+  try {
+    await router.call('echo', [inputObj]);
+    inputObj.keep = 999;
+    const firedDone = nextFire();
+    router.fire('ping', [inputObj]);
+    await firedDone;
+  } finally {
+    JSON.stringify = origStringify;
+    JSON.parse = origParse;
+  }
+  assert.equal(stringifyCalls, 0, 'relayed must not call JSON.stringify');
+  assert.equal(parseCalls, 0, 'relayed must not call JSON.parse');
+  assert.equal(seen[0][0].keep, 1, 'caller mutation after dispatch does not leak');
+  assert.equal(seen[0][0].text, largeText);
+  assert.equal(Object.hasOwn(seen[0][0], 'drop'), false);
+  assert.deepEqual(seen[0][0].nested, [null, 0, null]);
+  assert.equal(fired[0][0].keep, 999);
+
+  const cycle = {};
+  cycle.self = cycle;
+  await assert.rejects(router.call('echo', [cycle]), TypeError);
+  assert.doesNotThrow(() => router.fire('ping', [cycle]));
+
+  // An own __proto__ property must remain an own enumerable property just as JSON.parse(JSON.stringify()) keeps it.
+  const withProto = {};
+  Object.defineProperty(withProto, '__proto__', { value: { marker: 7 }, enumerable: true });
+  await router.call('echo', [withProto]);
+  const echoedProto = seen[seen.length - 1][0];
+  assert.equal(Object.hasOwn(echoedProto, '__proto__'), true, 'own __proto__ key is preserved');
+  assert.deepEqual(Object.getOwnPropertyDescriptor(echoedProto, '__proto__')?.value, { marker: 7 });
+  assert.equal(Object.getPrototypeOf(echoedProto), Object.prototype);
+});

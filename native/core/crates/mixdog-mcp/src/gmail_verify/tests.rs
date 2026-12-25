@@ -210,6 +210,10 @@ pub(crate) struct Smtp {
     pub(crate) ehlo: Vec<String>,
     /// The reply to a finished login.
     pub(crate) auth: String,
+    /// The replies to `RCPT TO` of the addresses that are refused.
+    pub(crate) refused: Vec<(String, String)>,
+    /// What follows a whole message: this reply, or a closed connection.
+    pub(crate) verdict: Option<String>,
 }
 
 impl Smtp {
@@ -224,6 +228,8 @@ impl Smtp {
                 "250 SMTPUTF8".into(),
             ],
             auth: "235 2.7.0 Accepted".into(),
+            refused: Vec::new(),
+            verdict: Some("250 2.0.0 OK 1 abc - gsmtp".into()),
         }
     }
 
@@ -242,6 +248,8 @@ impl Smtp {
                 chan.say(&self.auth).await;
             } else if line.starts_with("AUTH PLAIN ") {
                 chan.say(&self.auth).await;
+            } else if let Some((_, reply)) = self.refused.iter().find(|(address, _)| line == format!("RCPT TO:<{address}>")) {
+                chan.say(reply).await;
             } else if line.starts_with("MAIL FROM:") || line.starts_with("RCPT TO:") {
                 chan.say("250 2.1.0 OK").await;
             } else if line == "DATA" {
@@ -251,7 +259,8 @@ impl Smtp {
                         break;
                     }
                 }
-                chan.say("250 2.0.0 OK 1 abc - gsmtp").await;
+                let Some(verdict) = &self.verdict else { return };
+                chan.say(verdict).await;
             } else if line == "QUIT" {
                 chan.say("221 2.0.0 closing connection").await;
                 return;

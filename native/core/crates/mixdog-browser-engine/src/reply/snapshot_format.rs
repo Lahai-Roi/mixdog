@@ -19,6 +19,7 @@ use url::Url;
 
 use crate::ledger::ingest::PageLedgers;
 use crate::ledger::network::page_faults_first;
+use crate::limits::HREF_SHOWN_CHARS;
 use crate::refs::diff::GoneElement;
 use crate::refs::diff::SnapshotDiff;
 use crate::refs::diff::snapshot_diff;
@@ -166,7 +167,7 @@ fn page_origin(url: &str) -> Option<String> {
 }
 
 fn compact_href(href: &str, origin: Option<&str>) -> String {
-    let redacted = redact_url(href);
+    let redacted = redact_url(&slice_utf16(href, HREF_SHOWN_CHARS));
     match origin.and_then(|base| redacted.strip_prefix(base)) {
         Some("") => "/".to_owned(),
         Some(rest) if rest.starts_with(['/', '?', '#']) => rest.to_owned(),
@@ -840,6 +841,11 @@ mod tests {
         assert_eq!(lines[0], "  [p1-s1-e1] link \"Local\" href=/docs/intro?tab=api");
         assert_eq!(lines[1], format!("    [p1-s1-e2] link \"LongQuery\" href=/search?q={long_query}"));
         assert_eq!(lines[2], "      [p1-s1-e3] link \"External\" href=https://other.test/home");
+
+        let mut long = element("p1-s1-e1", "link", "Open");
+        long.href = Some(format!("https://example.test/open?next={}", "a".repeat(400)));
+        let text = plain(&payload(vec![long]));
+        assert!(text.lines().any(|line| line.ends_with(&format!("href=/open?next={}", "a".repeat(209))) && !line.contains(&"a".repeat(210))), "{text}");
     }
 
     #[test]

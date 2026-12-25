@@ -328,6 +328,12 @@ fn button_event(button: Button, down: bool) -> Event {
     Event::mouse(flags.0)
 }
 
+/// The absolute coordinate of pixel `at` in a span of `extent` pixels from `origin`, 65535 being the last one. Rounded up, since the
+/// system cuts what it maps back (`absolute * extent / 65536`) and one below would land a pixel short.
+fn absolute(at: i32, origin: i32, extent: i32) -> i32 {
+    (f64::from(at - origin) * 65535.0 / f64::from(extent - 1)).ceil() as i32
+}
+
 /// The real keyboard and pointer, through the executor's port.
 pub struct Sender {
     port: Arc<WinPort>,
@@ -394,8 +400,7 @@ impl Sender {
         if width < 2 || height < 2 {
             return Err("the virtual screen has no extent".into());
         }
-        let dx = ((x - left) as f64 * 65535.0 / (width - 1) as f64).round() as i32;
-        let dy = ((y - top) as f64 * 65535.0 / (height - 1) as f64).round() as i32;
+        let (dx, dy) = (absolute(x, left, width), absolute(y, top, height));
         self.deliver(&[Event::Mouse { flags: (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0, dx, dy, data: 0 }])
     }
 
@@ -503,6 +508,26 @@ mod tests {
         assert_eq!(virtual_key(Key::Vk(0x51)), 0x51);
         assert_eq!(virtual_key(crate::keys::named_key("PLUS").unwrap()), 0xBB);
         assert_eq!(virtual_key(crate::keys::named_key("MINUS").unwrap()), 0xBD);
+    }
+
+    /// Every pixel of every desktop extent up to 7680, and of wider ones up to the largest, is where the pointer lands, whichever way
+    /// the system reads the coordinate: in 65536ths cut (what it does), or with 65535 as the last pixel (how it is documented).
+    #[test]
+    fn a_move_lands_on_the_pixel_it_names() {
+        for extent in (600..=7680).chain([8960, 10240, 11520, 15360, 23040, 32767]) {
+            for origin in [0, -1920, -extent, -(extent / 3), 40] {
+                // The arithmetic is the same from every origin: the first and last fifty pixels stand for the rest.
+                let far = |pixel: i32| origin != 0 && (50..extent - 50).contains(&pixel);
+                for pixel in (0..extent).filter(|&pixel| !far(pixel)) {
+                    let sent = i64::from(absolute(origin + pixel, origin, extent));
+                    assert!((0..=65535).contains(&sent), "{pixel} of {extent}: {sent}");
+                    let cut = sent * i64::from(extent) / 65536;
+                    let scaled = sent as f64 * f64::from(extent - 1) / 65535.0;
+                    let landed = [cut, scaled as i64, scaled.round() as i64];
+                    assert_eq!(landed, [i64::from(pixel); 3], "pixel {pixel} of {extent} from {origin}");
+                }
+            }
+        }
     }
 
     /// OwnershipLock: a second handle waits one second, then answers busy.

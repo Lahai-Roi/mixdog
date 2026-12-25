@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -63,6 +63,10 @@ pub trait StoredSessions: Send + Sync {
     }
     /// One coherent transcript and header, or `None` when a read cannot establish them.
     async fn read(&self, session_id: &str) -> Option<IngestSession>;
+    /// The stored sub-agent sessions under each of `sessions` in turn, at any depth, whether that one is still stored or not.
+    async fn agents_below(&self, sessions: &[String]) -> Result<Vec<Vec<String>>> {
+        Ok(vec![Vec::new(); sessions.len()])
+    }
 }
 
 /// A session's write queue, present only while a write of it is queued or running.
@@ -129,6 +133,8 @@ pub struct SessionSearchIngest {
     /// session → (transcript length, sensitive-values version, transcript digest) of the last stored ingest.
     last_ingested: Mutex<HashMap<String, LastIngest>>,
     queues: Queues,
+    /// Sessions deleted in this process: a turn's transcript read before the delete and handed over after it is not stored.
+    deleted: Mutex<HashSet<String>>,
 }
 
 fn log_failure(what: &str, error: &MemoryError) {
@@ -139,7 +145,7 @@ fn log_failure(what: &str, error: &MemoryError) {
 
 impl SessionSearchIngest {
     pub fn new(db: SessionSearchDb, sensitive: Arc<dyn SensitiveValues>) -> Arc<Self> {
-        Arc::new(Self { db, sensitive, last_ingested: Mutex::default(), queues: Queues::default() })
+        Arc::new(Self { db, sensitive, last_ingested: Mutex::default(), queues: Queues::default(), deleted: Mutex::default() })
     }
 
     pub fn db(&self) -> &SessionSearchDb {
@@ -230,7 +236,9 @@ impl SessionSearchIngest {
         let _queued = self.db.scope().spawn("services.memory.session-search-turn", async move {
             let id = session.id.clone();
             let messages = session.messages;
-            let result = slot.run(|_| this.store_transcript(&id, &messages)).await;
+            // Asked in the queue: a delete told later has its removal queued behind this write.
+            let deleted = || this.deleted.lock().expect("deleted sessions").contains(&id);
+            let result = slot.run(|_| async { if deleted() { Ok(()) } else { this.store_transcript(&id, &messages).await } }).await;
             if let Err(error) = result {
                 log_failure(&format!("ingest {id}"), &error);
             }
@@ -240,6 +248,7 @@ impl SessionSearchIngest {
     /// Removal of a deleted session's rows as a scoped operation of the database's owner, queued after the session's pending writes: the stop drains
     /// or revokes it, and a stopping owner refuses it before it touches the database (the backfill drops the rows of a session whose record is gone).
     pub fn forget_session_owned(self: &Arc<Self>, session_id: &str) {
+        self.deleted.lock().expect("deleted sessions").insert(session_id.to_owned());
         let (this, id) = (self.clone(), session_id.to_owned());
         let _queued = self.db.scope().spawn("services.memory.session-search-delete", async move { this.forget_session(&id).await });
     }
@@ -295,8 +304,11 @@ impl SessionSearchIngest {
             }
             tokio::task::yield_now().await;
         }
-        let present: std::collections::HashSet<&String> = session_ids.iter().collect();
-        for session_id in self.db.session_ids().await? {
+        // The rows are read before the sessions are listed anew: a conversation begun while this ran is in the new listing, and one
+        // begun after it is not among the rows.
+        let indexed = self.db.session_ids().await?;
+        let present: std::collections::HashSet<String> = stored.session_ids().await?.into_iter().collect();
+        for session_id in indexed {
             if !present.contains(&session_id) {
                 self.forget_session(&session_id).await;
             }

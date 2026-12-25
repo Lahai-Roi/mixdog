@@ -1,8 +1,9 @@
 import type { DesktopRemoteBrowserPageInput } from './contract';
 import { normalizeRemoteBrowserControl } from './remote-browser';
+import { REMOTE_WEBRTC_VERSION } from './remote-webrtc-version';
 import { isSecureDesktopControllerKey } from './secure-desktop-grant';
 
-export const REMOTE_WEBRTC_VERSION = 1 as const;
+export { REMOTE_WEBRTC_VERSION };
 /** E2EE challenge flag (`RelayE2EEChallenge.browserWebrtc`): this host speaks
  *  this contract; its value is REMOTE_WEBRTC_VERSION. */
 export const REMOTE_WEBRTC_CAPABILITY = 'browserWebrtc' as const;
@@ -267,6 +268,9 @@ export type RemoteWebrtcDesktopSignal =
        *  another attempt is welcome). Absent: no new attempt for this viewer
        *  until it comes back (a new stream or relay connection). */
       retryAfterMs?: number;
+      /** The phone's attempt (`ready`) that a refusal (`unauthorized`) of a screen is about. The phone answers it with its own
+       *  `close` of that attempt. */
+      viewerAttempt?: number;
     });
 
 /** The largest video the phone wants, in device pixels, independent of its
@@ -285,10 +289,10 @@ export type RemoteWebrtcClientSignal =
       videoLimit?: RemoteWebrtcVideoLimit;
       viewerAttempt?: number;
     })
-  /** Screen departure independent of the peer. Keep the peer ref when known for older hosts. */
+  /** Screen departure (`viewer-left`) or refusal confirmation (`unauthorized`) independent of the peer. Keep the peer ref when known for older hosts. */
   | (RemoteWebrtcSourceRef & {
       type: 'close';
-      reason: 'viewer-left';
+      reason: 'viewer-left' | 'unauthorized';
       viewerAttempt: number;
       connectionId?: string;
       generation?: number;
@@ -1175,9 +1179,9 @@ export function parseRemoteWebrtcClientSignal(value: unknown): RemoteWebrtcClien
       if (input.viewerAttempt !== undefined) {
         const ref = sourceRef(input);
         const viewerAttempt = screenViewerAttempt(ref.source, input.viewerAttempt);
-        if (input.reason !== 'viewer-left') fail('close reason');
+        if (input.reason !== 'viewer-left' && input.reason !== 'unauthorized') fail('close reason');
         const peer = input.connectionId === undefined && input.generation === undefined ? ref : connectionRef(input);
-        return { ...peer, type: 'close', reason: 'viewer-left', viewerAttempt };
+        return { ...peer, type: 'close', reason: input.reason, viewerAttempt };
       }
       return {
         ...connectionRef(input),
@@ -1232,15 +1236,20 @@ export function parseRemoteWebrtcDesktopSignal(value: unknown): RemoteWebrtcDesk
         inputEpoch: positiveInteger(input.inputEpoch, 'input epoch'),
         reason: closeReason(input.reason),
       };
-    case 'close':
+    case 'close': {
+      const ref = connectionRef(input);
       return {
-        ...connectionRef(input),
+        ...ref,
         type: 'close',
         reason: closeReason(input.reason),
         ...(input.retryAfterMs === undefined
           ? {}
           : { retryAfterMs: boundedInteger(input.retryAfterMs, 0, Number.MAX_SAFE_INTEGER, 'retry after') }),
+        ...(input.viewerAttempt === undefined
+          ? {}
+          : { viewerAttempt: screenViewerAttempt(ref.source, input.viewerAttempt) }),
       };
+    }
     default:
       return fail('signal type');
   }

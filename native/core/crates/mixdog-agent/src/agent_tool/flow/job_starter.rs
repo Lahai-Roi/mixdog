@@ -124,7 +124,8 @@ async fn admit_launch(
 /// The job's work until it ends. A cancellation that comes while it is in flight closes the turn the job submitted
 /// ([`JobHandle::turns`]), named by its id, and nothing else on the session: before the job submitted a turn and once
 /// its turn is over it has nothing there to stop, whatever runs on the session by then. A close that began is carried
-/// to its end, also when the work ends first.
+/// to its end, also when the work ends first. The agent jobs below it stop with it, silently and before the close: one that
+/// ended meanwhile would report to the session and wake it again.
 ///
 /// The work is never dropped here: it holds its claim, its review and its row, which it settles itself. A turn that was
 /// not submitted ends by the same cancellation ([`JobHandle::cancel`], which the turn's waits race:
@@ -139,6 +140,7 @@ where
         outcome = &mut work => return outcome,
         () = cancelled.cancelled() => {}
     }
+    job.board().cancel_below(job.task_id(), AGENT_TASK_CANCEL);
     let mut turns = job.turns();
     let mut closed = None;
     loop {
@@ -150,7 +152,11 @@ where
         };
         let Some(turn) = submitted else { return work.await };
         {
-            let closing = sessions.close_turn(&turn.session_id, &turn.turn_id, AGENT_TASK_CANCEL);
+            let closing = async {
+                sessions.close_turn(&turn.session_id, &turn.turn_id, AGENT_TASK_CANCEL).await;
+                // Those the turn started until it was stopped.
+                job.board().cancel_below(job.task_id(), AGENT_TASK_CANCEL);
+            };
             tokio::pin!(closing);
             tokio::select! {
                 biased;
@@ -158,7 +164,7 @@ where
                     closing.await;
                     return outcome;
                 }
-                _ = &mut closing => {}
+                () = &mut closing => {}
             }
         }
         closed = Some(turn);
@@ -179,6 +185,10 @@ impl JobStarter {
 
     pub fn board(&self) -> JobBoard {
         self.board.clone()
+    }
+
+    pub(super) fn sessions(&self) -> &Arc<dyn Sessions> {
+        &self.sessions
     }
 
     pub fn provenance(&self) -> Option<Arc<dyn mixdog_core_api::work_provenance::WorkProvenance>> {

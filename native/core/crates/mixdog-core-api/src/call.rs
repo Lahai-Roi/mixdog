@@ -58,6 +58,10 @@ pub struct CallContext {
     pub cancel: CancellationToken,
     /// What the service keeps alive until its answer is in the caller's outgoing queue (see [`AfterAnswer`]).
     pub after_answer: AfterAnswer,
+    /// Cancelled by the owner of a long call (a compaction, a fork that summarizes) once its place among the calls of its thread
+    /// is settled and only its own work is left: calls behind it on that thread start before it answers, but for those that
+    /// rewrite or end the history, which the server keeps behind its end. Nobody follows it for an internal producer.
+    pub underway: CancellationToken,
     /// Where in the params an unpaired surrogate escape on the wire was read as U+FFFD (the request's
     /// `lone_surrogates`). Only free-text fields can be named here: the server refused every other place
     /// (mixdog-app-protocol `free_text`). A service refuses such text where Node refuses a lone code unit,
@@ -163,6 +167,7 @@ impl CallContext {
             origin,
             cancel,
             after_answer: AfterAnswer::default(),
+            underway: CancellationToken::new(),
             lone_surrogates: Vec::new(),
             window: None,
             host_claimant: false,
@@ -187,6 +192,7 @@ impl CallContext {
             origin: Origin::Local,
             cancel: CancellationToken::new(),
             after_answer: AfterAnswer::default(),
+            underway: CancellationToken::new(),
             lone_surrogates: Vec::new(),
             window: None,
             host_claimant: false,

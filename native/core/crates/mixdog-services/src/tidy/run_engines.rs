@@ -115,6 +115,7 @@ fn request(engine: &Resolved, files: Vec<String>, o: &SuiteOptions) -> RunReques
     req.timeout = o.timeout;
     req.cancel = o.cancel.clone();
     req.module_path = engine.module_path.clone();
+    req.host = o.host.clone();
     req
 }
 

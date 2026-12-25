@@ -3,7 +3,7 @@ import { CarriedFacts, carriedState, keptFrom, noteCarried } from './list-carry'
 import type { TurnChangesRef } from './turn-changes-model';
 import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
 import { isVisibleTranscriptItem, showsResponseFooter } from './transcript-row';
-import { workerOpenOf } from './visualize-card-model';
+import { workerOpenOf } from './visualize-card-bridge';
 import { replyEndedAt, type TurnLoop, turnLoopEndOf } from './turn-loop';
 import { streamingTextPaints } from './use-transcript-text-reveal';
 import { isLiveOnlyTranscriptRow } from '../../../../packages/protocol-client/src/rows.ts';

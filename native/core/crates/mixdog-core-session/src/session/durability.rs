@@ -20,17 +20,21 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_rt::CancellationToken;
 use mixdog_rt::DurabilityIo;
 use mixdog_rt::JobHandle;
 use mixdog_rt::LaneToken;
+use mixdog_store::log::Damage;
+use mixdog_store::schema::record::Record;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use super::seams::AppendPosition;
 use super::seams::BarrierError;
 use super::seams::CommitRecord;
+use super::seams::Repaired;
 use super::seams::SessionLog;
 use super::seams::ThreadStore;
 
@@ -42,6 +46,8 @@ pub(crate) enum ToDurability {
     /// A mark reached the thread with no record to commit (a mark carried from a session whose text it holds): the log
     /// is rewritten now, as a commit would rewrite it first ([`SessionLog::redact`]).
     Redact,
+    /// The user asked for the repair of the log this task was opened on ([`ThreadStore::repair_log`]); `records` are stored with it.
+    Repair { damage: Damage, records: Vec<Record> },
 }
 
 pub(crate) enum FromDurability {
@@ -59,6 +65,8 @@ pub(crate) enum FromDurability {
     Retried(Result<(), BarrierError>),
     /// A [`ToDurability::Redact`] job ended (what it rewrote is on disk; a failure is tried again at the next barrier).
     Redacted,
+    /// The outcome of a [`ToDurability::Repair`]. The records accepted before its answer are written after it.
+    Repaired(Result<Repaired, CoreError>),
 }
 
 /// How a retirement ended ([`Retirer::retire`]).
@@ -169,6 +177,7 @@ pub(crate) struct DurabilityTask {
     dropped_generation: Option<u64>,
     retry: bool,
     redact: bool,
+    repair: Option<(Damage, Vec<Record>)>,
     pending: bool,
     /// No record is admitted any more: the actor's channel closed, or a retirement closed it, and what it held was taken.
     sealed: bool,
@@ -206,6 +215,7 @@ impl DurabilityTask {
             dropped_generation: None,
             retry: false,
             redact: false,
+            repair: None,
             pending: false,
             sealed: false,
             retiring: None,
@@ -257,6 +267,7 @@ impl DurabilityTask {
                     }
                     Some(ToDurability::Retry) => self.retry = true,
                     Some(ToDurability::Redact) => self.redact = true,
+                    Some(ToDurability::Repair { damage, records }) => self.repair = Some((damage, records)),
                 },
                 asked = requested(&mut self.retiring), if self.retiring.is_some() => {
                     self.retiring = None;
@@ -296,6 +307,15 @@ impl DurabilityTask {
     /// Starts the next job when none is in flight; it waits out a full io-durability queue.
     fn start(&mut self, in_flight: &mut Option<InFlight>) {
         if in_flight.is_some() {
+            return;
+        }
+        // Behind the records accepted before it was asked for, which the damaged log refuses.
+        if self.queue.is_empty()
+            && let Some((damage, records)) = self.repair.take()
+        {
+            let (store, thread, slot) = (self.store.clone(), self.thread.clone(), self.log.clone());
+            let job = queued(self.lane, move |lane| repair(lane, &*store, &thread, &mut lock(&slot), damage, &records));
+            *in_flight = Some(Box::pin(async move { Done::Repair(job.await) }));
             return;
         }
         if self.retry {
@@ -371,6 +391,10 @@ impl DurabilityTask {
                 }
                 FromDurability::Redacted
             }
+            Done::Repair(result) => FromDurability::Repaired(result.unwrap_or_else(|unrun| {
+                let (BarrierError::Failed { io_kind, .. } | BarrierError::Indeterminate { io_kind, .. }) = unrun;
+                Err(CoreError::BarrierFailed { scope: "thread".into(), io_kind })
+            })),
         };
         #[cfg(any(test, feature = "test-support"))]
         let failed = matches!(msg, FromDurability::Failed { .. });
@@ -390,6 +414,7 @@ enum Done {
     Commit { result: Result<CommitDone, BarrierError>, generation: u64, units: Vec<Unit> },
     Retry(Result<RetryDone, BarrierError>),
     Redact(Result<(), BarrierError>),
+    Repair(Result<Result<Repaired, CoreError>, BarrierError>),
 }
 
 async fn wait(in_flight: &mut Option<InFlight>) -> Done {
@@ -422,6 +447,41 @@ fn redact(lane: &mixdog_rt::InLane<DurabilityIo>, store: &dyn ThreadStore, threa
         other => *log = other,
     }
     Ok(())
+}
+
+/// One io-durability job: the repair of a log no write has opened, whose writer then takes the later batches. A repair that
+/// failed leaves the log to be opened at the next write, as a failed open does.
+fn repair(
+    lane: &mixdog_rt::InLane<DurabilityIo>,
+    store: &dyn ThreadStore,
+    thread: &ThreadId,
+    log: &mut Log,
+    damage: Damage,
+    records: &[Record],
+) -> Result<Repaired, CoreError> {
+    let Log::Init(LogInit::Open(at)) = &*log else {
+        return Err(CoreError::BarrierFailed { scope: "thread".into(), io_kind: "logOpen".into() });
+    };
+    let (writer, repaired) = store.repair_log(lane, thread, at, damage, records)?;
+    #[cfg(any(test, feature = "test-support"))]
+    hold_answer(thread);
+    *log = Log::Ready(writer);
+    Ok(repaired)
+}
+
+/// Each a thread whose repaired log is not told of before the sender is dropped: a test has requests reach the thread meanwhile.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) static REPAIR_HOLDS: Mutex<Vec<(ThreadId, std::sync::mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+fn hold_answer(thread: &ThreadId) {
+    let held = {
+        let mut holds = REPAIR_HOLDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        holds.iter().position(|(id, _)| id == thread).map(|at| holds.swap_remove(at).1)
+    };
+    if let Some(held) = held {
+        let _ = held.recv();
+    }
 }
 
 /// One io-durability job: open or create the writer at the first write, then the barrier.

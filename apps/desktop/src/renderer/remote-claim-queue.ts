@@ -25,6 +25,7 @@ export function normalizeRemoteClientClaim(
     method: value?.method === 'code' || value?.method === 'retry' ? value.method : 'qr',
     ...(Number.isFinite(value?.requestedAt) ? { requestedAt: Number(value?.requestedAt) } : {}),
     expiresAt,
+    ...(value?.approvalUnconfirmed === true ? { approvalUnconfirmed: true } : {}),
   };
 }
 

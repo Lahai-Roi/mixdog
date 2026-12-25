@@ -51,6 +51,8 @@ pub trait GuardedSessions: Send + Sync {
     /// (`idle-sweep`, `terminal-reap`) tombstoned. Node never deletes one. Asked only of a
     /// closed row about to be deleted, so the header is read for those alone.
     async fn automatic_closure(&self, id: &str) -> Result<bool, String>;
+    /// The rows of the unloaded sessions are written clean: a row still marked for a kept writer makes the catalog incomplete.
+    async fn settle_unloaded(&self) {}
 }
 
 #[async_trait]
@@ -62,6 +64,10 @@ impl GuardedSessions for SessionDirectory {
     async fn automatic_closure(&self, id: &str) -> Result<bool, String> {
         let header = self.try_stored_header(&ThreadId::from(id)).await.map_err(|error| format!("{error:?}"))?;
         Ok(header.is_some_and(|header| is_historical_automatic_closure(&header)))
+    }
+
+    async fn settle_unloaded(&self) {
+        self.retire_cold_writers().await;
     }
 
     async fn close(&self, id: &str, activity: f64, cancel: &CancellationToken) -> Result<bool, String> {
@@ -105,7 +111,7 @@ impl SweepRows for CatalogSweepRows {
     /// A session whose log file is gone (Node: `_queueSessionSummaryRemoval`) or cannot be
     /// `stat`ed (Node: `remaining++`) is left out: it is not swept this pass.
     async fn rows(&self) -> Result<Vec<SweepRow>, String> {
-        let listed = self.store.sweep_sessions(self.sessions.clone()).await.map_err(|error| error.to_string())?;
+        let listed = self.store.sweep_sessions_for_sweep(self.sessions.clone()).await.map_err(|error| error.to_string())?;
         Ok(listed
             .into_iter()
             .filter_map(|s| {
@@ -233,6 +239,7 @@ impl SweepStore for DirectorySweepStore {
             probes.reap(&self.cancel).await;
         }
         let Some(agent_storage) = &self.agent_storage else { return };
+        self.sessions.settle_unloaded().await;
         agent_storage.reap(&self.cancel).await;
     }
 }
@@ -812,5 +819,112 @@ mod tests {
         let dead2 = seed_blob(&bytes2);
         sweep_once(&store, NOW).await.unwrap();
         assert!(blobs.path(&dead2).is_file(), "pacer skips immediate back-to-back scan");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sweep_once_picks_same_conversations_as_full_stat_sweep_including_v158_writes_and_clock_jumps() {
+        use mixdog_store::sqlite::DirtyMark;
+        use mixdog_store::sqlite::RepairStart;
+
+        struct FullStatSweepRows {
+            store: Arc<SqliteStore>,
+            sessions: PathBuf,
+        }
+
+        #[async_trait]
+        impl SweepRows for FullStatSweepRows {
+            async fn rows(&self) -> Result<Vec<SweepRow>, String> {
+                let listed = self.store.sweep_sessions(self.sessions.clone()).await.map_err(|e| e.to_string())?;
+                Ok(listed
+                    .into_iter()
+                    .filter_map(|s| match s.record {
+                        RecordStamp::At(record_mtime) => Some(SweepRow {
+                            id: s.id,
+                            owner: s.owner,
+                            status: s.status,
+                            closed: s.closed,
+                            updated_at: s.updated_at,
+                            last_heartbeat_at: s.last_heartbeat_at,
+                            created_at: s.created_at,
+                            record_mtime,
+                            conversation_count: s.message_count,
+                            activity: s.activity,
+                        }),
+                        _ => None,
+                    })
+                    .collect())
+            }
+            async fn known_ids(&self) -> Result<Vec<String>, String> {
+                self.store.sweep_session_ids().await.map_err(|e| e.to_string())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().to_path_buf();
+        let index = open_test_index(&data, RepairStart::FirstWait).await;
+        let fresh = NOW - 1_000;
+        let cold = NOW - 3 * 24 * 60 * 60 * 1000;
+
+        let fixtures = [
+            ("sess_owned_active", "L", serde_json::json!({"owner": "user", "status": "idle", "createdAt": cold, "updatedAt": cold, "messageCount": 3}), cold),
+            ("sess_blank_cold", "L", serde_json::json!({"owner": "user", "status": "idle", "createdAt": cold, "updatedAt": cold, "messageCount": 0}), cold),
+            (
+                "sess_blank_fresh_log",
+                "L",
+                serde_json::json!({"owner": "user", "status": "idle", "createdAt": cold, "updatedAt": cold, "messageCount": 0}),
+                fresh,
+            ),
+            ("sess_ownerless_cold", "L", serde_json::json!({"owner": 1, "status": "idle", "createdAt": cold, "updatedAt": cold, "messageCount": 2}), cold),
+            ("sess_ownerless_fresh", "L", serde_json::json!({"owner": 1, "status": "idle", "createdAt": cold, "updatedAt": cold, "messageCount": 2}), fresh),
+            (
+                "sess_tomb_mature",
+                "L",
+                serde_json::json!({"owner": "user", "status": "closed", "closed": true, "createdAt": cold, "updatedAt": cold, "messageCount": 1}),
+                cold,
+            ),
+            (
+                "sess_tomb_young",
+                "L",
+                serde_json::json!({"owner": "user", "status": "closed", "closed": true, "createdAt": fresh, "updatedAt": fresh, "messageCount": 1}),
+                fresh,
+            ),
+        ];
+        for (id, log_id, fields, mtime_ms) in fixtures {
+            index.upsert(catalog_head(id, log_id, fields), DirtyMark::Clear).await.unwrap();
+            let dir = data.join("sessions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(mixdog_store::log::log_name(0));
+            std::fs::write(&path, b"").unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms as u64)).unwrap();
+        }
+
+        let fast_rows = Arc::new(CatalogSweepRows::new(index.clone(), data.join("sessions")));
+        let full_rows = Arc::new(FullStatSweepRows { store: index.clone(), sessions: data.join("sessions") });
+
+        // Test normal clock, backward clock jump (-2 days), and forward clock jump (+30 days).
+        for check_now in [NOW, NOW - 2 * 24 * 60 * 60 * 1000, NOW + 30 * 24 * 60 * 60 * 1000] {
+            let fast_store = DirectorySweepStore::new(fast_rows.clone(), Arc::new(Runtime::default()), CancellationToken::new());
+            let full_store = DirectorySweepStore::new(full_rows.clone(), Arc::new(Runtime::default()), CancellationToken::new());
+            let fast_tally = sweep_once(&fast_store, check_now).await.unwrap();
+            let full_tally = sweep_once(&full_store, check_now).await.unwrap();
+            assert_eq!(fast_tally, full_tally, "tally mismatch at clock={check_now}");
+        }
+
+        // Simulate an older v1.5.8 process inserting a mature tombstone directly into SQLite after ours has run.
+        index.upsert_session_elsewhere(catalog_head(
+            "sess_v158_tomb",
+            "L",
+            serde_json::json!({"owner": "user", "status": "closed", "closed": true, "createdAt": cold, "updatedAt": cold, "messageCount": 1}),
+        ));
+        let ext_dir = data.join("sessions").join("sess_v158_tomb");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join(mixdog_store::log::log_name(0)), b"").unwrap();
+
+        let fast_after = sweep_once(&DirectorySweepStore::new(fast_rows, Arc::new(Runtime::default()), CancellationToken::new()), NOW).await.unwrap();
+        let full_after = sweep_once(&DirectorySweepStore::new(full_rows, Arc::new(Runtime::default()), CancellationToken::new()), NOW).await.unwrap();
+        assert_eq!(fast_after, full_after);
+        assert!(fast_after.tombstones_cleaned.contains(&"sess_v158_tomb".to_owned()));
+
+        index.close();
     }
 }

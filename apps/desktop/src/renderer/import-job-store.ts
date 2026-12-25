@@ -2,7 +2,14 @@
 import type { DesktopApi } from '../shared/contract';
 import { isConversationImportJobActive, type ConversationImportJob } from '../shared/contract-import';
 import { IMPORT_CATALOGS_CHANGED_EVENT } from './import-conversation-events';
-import { isKnownProject } from './settings/import-conversations-model';
+
+const normalizeProjectPath = (value: string): string => {
+  const slashed = value.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[a-z]:/i.test(slashed) ? slashed.toLowerCase() : slashed;
+};
+
+const isKnownProject = (projects: ReadonlyArray<{ path: string }>, cwd: string): boolean =>
+  projects.some((project) => normalizeProjectPath(project.path) === normalizeProjectPath(cwd));
 
 type StoreApi = Partial<Pick<DesktopApi, 'subscribeConversationImportProgress' | 'listProjects' | 'addProject'>>;
 

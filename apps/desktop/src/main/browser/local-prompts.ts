@@ -3,6 +3,7 @@ import type { DesktopBrowserPageControl, DesktopBrowserPageFrame } from '../../s
 import { type BrowserGuestStateStore, beginEdit } from './host-state';
 import type { createBrowserDialogReport } from './dialog-report';
 import type { createBrowserRefActions } from './ref-actions';
+import type { BrowserHttpSignIns } from './http-sign-in';
 import type { BrowserLeaveConfirmation } from './leave-confirmation';
 import type { BrowserPermissions } from './permissions';
 
@@ -21,6 +22,9 @@ export function createBrowserLocalPrompts(host: {
   controller(guest: WebContents): string | undefined;
   /** A person's leave request the page vetoed, asked as a beforeunload dialog. */
   leave?: Pick<BrowserLeaveConfirmation, 'pending' | 'answer'>;
+  /** A server asking for a name and password over HTTP, asked as a `sign-in`
+   *  dialog only a person answers. */
+  signIns?: Pick<BrowserHttpSignIns, 'pending' | 'answer'>;
   /** Site permission requests, asked as a `permission` dialog only a person
    *  answers; the agent's handle_dialog never reaches them. */
   permissions?: Pick<BrowserPermissions, 'pending' | 'answer'>;
@@ -69,6 +73,8 @@ export function createBrowserLocalPrompts(host: {
     }
     const leave = host.leave?.pending(guest);
     if (leave) return { id: leave, type: 'beforeunload', message: '' };
+    const signIn = host.signIns?.pending(guest);
+    if (signIn) return { id: signIn.id, type: 'sign-in', message: '', signIn: signIn.prompt };
     const permission = host.permissions?.pending(guest);
     if (permission) {
       const { id: permissionId, ...asking } = permission;
@@ -98,6 +104,7 @@ export function createBrowserLocalPrompts(host: {
       guard();
       // Set before the page resumes: a window it opens next (an alert, then
       // window.open) is the person's to see.
+      host.state.personActed(owner);
       host.state.for(owner).actor = 'person';
       host.state.for(owner).personDialogAnswerAt = Date.now();
       await host.dialogs.handleDialog(
@@ -112,11 +119,16 @@ export function createBrowserLocalPrompts(host: {
       return;
     }
     assertCurrent();
-    const leave = host.leave;
+    const { leave, signIns } = host;
     const dismissed = host.state.for(guest).dismissedDialog;
     const permissions = host.permissions;
     if (leave?.pending(guest)) {
       if (!leave.answer(guest, input.requestId, input.accept)) throw new Error(PROMPT_CHANGED);
+    } else if (signIns?.pending(guest)) {
+      const { username, password } = input;
+      const given =
+        input.accept && username !== undefined && password !== undefined ? { username, password } : undefined;
+      if (!signIns.answer(guest, input.requestId, given)) throw new Error(PROMPT_CHANGED);
     } else if (permissions?.pending(guest)) {
       if (!permissions.answer(guest, input.requestId, input.accept, input.deviceId, input.remember))
         throw new Error(PROMPT_CHANGED);

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState } from 'react';
 import { cancelLayoutFrame, scheduleLayoutFrame } from './interaction-frame-scheduler';
-import { VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH } from './visualize-store';
+import { VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH } from './visualize-store-bridge';
 
 function visualizeWidthBucket(px: number): number {
   if (px <= 0) return 0;

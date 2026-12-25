@@ -840,6 +840,96 @@ async fn mid_turn_compaction_cancel_ending_in_agent_error_leaves_old_session_beh
     assert_eq!(world.logged("session/new"), 2, "the next turn opens a new session instead of reusing the left-behind one: {:?}", world.log());
 }
 
+/// The agent answers the rollover's `session/cancel` only after the turn stopped waiting for it, and no summary is made: the
+/// turn goes on in the agent's session, which closed the prompt meanwhile, and one that never closes it ends the turn with
+/// why the conversation was not summarized, its session left behind.
+#[tokio::test]
+async fn a_rollover_without_a_summary_goes_on_in_the_session_of_an_agent_that_answers_the_cancel_late() {
+    for answers in [true, false] {
+        let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CANCEL_UNTIL", "cancel-answers")]));
+        world.agents.set_cancel_close_grace(Duration::from_millis(50));
+        let surface = Surface::default();
+        let turns = Turns { mid_turn_summary: Some(Err("compactor unavailable")), calls: Some(tools.calls(&surface)), auto_compact: true, ..Turns::default() };
+        let late = async {
+            surface.until_context(260_687).await;
+            // The segment that runs holds the grace it began with: this one is the wait's after the summary failed.
+            if answers {
+                world.agents.set_cancel_close_grace(BUDGET);
+            }
+            surface.until(|events| events.iter().any(|event| matches!(event, Event::Stage(stage) if stage == "compacting"))).await;
+            if answers {
+                #[allow(clippy::disallowed_methods, reason = "the test lets the agent answer")]
+                std::fs::write(world.dir.path().join("cancel-answers"), "").expect("the answer");
+            }
+        };
+        let (end, ()) = tokio::join!(world.ask(&surface, "midcompact 260687 1048576 read shell", turns), late);
+        if answers {
+            assert!(completed_text(&end).contains("session=sess-1"), "the turn goes on in the agent's session: {end:?}");
+            assert_eq!(world.logged("start acp"), 1, "{:?}", world.log());
+            assert!(surface.coded_notices().iter().any(|(_, payload)| payload.code == "acp-mid-turn-summary-failed"), "{:?}", surface.coded_notices());
+            assert!(world.agents.running(&thread()).is_some());
+        } else {
+            let TurnEnd::Failed { message, notice: Some(notice), .. } = &end else { panic!("{end:?}") };
+            assert_eq!(notice.code, "acp-summary-failed", "{end:?}");
+            assert!(message.contains("compactor unavailable"), "{message}");
+            assert!(world.agents.running(&thread()).is_none());
+            assert!(surface.headers().last().is_some_and(|change| change.unset.iter().any(|key| key == SESSION_KEY)), "{:?}", surface.headers());
+        }
+    }
+}
+
+/// The agent finishes its answer after the turn stopped waiting for the rollover's cancel, while the summary is made: the turn
+/// ends with that answer and asks the agent nothing again. Its session goes on where no summary was made, and is left behind
+/// for the next turn to go on from one that was.
+#[tokio::test]
+async fn an_answer_finished_while_the_rollover_summarizes_ends_the_turn() {
+    for summary in [Err("compactor unavailable"), Ok("SUMMARY_OF_AN_ANSWERED_TURN")] {
+        let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CANCEL_UNTIL", "agent-goes-on")]));
+        world.agents.set_cancel_close_grace(Duration::from_millis(50));
+        let surface = Surface::default();
+        let made = Arc::new(Notify::new());
+        let turns = Turns {
+            mid_turn_summary: Some(summary),
+            hold_mid_turn_summary: Some(made.clone()),
+            calls: Some(tools.calls(&surface)),
+            auto_compact: true,
+            ..Turns::default()
+        };
+        let late = async {
+            surface.until(|events| events.iter().any(|event| matches!(event, Event::Stage(stage) if stage == "compacting"))).await;
+            let session = world.agents.running(&thread()).expect("the agent's session");
+            #[allow(clippy::disallowed_methods, reason = "the test lets the agent go on")]
+            std::fs::write(world.dir.path().join("agent-goes-on"), "").expect("the agent goes on");
+            session.cancelled_prompt_closed().await;
+            made.notify_one();
+        };
+        let (end, ()) = tokio::join!(world.ask(&surface, "lateanswer 260687 1048576", turns), late);
+        assert_eq!(completed_text(&end), "The late answer.", "{end:?}");
+        assert_eq!((world.logged("start acp"), world.logged("session/prompt")), (1, 1), "{:?}", world.log());
+        assert_eq!(world.agents.running(&thread()).is_some(), summary.is_err());
+        let unset = surface.headers().last().is_some_and(|change| change.unset.iter().any(|key| key == SESSION_KEY));
+        assert_eq!(unset, summary.is_ok(), "{:?}", surface.headers());
+    }
+}
+
+/// An agent that compacted its own context while its prompt was cancelled for a rollover, and then does not answer the
+/// cancel, is left for a fresh session on Mixdog's summary: the turn goes on.
+#[tokio::test]
+async fn a_withdrawn_rollover_whose_cancel_stays_unanswered_moves_to_a_fresh_session() {
+    let (world, tools) = handing_in(World::official(&[("FAKE_AGENT_CANCEL_UNTIL", "cancel-answers")]));
+    world.agents.set_cancel_close_grace(Duration::from_millis(300));
+    let surface = Surface::default();
+    let turns = Turns { summary: Some(Ok("WITHDRAWN_THEN_SILENT_SUMMARY")), calls: Some(tools.calls(&surface)), auto_compact: true, ..Turns::default() };
+    let release = async {
+        surface.until_context(264_000).await;
+        tools.release.add_permits(1);
+    };
+    let (end, ()) = tokio::join!(world.ask(&surface, "withdrawcancel 264000 28000 1048576", turns), release);
+    let text = completed_text(&end);
+    assert!(text.contains("WITHDRAWN_THEN_SILENT_SUMMARY"), "{text}");
+    assert_eq!(world.logged("start acp"), 2, "{:?}", world.log());
+}
+
 /// A call the agent kept running from an earlier turn counts as open: crossing the trigger while it runs answers a
 /// Mixdog tool as in any turn, and `session/cancel` waits until that call ends.
 #[tokio::test]

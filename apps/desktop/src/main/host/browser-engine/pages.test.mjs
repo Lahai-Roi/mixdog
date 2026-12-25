@@ -261,6 +261,19 @@ test('close destroys a background page and names the page that is active next', 
   assert.deepEqual(await h.call('close', { pageId: 'p2', reason: 'turnEnd' }), { closed: false });
 });
 
+test('the end of a turn leaves a page the user took, was shown or opened; the agent may still close it', async () => {
+  for (const taken of [{ keepAlive: true }, { kind: 'user' }, { kind: 'popup', keepAlive: true }]) {
+    const h = harness(taken);
+    await h.call('resolve', { sessionId: 'sess', background: true });
+    assert.deepEqual(await h.call('close', { pageId: 'p2', reason: 'turnEnd' }), { closed: false });
+    assert.equal(h.log.includes('destroy bg'), false, JSON.stringify(taken));
+    assert.equal((await h.call('close', { pageId: 'p2', reason: 'agent' })).closed, true);
+  }
+  const popup = harness({ kind: 'popup' });
+  await popup.call('resolve', { sessionId: 'sess', background: true });
+  assert.equal((await popup.call('close', { pageId: 'p2', reason: 'turnEnd' })).closed, true);
+});
+
 test('a discard closes the page a failed command made only while the lifecycle says it holds no document', async () => {
   const h = harness();
   assert.deepEqual(await h.call('close', { pageId: 'p1', reason: 'discard' }), { closed: true });

@@ -396,6 +396,27 @@ mod imp {
             self.active().is_none_or(|active| active > 0)
         }
 
+        /// The job's running processes, the oldest first, and whether these are all: false when one of them, or the job's list, could not
+        /// be read.
+        pub(crate) fn programs(&self) -> (Vec<crate::console_hosts::Program>, bool) {
+            let job = self.handle();
+            if job.is_null() {
+                return (Vec::new(), true);
+            }
+            let (members, mut all) = crate::console_hosts::snapshot_members(*job);
+            let mut programs = Vec::with_capacity(members.len());
+            for member in &members {
+                match member.program() {
+                    // Asked after the read: one that ended meanwhile is not running.
+                    _ if member.exited() => {}
+                    Some(program) => programs.push(program),
+                    None => all = false,
+                }
+            }
+            programs.sort_by_key(|program| program.started);
+            (programs, all)
+        }
+
         /// What is left in the job. Everything in a job can be ended with the job.
         pub(crate) fn observe(&self) -> super::Seen {
             match self.active() {
@@ -738,7 +759,7 @@ mod imp {
 #[cfg(unix)]
 pub use imp::Containment;
 #[cfg(windows)]
-pub(crate) use imp::Containment;
+pub(crate) use imp::{Containment, KILL_EXIT_CODE};
 
 /// Whether a process's job lets a member start a child outside it. Only the computer helper's does: its
 /// cursor watchdog must survive the helper, and the helper itself stays in the job and dies with the core.

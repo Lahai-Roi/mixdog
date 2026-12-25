@@ -185,6 +185,10 @@ pub(super) mod testing {
         }
 
         async fn write_stdin(&self, handle: &ProcessHandle, bytes: Vec<u8>) -> Result<(), ProcessError> {
+            // The revocation line: this helper takes none and is killed.
+            if bytes.starts_with(b"@@") {
+                return Err(ProcessError::StdinClosed);
+            }
             let request: Value = serde_json::from_slice(&bytes).expect("a request line");
             locked(&self.lines).push(request.clone());
             let reply = match (self.answer)(&request) {

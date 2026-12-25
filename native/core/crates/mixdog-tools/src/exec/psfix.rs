@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use mixdog_js::JsRegex;
-use mixdog_js::js_trim;
+use mixdog_js::js_trim_end;
 
 macro_rules! lazy_re {
     ($pattern:expr, $flags:expr) => {{
@@ -119,53 +119,79 @@ fn base64_utf16le(script: &str) -> String {
     out
 }
 
-fn wmic_fields(normalized: &str) -> Vec<String> {
-    let defaults = || DEFAULT_FIELDS.iter().map(|f| (*f).to_owned()).collect();
-    let Some(m) = lazy_re!(r#"\bget\s+([\s\S]+?)(?:\s+/format:\w+)?\s*["']?\s*$"#, "i").captures(normalized) else {
-        return defaults();
-    };
-    let mut fields: Vec<String> = Vec::new();
-    for raw in m.get(1).unwrap_or("").split(|c: char| c == ',' || mixdog_js::is_js_space(c)) {
-        let key: String = js_trim(raw).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        if let Some((_, field)) = FIELD_MAP.iter().find(|(k, _)| *k == key.to_lowercase())
-            && !fields.iter().any(|f| f == field)
-        {
-            fields.push((*field).to_owned());
+/// What a `wmic process` query asks for: the processes of any of these names or ids (all of them when it names none) and the
+/// fields to print.
+struct WmicQuery {
+    names: Vec<String>,
+    pids: Vec<u64>,
+    fields: Vec<String>,
+}
+
+/// The query of `rest`, the text behind `wmic process`, when all of it is understood: a filter of names and process ids joined
+/// by `or`, the fields and an output format. A part passed over would name processes the query left out.
+fn wmic_query(rest: &str) -> Option<WmicQuery> {
+    let whole = lazy_re!(
+        &{
+            let term = r#"(?:name\s*=\s*(?:'[^'"]+'|"[^'"]+")|processid\s*=\s*\d+)"#;
+            let terms = format!(r"{term}(?:\s+or\s+{term})*");
+            let group = format!(r"(?:\(\s*{terms}\s*\)|{terms})");
+            format!(r#"^(?:\s+where\s*("\s*{group}\s*"|'\s*{group}\s*'|{group}))?\s+get\s+([\w\s,]+?)(?:\s+/(?:format:\w+|value))?\s*$"#)
+        },
+        "i"
+    )
+    .captures(rest)?;
+    let filter = whole.get(1).unwrap_or("");
+    let (mut names, mut pids) = (Vec::<String>::new(), Vec::<u64>::new());
+    // Term by term, a name with its quotes: the text of a name may read like a term.
+    for m in lazy_re!(r#"\bname\s*=\s*['"]([^'"]+)['"]|\bprocessid\s*=\s*(\d+)"#, "gi").captures_iter(filter) {
+        if let Some(name) = m.get(1) {
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        } else {
+            let pid = m.get(2)?.parse().ok()?;
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
         }
     }
-    if fields.is_empty() { defaults() } else { fields }
+    let (mut fields, mut unknown) = (Vec::<String>::new(), false);
+    for key in whole.get(2).unwrap_or("").split(|c: char| c == ',' || mixdog_js::is_js_space(c)).filter(|key| !key.is_empty()) {
+        match FIELD_MAP.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            Some((_, field)) if fields.iter().any(|f| f == field) => {}
+            Some((_, field)) => fields.push((*field).to_owned()),
+            None => unknown = true,
+        }
+    }
+    if fields.is_empty() {
+        fields = DEFAULT_FIELDS.iter().map(|f| (*f).to_owned()).collect();
+    } else if unknown {
+        return None;
+    }
+    Some(WmicQuery { names, pids, fields })
 }
 
 /// `None` for a command that is not a plain `wmic process` call (composite commands keep their
-/// surrounding context); `Err` for the probe without a `get`.
+/// surrounding context) or whose query is not understood whole; `Err` for the probe without a `get`.
 pub fn rewrite_wmic_process(text: &str) -> Option<Result<WmicRewrite, String>> {
-    if !lazy_re!(r#"^\s*(?:&\s*)?(?:cmd(?:\.exe)?\s+/c\s+["']?)?(?:\S*[\\/])?wmic(?:\.exe)?\s+process\b"#, "i").is_match(text)
-        || lazy_re!(r"[|&;]|\$\(|`", "").is_match(text)
-    {
+    let normalized = text.replace("\\\"", "\"");
+    let head = lazy_re!(r#"^\s*(?:&\s*)?(?:cmd(?:\.exe)?\s+/c\s+(["']?))?(?:\S*[\\/])?wmic(?:\.exe)?\s+process\b"#, "i").captures(&normalized)?;
+    if lazy_re!(r"[|&;]|\$\(|`", "").is_match(&normalized) {
         return None;
     }
-    if !lazy_re!(r"\bget\b", "i").is_match(text) {
+    let rest = js_trim_end(&normalized[head.range().end..]);
+    // `get` in a value names a process: a command without one acts on the processes.
+    let unquoted = lazy_re!(r#""[^"]*"|'[^']*'"#, "g").replace_all_with(rest, |_| String::new());
+    if !lazy_re!(r"\bget\b", "i").is_match(&unquoted) {
         return Some(Err(
             "wmic process commands are disabled because WMIC can stall for minutes; use PowerShell Get-CimInstance/Get-Process instead.".to_owned()
         ));
     }
-    let normalized = text.replace("\\\"", "\"");
-    let mut names: Vec<String> = Vec::new();
-    for m in lazy_re!(r#"\bname\s*=\s*['"]([^'"]+)['"]"#, "gi").captures_iter(&normalized) {
-        let name = m.get(1).unwrap_or("").to_owned();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
+    // Another line is another command.
+    if mixdog_js::js_trim(&normalized).contains(['\r', '\n']) {
+        return None;
     }
-    let mut pids: Vec<u64> = Vec::new();
-    for m in lazy_re!(r"\bprocessid\s*=\s*(\d+)", "gi").captures_iter(&normalized) {
-        if let Some(pid) = m.get(1).and_then(|p| p.parse().ok())
-            && !pids.contains(&pid)
-        {
-            pids.push(pid);
-        }
-    }
-    let fields = wmic_fields(&normalized);
+    let WmicQuery { names, pids, fields } = wmic_query(rest.strip_suffix(head.get(1).unwrap_or(""))?)?;
     let mut setup = vec![format!("$fields = {}", ps_array(&fields))];
     let mut filters = Vec::new();
     if !names.is_empty() {
@@ -227,6 +253,19 @@ mod tests {
                 "wmic process where (name=\"a.exe\" or name=\"b.exe\") get handlecount, threadcount",
                 "$fields = @('HandleCount', 'ThreadCount'); $names = @('a.exe', 'b.exe'); $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { ($names -contains $_.Name) } | Select-Object -Property $fields | Format-List",
             ),
+            // The text of a name is no term of the filter.
+            (
+                "wmic process where \"name='processid=123.exe'\" get processid",
+                "$fields = @('ProcessId'); $names = @('processid=123.exe'); $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { ($names -contains $_.Name) } | Select-Object -Property $fields | Format-List",
+            ),
+            (
+                "wmic process where \"processid=7 or name='x processid=8' or name='b.exe'\" get processid",
+                "$fields = @('ProcessId'); $names = @('x processid=8', 'b.exe'); $pids = @(7); $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { ($names -contains $_.Name) -or ($pids -contains [int]$_.ProcessId) } | Select-Object -Property $fields | Format-List",
+            ),
+            (
+                "wmic process get name\r\n",
+                "$fields = @('Name'); $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Select-Object -Property $fields | Format-List",
+            ),
             // A field WMIC would not know falls back to the usual set.
             (
                 "wmic process get bogus",
@@ -250,6 +289,43 @@ mod tests {
             "wmic os get caption",
         ] {
             assert!(rewrite_wmic_process(command).is_none(), "{command:?}");
+        }
+    }
+
+    /// A list that leaves out what the query asked for names the user's other processes to an agent that wants to stop its own.
+    #[test]
+    fn a_wmic_query_that_is_not_understood_whole_is_left_as_it_is() {
+        for command in [
+            "wmic process where \"name like '%node%'\" get processid",
+            "wmic process where \"name='node.exe' and commandline like '%dev%'\" get processid",
+            "wmic process where \"name='node.exe' and processid=12\" get name",
+            "wmic process where \"not name='node.exe'\" get processid",
+            "wmic process where \"name!='node.exe'\" get processid",
+            "wmic process where parentprocessid=12 get processid",
+            "wmic process where processid>12 get name",
+            "wmic process where name=node.exe get processid",
+            "wmic process where name='node.exe' get processid /every:5",
+            "wmic process where name='node.exe' get processid\nGet-Date",
+            "wmic process get Caption\nhostname",
+            "wmic process get caption\r\ncargo build",
+            "wmic process where processid=12\nget name",
+            "wmic process get name > out.txt",
+            "wmic process get name 2>$null",
+            "cmd /c \"wmic process get name\" > out.txt",
+        ] {
+            assert!(rewrite_wmic_process(command).is_none(), "{command:?}");
+        }
+        // `get` inside a value is no query: the command would act on the processes.
+        for command in ["wmic process where \"name='get.exe'\" delete", "wmic process where name=\"get.exe\" call terminate"] {
+            assert!(rewrite_wmic_process(command).expect("a decision").is_err(), "{command:?}");
+        }
+        let node = "Get-CimInstance Win32_Process | Where-Object { ($names -contains $_.Name) } | Select-Object -Property $fields | Format-List";
+        for command in ["wmic process where \"name='node.exe'\" get processid /value", "wmic  process  where ( Name = 'node.exe' )  get  ProcessId "] {
+            assert_eq!(
+                rewritten(command),
+                Some(encoded(&format!("$fields = @('ProcessId'); $names = @('node.exe'); $ErrorActionPreference = 'Stop'; {node}"))),
+                "{command:?}"
+            );
         }
     }
 

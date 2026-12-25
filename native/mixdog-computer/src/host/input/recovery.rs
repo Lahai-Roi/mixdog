@@ -189,7 +189,7 @@ impl Host {
         let current = self.desktop.foreground();
         let observed = self.observer.read();
         let (original, monitor, sequence, own) = self.session(|session| {
-            let own: Vec<Wid> = [session.last_focus, session.restore_point.map_or(0, |point| point.target)].into_iter().filter(|window| *window != 0).collect();
+            let own: Vec<Wid> = [session.last_focus, session.first_target].into_iter().filter(|window| *window != 0).collect();
             (session.original_focus, session.original_focus_monitor.clone(), session.original_focus_sequence, own)
         });
         let mut held = own.clone();
@@ -214,7 +214,7 @@ impl Host {
             session.original_focus = 0;
             session.original_focus_monitor.clear();
             session.original_focus_sequence = None;
-            session.restore_point = None;
+            session.first_target = 0;
         });
         released?;
         Ok(obj! {

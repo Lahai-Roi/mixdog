@@ -120,8 +120,10 @@ function createBrowserHostRemoteControl(options: {
         options.sendToRenderer(DESKTOP_IPC.browserRemoteViewerChanged, { sessionId, active });
       },
       onUserControl: (guest, acts) => {
+        // Scrolling only looks at the page: it stays whose it was.
+        if (!acts) return;
         userTakesPage(guest);
-        if (acts) state.personActed(guest);
+        state.personActed(guest);
       },
       leave,
       assertResolvedUrlAllowed: urls.assertResolvedUrlAllowed,
@@ -148,6 +150,7 @@ export function createBrowserHostPresentation(options: {
     | 'state'
     | 'cdp'
     | 'leave'
+    | 'httpSignIns'
     | 'display'
     | 'displayTextures'
     | 'urls'
@@ -221,6 +224,7 @@ export function createBrowserHostPresentation(options: {
       }),
     controller: (guest) => sessions.sessionIdForGuest(guest),
     leave,
+    signIns: options.base.httpSignIns,
     permissions: options.base.partition.permissions,
     onPersonControl: (owner, signal) => cdp.stopDriving(owner, signal),
   });
@@ -257,11 +261,15 @@ export function createBrowserHostPresentation(options: {
     ensureGuest: lifecycle.ensureGuest,
     currentGuest: (sessionId) => sessions.currentGuest(sessionId),
     agentPage: (sessionId) => sessions.agentPage(sessionId),
-    userTouched: (sessionId, guest) => lifecycle.claimPage(sessionId, guest),
+    userTouched: (sessionId, guest) => {
+      options.retainGuest(guest);
+      lifecycle.claimPage(sessionId, guest);
+    },
     remoteDriven: (guest) => remoteDrive.driven(guest),
     dialogOwner,
     leave,
     tabs: sessionTabs,
+    downloads: options.base.partition.downloadLedger.shown,
     state,
     cdp,
     dispatchInput: tools.dispatchInput,

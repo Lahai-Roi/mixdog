@@ -1,9 +1,11 @@
 // What the phone has open on the core: the threads its panes show, plus the app feed. A thread is subscribed with `thread/resume` and dropped with `thread/unsubscribe`.
-import type {
-  ClientEvent,
-  ProtocolClient,
-  SessionFold,
-  StoreChange,
+import {
+  isFeedGone,
+  type ClientErrorDetail,
+  type ClientEvent,
+  type ProtocolClient,
+  type SessionFold,
+  type StoreChange,
 } from '../../../packages/protocol-client/src/index.ts';
 import { armCallWatch } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
 import { remoteConnectionInterruptedError } from '../../desktop/src/renderer/remote-connection-state.ts';
@@ -43,13 +45,18 @@ function newGate() {
   };
 }
 
+const detailOf = (error: unknown): ClientErrorDetail | null =>
+  ((error as { detail?: ClientErrorDetail } | null)?.detail ?? error ?? null) as ClientErrorDetail | null;
+
 function threadGone(error: unknown): boolean {
-  const detail = ((error as { detail?: unknown } | null)?.detail ?? error) as {
-    kind?: string;
-    reason?: string;
-    data?: { reason?: string };
-  } | null;
+  const detail = detailOf(error);
   return detail?.kind === 'rpc' && (detail.reason === 'threadNotFound' || detail.data?.reason === 'threadNotFound');
+}
+
+/** The core's final refusal of a thread, deleted or not: it fails that thread's own read, not the sync of the rest. */
+function threadRefused(error: unknown): boolean {
+  const detail = detailOf(error);
+  return threadGone(error) || (detail !== null && isFeedGone(detail));
 }
 
 export type ViewClient = Pick<
@@ -74,6 +81,11 @@ export interface ViewManager {
   /** The gate of the app's calls: a caller that arrives while no connection is up waits for the next one; then it waits for everything asked of the core to be attached, retries included, and rejects as interrupted when that connection ends first. */
   synced(): Promise<void>;
   stop(): void;
+}
+
+function subscriptionOf(client: ViewClient, id: string): { followed: boolean; restoring: boolean } | undefined {
+  const library = client as { threadSubscription?(threadId: string): { followed: boolean; restoring: boolean } };
+  return library.threadSubscription?.(id);
 }
 
 /** Threads the client follows that the view never opened and no pane names (a prefetch from the list, a resume made to read a
@@ -211,7 +223,8 @@ export function createViewManager(
   const keyOf = (ids: Iterable<string>): string => JSON.stringify([...new Set(ids)].sort());
   let requestedKey = keyOf(target());
 
-  /** Resolves when every feed the library is restoring on this connection was restored; rejects with the refusal of a `lost` one (after noting the loss). */
+  /** Resolves when every feed the library is restoring on this connection was restored or, a thread, refused for good; rejects with the
+   *  refusal of any other `lost` one (after noting the loss). */
   const reattached = (): Promise<void> => {
     const pending = new Set<string>([...(appOpen ? [APP_FEED] : []), ...open]);
     let refused: unknown;
@@ -228,7 +241,7 @@ export function createViewManager(
           if (change.feedId === APP_FEED) appOpen = false;
           else open.delete(change.feedId);
           if (change.feedId !== APP_FEED && threadGone(change.error)) gone.add(change.feedId);
-          else refused ??= change.error;
+          else if (change.feedId === APP_FEED || !threadRefused(change.error)) refused ??= change.error;
         }
         if (pending.size === 0) finish();
       });
@@ -278,11 +291,20 @@ export function createViewManager(
             open.add(id);
           },
           (error: unknown) => {
+            if (!threadRefused(error)) throw error;
             // A thread deleted on the PC is gone, not a failed sync: the rest is delivered.
-            if (!threadGone(error)) throw error;
-            gone.add(id);
-            open.delete(id);
-            restored = restored.filter((kept) => kept !== id);
+            if (threadGone(error)) {
+              gone.add(id);
+              open.delete(id);
+              restored = restored.filter((kept) => kept !== id);
+              return;
+            }
+            // Refused though it is there. The core keeps the subscription a refused resume would have replaced (one Retry made too):
+            // while the client follows it the thread is open, and let go as such; otherwise each later sync asks again.
+            // A restore of it still out is refused with it, and the client then follows it no more.
+            const subscription = subscriptionOf(client, id);
+            if (subscription?.followed && !subscription.restoring) open.add(id);
+            else open.delete(id);
           }
         )
       );
@@ -388,6 +410,9 @@ export function createViewManager(
   const begin = (): void => {
     connection += 1;
     opened = true;
+    // The library restores, and reports on, only what it follows: a thread it let go of by itself (a Retry that failed, a
+    // deletion) would be waited for without end. The sync asks for it again.
+    for (const id of [...open]) if (subscriptionOf(client, id)?.followed === false) open.delete(id);
     reattach = appOpen || open.size > 0 ? reattached() : undefined;
     reattach?.catch(() => undefined);
     appGate = newGate();

@@ -1,5 +1,5 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
-import { resolveComposerSubmissionRecovery } from './composer-draft';
+import { releaseUnsentPrompt, resolveComposerSubmissionRecovery } from './composer-draft';
 import type { PendingPromptItem } from './conversation-prompt-items';
 import type { TranscriptItem } from './desktop-types';
 import { asRecord } from './text-format';
@@ -487,7 +487,10 @@ export function useConversationOptimisticPromptRelease({
     }
 
     if (toRelease.size === 0) return;
-    for (const id of toRelease) deletePromptTracking(tracking, id);
+    for (const id of toRelease) {
+      deletePromptTracking(tracking, id);
+      releaseUnsentPrompt(id);
+    }
     // Out for good: a window that later drops the row does not bring the card back.
     setOptimisticPrompts((current) => {
       const kept = current.filter((item) => !toRelease.has(String(item.id)));

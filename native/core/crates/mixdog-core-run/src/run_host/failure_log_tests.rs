@@ -145,7 +145,6 @@ fn traced(id: &str, name: &str, kind: &'static str) -> mixdog_agent::env::Traced
         model: "m".into(),
         result_kind: kind,
         result: json!("Error: no"),
-        result_text: "Error: no".into(),
         timing: None,
         execution_intervals: Vec::new(),
         result_telemetry: None,
@@ -159,7 +158,7 @@ async fn a_tool_row_names_its_batch_and_keeps_every_run_of_the_call() {
     use mixdog_agent::env::TracedCall;
     let rig = TraceRig::new();
     rig.batch(&[("x1", "edit")]);
-    rig.log.tool(TracedCall { execution_intervals: vec![(10, 20), (20, 30)], result: json!("ok"), result_text: "ok".into(), ..traced("x1", "edit", "normal") });
+    rig.log.tool(TracedCall { execution_intervals: vec![(10, 20), (20, 30)], result: json!("ok"), ..traced("x1", "edit", "normal") });
     let rows = rig.trace_rows().await;
     let kinds: Vec<&str> = rows.iter().map(|row| row["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["batch", "tool"]);
@@ -207,7 +206,6 @@ async fn a_cache_hit_row_keeps_nothing_of_what_the_call_asked_or_answered() {
             tool_ms: 0,
             tool_args: json!({ "path": "private-path", "pattern": "private-query" }),
             result: json!("private-body"),
-            result_text: "private-body".into(),
             ..traced(id, name, kind)
         });
     }

@@ -24,6 +24,9 @@ use super::http::meta_refresh_target;
 
 const RETRY_FLOOR: Duration = Duration::from_millis(400);
 const HOST_INTERVAL: Duration = Duration::from_millis(250);
+/// The longest a server's `Retry-After` keeps the other callers of its host waiting: under half of the 12 s an HTTP
+/// stage has, so that a caller who waited it out still has the time to fetch.
+const HOST_HOLD_MAX: Duration = Duration::from_secs(5);
 const MAX_META_REFRESH: usize = 3;
 pub const HTTP_STAGE: &str = "http";
 pub const RENDER_STAGE: &str = "puppeteer";
@@ -244,7 +247,7 @@ impl HostPacer {
                 if let Err(error) = &result
                     && !error.retry_after.is_zero()
                 {
-                    next = next.max(Instant::now() + error.retry_after);
+                    next = next.max(Instant::now() + error.retry_after.min(HOST_HOLD_MAX));
                 }
                 *gate.ready_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
                 result
@@ -347,7 +350,7 @@ impl Pipeline {
                         last = Some(error);
                         break;
                     }
-                    if Instant::now() + delay >= deadline {
+                    if delay >= deadline.saturating_duration_since(Instant::now()) {
                         return Err(error);
                     }
                     last = Some(error);

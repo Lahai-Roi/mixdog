@@ -163,16 +163,21 @@ function exclusive(work) {
   return run;
 }
 
-/** The own space, looked up anew each time: the PC user can take it over at any moment, and it is then not entered. */
-async function ensureSpace() {
+async function fetchTaskSpaces() {
   let listed;
   try {
     listed = await ego.listTaskSpaces();
   } catch {
     throw new WorkerError('ego_unavailable', 502);
   }
+  return listed && Array.isArray(listed.taskSpaces) ? listed.taskSpaces : [];
+}
+
+/** The own space, looked up anew each time: the PC user can take it over at any moment, and it is then not entered. */
+async function ensureSpace(spaces) {
+  const all = spaces ?? (await fetchTaskSpaces());
   // A space the PC user made, or has taken over, is theirs, whatever its name.
-  const ours = (listed && Array.isArray(listed.taskSpaces) ? listed.taskSpaces : []).filter(
+  const ours = all.filter(
     (space) =>
       space && space.createdBy !== 'user' && (space.ownership === undefined || space.ownership === 'agent')
   );
@@ -219,10 +224,12 @@ async function tabsOfSpace(space) {
 }
 
 async function listOwnTabs() {
+  let spaces;
   let id;
   let mapped;
   try {
-    id = await ensureSpace();
+    spaces = await fetchTaskSpaces();
+    id = await ensureSpace(spaces);
     mapped = await tabsOfSpace(id);
   } catch (error) {
     const invalidated = [...targetBySession.values()].map(eventAddress);
@@ -236,20 +243,13 @@ async function listOwnTabs() {
   for (const targetId of [...sessionByTarget.keys()]) {
     if (!liveIds.has(targetId)) evict(targetId, id);
   }
-  return mapped;
+  return { tabs: mapped, spaces };
 }
 
 /** The spaces an agent made and works in. One it handed to the user at the PC takes no one else's commands, and one not
  *  known to be an agent's is not ours to show: both are left out. */
-async function agentSpaces() {
+function filterAgentSpaces(spaces) {
   if (!addressesSpaces) return [];
-  let listed;
-  try {
-    listed = await ego.listTaskSpaces();
-  } catch {
-    throw new WorkerError('ego_unavailable', 502);
-  }
-  const spaces = listed && Array.isArray(listed.taskSpaces) ? listed.taskSpaces : [];
   return spaces.filter(
     (space) =>
       space &&
@@ -261,11 +261,16 @@ async function agentSpaces() {
   );
 }
 
+async function agentSpaces() {
+  if (!addressesSpaces) return [];
+  return filterAgentSpaces(await fetchTaskSpaces());
+}
+
 /** The own tabs, then the agents'. A space that did not answer is named in unanswered: its tabs and sessions stand
  *  as last listed. */
 async function listAllTabs() {
-  const tabs = await listOwnTabs();
-  const spaces = await agentSpaces();
+  const { tabs, spaces: allSpaces } = await listOwnTabs();
+  const spaces = filterAgentSpaces(allSpaces);
   const unanswered = [];
   const seen = new Map();
   for (const space of spaces) {
@@ -323,8 +328,13 @@ async function agentSession(targetId, space, method) {
   throw new WorkerError('no_session', 409);
 }
 
-async function ownSession(targetId) {
-  const tabs = await listOwnTabs();
+async function ownSession(targetId, method) {
+  if (method === 'Page.stopScreencast') {
+    const cached = sessionByTarget.get(targetId);
+    if (cached && cached.space === spaceId) return cached;
+    throw new WorkerError('no_session', 409);
+  }
+  const { tabs } = await listOwnTabs();
   if (!tabs.some((tab) => tab.targetId === targetId)) {
     evict(targetId, spaceId);
     throw new WorkerError('target_not_in_space', 404);
@@ -337,7 +347,7 @@ async function ownSession(targetId) {
 async function onSession({ targetId, space }, method, send) {
   if (typeof targetId !== 'string' || !targetId) throw new WorkerError('invalid_target', 400);
   const { answer } = await exclusive(async () => {
-    const session = await (space === undefined ? ownSession(targetId) : agentSession(targetId, space, method));
+    const session = await (space === undefined ? ownSession(targetId, method) : agentSession(targetId, space, method));
     const answer = send(session);
     answer.catch(() => {});
     return { answer };

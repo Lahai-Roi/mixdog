@@ -10,7 +10,9 @@ import {
   REMOTE_CONNECTION_READY_EVENT,
   REMOTE_WAKE_EVENT,
   beginRemoteConnectionTimeline,
+  endRemoteRetry,
   markRemoteDesktopOffline,
+  markRemoteUnanswered,
   markRemoteLegLost,
   remoteConnectionInterruptedError,
   reportRemoteConnectionIssue,
@@ -37,13 +39,13 @@ import {
   type RemoteShimContext,
 } from '../../desktop/src/renderer/remote-shim-state.ts';
 import { OFFLINE_LIST_MARK } from './open-host.ts';
-import { connectPhone, type PhoneClient } from './phone-client.ts';
+import { connectPhone, OFFLINE_LADDER_CAP_MS, type PhoneClient } from './phone-client.ts';
 import { peerFlagsOf } from './phone-capabilities.ts';
 import { createLaneFeeds, type LaneFeeds } from './phone-lanes.ts';
 import { terminalOfClose, type PhoneConnection, type ReloadReason } from './phone-status.ts';
 import { createViewManager, type ViewManager } from './phone-view.ts';
 import type { CloseInfo, RelaySocket } from './relay-connector.ts';
-import { WAKE_TRAFFIC_PROOF_MS, closeCategory } from './relay-session.ts';
+import { OPEN_DEADLINE_MS, WAKE_TRAFFIC_PROOF_MS, closeCategory } from './relay-session.ts';
 
 /** A plain browser tab keeps its socket across a quick tab switch; installed apps and native background events suspend at
  *  once, or, while a send is pending, when that send ends: within this bound either way. */
@@ -150,19 +152,44 @@ function createForegroundGate(isSuspended: () => boolean): ForegroundGate {
   };
 }
 
+/** Registers before the first socket. A request without an answer in the time a socket has to open is told as a failed dial; one
+ *  that runs out of time leaves the next twice as long, so a slow link gets through, up to the wait of an offline redial, so a
+ *  PC that comes back is still found. `cuttable` is given what ends the request under way for a
+ *  new one at once, and undefined when none is. */
 async function registerClient(
   ctx: RemoteShimContext,
   gate: ForegroundGate,
   random: () => number,
-  assertCurrent: () => void
+  assertCurrent: () => void,
+  cuttable: (cut: (() => void) | undefined) => void
 ): Promise<void> {
+  let limit = OPEN_DEADLINE_MS;
   for (let attempt = 0; ; attempt++) {
     assertCurrent();
+    const request = new AbortController();
+    const late = setTimeout(() => markRemoteUnanswered(true), OPEN_DEADLINE_MS);
+    const deadline = setTimeout(() => {
+      limit = Math.min(limit * 2, OFFLINE_LADDER_CAP_MS);
+      request.abort();
+    }, limit);
+    let cut = false;
+    cuttable(() => {
+      cut = true;
+      request.abort();
+    });
     try {
-      await ctx.ensureClientRegistration();
+      await ctx.ensureClientRegistration(request.signal).finally(() => {
+        clearTimeout(late);
+        clearTimeout(deadline);
+        cuttable(undefined);
+      });
       return;
     } catch (error) {
       assertCurrent();
+      if (cut) {
+        await gate.untilForeground(assertCurrent);
+        continue;
+      }
       const status = (error as { status?: number } | null)?.status;
       reportRemoteConnectionIssue('registration-failed', error, status);
       // This credential was revoked or its slot is gone: only a new approval fixes it. Anything else retries.
@@ -170,6 +197,7 @@ async function registerClient(
         ctx.resetApprovalAndAsk(earlyUiT('Your PC disconnected this device.'));
         throw error;
       }
+      markRemoteUnanswered(true);
       const delay = ladderDelay(attempt, random());
       setRemoteRedialAt(Date.now() + delay);
       await gate.pause(delay);
@@ -345,6 +373,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     if (ctx.mediaSid) revokeMediaKey(ctx.mediaSid);
     ctx.mediaSid = null;
   };
+  let cutRegistration: (() => void) | undefined;
   const resetPairing = (): void => {
     pairingGeneration++;
     invalidate();
@@ -354,6 +383,8 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     note((t) => t.end('pairing reset'));
     clearMedia();
     dial?.abort();
+    cutRegistration?.();
+    cutRegistration = undefined;
     dialLink = undefined;
     gate.release();
     starting = undefined;
@@ -483,7 +514,9 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     await gate.untilForeground(assertCurrent);
     credentialedGeneration = generation;
     note((t) => t.begin(held && ctx.everPaired && !ctx.approvalVerificationInFlight ? 'cold' : 'pairing'));
-    await registerClient(ctx, gate, random, assertCurrent);
+    await registerClient(ctx, gate, random, assertCurrent, (cut) => {
+      if (generation === pairingGeneration) cutRegistration = cut;
+    });
     assertCurrent();
     // A registration that finished after the background grace opens no socket until the page is back.
     await gate.untilForeground(assertCurrent);
@@ -529,6 +562,10 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         resyncAfterProbe = false;
         ctx.limits.resetLearnedCaps();
         if (info.remote && !phone?.link.suspended) reportRemoteConnectionIssue('websocket-closed', undefined, code);
+        if (!info.quiet) {
+          if (info.ready) endRemoteRetry();
+          else markRemoteUnanswered(true);
+        }
         note((t) =>
           t.closed(closeLabel(code, reason, info), redialInFront() && !terminalOfClose(code, reason, ctx.deviceKeys))
         );
@@ -543,6 +580,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       },
       encrypting: () => {
         setRemoteConnectionPhase('encryption');
+        markRemoteUnanswered(false);
         if (generation === pairingGeneration) note((t) => t.encrypting());
       },
       unresponsive: () => reportRemoteConnectionIssue('heartbeat-timeout'),
@@ -672,6 +710,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   // Before the first connection the redial wait (up to 60 s) and a suspension are the link's: a wake releases both.
   const wakeDial = (options: Parameters<PhoneClient['link']['wake']>[0]): void => {
     dialLink?.wake(options);
+    if (options?.force || options?.recycle) cutRegistration?.();
     gate.release();
     void start().catch(() => undefined);
   };

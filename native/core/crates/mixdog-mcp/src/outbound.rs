@@ -128,6 +128,39 @@ fn is_remote_delete(bare: &str) -> bool {
     tokens.iter().any(|t| DELETE_TOKENS.contains(&t.as_str()))
 }
 
+/// Words of a name that opens with a read verb and still does more (`get_or_create_row`, `findAndUpdate`, `fetch_save_page`).
+const MORE_THAN_READS: [&str; 17] =
+    ["or", "and", "then", "add", "create", "edit", "insert", "mark", "modify", "move", "replace", "save", "send", "store", "update", "upsert", "write"];
+
+/// Whether a tool's name says that it only reads: it opens with a read verb (`list_items`, `getItem`; not `listen`) and names no
+/// other act.
+fn reads_by_name(tool: &str) -> bool {
+    let mut words = String::new();
+    let mut lower = false;
+    for c in tool.chars() {
+        if lower && c.is_ascii_uppercase() {
+            words.push('_');
+        }
+        lower = c.is_ascii_lowercase();
+        words.push(c);
+    }
+    let tokens = tokens_of(&words);
+    tokens.first().is_some_and(|t| READ_VERBS.contains(&t.as_str()))
+        && !tokens.iter().any(|t| MORE_THAN_READS.contains(&t.as_str()) || DELETE_TOKENS.contains(&t.as_str()))
+}
+
+/// The result of a call that went out and whose end is unclear, when it may have sent or changed something: `None` for a call
+/// that is no send (`kind`) and only reads, by its server's word (`read_only`: its `readOnlyHint`) or, without one, by its
+/// name. The envelope status is the one the tool cards show as neither done nor failed.
+pub(crate) fn may_have_acted(kind: Option<ActionKind>, read_only: Option<bool>, tool: &str, cause: &str) -> Option<String> {
+    let advice = match kind {
+        Some(ActionKind::Email) => "The mail may have been sent. Look in Sent before trying again.".to_owned(),
+        None if read_only.unwrap_or_else(|| reads_by_name(tool)) => return None,
+        _ => format!("`{tool}` may have taken effect. Check whether it did before trying again."),
+    };
+    Some(format!("[status: outcome-unknown]\n{advice} It was not tried again. Cause: {cause}"))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -223,5 +256,20 @@ mod tests {
         assert_eq!(kind("x", "do_thing", &json!({}), read_only), None);
         assert_eq!(kind("slack", "send_message", &json!({}), read_only), Some(ActionKind::Message));
         assert_eq!(kind("x", "do_thing", &json!({}), Hints { read_only: false, outbound: true }), Some(ActionKind::Message));
+    }
+
+    #[test]
+    fn an_unclear_end_is_told_for_every_call_that_does_not_only_read() {
+        let mail = may_have_acted(Some(ActionKind::Email), None, "send_email", "Timeout").unwrap();
+        assert_eq!(mail, "[status: outcome-unknown]\nThe mail may have been sent. Look in Sent before trying again. It was not tried again. Cause: Timeout");
+        assert!(may_have_acted(None, Some(false), "create_event", "Timeout").unwrap().contains("`create_event` may have taken effect"));
+        assert_eq!(may_have_acted(None, Some(true), "list_events", "Timeout"), None);
+        for undeclared in ["add_row", "createIssue", "listen_to_room", "get_or_create_row", "findAndUpdate", "fetch_save_page", "read_delete_message"] {
+            assert!(may_have_acted(None, None, undeclared, "Timeout").is_some(), "{undeclared}");
+        }
+        for reading in ["list_rows", "getIssue", "search", "getHTTPStatus", "list_updates"] {
+            assert_eq!(may_have_acted(None, None, reading, "Timeout"), None, "{reading}");
+        }
+        assert!(may_have_acted(None, Some(false), "get_or_create_row", "Timeout").is_some(), "the server's word goes before the name");
     }
 }

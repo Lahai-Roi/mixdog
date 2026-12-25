@@ -677,6 +677,25 @@ async fn shutdown_waits_for_close_work_of_a_thread_already_evicted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_the_ingest_of_a_thread_already_evicted_at_most_2500_ms() {
+    let rig = Rig::new();
+    rig.set_script(echo());
+    *lock(&rig.closes.delay) = Duration::from_secs(30);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    turn(&handle, "hello", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
+
+    directory.release(&handle.id).await;
+    assert!(directory.handle(&handle.id).is_none(), "already evicted before shutdown");
+    let started = tokio::time::Instant::now();
+    directory.shutdown().await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(2400) && took < Duration::from_millis(4000), "{took:?}");
+    assert!(lock(&rig.closes.seen).is_empty(), "the slow ingest was not waited for");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_header_without_an_epoch_is_named_one_and_keeps_its_provider_state() {
     let (_rig, _directory, handle) = echo_thread().await;
     let state = json!({ "openaiResponses": { "model": "m", "seenMessageCount": 2, "previousResponseId": "resp_old" } });

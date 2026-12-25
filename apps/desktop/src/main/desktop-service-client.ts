@@ -5,6 +5,7 @@ import type {
   DesktopAgentMemoryEntry,
   DesktopAgentPoolRow,
   DesktopSessionContentMatch,
+  DesktopSessionDeleteOptions,
   DesktopCapability,
   DesktopCapabilityReadRequest,
   DesktopCapabilityReadResult,
@@ -292,8 +293,8 @@ export class DesktopServiceClient implements DesktopService {
   agentRoomAction(action: string, args: unknown[]): Promise<unknown> {
     return this.invoke('agentRoomAction', [action, args]);
   }
-  deleteSession(sessionId: string): Promise<unknown> {
-    return this.options.capabilityLane.deleteSession(sessionId);
+  deleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<unknown> {
+    return this.options.capabilityLane.deleteSession(sessionId, options);
   }
   searchProjectFiles(
     projectIdOrWorkspaceId: string,

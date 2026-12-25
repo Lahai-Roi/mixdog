@@ -14,7 +14,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import type { DesktopSessionSummary } from '../shared/contract';
 import type { SessionAttention } from '../shared/session-attention';
 import { sessionDisplayTitle } from './session-display-title';
-import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
 import { RoomMemberFace } from './agent-room-parts';
 import { useArchivedBotIdentities } from './archived-bot-identity';
 import { SessionRowStatusIcon, SessionRowUnreadDot } from './session-status-mark';
@@ -34,6 +34,14 @@ export function permanentBotDeleteMessage(name: string): string {
   return t(
     "Delete {{name}} for good? Its conversation history, its schedules and webhooks, and the bot's remaining data are deleted and cannot be restored.",
     { name }
+  );
+}
+
+/** The question before all archived chats, those of the deleted bots `names` among them, are deleted for good. */
+export function permanentBotsDeleteMessage(names: readonly string[]): string {
+  return t(
+    'Delete all archived sessions? These deleted bots are deleted for good with them: {{names}}. Their conversation history, their schedules and webhooks, and their remaining data cannot be restored.',
+    { names: names.join(', ') }
   );
 }
 
@@ -63,10 +71,13 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
   working,
   attention,
   rowKey,
+  editing,
   editingRowKey,
   sessionTitleDraft,
   sessionTitleInvalid,
+  confirmingDelete,
   confirmingSessionId,
+  deleting,
   deletingSessionId,
   onTitleDraftChange,
   onStartRename,
@@ -107,11 +118,14 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
   ): void;
   /** Row identifier; the inline editor opens on one row only. */
   rowKey: string;
-  editingRowKey: string;
+  editing?: boolean;
+  editingRowKey?: string;
   sessionTitleDraft: string;
   sessionTitleInvalid: boolean;
-  confirmingSessionId: string;
-  deletingSessionId: string;
+  confirmingDelete?: boolean;
+  confirmingSessionId?: string;
+  deleting?: boolean;
+  deletingSessionId?: string;
   onTitleDraftChange(value: string): void;
   onStartRename(session: DesktopSessionSummary, rowKey: string): void;
   onCancelRename(): void;
@@ -126,6 +140,9 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
   onFavoriteSession(sessionId: string, favorite: boolean): Promise<void>;
   onDeleteSession(sessionId: string): Promise<void>;
 }) {
+  const isEditing = editing ?? editingRowKey === rowKey;
+  const isConfirming = confirmingDelete ?? confirmingSessionId === session.id;
+  const isDeleting = deleting ?? deletingSessionId === session.id;
   return (
     <SessionRow
       session={session}
@@ -133,9 +150,9 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
       active={active}
       working={working}
       attention={attention}
-      editing={editingRowKey === rowKey}
-      titleDraft={sessionTitleDraft}
-      titleInvalid={sessionTitleInvalid}
+      editing={isEditing}
+      titleDraft={isEditing ? sessionTitleDraft : ''}
+      titleInvalid={isEditing && sessionTitleInvalid}
       onArchiveSession={onArchiveSession}
       onFavoriteSession={onFavoriteSession}
       onOpenMenu={onOpenMenu && ((target, point, shownTitle) => onOpenMenu(target, point, rowKey, shownTitle))}
@@ -149,41 +166,136 @@ export const SessionSidebarRow = React.memo(function SessionSidebarRow({
       onCommitRename={onCommitRename}
       onPrefetchSession={onPrefetchSession}
       onResumeSession={onResumeSession}
-      confirmingDelete={confirmingSessionId === session.id}
-      deleting={deletingSessionId === session.id}
+      confirmingDelete={isConfirming}
+      deleting={isDeleting}
       onStartDelete={(target) => {
         onCloseEditor();
         onRequestDelete(target.id);
       }}
       onCancelDelete={() => onSetConfirming('')}
       onConfirmDelete={(target) => {
+        // Another row may have been asked about, or be deleting, when this one ends.
+        const unless = (current: string) => (current === target.id ? '' : current);
         onSetDeleting(target.id);
         void onDeleteSession(target.id)
-          .then(() => onSetConfirming(''))
+          .then(() => onSetConfirming(unless))
           .catch(() => {})
-          .finally(() => onSetDeleting(''));
+          .finally(() => onSetDeleting(unless));
       }}
     />
   );
 });
 
+type TitleObserverState = {
+  ctor: typeof ResizeObserver;
+  observer: ResizeObserver;
+  listeners: WeakMap<Element, () => void>;
+  count: number;
+};
+
+let sharedTitleObserver: TitleObserverState | null = null;
+
+function observeTitleResize(element: Element, onResize: () => void): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {};
+  if (!sharedTitleObserver || sharedTitleObserver.ctor !== ResizeObserver) {
+    sharedTitleObserver?.observer.disconnect();
+    const listeners = new WeakMap<Element, () => void>();
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) listeners.get(entry.target)?.();
+    });
+    sharedTitleObserver = { ctor: ResizeObserver, observer, listeners, count: 0 };
+  }
+  const state = sharedTitleObserver;
+  state.listeners.set(element, onResize);
+  state.observer.observe(element);
+  state.count += 1;
+  return () => {
+    if (state.listeners.get(element) === onResize) state.listeners.delete(element);
+    state.observer.unobserve(element);
+    state.count -= 1;
+    if (state.count <= 0) {
+      state.observer.disconnect();
+      if (sharedTitleObserver === state) sharedTitleObserver = null;
+    }
+  };
+}
+
 /** Whether the title is wider than its slot: only then does it fade at the row edge. */
 function useTitleOverflow(label: string) {
   const titleRef = useRef<HTMLElement>(null);
   const [overflowing, setOverflowing] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: label is not read, but a new title changes the text width and must re-measure.
   useLayoutEffect(() => {
     const title = titleRef.current;
     if (!title) return undefined;
     const measure = () => setOverflowing(title.scrollWidth > title.clientWidth);
     measure();
-    // Test DOMs have no observer; they only need the first measurement.
-    if (typeof ResizeObserver === 'undefined') return undefined;
-    const observer = new ResizeObserver(measure);
-    observer.observe(title);
-    return () => observer.disconnect();
+    return observeTitleResize(title, measure);
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: label is not read, but a new title changes the text width and must re-measure.
+  useLayoutEffect(() => {
+    const title = titleRef.current;
+    if (title) setOverflowing(title.scrollWidth > title.clientWidth);
   }, [label]);
   return { titleRef, overflowing };
+}
+
+interface ComposerRenameEntry {
+  session: DesktopSessionSummary;
+  titleInput: RefObject<HTMLInputElement | null>;
+  onStartRename: (session: DesktopSessionSummary) => void;
+}
+
+const composerRenameEntries = new Map<string, Set<ComposerRenameEntry>>();
+let composerRenameWindow: Window | null = null;
+let composerRenameCount = 0;
+
+function onComposerRenameKeyDown(event: KeyboardEvent): void {
+  if (event.key !== 'F2' || event.defaultPrevented || event.isComposing) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  if (!(event.target instanceof Element) || !event.target.matches('form.composer textarea')) return;
+  const sessionId = event.target.closest<HTMLElement>('form.composer')?.dataset.composerSessionId;
+  if (!sessionId) return;
+  const entries = composerRenameEntries.get(sessionId);
+  if (!entries) return;
+  for (const entry of entries) {
+    // A parked (closed drawer, retained) sidebar is inert.
+    if (!entry.titleInput.current || entry.titleInput.current.closest('[inert]')) continue;
+    event.preventDefault();
+    entry.onStartRename(entry.session);
+    return;
+  }
+}
+
+function registerComposerRename(sessionId: string, entry: ComposerRenameEntry): () => void {
+  let bucket = composerRenameEntries.get(sessionId);
+  if (!bucket) {
+    bucket = new Set();
+    composerRenameEntries.set(sessionId, bucket);
+  }
+  bucket.add(entry);
+  composerRenameCount += 1;
+  if (composerRenameWindow !== window) {
+    try {
+      composerRenameWindow?.removeEventListener('keydown', onComposerRenameKeyDown);
+    } catch {
+      // Previous test window may already be closed.
+    }
+    window.addEventListener('keydown', onComposerRenameKeyDown);
+    composerRenameWindow = window;
+  }
+  return () => {
+    const current = composerRenameEntries.get(sessionId);
+    if (current?.delete(entry) && current.size === 0) composerRenameEntries.delete(sessionId);
+    composerRenameCount = Math.max(0, composerRenameCount - 1);
+    if (composerRenameCount === 0 && composerRenameWindow) {
+      try {
+        composerRenameWindow.removeEventListener('keydown', onComposerRenameKeyDown);
+      } catch {
+        // Test window may already be closed.
+      }
+      composerRenameWindow = null;
+    }
+  };
 }
 
 /** Pressing F2 in the composer renames the session it sends to. */
@@ -193,21 +305,14 @@ function useComposerRenameShortcut(
   titleInput: RefObject<HTMLInputElement | null>,
   onStartRename: (session: DesktopSessionSummary) => void
 ) {
+  const entryRef = useRef<ComposerRenameEntry>({ session, titleInput, onStartRename });
+  entryRef.current.session = session;
+  entryRef.current.titleInput = titleInput;
+  entryRef.current.onStartRename = onStartRename;
   useEffect(() => {
     if (!enabled) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'F2' || event.defaultPrevented || event.isComposing) return;
-      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-      if (!(event.target instanceof Element) || !event.target.matches('form.composer textarea')) return;
-      if (event.target.closest<HTMLElement>('form.composer')?.dataset.composerSessionId !== session.id) return;
-      // A parked (closed drawer, retained) sidebar is inert.
-      if (!titleInput.current || titleInput.current.closest('[inert]')) return;
-      event.preventDefault();
-      onStartRename(session);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [enabled, onStartRename, session, titleInput]);
+    return registerComposerRename(session.id, entryRef.current);
+  }, [enabled, session.id]);
 }
 
 function SessionRowActions({

@@ -157,20 +157,30 @@ pub(crate) async fn run_segment(
 pub(super) async fn run_inner(
     session: &Arc<AgentSession>,
     surface: Arc<dyn TurnSurface>,
-    ask: Ask,
+    mut ask: Ask,
     mut context: TurnContext,
     cancel_close_grace: Duration,
     left_behind: &std::sync::atomic::AtomicBool,
 ) -> TurnEnd {
     let record = context.record.take();
     let started_at_ms = (context.now_ms)();
-    let (waiting, stream, owed) = session.attach_reported(matches!(ask, Ask::Prompt(_)));
-    let queued: VecDeque<Incoming> = waiting.into();
+    // What waits in the session for a turn is behind a late answer, and stays for the turn it asked for.
+    let (queued, stream, owed, answered) = match &mut ask {
+        Ask::Answered(LateAnswer { prompt, said }) => {
+            let said = std::mem::take(said);
+            let (stream, owed) = session.attach_late(&said);
+            (VecDeque::from(said), stream, owed, Some(*prompt))
+        }
+        ask => {
+            let (waiting, stream, owed) = session.attach_reported(matches!(ask, Ask::Prompt(_)));
+            (VecDeque::from(waiting), stream, owed, None)
+        }
+    };
     let (launched, mut launched_rows) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let progress_rx = context.progress.as_ref().map(watch::Sender::subscribe);
     context.mark(|progress, now| progress.ask_start(now));
-    let replying = matches!(ask, Ask::Reply);
+    let replying = !matches!(ask, Ask::Prompt(_));
     let prompt_handoff = context.prompt_permit.take();
     let mut reply = Reply {
         replying,
@@ -179,7 +189,7 @@ pub(super) async fn run_inner(
         model_time: ModelTime::starting(started_at_ms),
         stop: stop.clone(),
         tools_digest: session.served_tools_digest(),
-        cancel_wait: CancelWait { grace: cancel_close_grace, deadline: None },
+        cancel_wait: CancelWait { grace: cancel_close_grace, ..CancelWait::default() },
         ..Reply::new(session, surface.clone(), &context, launched)
     };
     // A "send now" not yet honoured outlives the round: a compaction segment ends with it still valid, and every signal is
@@ -195,7 +205,7 @@ pub(super) async fn run_inner(
                 return end;
             }
         },
-        Ask::Reply => None,
+        Ask::Reply | Ask::Answered(_) => None,
     };
     if tell_owed(&mut reply, owed).await.is_err() {
         hold_unknown_prompt(&mut pending_prompt_ack).await;
@@ -209,7 +219,7 @@ pub(super) async fn run_inner(
         return TurnEnd::Interrupted;
     }
     let mut turn = TurnLoop {
-        prompt,
+        prompt: prompt.or(answered),
         replying,
         backlog: !replying && !queued.is_empty(),
         queued,
@@ -225,14 +235,17 @@ pub(super) async fn run_inner(
         in_flight_steering: None,
     };
     let cancel_expired = |qid: Option<mixdog_core_api::ids::QueuedId>, compact: Option<MidTurnCompact>| {
-        session.cancel_told(prompt);
-        left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
-        // An exposed steering request can be waiting on session.gone() before the turn can detach.
-        session.end();
         match (qid, compact) {
-            (Some(qid), _) => Ended::SendNow(qid, None),
-            (_, Some(MidTurnCompact::Cancelling { due, effective_window })) => Ended::Compact(due, effective_window, Value::Null),
-            (_, Some(MidTurnCompact::Withdrawn)) => Ended::CompactionWithdrawn(Value::Null),
+            (Some(qid), _) => {
+                left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
+                // An exposed steering request can be waiting on session.gone() before the turn can detach.
+                session.end();
+                Ended::SendNow(qid, None)
+            }
+            // The session stays: the turn goes on in it where no summary is made and the agent closes the prompt after all.
+            (_, Some(MidTurnCompact::Cancelling { due, effective_window } | MidTurnCompact::Withdrawn { due, effective_window })) => {
+                Ended::Compact(due, effective_window, Value::Null)
+            }
             _ => unreachable!("only send now and rollover wait for session/cancel"),
         }
     };
@@ -256,17 +269,30 @@ pub(super) async fn run_inner(
                 break Ended::Surface(err);
             }
         }
-        if reply.cancel_wait.deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+        let incoming = if reply.cancel_wait.deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
             if context.cancel.is_cancelled() {
                 break Ended::Stopped;
             }
-            break cancel_expired(turn.send_now_cancelling.take(), reply.mid_turn_compact);
-        }
-        let incoming = match turn.next_incoming(&mut reply).await {
-            Next::Incoming(incoming) => incoming,
-            Next::End(ended) => break ended,
-            Next::CancelExpired => break cancel_expired(turn.send_now_cancelling.take(), reply.mid_turn_compact),
-            Next::Again => continue,
+            // An agent that answered within the grace is not taken for a silent one because the turn was busy until past it.
+            match turn.arrived_in_time(&mut reply.cancel_wait) {
+                Some(incoming) => incoming,
+                None => {
+                    let (qid, compact) = (turn.send_now_cancelling.take(), reply.mid_turn_compact);
+                    // What an agent that was refused something for the rollover still says is of that refusal.
+                    if qid.is_none() && !reply.refused_for_rollover {
+                        session.await_late_answer(prompt, std::mem::take(&mut reply.after_cancel), &mut turn.stream).await;
+                    } else {
+                        session.cancel_told(prompt);
+                    }
+                    break cancel_expired(qid, compact);
+                }
+            }
+        } else {
+            match turn.next_incoming(&mut reply).await {
+                Next::Incoming(incoming) => incoming,
+                Next::End(ended) => break ended,
+                Next::Again => continue,
+            }
         };
         match turn.take(&mut reply, incoming).await {
             Ok(None) => {}
@@ -287,8 +313,11 @@ pub(super) async fn run_inner(
     // the agent's.
     let answered_at = (context.now_ms)();
     let rollover = matches!(ended, Ended::Compact(..) | Ended::CompactionWithdrawn(..));
+    // An agent that had finished its answer when the rollover's cancel reached it was cut in nothing: its session goes on.
+    let uncut = matches!(ended, Ended::Agent(Some(Ok(_)))) && !reply.refused_for_rollover;
     if !rollover
-        && matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn))
+        && !uncut
+        && matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn { .. }))
         && let Some(compaction) = &context.mid_turn_compaction
     {
         compaction.left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -412,15 +441,14 @@ pub(super) fn refuse_leftovers(session: &AgentSession, queued: VecDeque<Incoming
 pub(super) enum Next {
     Incoming(Incoming),
     End(Ended),
-    /// The agent left the rollover's or send-now's `session/cancel` unanswered past its grace: its session is retired.
-    CancelExpired,
     Again,
 }
 
 /// What one turn's loop reads besides its [`Reply`]: the agent's messages and its launched calls' ends, and the send-now
 /// and steering it keeps track of.
 pub(super) struct TurnLoop {
-    /// The prompt's request id: `None` for a reply the agent began on its own, or a prompt whose writing failed.
+    /// The prompt's request id: `None` for a reply the agent began on its own, or a prompt whose writing failed. That of a late
+    /// answer is closed already.
     pub(super) prompt: Option<u64>,
     pub(super) replying: bool,
     /// What the agent sent on its own before a prompt's turn began is shown first, as rows of its own: it is no part of
@@ -503,6 +531,13 @@ impl TurnLoop {
             reply.settle_launched(row).await?;
         }
         Ok(())
+    }
+
+    /// The next of the messages that had arrived as the grace of `wait` passed; `None` once all of them are read.
+    pub(super) fn arrived_in_time(&mut self, wait: &mut CancelWait) -> Option<Incoming> {
+        let unread = wait.unread.get_or_insert(self.queued.len() + self.stream.len());
+        *unread = unread.checked_sub(1)?;
+        self.queued.pop_front().or_else(|| self.stream.try_recv().ok())
     }
 
     /// The next message to take: the queue's first, or else what arrives while the turn waits.
@@ -627,7 +662,7 @@ impl TurnLoop {
         match idle {
             Some(IdleEvent::Incoming(incoming)) => Next::Incoming(incoming),
             Some(IdleEvent::Ended(ended)) => Next::End(ended),
-            Some(IdleEvent::CancelExpired) => Next::CancelExpired,
+            Some(IdleEvent::CancelExpired) => Next::Again,
             Some(IdleEvent::WriteDraft) => match reply.write_draft(true).await {
                 Ok(()) => Next::Again,
                 Err(err) => Next::End(Ended::Surface(err)),
@@ -668,7 +703,7 @@ impl TurnLoop {
         tokio::select! {
             biased;
             () = context.cancel.cancelled() => Next::End(Ended::Stopped),
-            () = until(cancel_deadline) => Next::CancelExpired,
+            () = until(cancel_deadline) => Next::Again,
             qid = async {
                 if watch_send_now && let Some(port) = steer_port {
                     port.wait_prioritized().await
@@ -738,24 +773,31 @@ impl TurnLoop {
                     acknowledge_prompt(&mut self.pending_prompt_ack).await;
                 }
                 let update = params.get("update").unwrap_or(&Value::Null);
-                // What the agent says once its prompt is cancelled for a compaction or send-now is its answer to
-                // the cancel ("The request was cancelled by the client."), no part of the turn: it is neither shown
-                // nor stored.
-                let acknowledges_cancel = (self.send_now_cancelling.is_some()
-                    || matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn)))
+                // What the agent says once its prompt is cancelled for a compaction or send-now is its answer to the cancel
+                // ("The request was cancelled by the client."), no part of the turn, or the end of an answer it had finished
+                // when the cancel reached it: how it closes the prompt tells which.
+                let after_cancel = (self.send_now_cancelling.is_some()
+                    || matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn { .. })))
                     && matches!(update.get("sessionUpdate").and_then(Value::as_str), Some("agent_message_chunk" | "agent_thought_chunk"));
                 // A stopped turn tells no more readings: it acknowledges the prefix it told, and a reading it reads after the
                 // stop stays in `Routing::owed`, which holds every routed reading no turn acknowledged, for a later turn to
                 // tell. Its cost is this turn's.
                 let report = report.filter(|_| !context.cancel.is_cancelled());
-                if !acknowledges_cancel {
+                if after_cancel {
+                    reply.after_cancel.push(params);
+                } else {
                     Box::pin(reply.update(update, report, !self.backlog)).await?;
                 }
                 Ok(None)
             }
             Incoming::Request { id, params, .. } => {
                 acknowledge_prompt(&mut self.pending_prompt_ack).await;
-                if self.send_now_cancelling.is_some() || matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn)) {
+                if self.send_now_cancelling.is_some() {
+                    session.refuse(id);
+                    return Ok(None);
+                }
+                if matches!(reply.mid_turn_compact, Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn { .. })) {
+                    reply.refused_for_rollover = true;
                     session.refuse(id);
                     return Ok(None);
                 }
@@ -765,15 +807,21 @@ impl TurnLoop {
                 if result.is_ok() {
                     acknowledge_prompt(&mut self.pending_prompt_ack).await;
                 }
+                let cancelled = matches!(&result, Ok(answer) if answer.get("stopReason").and_then(Value::as_str) == Some("cancelled"));
+                let after_cancel = std::mem::take(&mut reply.after_cancel);
+                if result.is_ok() && !cancelled {
+                    for said in &after_cancel {
+                        Box::pin(reply.update(said.get("update").unwrap_or(&Value::Null), None, true)).await?;
+                    }
+                }
                 if let Some(qid) = self.send_now_cancelling.take() {
                     return Ok(Some(Ended::SendNow(qid, result.ok())));
                 }
-                let cancelled = matches!(&result, Ok(answer) if answer.get("stopReason").and_then(Value::as_str) == Some("cancelled"));
                 Ok(Some(match reply.mid_turn_compact {
                     Some(MidTurnCompact::Cancelling { due, effective_window }) if cancelled => {
                         Ended::Compact(due, effective_window, result.unwrap_or_default())
                     }
-                    Some(MidTurnCompact::Withdrawn) if cancelled => Ended::CompactionWithdrawn(result.unwrap_or_default()),
+                    Some(MidTurnCompact::Withdrawn { .. }) if cancelled => Ended::CompactionWithdrawn(result.unwrap_or_default()),
                     _ => Ended::Agent(Some(result)),
                 }))
             }
@@ -788,9 +836,9 @@ impl TurnLoop {
                     return Ok(None);
                 }
                 match reply.mid_turn_compact {
-                    Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn) => {
+                    Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn { .. }) => {
                         reply.note_call_started_without_card();
-                        ask.refuse(COMPACTED);
+                        reply.refuse_compacted(ask);
                     }
                     Some(
                         MidTurnCompact::Trigger { due, effective_window }
@@ -799,7 +847,7 @@ impl TurnLoop {
                     ) if reply.is_quiet() => {
                         reply.note_call_started_without_card();
                         reply.cancel_for_rollover(due, effective_window);
-                        ask.refuse(COMPACTED);
+                        reply.refuse_compacted(ask);
                     }
                     _ => {
                         if let Some(MidTurnCompact::Armed { due, effective_window }) = reply.mid_turn_compact {

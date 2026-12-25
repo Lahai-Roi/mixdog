@@ -48,6 +48,21 @@ async fn a_deleted_agent_has_no_first_response_deadline() {
     assert_eq!(agents.first_response_timeout_ms("gone").await.unwrap(), None);
 }
 
+/// A purge that purged nothing says whether the agent exists: `purged: false` is also the answer for one deleted before deleted
+/// agents were kept.
+#[tokio::test]
+async fn a_purge_tells_a_restored_agent_from_one_that_is_gone() {
+    let (dir, agents) = writable(json!({})).await;
+    let data = dir.path().join("data");
+    put(&data, "agents/ann/AGENT.md", "---\nname: Ann\n---\nBody\n");
+    agents.delete("ann").await.unwrap();
+    agents.restore("ann").await.unwrap();
+    assert_eq!(agents.purge_unless_live("ann").await.unwrap(), (json!({ "id": "ann", "purged": false }), true));
+    assert_eq!(agents.purge_unless_live("ghost").await.unwrap(), (json!({ "id": "ghost", "purged": false }), false));
+    agents.delete("ann").await.unwrap();
+    assert_eq!(agents.purge_unless_live("ann").await.unwrap(), (json!({ "id": "ann", "purged": true }), false));
+}
+
 #[tokio::test]
 async fn presence_is_read_from_the_files_themselves() {
     let (dir, agents) = writable(json!({})).await;

@@ -304,6 +304,7 @@ impl TerminalService {
             profile,
             cols: options.get("cols").and_then(Value::as_u64).map(|n| n as u32),
             rows: options.get("rows").and_then(Value::as_u64).map(|n| n as u32),
+            opener: options.get("opener").and_then(Value::as_str).map(str::to_owned),
         };
         let attached = self.tabs.ensure(params.tab_id.as_ref().map(|id| id.as_str()), request).await.map_err(terminal_failure)?;
         // Node answered the ensure before the new shell's first output (runs.json): the feed is held until the answer is queued. A terminal

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::git::Git;
 use crate::git::RunOptions;
+use crate::git::literal;
 use crate::git::nul_records;
 use crate::inspect::status::parse_numstat;
 
@@ -401,9 +402,11 @@ mod untracked_join_tests {
 
 pub const DISPLAY_DIFF_ARGS: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--no-color"];
 pub async fn show_diff(git: &Git, cancel: &CancellationToken, cwd: &Path, hash: &str, path: &str) -> Result<String, ScmFailure> {
+    // The page names files from the work tree's top; the project may be a folder below it.
+    let spec = format!(":(top,literal){path}");
     let mut args = vec!["show"];
     args.extend(DISPLAY_DIFF_ARGS);
-    args.extend(["--format=", "--patch", "--find-renames", "--first-parent", hash, "--", path]);
+    args.extend(["--format=", "--patch", "--find-renames", "--first-parent", hash, "--", &spec]);
     git.read(cancel, cwd, &args).await
 }
 /// A patch for a file that is not tracked yet: every line added.
@@ -453,11 +456,16 @@ pub async fn diff(
         // resolveReviewRef(root, 'uncommitted'): the unborn case hashes the empty tree as Node does.
         crate::phone_review::resolve_review_ref(git, cancel, root, "uncommitted").await?.1
     };
+    Ok(String::from_utf8_lossy(&diff_bytes(git, cancel, root, path, &base).await?).into_owned())
+}
+/// The bytes git prints for one file's diff against `base` (empty: the index).
+pub(crate) async fn diff_bytes(git: &Git, cancel: &CancellationToken, root: &Path, path: &str, base: &str) -> Result<Vec<u8>, ScmFailure> {
+    let spec = literal(path);
     let mut args = vec!["--no-optional-locks", "diff"];
     args.extend(DISPLAY_DIFF_ARGS);
     if !base.is_empty() {
-        args.push(&base);
+        args.push(base);
     }
-    args.extend(["--", path]);
-    git.read(cancel, root, &args).await
+    args.extend(["--", &spec]);
+    git.bytes(cancel, root, &args, &RunOptions::read()).await
 }

@@ -33,14 +33,15 @@ function creationTime(row: DesktopSessionSummary) {
   return Number(row.createdAt) || row.updatedAt;
 }
 
-/** Groups forks under their root original, keeping the list's order: a group
- *  sits where its first member does, so an activity-ordered list puts it at the
- *  member with the most recent activity. Entries are taken until `visibleCount`
- *  rows are covered; a group is never cut. */
-export function groupForkRows(rows: readonly DesktopSessionSummary[], visibleCount = rows.length): ForkGroup[] {
+const ALL_FORK_GROUPS = new WeakMap<readonly DesktopSessionSummary[], ForkGroup[]>();
+
+/** Full fork grouping cached per `rows` list identity. */
+export function groupAllForkRows(rows: readonly DesktopSessionSummary[]): readonly ForkGroup[] {
+  let entries = ALL_FORK_GROUPS.get(rows);
+  if (entries) return entries;
   const byId = new Map(rows.map((row) => [row.id, row]));
   const groups = new Map<string, ForkGroup>();
-  const entries: ForkGroup[] = [];
+  entries = [];
   for (const row of rows) {
     const root = rootOf(row, byId);
     let group = groups.get(root.id);
@@ -54,6 +55,16 @@ export function groupForkRows(rows: readonly DesktopSessionSummary[], visibleCou
   for (const group of entries) {
     group.forks.sort((left, right) => creationTime(left) - creationTime(right) || left.id.localeCompare(right.id));
   }
+  ALL_FORK_GROUPS.set(rows, entries);
+  return entries;
+}
+
+/** Groups forks under their root original, keeping the list's order: a group
+ *  sits where its first member does, so an activity-ordered list puts it at the
+ *  member with the most recent activity. Entries are taken until `visibleCount`
+ *  rows are covered; a group is never cut. */
+export function groupForkRows(rows: readonly DesktopSessionSummary[], visibleCount = rows.length): ForkGroup[] {
+  const entries = groupAllForkRows(rows);
   const visible: ForkGroup[] = [];
   let covered = 0;
   for (const group of entries) {

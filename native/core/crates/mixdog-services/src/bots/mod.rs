@@ -24,7 +24,7 @@ pub use host::{AnnouncedRun, DeliveryItem, ExecutorFacts, ExecutorRun, OwnerProb
 pub use owned::{OwnedOutcome, RoutineRun, RunOpts, Skip};
 pub use routine::{RoutineKind, RoutineTrigger};
 pub use runner::{HomeScheduleRunner, HomeWebhookDispatch, WebhookEvents};
-pub use runtime::{AutomationRuns, Reservation, RoutineRecords, RoutineRuntime, RoutineState, StoreRoutineRecords};
+pub use runtime::{AutomationRuns, Reservation, RoutineRecords, RoutineRuntime, RoutineState, StoreRoutineRecords, Waiting};
 pub use sessions::{ScheduleRunOpts, WebhookRun};
 pub use turn::TurnArgs;
 pub use wake::{MixyWake, WakeHost, WakeItems, WakeOutcome};

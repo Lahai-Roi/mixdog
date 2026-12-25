@@ -5,6 +5,7 @@
 //! working-set index and fresh disk excerpts without duplicating files already
 //! visible in the kept execution tail.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -675,18 +676,54 @@ fn is_compacted_stub_result(msg: &AgentMessage, text: &str) -> bool {
         || trimmed.starts_with("[duplicate-of")
 }
 
-fn message_text(content: &Content) -> String {
-    match content {
-        Content::Text(t) => t.to_string(),
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text(t, _) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+pub(super) fn is_tracked_tool(name: &str) -> bool {
+    matches!(name, "edit" | "write" | "apply_patch" | "read" | "grep" | "code_graph" | "glob" | "find" | "list" | "git")
+}
+
+pub(super) fn tracked_args_differ(tool: &str, original: &Value, redacted: &Value) -> bool {
+    if !is_tracked_tool(tool) {
+        return false;
     }
+    match tool {
+        "edit" | "write" => {
+            fn pick(v: &Value) -> Option<&Value> {
+                v.get("file_path").or_else(|| v.get("path"))
+            }
+            if original.is_object() && redacted.is_object() { pick(original) != pick(redacted) } else { original != redacted }
+        }
+        _ => original != redacted,
+    }
+}
+
+fn message_text_cow(content: &Content) -> Cow<'_, str> {
+    match content {
+        Content::Text(t) => Cow::Borrowed(t.as_str()),
+        Content::Parts(parts) => Cow::Owned(
+            parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::Text(t, _) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
+fn call_arguments_cow(arguments: &Value) -> Cow<'_, Value> {
+    match arguments {
+        Value::Object(_) => Cow::Borrowed(arguments),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) if parsed.is_object() => Cow::Owned(parsed),
+            _ => Cow::Owned(json!({})),
+        },
+        _ => Cow::Owned(json!({})),
+    }
+}
+
+fn message_text(content: &Content) -> String {
+    message_text_cow(content).into_owned()
 }
 
 fn single_line_bounded(text: &str, max_chars: usize) -> String {
@@ -737,8 +774,9 @@ pub(super) struct RestoreOptions {
 }
 
 impl FileRestoreState {
-    pub(super) async fn extract(
-        live: &[AgentMessage],
+    pub(super) async fn extract_live<'a>(
+        live: impl Iterator<Item = (usize, &'a AgentMessage)>,
+        redacted_overrides: Option<&HashMap<(usize, usize), Value>>,
         previous: Option<&AgentMessage>,
         tail_volatile: &[AgentMessage],
         cwd: Option<&Path>,
@@ -753,11 +791,12 @@ impl FileRestoreState {
         state.next_seq = state.next_seq.max(10_000);
         let kept_ids = tail_verbatim_tool_call_ids(tail_volatile);
         let mut calls: HashMap<&str, (&str, &Value)> = HashMap::new();
-        for msg in live {
+        for (live_idx, msg) in live {
             if msg.role() == Role::Assistant {
-                for call in msg.tool_calls() {
-                    if !call.id.is_empty() {
-                        calls.insert(call.id.as_str(), (call.name.as_str(), &call.arguments));
+                for (call_idx, call) in msg.tool_calls().iter().enumerate() {
+                    if !call.id.is_empty() && is_tracked_tool(call.name.as_str()) {
+                        let args = redacted_overrides.and_then(|map| map.get(&(live_idx, call_idx))).unwrap_or(&call.arguments);
+                        calls.insert(call.id.as_str(), (call.name.as_str(), args));
                     }
                 }
                 continue;
@@ -770,13 +809,13 @@ impl FileRestoreState {
                 continue;
             }
             let Some(&(tool_name, raw_args)) = calls.get(id) else { continue };
-            let result_text = message_text(&msg.message.content);
+            let result_text = message_text_cow(&msg.message.content);
             // Archived/superseded stubs from an earlier compaction were already recorded into
             // `previous` when they were excluded from `kept_ids`; do not re-count them.
             if state.had_previous && is_compacted_stub_result(msg, &result_text) {
                 continue;
             }
-            let args = call_arguments(raw_args);
+            let args = call_arguments_cow(raw_args);
             state.record_tool(tool_name, &args, &result_text, restorer).await;
         }
         state

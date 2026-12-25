@@ -11,17 +11,19 @@ use mixdog_fsio::WriteProof;
 use mixdog_js::math::{cos, sin, tan};
 use mixdog_js::{js_to_lowercase, js_trim, json_number, number_to_string, to_number, to_number_of, value_to_string};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_pdf::author::draw::{embed_image, parse_color};
 use mixdog_pdf::embed::{EmbedError, Font, FontEnv, FontRequest, StandardFontName, SuffixRng, embed_document_font};
+use mixdog_pdf::error::{Budget, CancelCheck};
 use mixdog_pdf::write::{PdfDocument, SaveOptions, flate_stream};
-use mixdog_pdf::{Dict, Obj, Ref};
+use mixdog_pdf::{Dict, Guard, Obj, Ref};
 use mixdog_raster::svg::SvgFonts;
 use mixdog_rt::CancellationToken;
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{BatchState, OperationSet};
 use crate::document::AnalysisError;
-use crate::edit_document::{edit_error, js_string, load_pdf, page_spin, read_file, resolve_beside, selected_edit_pages, write_sibling};
+use crate::edit_document::{edit_error, js_string, load_pdf, page_spin, read_file, resolve_beside, selected_edit_pages};
 use crate::flatten::flatten_form;
 use crate::forms::{
     FormError, FormFont, PdfForm, add_form_field, clipped_form_values, field_text, field_widgets, fill_form_values, lint_pdf_form_fields, pdf_number,
@@ -412,6 +414,12 @@ impl ContentOperations {
     pub fn new(fonts: FontEnv, svg_fonts: SvgFonts, ocr: Option<OcrContext>, cancel: Option<CancellationToken>) -> Self {
         ContentOperations { fonts, svg_fonts, ocr, cancel, wrapped: Wrapped::default() }
     }
+
+    /// The guard of the document the operations run on: the walks over a large file stop with the call.
+    pub(crate) fn guard(&self) -> Arc<Guard> {
+        let cancel = self.cancel.clone().map(|token| Arc::new(move || token.is_cancelled()) as CancelCheck);
+        Guard::new(cancel, Budget::default())
+    }
 }
 
 impl<P: WriteProof> OperationSet<P> for ContentOperations {
@@ -694,11 +702,13 @@ impl ContentOperations {
         };
         let bytes = state.document.save(SaveOptions::default());
         state.note.note_write(state.path);
-        mixdog_fsio::write(state.proof, state.path, &bytes).map_err(|error| plain(error.to_string()))?;
+        replace_file(state.proof, state.path, &bytes).map_err(|error| plain(error.to_string()))?;
         // The batch runs as a blocking job; the recognition is async work, so it runs on a runtime of its own.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| plain(error.to_string()))?;
         let result = runtime.block_on(ocr_pdf(context, state.path, operation, self.cancel.clone()))?;
         state.document = load_pdf(&read_file(state.proof, state.path)?, false)?;
+        state.document.set_guard(self.guard());
+        state.replaced = true;
         Ok(result)
     }
 
@@ -855,7 +865,7 @@ impl ContentOperations {
         // The appearances a form has not drawn yet are drawn when it is saved.
         form.update_field_appearances(&mut copy, None).map_err(form_error)?;
         chosen.font.embed_into(copy.store_mut(), Some(reference), &mut SuffixRng::default()).map_err(embed_error)?;
-        let written = write_sibling(state.proof, state.note, state.path, &output, &copy.save(SaveOptions::default()))?;
+        let written = state.write_sibling(&output, &copy.save(SaveOptions::default()))?;
         Ok(json!({
             "op": js_string(operation.get("op")),
             "changed": true,
@@ -999,6 +1009,7 @@ mod tests {
             document,
             replaced: false,
             measure: None,
+            made: crate::edit_document::MadeFiles::default(),
         };
         let result = <ContentOperations as OperationSet<mixdog_fsio::Unlaned>>::run(&set, &mut state, &operation);
         (state.document, result)

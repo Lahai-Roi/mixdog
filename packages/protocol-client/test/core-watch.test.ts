@@ -236,6 +236,67 @@ test('a system sleep does not count toward the freeze limit', async () => {
   assert.deepEqual(killedLater, []);
 });
 
+test('a system sleep while the core is asked, or its file is read, does not end it', async () => {
+  for (const during of ['ping', 'read'] as const) {
+    let clock = 0;
+    let looks = 0;
+    let asleep = false;
+    const killed: number[] = [];
+    const nap = () => {
+      if (++looks !== 3) return;
+      asleep = true;
+      clock += 3_600_000;
+    };
+    const watcher = watchCore({
+      readDiscovery: async () => {
+        if (during === 'read') nap();
+        return serving();
+      },
+      ownedPid: () => 100,
+      // The ask that the sleep cut short, and none other, goes unanswered.
+      ping: async () => {
+        if (during === 'ping') nap();
+        const answered = !asleep;
+        asleep = false;
+        if (looks >= 6) watcher.stop();
+        return { answered, stalledMs: 0 };
+      },
+      kill: (pid) => void killed.push(pid),
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+      runs: () => true,
+    });
+    await watcher.done;
+    assert.deepEqual(killed, [], `asleep during the ${during}`);
+  }
+});
+
+test('a silent core is ended although each look comes late and each ask takes its whole time', async () => {
+  let clock = 0;
+  let looks = 0;
+  const killed: number[] = [];
+  const watcher = watchCore({
+    readDiscovery: async () => serving(),
+    ownedPid: () => 100,
+    ping: async () => {
+      if (++looks > 60) watcher.stop();
+      clock += 4_000;
+      return { answered: false, stalledMs: 0 };
+    },
+    kill: (pid) => void killed.push(pid),
+    onKilled: () => watcher.stop(),
+    sleep: async (ms) => {
+      clock += ms + 1_500;
+    },
+    now: () => clock,
+    runs: () => true,
+  });
+  await watcher.done;
+  assert.deepEqual(killed, [100]);
+});
+
 test('a core this launcher did not start is never touched', async () => {
   const killedOther: number[] = [];
   let asked = 0;

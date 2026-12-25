@@ -70,7 +70,7 @@ async function fillFields(
       fields.map((field) => field.target),
       signal
     );
-    adoptResolvedTargets(context, resolved);
+    adoptResolvedTargets(context, resolved, []);
     fieldRefs = resolved.map((entry) => entry.ref);
   }
   let completed = 0;

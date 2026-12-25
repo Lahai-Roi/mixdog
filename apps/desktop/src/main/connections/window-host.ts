@@ -35,6 +35,11 @@ export interface WindowHost {
    *  through `host/window/open` on this connection: a core that does not drive the server windows never opens one, so it is
    *  never told (it does not take `host/window/closed`), and a window the person opened is not the core's to hear about. */
   windowClosed(connectionId: string, byUser: boolean, windowToken?: string): void;
+  /** The host connection dropped: resets focus reporting and forgets untokenized opens, keeping tokenized opens so a short
+   *  drop within the core's grace still reports closes. */
+  disconnected(): void;
+  /** The host connection is claimed again: delivers closes queued during the drop and resumes direct reporting. */
+  reconnected(): void;
   /** The current state of every window; reported to the core once the burst settles, and only when it changed. */
   publishFocus(windows: WindowFocusEntry[]): void;
   dispose(): void;
@@ -59,10 +64,20 @@ export function createWindowHost(deps: WindowHostDeps): WindowHost {
   const opening = new Map<string, Promise<HostWindowOpenResult>>();
   /** The windows the core asked for (an open it was answered `opened: true`); what `windowClosed` reports. */
   const asked = new Map<string, string | undefined>();
+  /** Tokenized closes that happened while the host connection was down, flushed on the next claim. */
+  const pendingCloses = new Map<string, { connectionId: string; byUser: boolean; windowToken: string }>();
   const debounceMs = deps.debounceMs ?? FOCUS_DEBOUNCE_MS;
+  let connected = true;
   let pending: WindowFocusEntry[] | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let reported: string | null = null;
+
+  const resetFocus = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    pending = null;
+    reported = null;
+  };
 
   const flush = (): void => {
     timer = null;
@@ -92,7 +107,10 @@ export function createWindowHost(deps: WindowHostDeps): WindowHost {
         .open({ connectionId, kind: p.kind, name: p.name, ...(windowToken ? { windowToken } : {}) })
         .then((opened): HostWindowOpenResult => {
           const result = typeof opened === 'boolean' ? { opened } : opened;
-          if (result.opened) asked.set(connectionId, windowToken);
+          if (result.opened) {
+            asked.set(connectionId, windowToken);
+            pendingCloses.delete(connectionId);
+          }
           return result;
         })
         .catch((): HostWindowOpenResult => ({ opened: false }))
@@ -124,7 +142,24 @@ export function createWindowHost(deps: WindowHostDeps): WindowHost {
     windowClosed: (connectionId, byUser, windowToken) => {
       if (!asked.has(connectionId) || asked.get(connectionId) !== windowToken) return;
       asked.delete(connectionId);
+      if (!connected) {
+        if (windowToken) pendingCloses.set(connectionId, { connectionId, byUser, windowToken });
+        return;
+      }
       deps.report(WINDOW_HOST_METHOD.closed, { connectionId, byUser, ...(windowToken ? { windowToken } : {}) });
+    },
+    disconnected: () => {
+      resetFocus();
+      connected = false;
+      for (const [id, token] of asked) {
+        if (!token) asked.delete(id);
+      }
+    },
+    reconnected: () => {
+      connected = true;
+      const queued = [...pendingCloses.values()];
+      pendingCloses.clear();
+      for (const closed of queued) deps.report(WINDOW_HOST_METHOD.closed, closed);
     },
     publishFocus: (windows) => {
       pending = windows;
@@ -132,20 +167,18 @@ export function createWindowHost(deps: WindowHostDeps): WindowHost {
       timer = setTimeout(flush, debounceMs);
     },
     dispose: () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      pending = null;
-      // The next connection starts from nothing: its core has not been told, and has asked for no window.
-      reported = null;
+      resetFocus();
+      connected = false;
       asked.clear();
+      pendingCloses.clear();
     },
   };
 }
 
-/** The one install function: registers the three handlers on the host connection and clears state when it closes. */
+/** The one install function: registers the three handlers on the host connection and resets focus reporting when it drops. */
 export function registerWindowHost(connection: HostConnection, deps: WindowHostDeps): WindowHost {
   const host = createWindowHost(deps);
   for (const [method, handler] of Object.entries(host.handlers)) connection.handleRequest(method, handler);
-  connection.onClose(() => host.dispose());
+  connection.onClose(() => host.disconnected());
   return host;
 }

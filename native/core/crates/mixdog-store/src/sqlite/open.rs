@@ -15,15 +15,17 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection, DbError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
-    // Page reads come from the OS page cache by mapping, not by a read call and a copy into the connection's 2 MB cache:
-    // a scan of the index costs no private memory and no I/O syscalls (the mapping is shared with the page cache).
+    // Catalog/worker scans use the validated in-memory view, so mmap is disabled and per-connection cache stays bounded.
     conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
+    conn.pragma_update(None, "cache_size", CACHE_SIZE_KIB)?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
     Ok(conn)
 }
 
-/// How much of a database file a connection maps ([`open_connection`]).
-pub(crate) const MMAP_BYTES: i64 = 256 * 1024 * 1024;
+/// How much of a database file a connection maps ([`open_connection`]): zero because catalog/worker reads use the in-memory view.
+pub(crate) const MMAP_BYTES: i64 = 0;
+/// Bounded per-connection SQLite page cache (negative = KiB).
+pub(crate) const CACHE_SIZE_KIB: i64 = -128;
 
 /// Opens the writer connection, running the DDL on an empty file and checking the ids.
 pub(crate) fn open_schema(path: &Path, ddl: &str, app_id: i32, user_version: i32) -> Result<Connection, DbError> {
@@ -89,12 +91,53 @@ BEGIN
     DELETE FROM auto_delete_checkpoints WHERE session = OLD.id;
 END;";
 
+/// Single-pass-aware worker revision triggers (1.5.8 leaves `worker_rev` untouched so the guard stays true).
+pub(super) const WORKER_REV_TRIGGERS_DDL: &str = "\
+DROP TRIGGER IF EXISTS worker_rev_insert;
+DROP TRIGGER IF EXISTS worker_rev_update;
+CREATE TRIGGER worker_rev_insert AFTER INSERT ON sessions
+    WHEN NEW.worker_rev = 0 AND (NEW.worker IS NOT NULL OR NEW.visibility IS 'agent-only')
+BEGIN
+    UPDATE worker_revision SET rev = rev + 1;
+    UPDATE sessions SET worker_rev = (SELECT rev FROM worker_revision) WHERE sid = NEW.sid;
+END;
+CREATE TRIGGER worker_rev_update
+    AFTER UPDATE OF worker, deleted, log_id, created_at, activity, visibility, summary ON sessions
+    WHEN NEW.worker_rev IS OLD.worker_rev
+      AND (((NEW.worker IS NOT NULL OR OLD.worker IS NOT NULL)
+            AND (NEW.worker IS NOT OLD.worker OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id
+                 OR NEW.created_at IS NOT OLD.created_at))
+        OR ((NEW.visibility IS 'agent-only' OR OLD.visibility IS 'agent-only')
+            AND (NEW.visibility IS NOT OLD.visibility OR NEW.summary IS NOT OLD.summary OR NEW.activity IS NOT OLD.activity
+                 OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id)))
+BEGIN
+    UPDATE worker_revision SET rev = rev + 1;
+    UPDATE sessions SET worker_rev = (SELECT rev FROM worker_revision) WHERE sid = NEW.sid;
+END;";
+
 /// Installs the sidecar tables and triggers every opened or staged index carries without bumping `user_version`.
 fn install_sidecars(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(withheld::WITHHELD_DDL)?;
     conn.execute_batch(acp_sessions::ACP_SESSIONS_DDL)?;
     conn.execute_batch(AUTO_DELETE_CHECKPOINTS_DDL)?;
+    let has_guarded: bool = conn
+        .query_row("SELECT sql LIKE '%NEW.worker_rev IS OLD.worker_rev%' FROM sqlite_schema WHERE type = 'trigger' AND name = 'worker_rev_update'", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if !has_guarded {
+        replace_triggers(conn, WORKER_REV_TRIGGERS_DDL)?;
+    }
     Ok(())
+}
+
+/// `ddl` whole or not at all: an open cut off between the drops and the creates leaves the triggers it found, never an index
+/// of the current version without them.
+pub(super) fn replace_triggers(conn: &Connection, ddl: &str) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(ddl)?;
+    tx.commit()
 }
 
 /// The writer overwrites what it deletes (`secure_delete`): a row a sensitive rewrite replaces leaves no readable page.

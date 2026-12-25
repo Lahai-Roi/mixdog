@@ -1,7 +1,7 @@
 import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { NavigationSelection, WorkspaceSelection, WorkspaceTab } from './navigation';
-import { getEditorLanguageSnapshot, subscribeEditorLanguageStore, type EditorProblem } from './editor-language-store';
-import { primeEditorFileLoad } from './editor-file-loader';
+import { getEditorLanguageSnapshot, subscribeEditorLanguageStore } from './editor-language-bridge';
+import type { EditorProblem } from './editor-language-store';
 import { prefetchEditorPane } from './lazy-widgets';
 import { reportEditorLoadStage } from './renderer-load-metrics';
 import { navigationKey } from './text-format';
@@ -129,7 +129,11 @@ export function useEditorNavigation({
         void openEditorFileExternally(cleanProject, cleanRel, accessToken);
         return;
       }
-      void primeEditorFileLoad(window.mixdogDesktop, cleanProject, cleanRel, accessToken)?.catch(() => {});
+      void import('./editor-file-loader')
+        .then(({ primeEditorFileLoad }) =>
+          primeEditorFileLoad(window.mixdogDesktop, cleanProject, cleanRel, accessToken)
+        )
+        .catch(() => {});
       void prefetchEditorPane()
         .then(() => reportEditorLoadStage(cleanProject, cleanRel, accessToken, 'module'))
         .catch(() => {});

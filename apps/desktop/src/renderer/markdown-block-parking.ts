@@ -1,5 +1,5 @@
 import { createContext } from 'react';
-import { shownTextOf } from './conversation-find-highlight';
+import { shownTextOf } from './conversation-find-text';
 import { markdownWorkCounts } from './markdown-work-counts';
 
 /** Attribute of a top-level block's element: the block's id. */
@@ -283,17 +283,30 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
 
   const onEntries = (entries: IntersectionObserverEntry[]) => {
     if (!container || !scroller || !observer) return;
-    const view = scroller.getBoundingClientRect();
-    // A scroller without a box (a hidden surface) says nothing about distance:
-    // nothing parks, and only the observer's word can return a box.
-    const measured = measuredView(view);
-    const near = (rect: DOMRect) => nearView(rect, view);
-    const selection = selectionOver();
-    const basis = basisOf(container);
-    const returning: string[] = [];
-    const toPark: Array<[string, ParkedBlock, HTMLElement]> = [];
     const latest = new Map<Element, IntersectionObserverEntry>();
     for (const entry of entries) latest.set(entry.target, entry);
+    let view: DOMRect | null = null;
+    let measured = false;
+    const getView = () => {
+      if (!view) {
+        view = scroller!.getBoundingClientRect();
+        measured = measuredView(view);
+      }
+      return view;
+    };
+    let basis: string | null = null;
+    const getBasis = () => (basis ??= basisOf(container!));
+    let selectionChecked = false;
+    let selection: Selection | null = null;
+    const getSelection = () => {
+      if (!selectionChecked) {
+        selectionChecked = true;
+        selection = selectionOver();
+      }
+      return selection;
+    };
+    const returning: string[] = [];
+    const toPark: Array<[string, ParkedBlock, HTMLElement]> = [];
     // Every block is measured before any of them changes.
     for (const [target, entry] of latest) {
       const element = target as HTMLElement;
@@ -302,26 +315,32 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
         observed.delete(element);
         continue;
       }
-      const rect = element.getBoundingClientRect();
       const parkedId = element.getAttribute(PARKED_ATTRIBUTE);
       if (parkedId !== null) {
-        if (!entry.isIntersecting && !near(rect)) continue;
-        noteAbove(parkedId, rect, view, basis);
+        const currentView = getView();
+        const rect = element.getBoundingClientRect();
+        if (!entry.isIntersecting && !nearView(rect, currentView)) continue;
+        noteAbove(parkedId, rect, currentView, getBasis());
         returning.push(parkedId);
         continue;
       }
+      if (entry.isIntersecting) continue;
       const id = element.getAttribute(UNIT_ATTRIBUTE);
-      if (!id || !measured || entry.isIntersecting || near(rect)) continue;
+      if (!id) continue;
+      const currentView = getView();
+      if (!measured) continue;
+      const rect = element.getBoundingClientRect();
+      if (nearView(rect, currentView)) continue;
       if (stays(id, element)) {
         stayed.set(id, element);
         continue;
       }
-      if (selection?.containsNode(element, true)) {
+      if (getSelection()?.containsNode(element, true)) {
         selected.add(element);
         continue;
       }
       if (element.contains(document.activeElement) || element.querySelector(HELD_CONTENT)) continue;
-      const box = measureBlock(element, rect, basis);
+      const box = measureBlock(element, rect, getBasis());
       if (box) toPark.push([id, box, element]);
     }
     for (const id of returning) set(id, null);

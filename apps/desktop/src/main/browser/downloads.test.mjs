@@ -24,14 +24,15 @@ const {
   MAX_BROWSER_SESSION_DOWNLOAD_BYTES,
 } = await import('./downloads.ts');
 
-function ledgerFixture() {
+function ledgerFixture({ agent = true } = {}) {
   const ledger = createBrowserDownloadLedger({
     downloadsDirectory: () => process.env.MIXDOG_DATA_DIR,
     sessionIdForGuest: (guest) => guest.session,
     defaultSessionId: 'default',
+    agentAction: (guest) => guest.action,
   });
   let next = 0;
-  const start = (session = 's') => {
+  const start = (session = 's', byAgent = agent, total = -1, action = byAgent ? 1 : undefined) => {
     const filename = `fixture-${++next}.bin`;
     const item = Object.assign(new EventEmitter(), {
       received: 0,
@@ -40,15 +41,18 @@ function ledgerFixture() {
       setSavePath() {},
       getURL: () => 'https://fixture.example/download',
       getMimeType: () => 'application/octet-stream',
-      getTotalBytes: () => -1,
+      getTotalBytes: () => total,
       getReceivedBytes() {
         return this.received;
       },
       cancel() {
         this.cancels++;
       },
+      resume() {
+        this.resumes = (this.resumes ?? 0) + 1;
+      },
     });
-    ledger.onWillDownload({}, item, { session });
+    ledger.onWillDownload({}, item, { session, action });
     return item;
   };
   return { ledger, start };
@@ -75,6 +79,85 @@ test('parallel downloads share one session byte budget rather than overwriting e
     else assert.equal(ledger.downloadsForSession('s')[0].state, 'cancelled_size_limit');
     assert.equal(start('independent').cancels, 0, 'another session keeps its own budget');
   }
+});
+
+test("the person's own downloads run to the end whatever their size, and leave the agent's limits alone", () => {
+  const { ledger, start } = ledgerFixture({ agent: false });
+  const film = start('s', false, MAX_BROWSER_SESSION_DOWNLOAD_BYTES * 2);
+  film.received = MAX_BROWSER_SESSION_DOWNLOAD_BYTES + 1;
+  film.emit('updated', {}, 'progressing');
+  assert.equal(film.cancels, 0);
+  const small = start('s', true, MAX_BROWSER_DOWNLOAD_BYTES);
+  small.received = MAX_BROWSER_DOWNLOAD_BYTES;
+  small.emit('updated', {}, 'progressing');
+  assert.equal(small.cancels, 0, "the person's bytes are not the agent's");
+  assert.equal(start('s', true, MAX_BROWSER_DOWNLOAD_BYTES + 1).cancels, 1);
+  film.received = MAX_BROWSER_SESSION_DOWNLOAD_BYTES * 2;
+  film.emit('done', {}, 'completed');
+  assert.equal(ledger.downloadsForSession('s').at(-1).state, 'completed');
+});
+
+test('the pane is told of the progress, the end and the failure of what the person downloads, until it is dismissed', () => {
+  const { ledger, start } = ledgerFixture({ agent: false });
+  start('s', true);
+  start('other');
+  assert.deepEqual(ledger.shown.list('s'), [], "an agent's download is its own to report");
+  const film = start('s', false, 1000);
+  film.received = 400;
+  film.emit('updated', {}, 'progressing');
+  const [row] = ledger.shown.list('s');
+  assert.deepEqual(row, {
+    id: row.id,
+    name: 'fixture-3.bin',
+    folder: row.folder,
+    state: 'running',
+    received: 400,
+    total: 1000,
+  });
+  film.emit('updated', {}, 'interrupted');
+  assert.equal(ledger.shown.list('s')[0].state, 'stopped');
+  ledger.shown.act('s', row.id, 'resume');
+  assert.equal(film.resumes, 1);
+  film.emit('updated', {}, 'progressing');
+  assert.equal(ledger.shown.list('s')[0].state, 'running');
+  ledger.shown.act('s', row.id, 'dismiss');
+  assert.equal(ledger.shown.list('s').length, 1, 'a running download stays in sight');
+  film.emit('done', {}, 'completed');
+  assert.equal(ledger.shown.list('s')[0].state, 'done');
+  const broken = start('s', false, 1000);
+  broken.emit('done', {}, 'interrupted');
+  assert.deepEqual(
+    ledger.shown.list('s').map((entry) => entry.state),
+    ['failed', 'done']
+  );
+  const unwanted = start('s', false, 1000);
+  ledger.shown.act('s', ledger.shown.list('s')[0].id, 'cancel');
+  assert.equal(unwanted.cancels, 1);
+  unwanted.emit('done', {}, 'cancelled');
+  assert.equal(ledger.shown.list('s').length, 2, 'what the person cancelled is gone at once');
+  for (const entry of ledger.shown.list('s')) ledger.shown.act('s', entry.id, 'dismiss');
+  assert.deepEqual(ledger.shown.list('s'), []);
+  ledger.shown.act('s', 'd99', 'cancel');
+});
+
+test("only what the agent's last action started, in the page it brought about, is marked as that action's", () => {
+  const { ledger, start } = ledgerFixture();
+  const marked = () => ledger.downloadsForSession('s').flatMap((entry) => (entry.fromLastAction ? [entry.file] : []));
+  start();
+  assert.deepEqual(marked(), [], 'the agent has done nothing yet');
+  ledger.agentActs({ session: 's' }, 1);
+  start();
+  start('s', true, -1, 0);
+  start('s', false);
+  start('other');
+  assert.deepEqual(marked(), ['fixture-2.bin'], "not an earlier action's, not the person's");
+  ledger.agentActs({ session: 'other' }, 2);
+  assert.deepEqual(marked(), ['fixture-2.bin'], 'another session does not end it');
+  ledger.agentActs({ session: 's' }, 3);
+  assert.deepEqual(marked(), [], 'the next action starts anew');
+  start();
+  start('s', true, -1, 3);
+  assert.deepEqual(marked(), ['fixture-7.bin'], 'a page the earlier action opened is still of that one');
 });
 
 test('a long transfer stays active after the capped history forgets it', () => {

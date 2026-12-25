@@ -1,9 +1,9 @@
 //! The messages between the core and its search helper. Both ends are the same executable; [`Ready`] carries
 //! [`PROTOCOL_VERSION`] so a helper of another build is refused rather than misread.
 //!
-//! A walk or a text search crosses as its request and comes back one item at a time, as the helper finds them. Each item
-//! holds its room in the helper's queue until the core says its consumer took it ([`ToWorker::Taken`]), so a stream's
-//! producer runs as far ahead of the core's consumer as the engine lets it run ahead of one in its own process
+//! A walk or a text search crosses as its request and comes back as the helper finds its items, those ready together in one
+//! message. Each item holds its room in the helper's queue until the core says its consumer took it ([`ToWorker::Taken`]),
+//! so a stream's producer runs as far ahead of the core's consumer as the engine lets it run ahead of one in its own process
 //! (`mixdog_workspace::localfs::QUEUE` items, `QUEUE_BYTES` bytes), and neither end holds more. A deadline crosses as the
 //! time left to it when the request is written. Paths cross losslessly (`mixdog_graph_host::wire::path`).
 
@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// The version a helper announces in [`Ready`]; the core refuses any other.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// A stream's id, unique within one host.
 pub type StreamId = u64;
@@ -64,10 +64,10 @@ pub enum FromWorker {
     Ready {
         ready: Ready,
     },
-    /// The stream's next item.
-    Item {
+    /// The stream's next items, in order.
+    Items {
         id: StreamId,
-        item: Item,
+        items: Vec<Item>,
     },
     /// The stream has no more items.
     End {
@@ -595,16 +595,16 @@ mod tests {
             FsErrorKind::CancelStalled { search: "content".into(), grace_ms: 1000 },
             FsErrorKind::NoExclusiveMove { other_volume: true },
         ];
-        let read = |item: Item| crossed(&FromWorker::Item { id: 1, item });
-        let FromWorker::Item { item, .. } = read(Item::found(Ok(found.clone()))) else { panic!() };
-        assert_eq!(item.read().unwrap(), Ok(Found::Match(found)));
-        let FromWorker::Item { item, .. } = read(Item::entry(Ok(entry.clone()))) else { panic!() };
-        assert_eq!(item.read().unwrap(), Ok(Found::Entry(entry)));
+        let read = |item: Item| crossed(&FromWorker::Items { id: 1, items: vec![item] });
+        let FromWorker::Items { mut items, .. } = read(Item::found(Ok(found.clone()))) else { panic!() };
+        assert_eq!(items.pop().unwrap().read().unwrap(), Ok(Found::Match(found)));
+        let FromWorker::Items { mut items, .. } = read(Item::entry(Ok(entry.clone()))) else { panic!() };
+        assert_eq!(items.pop().unwrap().read().unwrap(), Ok(Found::Entry(entry)));
         for kind in errors {
             for path in [None, Some(abs("root/c.txt"))] {
                 let error = FsError { kind: kind.clone(), path, step: Some(Box::new(FsStep::Rename { from: abs("root/x"), to: abs("root/y") })) };
-                let FromWorker::Item { item, .. } = read(Item::found(Err(error.clone()))) else { panic!() };
-                assert_eq!(item.read().unwrap(), Err(error));
+                let FromWorker::Items { mut items, .. } = read(Item::found(Err(error.clone()))) else { panic!() };
+                assert_eq!(items.pop().unwrap().read().unwrap(), Err(error));
             }
         }
     }
@@ -618,8 +618,8 @@ mod tests {
         wide.extend([u16::from(b'\\'), 0xd800, u16::from(b'x')]);
         let path = AbsPath::new(OsString::from_wide(&wide)).unwrap();
         let entry = WalkEntry { path, kind: EntryKind::File, modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)) };
-        let FromWorker::Item { item, .. } = crossed(&FromWorker::Item { id: 1, item: Item::entry(Ok(entry.clone())) }) else { panic!() };
-        assert_eq!(item.read().unwrap(), Ok(Found::Entry(entry)));
+        let FromWorker::Items { mut items, .. } = crossed(&FromWorker::Items { id: 1, items: vec![Item::entry(Ok(entry.clone()))] }) else { panic!() };
+        assert_eq!(items.pop().unwrap().read().unwrap(), Ok(Found::Entry(entry)));
     }
 
     #[cfg(unix)]
@@ -629,7 +629,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let path = AbsPath::new(OsString::from_vec(vec![b'/', 0xff, b'x'])).unwrap();
         let entry = WalkEntry { path, kind: EntryKind::File, modified: None };
-        let FromWorker::Item { item, .. } = crossed(&FromWorker::Item { id: 1, item: Item::entry(Ok(entry.clone())) }) else { panic!() };
-        assert_eq!(item.read().unwrap(), Ok(Found::Entry(entry)));
+        let FromWorker::Items { mut items, .. } = crossed(&FromWorker::Items { id: 1, items: vec![Item::entry(Ok(entry.clone()))] }) else { panic!() };
+        assert_eq!(items.pop().unwrap().read().unwrap(), Ok(Found::Entry(entry)));
     }
 }

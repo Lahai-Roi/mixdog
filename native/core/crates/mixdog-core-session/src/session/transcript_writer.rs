@@ -747,7 +747,7 @@ impl TranscriptFiles {
             files: files.clone(),
             session: thread.to_owned(),
             cwd,
-            memory_eligible: !super::thread_switches::agent_owner(header) && !super::session_options::memory_ingest_off(header),
+            memory_eligible: !super::session_options::memory_ingest_off(header),
             clock: self.clock.clone(),
             sensitive: self.shared.sensitive.clone(),
             shared: self.shared.clone(),

@@ -9498,5 +9498,95 @@
   },
   "case": "jobId padded is accepted (the value is not trimmed)",
   "expected": null
+ },
+ {
+  "method": "project/removeWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "expectedRevision": 1,
+    "confirmedFound": "0a1b"
+   }
+  },
+  "case": "confirmedFound",
+  "expected": null
+ },
+ {
+  "method": "project/removeWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "expectedRevision": 1,
+    "confirmedFound": ""
+   }
+  },
+  "case": "confirmedFound empty",
+  "expected": {
+   "path": "/input/confirmedFound",
+   "expected": "removeWorktree input.confirmedFound must be a non-empty string."
+  }
+ },
+ {
+  "method": "project/removeWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "expectedRevision": 1,
+    "confirmedFound": true
+   }
+  },
+  "case": "confirmedFound True not a string",
+  "expected": {
+   "path": "/input/confirmedFound",
+   "expected": "removeWorktree input.confirmedFound must be a non-empty string."
+  }
+ },
+ {
+  "method": "project/deleteWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "entryId": "fix-login",
+    "confirmedFound": "0a1b"
+   }
+  },
+  "case": "confirmedFound",
+  "expected": null
+ },
+ {
+  "method": "project/deleteWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "entryId": "fix-login",
+    "confirmedFound": ""
+   }
+  },
+  "case": "confirmedFound empty",
+  "expected": {
+   "path": "/input/confirmedFound",
+   "expected": "deleteWorktree input.confirmedFound must be a non-empty string."
+  }
+ },
+ {
+  "method": "project/deleteWorktree",
+  "params": {
+   "threadId": "thread-1",
+   "opId": "0190f3c2-7a31-7c00-8000-000000000001",
+   "input": {
+    "entryId": "fix-login",
+    "confirmedFound": true
+   }
+  },
+  "case": "confirmedFound True not a string",
+  "expected": {
+   "path": "/input/confirmedFound",
+   "expected": "deleteWorktree input.confirmedFound must be a non-empty string."
+  }
  }
 ]

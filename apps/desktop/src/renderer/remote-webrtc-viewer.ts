@@ -31,6 +31,7 @@ import {
 import { browserTypingInput } from '../shared/browser-input-policy';
 import { addIceCandidate, iceCandidateSignal } from './remote-ice-candidate';
 import type { ScreenHelperClientMessage } from './remote-screen-helper';
+import { SCREEN_REFUSED_STATUS } from './remote-screen-state';
 import { readRemoteWebrtcReceiverStats, remoteWebrtcPeerCertificate } from './remote-webrtc-stats';
 import { remoteVideoBelowLimit, remoteVideoLimit } from './remote-view-zoom';
 
@@ -78,6 +79,8 @@ export interface RemoteWebrtcViewerOptions {
   stream(stream: MediaStream | null): void;
   /** A screen source's `screen-status` push (a screen source only). */
   screenStatus?(status: RemoteScreenStatus): void;
+  /** The last attempt before the user's own latest start of this screen (`latestScreenAttempt`): a refusal of an earlier one is late. */
+  askedAfter?(): number;
   /** A screen source's PC cursor, in video pixels of the current geometry
    *  (a `screen-cursor` of any other generation never arrives here). */
   screenCursor?(cursor: { x: number; y: number }): void;
@@ -230,6 +233,9 @@ const newAttempt = (
 
 // One sequence across mounted panes on this relay; a new relay has a new client id.
 let screenAttemptSerial = 0;
+
+/** The last attempt any screen viewer has made (`viewerAttempt`); 0: none. */
+export const latestScreenAttempt = (): number => screenAttemptSerial;
 
 export function createRemoteWebrtcViewer(options: RemoteWebrtcViewerOptions) {
   const now = options.now ?? (() => performance.now());
@@ -730,20 +736,40 @@ export function createRemoteWebrtcViewer(options: RemoteWebrtcViewerOptions) {
     state = 'relay';
     options.changed();
   };
+  const sendDeparture = (reason: 'viewer-left' | 'unauthorized' = 'viewer-left'): void => {
+    if (viewerAttempt === null) return;
+    void send({
+      v: REMOTE_WEBRTC_VERSION,
+      source: options.source,
+      ...lastScreenPeer,
+      type: 'close',
+      reason,
+      viewerAttempt,
+    });
+  };
+  /** Stopped at the PC, in whatever state either end was. */
+  const refusedByDesktop = (refused: number | undefined): void => {
+    // The PC refuses again until it knows that this one arrived.
+    if (refused !== undefined && refused !== viewerAttempt) {
+      void send({
+        v: REMOTE_WEBRTC_VERSION,
+        source: options.source,
+        type: 'close',
+        reason: 'unauthorized',
+        viewerAttempt: refused,
+      });
+    }
+    // The user asked anew since.
+    if (refused !== undefined && refused <= (options.askedAfter?.() ?? 0)) return;
+    // Its own `ready`, still on its way, would begin a session nobody asked for after the stop: it is taken back.
+    sendDeparture(refused === viewerAttempt ? 'unauthorized' : 'viewer-left');
+    options.screenStatus?.(SCREEN_REFUSED_STATUS);
+  };
   const stop = (notifyHost = false): void => {
     started = false;
     // Browser viewers end with their JPEG subscription. A screen viewer on
     // the same relay has to tell the host it left before closing the channel.
-    if (notifyHost && viewerAttempt !== null) {
-      void send({
-        v: REMOTE_WEBRTC_VERSION,
-        source: options.source,
-        ...lastScreenPeer,
-        type: 'close',
-        reason: 'viewer-left',
-        viewerAttempt,
-      });
-    }
+    if (notifyHost) sendDeparture();
     viewerAttempt = null;
     lastScreenPeer = null;
     // A new stream starts at the frame bound again.
@@ -797,10 +823,16 @@ export function createRemoteWebrtcViewer(options: RemoteWebrtcViewerOptions) {
       setState('relay');
     },
     handle(signal: RemoteWebrtcDesktopSignal): void {
-      // Only a started viewer takes the desktop's signals: one never started
-      // (a replacement whose start a deliberate stop refused), stopped or
-      // disposed asked for no session, so a late offer opens no peer.
-      if (!started || disposed || remoteWebrtcSourceKey(signal.source) !== sourceKey) return;
+      if (disposed || remoteWebrtcSourceKey(signal.source) !== sourceKey) return;
+      // Also while the page is hidden: shown again, it would ask by itself.
+      if (signal.type === 'close' && screen && signal.reason === 'unauthorized') {
+        refusedByDesktop(signal.viewerAttempt);
+        return;
+      }
+      // Only a started viewer takes the desktop's other signals: one never
+      // started (a replacement whose start a deliberate stop refused) or
+      // stopped asked for no session, so a late offer opens no peer.
+      if (!started) return;
       if (signal.type === 'geometry') {
         acceptGeometry(signal.geometry);
         return;

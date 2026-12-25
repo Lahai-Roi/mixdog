@@ -111,8 +111,11 @@ function pageOrigin(url: string): string | null {
   return null;
 }
 
+/** How much of a link's address a line shows; the element itself keeps the whole one, which recovery compares. */
+export const HREF_SHOWN_CHARS = 240;
+
 function compactHref(href: string, origin: string | null): string {
-  const redacted = redactBrowserUrl(href);
+  const redacted = redactBrowserUrl(href.slice(0, HREF_SHOWN_CHARS));
   if (origin && redacted.startsWith(origin)) {
     const rest = redacted.slice(origin.length);
     if (rest === '') return '/';

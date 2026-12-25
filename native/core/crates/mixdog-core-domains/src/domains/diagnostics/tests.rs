@@ -416,6 +416,17 @@ fn a_skill_off_for_its_scope_is_outside_this_project() {
     assert_eq!(report.detail_text(), "1/2 active · 1 outside this project");
 }
 
+/// A skill file that is no skill as it stands is an issue of the row by the name of its folder.
+#[test]
+fn a_skill_file_that_is_no_skill_is_named_as_an_issue() {
+    let status = json!({
+        "skills": [{"name": "review", "state": "inUse", "enabled": true}],
+        "invalid": [{"name": "broken", "reason": "Skill description is required."}],
+    });
+    let row = row_json("skills", "skills", &report_registry("skills", &status).expect("a row"));
+    assert_eq!((row["level"].as_str(), row["detail"].as_str()), (Some("warn"), Some("1/1 active · issues: broken")));
+}
+
 /// A row carries its clauses beside its English detail: each clause's text with its slots and their values, so the desktop words
 /// the row in the UI's language, and a hint the same way.
 #[test]
@@ -735,8 +746,17 @@ fn a_hooks_configuration_that_failed_to_load_is_a_failure_with_its_location() {
     let mut partial = loaded.clone();
     partial["errors"] = json!([{ "file": "C:/p/hooks.json", "effect": "partial", "error": "1 malformed hook event(s) ignored" }]);
     assert!(report_hooks(&partial).expect("a row").level == Level::Warn, "one malformed event beside loaded ones is not a failed load");
+    partial["errors"][0]["effect"] = json!("kept");
+    let kept = report_hooks(&partial).expect("a row");
+    assert!(kept.level == Level::Warn, "a file whose last rules stay in force did not fail to load");
     partial["errors"][0]["effect"] = json!("unread");
     assert!(report_hooks(&partial).expect("a row").level == Level::Fail);
+
+    let mut beside = status.clone();
+    beside["errors"].as_array_mut().unwrap().push(json!({ "file": "C:/data/hooks/hooks.json", "effect": "kept", "error": "locked" }));
+    let row = report_hooks(&beside).expect("a row");
+    assert!(row.level == Level::Fail);
+    assert!(row.detail_text().contains("last rules kept: C:/data/hooks/hooks.json"), "a file whose rules are kept is not called failed: {}", row.detail_text());
 }
 
 /// A config that failed to load is reported with its location; the checks that read it through the services, MCP, skills

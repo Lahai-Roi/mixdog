@@ -28,6 +28,10 @@ fn string(v: &V) -> Result<Vec<u16>, E> {
     }
 }
 
+/// The units of a text argument, which an empty cell gives as "".
+fn text_argument(v: &V) -> Option<Vec<u16>> {
+    if matches!(v, V::Null) { Some(Vec::new()) } else { v.text_units() }
+}
 fn join_value(v: &V) -> Vec<u16> {
     if matches!(v, V::Null | V::Undefined) { Vec::new() } else { to_js_utf16(v) }
 }
@@ -221,7 +225,7 @@ fn find_or_search(name: &str, a: &[V], x: V, y: V) -> Result<V, Failure> {
         return err(E::Na);
     }
     let (needle, hay) = if name == "SEARCH" {
-        let (Some(x), Some(y)) = (x.text_units(), y.text_units()) else {
+        let (Some(x), Some(y)) = (text_argument(&x), text_argument(&y)) else {
             return err(E::Value);
         };
         (case_utf16(&x, false), case_utf16(&y, false))
@@ -238,7 +242,7 @@ fn find_or_search(name: &str, a: &[V], x: V, y: V) -> Result<V, Failure> {
 fn replace(a: &[V], x: V, y: V, z: V) -> Result<V, Failure> {
     let text = |s: Vec<u16>| Ok(V::from_utf16(s));
     let err = |e| Ok(V::Error(e));
-    let (Some(s), Some(replacement)) = (x.text_units(), arg(a, 3).text_units()) else {
+    let (Some(s), Some(replacement)) = (text_argument(&x), text_argument(&arg(a, 3))) else {
         return err(E::Value);
     };
     let (Ok(start), Ok(count)) = (number(&y), number(&z)) else {
@@ -298,6 +302,7 @@ fn substitute(a: &[V], x: V, y: V, z: V) -> Result<V, Failure> {
     if a.len() < 3 {
         return err(E::Na);
     }
+    let x = if matches!(x, V::Null) { V::text("") } else { x };
     if !is_truthy(&x) || !is_truthy(&y) {
         return Ok(x);
     }
@@ -346,8 +351,9 @@ fn text_join(a: &[V], x: V, y: V) -> Result<V, Failure> {
     if a.len() < 3 {
         return err(E::Na);
     }
-    let ignore = parse_bool(&y);
-    let values: Vec<_> = flatten(&a[2..]).into_iter().filter(|v| !is_truthy(&ignore) || is_truthy(v)).collect();
+    // An empty cell is FALSE where a truth value is asked for; what is empty is left out, not what is 0.
+    let ignore = !matches!(y, V::Null) && is_truthy(&parse_bool(&y));
+    let values: Vec<_> = flatten(&a[2..]).into_iter().filter(|v| !ignore || !v.is_blank()).collect();
     let delimiters = match x {
         V::Array(v) => flatten(&v),
         V::Null | V::Undefined => vec![V::text("")],

@@ -76,6 +76,15 @@ export function screenStopIsConnectionLoss(status: RemoteScreenStatus | null): b
   return status?.state === 'stopped' && status.reason === 'viewer-left';
 }
 
+/** The status of a session the PC refused by its `close` alone: stopped at the PC before a channel could carry the status. */
+export const SCREEN_REFUSED_STATUS: RemoteScreenStatus = {
+  state: 'stopped',
+  reason: 'user',
+  helper: 'not-needed',
+  control: false,
+  helperInfo: { offer: 'none', outcome: null, detail: null, issue: null, secure: null },
+};
+
 /** What the pane shows for the connection and the PC's latest `screen-status`.
  *  `resuming`: a new session was started by itself after a connection loss,
  *  and has no picture yet. */

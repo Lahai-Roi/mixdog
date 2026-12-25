@@ -6,7 +6,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::service::oauth_usage::Unread;
+use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::call::CallContext;
+use mixdog_core_api::call::CoreRequest;
+use mixdog_core_api::ids::Method;
+use mixdog_core_api::ids::OpId;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_base::quota_resume::is_agent_only_session;
 use serde_json::{Map, Value, json};
@@ -14,18 +19,19 @@ use tokio::sync::oneshot;
 
 use super::SessionDirectory;
 use super::actor::Inbox;
+use super::quota_lane::SIGN_IN_CODE;
+use super::quota_lane::UNRESUMABLE;
 use super::quota_lane::failure_text;
 use super::quota_resume_scheduler::FireOutcome;
 use super::quota_resume_scheduler::ResumeHost;
 use super::quota_resume_scheduler::SessionRoute;
-use super::quota_resume_scheduler::UsageError;
 
 /// `readQuotaUsable(provider, model)` (`providerQuotaUsable`, `quota-reading.mjs`): a forced usage
-/// reading per account decides whether `provider` can serve `model` now. A disconnected PC in
-/// proxy mode is [`UsageError::ProxyUnavailable`].
+/// reading per account decides whether `route` can be served now, by its pinned account alone when it has one. An
+/// error is a reading that could not be taken, and why.
 #[async_trait]
 pub trait QuotaUsage: Send + Sync {
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, UsageError>;
+    async fn usable(&self, route: &SessionRoute) -> Result<bool, Unread>;
 }
 
 pub struct SessionResumeHost {
@@ -61,20 +67,36 @@ impl ResumeHost for SessionResumeHost {
         self.directory.open_admitted(&ThreadId::from(session_id), &caller()).await.map(drop).map_err(|error| failure_text(&error))
     }
 
-    /// The route the session's next turn runs on: its header's `provider` / `model` (a route
-    /// change rewrites them at once); an empty one falls back to the entry's in the scheduler.
+    /// The route the session's next turn runs on: its header's `provider` / `model` / `account` (a route
+    /// change rewrites them at once); an empty provider or model falls back to the entry's in the scheduler.
     async fn route(&self, session_id: &str) -> SessionRoute {
         let header = self.directory.handle(&ThreadId::from(session_id)).map(|handle| handle.cell.header.load_full());
         let field = |key: &str| header.as_ref().and_then(|header| header.get(key)).and_then(Value::as_str).unwrap_or_default().to_owned();
-        SessionRoute { provider: field("provider"), model: field("model") }
+        SessionRoute { provider: field("provider"), model: field("model"), account: field("account") }
     }
 
     fn agent_only(&self, session_id: &str) -> bool {
         self.directory.handle(&ThreadId::from(session_id)).is_some_and(|handle| agent_only(&handle.cell.header.load_full(), session_id))
     }
 
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, UsageError> {
-        self.usage.usable(provider, model).await
+    fn archived(&self, session_id: &str) -> bool {
+        self.directory
+            .handle(&ThreadId::from(session_id))
+            .is_some_and(|handle| self.directory.archive_state(session_id, &handle.cell.header.load_full()).archived())
+    }
+
+    async fn usable(&self, route: &SessionRoute) -> Result<bool, Unread> {
+        self.usage.usable(route).await
+    }
+
+    async fn sign_in_needed(&self, session_id: &str, provider: &str) -> Result<(), String> {
+        let name = mixdog_ai::service::error_text::provider_display_name(provider);
+        let text = format!("Your {name} sign-in has expired or was refused. Sign in again under Settings → Providers. {UNRESUMABLE}");
+        let op = OpId::from(format!("quota-sign-in:{}", uuid::Uuid::new_v4()));
+        let params = json!({ "threadId": session_id, "opId": op, "text": text, "level": "warn", "code": SIGN_IN_CODE, "params": { "provider": provider } });
+        let request = CoreRequest { method: Method("thread/pushNotice"), params, op: Some(op), ctx: caller() };
+        let handle = self.directory.open_handle(&ThreadId::from(session_id), &caller()).await.map_err(|error| failure_text(&error))?;
+        handle.request(request).await.map(drop).map_err(|error| failure_text(&error))
     }
 
     /// `runtime.fireQuotaResume({ generation })` on the session's own lane. A generation the

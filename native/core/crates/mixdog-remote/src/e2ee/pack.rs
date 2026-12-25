@@ -37,14 +37,13 @@ fn pack_at(body: &[u8], compress: bool, level: Compression) -> Result<Vec<u8>, E
     if !deflates(body.len(), compress) {
         return Ok(body.to_vec());
     }
-    let mut encoder = DeflateEncoder::new(Vec::with_capacity(body.len() / 2), level);
-    let deflated = encoder.write_all(body).and_then(|()| encoder.finish()).map_err(|_| E2eeError::Invalid("deflate failed"))?;
-    if deflated.len() + 1 >= body.len() {
+    let mut framed = Vec::with_capacity(body.len() / 2 + 1);
+    framed.push(DEFLATED);
+    let mut encoder = DeflateEncoder::new(framed, level);
+    let framed = encoder.write_all(body).and_then(|()| encoder.finish()).map_err(|_| E2eeError::Invalid("deflate failed"))?;
+    if framed.len() >= body.len() {
         return Ok(body.to_vec());
     }
-    let mut framed = Vec::with_capacity(deflated.len() + 1);
-    framed.push(DEFLATED);
-    framed.extend_from_slice(&deflated);
     Ok(framed)
 }
 

@@ -524,6 +524,44 @@ async fn a_bound_codex_reading_stays_recorded_after_refusal() {
     assert!(r.store.pool("openai-oauth").await.unwrap().account(ID).unwrap().usage.is_some());
 }
 
+/// A reading to decide by is one taken now: without a network, from a server that fails, or with the last good reading
+/// standing in (Muse Code), nothing is known of the quota. A refused credential is the user's to repair.
+#[tokio::test]
+async fn a_usage_that_could_not_be_read_now_is_told_apart_from_one_that_reports_nothing() {
+    struct LastGood(AccountStore);
+    #[async_trait]
+    impl UsageSource for LastGood {
+        async fn ensure_auth(&self, _: &str, _: &str, _: Option<&UsageAuth>) -> Result<Option<UsageAuth>, UsageError> {
+            Ok(None)
+        }
+        async fn provider_snapshot(&self, provider: &str, account_id: &str, sent: &mut Option<UsageAuth>) -> Result<Option<Value>, UsageError> {
+            *sent = stored_credential(&self.0, provider, account_id).await;
+            Ok(Some(serde_json::json!({ "provider": provider, "fetchedAt": 1, "quotaWindows": [{ "label": "5H", "usedPct": 100 }] })))
+        }
+    }
+
+    const BILLING: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+    let r = rig().await;
+    let file = r.store.credential_file("grok-oauth", ID).unwrap();
+    file.save(&serde_json::json!({ "access_token": "tok", "refresh_token": "r", "user_id": "u1" })).await.unwrap();
+    let grok = RouteInfo { provider: "grok-oauth".into(), model: String::new(), account_id: ID.into() };
+    assert!(r.usage.measure_now(&grok).await.is_err(), "no request gets through");
+    r.http.queue(BILLING, Ok((503, String::new())));
+    assert!(r.usage.measure_now(&grok).await.is_err(), "the server fails");
+    r.http.queue(BILLING, Ok((401, String::new())));
+    r.http.queue(BILLING, Ok((401, String::new())));
+    assert!(matches!(r.usage.measure_now(&grok).await, Err(Unread::SignedOut(_))), "refused after a refresh");
+
+    const MUSE: &str = "muse-code-oauth";
+    r.store.register(MUSE, ID, "A", false).await.unwrap();
+    let login = serde_json::json!({ "accessToken": "tok", "apiKey": "key", "accountId": "acct" });
+    r.store.credential_file(MUSE, ID).unwrap().save(&login).await.unwrap();
+    let usage = service_over(&r, Arc::new(LastGood(r.store.clone())), r.dir.path().to_owned());
+    let muse = RouteInfo { provider: MUSE.into(), ..grok };
+    assert!(usage.measure_now(&muse).await.is_err(), "a reading of before");
+    assert_eq!(used_of(usage.fetch_snapshot(&muse, true).await), Some(100), "it is still shown");
+}
+
 #[tokio::test]
 async fn other_providers_and_api_key_routes_have_no_reading() {
     let r = rig().await;
@@ -1123,7 +1161,7 @@ async fn a_completion_overtaken_by_an_invalidation_changes_nothing_anywhere() {
 
 /// A ticket of the measurement of [`route`] that would start now.
 async fn ticket(r: &Rig) -> cache::Ticket {
-    r.usage.cache.measuring(&route_key(&route()), &slot(), |_| async { None }.boxed()).await.0
+    r.usage.cache.measuring(&route_key(&route()), &slot(), |_| async { Taken::default() }.boxed()).await.0
 }
 
 /// A sign-in's readings of one slot are retired though they are dated in the future, as after the clock was moved

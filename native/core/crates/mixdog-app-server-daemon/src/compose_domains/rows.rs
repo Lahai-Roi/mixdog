@@ -111,6 +111,18 @@ pub(super) async fn build(
     if let Err(error) = mixdog_core_domains::domains::instructions::migrate_shared_rules(inputs.paths.data_dir.clone(), tokens).await {
         tracing::warn!(%error, "the user's shared-rule edits were not moved to the current rule ids");
     }
+    match mixdog_core_domains::domains::instructions::recover_settings_import(inputs.paths.data_dir.clone(), config, tokens).await {
+        Ok(warnings) if warnings.is_empty() => {}
+        Ok(warnings) => tracing::warn!(warnings = %warnings.join("; "), "an interrupted settings import was ended"),
+        Err(error) => {
+            tracing::warn!(%error, "an interrupted settings import was not ended");
+            mixdog_core_domains::notify::desktop_notice::DesktopNotices::new(inputs.state.publisher.clone()).raise(
+                "settings-import",
+                "settings-import-unfinished",
+                &[],
+            );
+        }
+    }
     harness_tools.refresh_harness().await;
     let instructions_changed = Arc::new(RefreshingInstructionsChanged::new(seams.instructions_changed.clone(), harness_tools.clone()));
     let harness_preview = Arc::new(DaemonHarnessPreview::new(

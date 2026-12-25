@@ -242,6 +242,7 @@ impl AppState {
             self.after_editor(&mut editor);
             self.editor = Some(editor);
             self.after_prompt_input();
+            self.flush_pending_restores();
             self.frame_requested = true;
         }
     }

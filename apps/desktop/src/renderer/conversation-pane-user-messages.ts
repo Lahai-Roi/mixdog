@@ -2,7 +2,7 @@ import { useMemo, useRef } from 'react';
 import { historyPositionOf } from '../../../../packages/protocol-client/src/rows.ts';
 import type { TranscriptItem } from './desktop-types';
 import { carriedState } from './list-carry';
-import { isTurnPromptItem } from './message-undo';
+import { isTurnPromptItem } from './message-undo-context';
 
 /** The prompts among the rows, with their places. Whether one is stored is read as it is asked: a prompt sent gets its
  *  history position while its row stays as drawn (protocol-client `heldInPlace`). */

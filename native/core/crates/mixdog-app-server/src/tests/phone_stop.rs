@@ -3,12 +3,17 @@
 use std::sync::Arc;
 
 use mixdog_core_api::CallContext;
+use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
+use mixdog_core_api::DomainService;
 use mixdog_core_api::Reply;
 use mixdog_core_api::ThreadDirectory;
+use mixdog_core_api::ThreadHandle;
+use mixdog_core_api::ids::ConnectionId;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::ids::OpId;
 use mixdog_core_api::ids::ThreadId;
+use mixdog_core_api::service::Admit;
 use mixdog_core_session::session::RunOutcome;
 use mixdog_core_session::session::SessionDirectory;
 use mixdog_core_session::session::testing::Rig as SessionRig;
@@ -20,13 +25,32 @@ use serde_json::json;
 use super::Client;
 use super::Rig;
 use super::VERSION;
+use super::settle;
 
 struct World {
     /// Held: a thread answers a start only while its directory is alive.
-    _directory: Arc<SessionDirectory>,
+    directory: Arc<SessionDirectory>,
     server: Rig,
     session: SessionRig,
     id: ThreadId,
+}
+
+/// The daemon routes the read mark to the thread settings service, not to the thread.
+struct ReadMarks;
+
+#[async_trait::async_trait]
+impl DomainService for ReadMarks {
+    fn methods(&self) -> &'static [&'static str] {
+        &[mixdog_core_session::session::thread_settings::READ_STATE_UPDATE]
+    }
+
+    async fn call(&self, _: CoreRequest) -> Result<Reply, CoreError> {
+        Ok(Reply::Value(json!(true)))
+    }
+
+    fn notify(&self, _: Method, _: Value, _: ConnectionId) -> Admit {
+        Admit::Accepted
+    }
 }
 
 impl World {
@@ -79,7 +103,27 @@ impl World {
     fn serving(session: SessionRig, directory: &Arc<SessionDirectory>, id: ThreadId) -> Self {
         let server = Rig::new();
         server.core.load(id.as_str(), directory.handle(&id).expect("loaded"));
-        Self { _directory: directory.clone(), server, session, id }
+        Self { directory: directory.clone(), server, session, id }
+    }
+
+    /// The thread holds a conversation, and a summary of it (a compaction's or a fork's) goes on until it is let go.
+    async fn held_summary(&self) -> Arc<tokio::sync::Notify> {
+        self.server.core.serve(Arc::new(ReadMarks));
+        self.server.core.serve_threads(self.directory.clone());
+        let thread = self.directory.handle(&self.id).expect("loaded");
+        let messages = json!([{ "role": "user", "content": "hello" }, { "role": "assistant", "content": "hi" }]);
+        let conversation = CoreRequest {
+            method: Method("thread/inheritedRows/append"),
+            params: json!({ "messages": messages }),
+            op: None,
+            ctx: CallContext::internal("test"),
+        };
+        thread.request(conversation).await.expect("a conversation");
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *self.session.compaction.hold.lock().unwrap() = Some(hold.clone());
+        *self.session.inherit.budget.lock().unwrap() = Some(10_000);
+        *self.session.compaction.heir_rows.lock().unwrap() = Some(messages.as_array().expect("rows").clone());
+        hold
     }
 
     fn client(&self, connection: u64) -> Client {
@@ -149,6 +193,83 @@ async fn a_turn_that_is_not_the_running_one_is_refused_and_a_thread_that_is_not_
     let reply = sender.response(12).await;
     assert_eq!((reply["result"]["cancelRequested"].clone(), reply["result"]["aborted"].clone()), (json!(false), json!(false)));
     let _ = VERSION;
+}
+
+/// While a thread is compacted, or summarized for a fork, a message to it is taken at once and what the phone sends by itself
+/// (a read mark) is answered; a call that rewrites the history, and what follows it, waits for the end.
+#[tokio::test(start_paused = true)]
+async fn a_thread_that_is_compacted_or_forked_takes_messages_meanwhile_and_a_rewrite_waits() {
+    for (long, params, taken) in [("thread/compact/start", json!({}), "queued"), ("thread/fork", json!({ "compact": true }), "started")] {
+        let world = World::running().await;
+        let hold = world.held_summary().await;
+        let phone = world.client(2);
+        let call = |id: i64, method: &str, extra: Value| {
+            let mut params = json!({ "threadId": world.id, "opId": format!("op-{id}") });
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            phone.request(id, method, params);
+        };
+        call(20, long, params);
+        call(21, "thread/readState/update", json!({ "messageCount": 1 }));
+        let mark = phone.response(21).await;
+        assert!(mark.get("error").is_none(), "{long}: {mark}");
+        call(22, "turn/start", json!({ "input": { "prompt": "meanwhile", "options": { "clientSubmissionId": "sub1" } } }));
+        let sent = phone.response(22).await;
+        assert_eq!(sent["result"]["kind"], taken, "{long}: {sent}");
+        call(23, "thread/clear", json!({}));
+        call(24, "thread/name/set", json!({ "title": "after the clear" }));
+        settle().await;
+        let answered = |wires: &[Value], id: i64| wires.iter().find(|body| body["id"] == json!(id)).cloned();
+        let bodies = || phone.drain().into_iter().map(|wire| wire.body).collect::<Vec<_>>();
+        let early = bodies();
+        assert!(answered(&early, 23).is_none() && answered(&early, 24).is_none(), "{long}: the clear waits for its end");
+        hold.notify_one();
+        let all = awaiting(|| format!("{long}: the rename behind the clear"), async {
+            let mut seen = Vec::new();
+            while answered(&seen, 24).is_none() {
+                settle().await;
+                seen.extend(bodies());
+            }
+            seen
+        })
+        .await;
+        let ended = answered(&all, 20).expect("the long call ended before what waited for it");
+        assert!(ended.get("error").is_none(), "{long}: {ended}");
+    }
+}
+
+/// A phone whose link dropped sends its compaction or fork again under the same op while the first still runs: what it asks
+/// after that is answered meanwhile, and both get the one outcome.
+#[tokio::test(start_paused = true)]
+async fn a_compaction_or_fork_sent_again_while_it_runs_holds_nothing_back() {
+    for (long, extra) in [("thread/compact/start", json!({})), ("thread/fork", json!({ "compact": true }))] {
+        let world = World::running().await;
+        let hold = world.held_summary().await;
+        let _ops = world.directory.thread_ops();
+        let phone = world.client(2);
+        let call = |id: i64, op: i64, method: &str, extra: &Value| {
+            let mut params = json!({ "threadId": world.id, "opId": format!("0190f0a0-1c2d-7e3f-8a4b-5c6d7e8f9a{op}") });
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            phone.request(id, method, params);
+        };
+        call(20, 20, long, &extra);
+        call(21, 21, "thread/readState/update", &json!({ "messageCount": 1 }));
+        phone.response(21).await;
+        call(22, 20, long, &extra);
+        call(23, 23, "thread/readState/update", &json!({ "messageCount": 2 }));
+        let mark = phone.response(23).await;
+        assert!(mark.get("error").is_none(), "{long}: {mark}");
+        hold.notify_one();
+        let mut answers = Vec::new();
+        awaiting(|| format!("{long}: both answers"), async {
+            while answers.len() < 2 {
+                settle().await;
+                answers.extend(phone.drain().into_iter().map(|wire| wire.body).filter(|body| [json!(20), json!(22)].contains(&body["id"])));
+            }
+        })
+        .await;
+        assert!(answers.iter().all(|answer| answer.get("error").is_none()), "{long}: {answers:?}");
+        assert_eq!(answers[0]["result"], answers[1]["result"], "{long}: one outcome");
+    }
 }
 
 #[tokio::test(start_paused = true)]

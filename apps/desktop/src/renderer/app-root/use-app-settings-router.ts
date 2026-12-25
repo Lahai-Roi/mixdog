@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { desktopFeatureEnabled } from '../desktop-feature-config';
 import { extensionSectionForSettings, type ExtensionsSection } from '../extension-sections';
 import type { SettingsSection as SlashSettingsSection } from '../slash-commands';
@@ -7,7 +7,6 @@ import { loadSettingsViewModule, loadSidebarPanelModule } from '../app-shell-com
 import { requestOpenModelPicker } from '../model-picker-event';
 import { useAppUiOpenRequest, type SetupLaneSource } from '../app-shell-ui-open-request';
 import { defaultSessionLaneStore } from '../session-lane-store';
-import { useSetupDesktopRequest } from '../use-setup-desktop-request';
 import { useSettingsChangeSync, useSetupChangeAnnouncer } from '../setup-change-refresh';
 import { useProviderModelsSync } from '../sidebar-reference-cache';
 import type { Snapshot } from '../desktop-types';
@@ -139,7 +138,7 @@ export function useAppSettingsRouter({
     subscribeSessionLanes,
   });
 
-  useSetupDesktopRequest(setupUiRequest, sessionId, window.mixdogDesktop, subscribeSessionLanes);
+  useLazySetupDesktopRequest(setupUiRequest, sessionId, window.mixdogDesktop, subscribeSessionLanes);
   useSetupChangeAnnouncer(setupChanged, sessionId, subscribeSessionLanes);
   useProviderModelsSync(window.mixdogDesktop);
   useSettingsChangeSync(window.mixdogDesktop);
@@ -147,4 +146,45 @@ export function useAppSettingsRouter({
   return {
     openSettings,
   };
+}
+
+type SetupUiRequest = { id: string; at: number } | null | undefined;
+
+function useLazySetupDesktopRequest(
+  request: SetupUiRequest,
+  sessionId: string | null | undefined,
+  api: typeof window.mixdogDesktop,
+  subscribeSessionLanes?: SetupLaneSource
+) {
+  const owner = useRef<string | null>(null);
+  const seen = useRef(new Set<string>());
+  const claim = useRef<(requestId: string, sessionId: string | undefined) => void>(() => {});
+  claim.current = (requestId, reqSessionId) => {
+    if (!api.getRemoteAccessInfo) return;
+    owner.current ||= crypto.randomUUID();
+    const ownerId = owner.current;
+    void import('../use-setup-desktop-request')
+      .then((m) => m.runSetupDesktopRequest(requestId, ownerId, reqSessionId, api))
+      .catch((error) => console.error('Desktop setup receipt failed', error));
+  };
+  const handle = useRef<(req: SetupUiRequest, sid: string | null | undefined) => void>(() => {});
+  handle.current = (req, sid) => {
+    if (!req?.id || !sid || seen.current.has(req.id)) return;
+    seen.current.add(req.id);
+    if (seen.current.size > 128) {
+      const [oldest] = seen.current;
+      seen.current.delete(oldest);
+    }
+    claim.current(req.id, sid);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: api triggers re-handling on host reconnect
+  useEffect(() => handle.current(request, sessionId), [api, request, sessionId]);
+  useEffect(
+    () =>
+      subscribeSessionLanes?.(({ sessionId: laneSessionId, snapshot }) =>
+        handle.current((snapshot as { setupUiRequest?: SetupUiRequest } | null)?.setupUiRequest, laneSessionId)
+      ),
+    [subscribeSessionLanes]
+  );
+  useEffect(() => api.subscribeSetupHostRequests?.((requestId) => claim.current(requestId, undefined)), [api]);
 }

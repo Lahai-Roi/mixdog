@@ -75,7 +75,7 @@ static RE_RETRY_NOTICE: LazyLock<Regex> =
 static RE_FINAL_WARNING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*⚠\u{fe0f}?[^\S\n]*([^\n]+?)\s*$").expect("valid regex"));
 static RE_TRAILING_WARNING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\n)[^\S\n]*⚠[^\n]*\s*\z").expect("valid regex"));
 static RE_TRAILING_RETRY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|\n)[^\S\n]*(?:⚠\u{fe0f}?[^\S\n]*)?API error \(attempt \d+\):[^\n]*\s*\z").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?:^|\n)(?:[^\S\n]*(?:⚠\u{fe0f}?[^\S\n]*)?API error \(attempt \d+\):[^\n]*\s*)+\z").expect("valid regex"));
 static RE_RETRY_ATTEMPT_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d*$|^\d+\)(?::[^\n]*)?$").expect("valid regex"));
 static RE_INBAND_QUOTA_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -94,8 +94,12 @@ static RE_PLAN_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:(?:individual|model|third-party|weekly)\s+quota\s+(?:reached|exhausted)|(?:5-hour|weekly)\s+(?:third-party\s+)?(?:(?:usage|quota)\s+)?limit\s+reached|quota\s+limit\s+reached|you have exhausted your quota on this model)\b")
         .expect("valid regex")
 });
-static RE_RESET_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bresets?\s+in\s+([^.\n]+)").expect("valid regex"));
-static RE_RESET_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+)\s*(days?|hours?|minutes?|seconds?|d|h|m|s)").expect("valid regex"));
+static RE_RESET_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bresets?\s+(?:in|after)\s+((?:[^.\n]|\.\d)+)").expect("valid regex"));
+static RE_RESET_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*(days?|hours?|minutes?|seconds?|d|h|m|s)").expect("valid regex"));
+/// The sentence of a quota notice that names its reset, from its start.
+static RE_RESET_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:(?:your|the)\s+)?(?:[\w-]+\s+){0,2}(?:quota|limit)\s+(?:will\s+)?)?resets?\s+(?:in|after)\b").expect("valid regex")
+});
 static RE_INBAND_CONTEXT_OVERFLOW_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:(?:(?:http|api|provider|upstream)\s+)?error|invalid_argument|invalid_request_error|bad_request|failed_precondition|request failed)(?:\s*\([^)\n]*\))?\s*:\s*)*",
@@ -1482,6 +1486,10 @@ impl AcpClient {
     /// can stream updates and send concurrent steering prompts or `session/cancel`.
     pub fn prompt(&self, session_id: &str, blocks: &[AcpContentBlock]) -> Result<PromptHandle, AcpRpcError> {
         let prompt_json: Vec<Value> = blocks.iter().map(AcpContentBlock::to_acp_json).collect();
+        // What a running process wrote of earlier prompts is no reason for the end of this one.
+        if !self.is_transport_closed() {
+            lock(&self.stderr_tail).clear();
+        }
         let (rpc_id, rx) = self.send_request(
             "session/prompt",
             json!({
@@ -1852,7 +1860,7 @@ pub enum NoticeChunkAction {
     Emit(String),
     /// Withhold chunk while waiting to see whether the turn continues or closes on a failure notice.
     Hold,
-    /// Mid-stream retry quota notice detected immediately.
+    /// A retry notice of a spent plan quota, which agy's own retries cannot outlast, detected mid-stream.
     FatalNotice(String),
 }
 
@@ -1879,6 +1887,9 @@ pub enum TrailingNoticeEnd {
 pub struct TrailingNoticeHold {
     kind: NoticeChunkKind,
     held: String,
+    /// What agy answered once its retry went through: the text behind a whole rate-limit retry notice on the last held line, as
+    /// such a notice ends with no line break.
+    answer: String,
 }
 
 impl TrailingNoticeHold {
@@ -1900,17 +1911,29 @@ impl TrailingNoticeHold {
 
         let flushed = if !self.held.is_empty() && self.kind != kind { Some((self.kind, std::mem::take(&mut self.held))) } else { None };
 
-        let text = if self.held.is_empty() {
-            chunk.to_owned()
+        let prior = std::mem::take(&mut self.held);
+        let last_line = prior.rsplit('\n').next().unwrap_or_default();
+        let mut behind = std::mem::take(&mut self.answer);
+        let notice = last_line.strip_suffix(behind.as_str()).unwrap_or_default();
+        let answered = !behind.is_empty();
+        behind.push_str(chunk);
+        // Judged as a whole with each chunk: only the later ones may tell that the text is still the notice's.
+        let line = behind.trim_end();
+        let answers = if chunk.trim().is_empty() {
+            answered
         } else {
-            let mut combined = std::mem::take(&mut self.held);
-            combined.push_str(chunk);
-            combined
+            !line.contains('\n') && !line.contains(RETRY_NOTICE_HEAD) && !goes_on(notice, line) && quota_notice(&RE_RETRY_NOTICE, notice).is_some()
         };
+        if answers {
+            self.answer = behind;
+        }
+        let text = format!("{prior}{chunk}");
 
-        // Immediate mid-stream quota retry detection (e.g. `API error (attempt 7): RESOURCE_EXHAUSTED (code 429): ...`).
-        if let Some(detail) = quota_notice(&RE_RETRY_NOTICE, &text) {
-            return NoticePushOutcome { flushed, action: NoticeChunkAction::FatalNotice(detail.to_owned()) };
+        if let Some(detail) = plan_quota_retry(&text) {
+            let action = NoticeChunkAction::FatalNotice(detail.to_owned());
+            self.kind = kind;
+            self.held = text;
+            return NoticePushOutcome { flushed, action };
         }
 
         let mut cut = text.len();
@@ -1954,6 +1977,16 @@ impl TrailingNoticeHold {
         self.flush().map(|(_, text)| text)
     }
 
+    /// The notice of a [`NoticeChunkAction::FatalNotice`], with the end of its line in `rest`, what agy still sent before it
+    /// closed the prompt, where it was cut before the reset it names.
+    pub fn whole_fatal_notice(&mut self, rest: &str) -> Option<String> {
+        let mut text = std::mem::take(&mut self.held);
+        if !plan_quota_retry(&text).is_some_and(|notice| notice.ends_with('.') && quota_reset_in(notice).is_some()) {
+            text.push_str(rest);
+        }
+        plan_quota_retry(&text).map(str::to_owned)
+    }
+
     /// Settles withheld trailing content when `session/prompt` completes, returning the held channel.
     pub fn finish_with_kind(&mut self, has_usage: bool, is_refusal: bool) -> (NoticeChunkKind, TrailingNoticeEnd) {
         let kind = self.kind;
@@ -1966,7 +1999,9 @@ impl TrailingNoticeHold {
             return TrailingNoticeEnd::Empty;
         }
         let held = std::mem::take(&mut self.held);
-
+        if !std::mem::take(&mut self.answer).is_empty() && has_usage && !is_refusal {
+            return TrailingNoticeEnd::Text(held);
+        }
         if let Some(detail) = quota_notice(&RE_FINAL_WARNING, &held)
             .or_else(|| quota_notice(&RE_RETRY_NOTICE, &held))
             .or_else(|| context_overflow_notice(&RE_FINAL_WARNING, &held))
@@ -1982,7 +2017,7 @@ impl TrailingNoticeHold {
             return if !has_usage || is_refusal { TrailingNoticeEnd::ErrorNotice(notice) } else { TrailingNoticeEnd::Text(held) };
         }
 
-        if let Some(caps) = RE_RETRY_NOTICE.captures(&held)
+        if let Some(caps) = RE_RETRY_NOTICE.captures_iter(&held).last()
             && let Some(detail) = caps.get(1).map(|m| m.as_str().trim())
             && (!has_usage || is_refusal)
         {
@@ -2004,13 +2039,28 @@ impl TrailingNoticeHold {
     }
 }
 
+/// Whether `text` goes on with the notice `line` was cut in rather than beginning something of its own.
+fn goes_on(line: &str, text: &str) -> bool {
+    line.ends_with([' ', '\t'])
+        || text.starts_with(|c: char| c.is_whitespace() || c.is_lowercase() || c.is_ascii_digit() || matches!(c, '.' | ',' | ':' | ';' | ')'))
+        || RE_RESET_SENTENCE.is_match(text)
+}
+
 fn quota_notice<'a>(pattern: &Regex, text: &'a str) -> Option<&'a str> {
-    let detail = pattern.captures(text)?.get(1)?.as_str().trim();
+    let detail = pattern.captures_iter(text).last()?.get(1)?.as_str().trim();
     (!detail.is_empty() && is_inband_quota_diagnostic(detail)).then_some(detail)
 }
 
+fn plan_quota_retry(text: &str) -> Option<&str> {
+    RE_RETRY_NOTICE
+        .captures_iter(text)
+        .filter_map(|notice| notice.get(1))
+        .map(|detail| detail.as_str().trim())
+        .find(|detail| is_inband_quota_diagnostic(detail) && is_plan_quota_text(detail))
+}
+
 fn context_overflow_notice<'a>(pattern: &Regex, text: &'a str) -> Option<&'a str> {
-    let detail = pattern.captures(text)?.get(1)?.as_str().trim();
+    let detail = pattern.captures_iter(text).last()?.get(1)?.as_str().trim();
     (!detail.is_empty() && is_inband_context_overflow_diagnostic(detail)).then_some(detail)
 }
 
@@ -2114,6 +2164,27 @@ pub fn classify_acp_error(message: &str, rpc_code: Option<i64>) -> AcpSessionErr
         return AcpSessionError::LostSession(sanitize_diagnostic(message));
     }
     AcpSessionError::Provider(classify_provider_error(message, &lower, None))
+}
+
+/// What of `stderr_tail` tells why the process ended: all of it, but of a quota, which may be of a request it retried, only the
+/// last line.
+pub(super) fn exit_reason(stderr_tail: &str) -> &str {
+    let text = stderr_tail.trim();
+    match classify_acp_error(text, None) {
+        AcpSessionError::Provider(err) if matches!(err.kind, ErrorKind::RateLimited | ErrorKind::QuotaExhausted) => text.lines().last().unwrap_or(text),
+        _ => text,
+    }
+}
+
+/// The failure the process that wrote `stderr_tail` ended with, where that tells it.
+pub(super) fn classify_exit(stderr_tail: &str) -> Option<ProviderError> {
+    match classify_acp_error(exit_reason(stderr_tail), None) {
+        AcpSessionError::Provider(mut err) if err.kind != ErrorKind::Unknown => {
+            err.message = sanitize_diagnostic(&err.message);
+            Some(err)
+        }
+        _ => None,
+    }
 }
 
 /// An explicit missing-session RPC message outranks echoed prose, but not structured provider errors nested alongside it.
@@ -2236,7 +2307,7 @@ fn classify_provider_error(message: &str, lower: &str, status: Option<i64>) -> P
         err.status = Some(429);
         err.code = Some("QUOTA_EXHAUSTED".to_owned());
         err.quota_scope = Some(QuotaScope::Plan);
-        err.reset_at = quota_reset_in(message).map(|wait| SystemTime::now() + wait);
+        err.reset_at = quota_reset_in(message).and_then(|wait| SystemTime::now().checked_add(wait));
         err.should_retry = Some(false);
         err.message = safe_message;
         return err;
@@ -2246,6 +2317,7 @@ fn classify_provider_error(message: &str, lower: &str, status: Option<i64>) -> P
         let mut err = ProviderError::new(ErrorKind::RateLimited, DeliveryState::Accepted);
         err.status = Some(429);
         err.code = Some("RESOURCE_EXHAUSTED".to_owned());
+        err.reset_at = quota_reset_in(message).and_then(|wait| SystemTime::now().checked_add(wait));
         err.should_retry = Some(true);
         err.message = safe_message;
         return err;
@@ -2299,21 +2371,21 @@ fn is_plan_quota_text(text: &str) -> bool {
     RE_PLAN_QUOTA.is_match(&lower) || lower.contains("usage limit reached")
 }
 
-/// The countdown a plan-quota notice names: `Resets in 4h10m37s`, `Your limit will reset in 3 days`.
+/// The countdown a quota notice names: `Resets in 4h10m37s`, `Your limit will reset in 3 days`, `reset after 2h36m`.
 fn quota_reset_in(text: &str) -> Option<Duration> {
     let lower = text.to_ascii_lowercase();
     let span = RE_RESET_IN.captures(&lower)?.get(1)?.as_str();
-    let mut seconds = 0u64;
+    let mut seconds = 0f64;
     for part in RE_RESET_PART.captures_iter(span) {
-        let n: u64 = part[1].parse().ok()?;
+        let n: f64 = part[1].parse().ok()?;
         seconds += n * match &part[2] {
-            unit if unit.starts_with('d') => 86_400,
-            unit if unit.starts_with('h') => 3_600,
-            unit if unit.starts_with('m') => 60,
-            _ => 1,
+            unit if unit.starts_with('d') => 86_400.0,
+            unit if unit.starts_with('h') => 3_600.0,
+            unit if unit.starts_with('m') => 60.0,
+            _ => 1.0,
         };
     }
-    (seconds > 0).then(|| Duration::from_secs(seconds))
+    (seconds >= 1.0).then(|| Duration::from_secs(seconds as u64))
 }
 
 fn is_auth_error_text(text: &str) -> bool {
@@ -2937,12 +3009,40 @@ mod tests {
         assert_eq!(hold.push_chunk("\n⚠ Individual quota reached. Resets in 4h.\n"), NoticeChunkAction::Hold);
         assert_eq!(hold.finish(false, false), TrailingNoticeEnd::ErrorNotice("Individual quota reached. Resets in 4h.".to_owned()));
 
-        // 3. Mid-stream split retry notice with RESOURCE_EXHAUSTED -> FatalNotice.
+        // 3. A split retry notice of a rate limit is held: agy retries it itself, and only a prompt that ends on it failed.
+        let rate_limit = "API error (attempt 7): RESOURCE_EXHAUSTED (code 429): quota exceeded";
+        for (has_usage, is_refusal) in [(false, false), (true, false), (true, true)] {
+            let mut hold = TrailingNoticeHold::new();
+            for chunk in ["API error (attempt ", "7): RESOURCE_EXHAUSTED (code 429): ", "quota exceeded"] {
+                assert_eq!(hold.push_chunk(chunk), NoticeChunkAction::Hold);
+            }
+            assert_eq!(hold.finish(has_usage, is_refusal), TrailingNoticeEnd::ErrorNotice("RESOURCE_EXHAUSTED (code 429): quota exceeded".to_owned()));
+        }
+        // An answer agy got after its retry stands, whether or not the notice's line had ended.
         let mut hold = TrailingNoticeHold::new();
-        assert_eq!(hold.push_chunk("API error (attempt "), NoticeChunkAction::Hold);
+        assert_eq!(hold.push_chunk(rate_limit), NoticeChunkAction::Hold);
+        assert_eq!(hold.push_chunk("\nHello"), NoticeChunkAction::Emit(format!("{rate_limit}\nHello")));
+        for notice in [rate_limit.to_owned(), format!("⚠\u{fe0f} {rate_limit}")] {
+            let mut hold = TrailingNoticeHold::new();
+            assert_eq!(hold.push_chunk(&notice), NoticeChunkAction::Hold);
+            assert_eq!(hold.push_chunk("Hello"), NoticeChunkAction::Hold);
+            assert_eq!(hold.finish(true, false), TrailingNoticeEnd::Text(format!("{notice}Hello")));
+        }
+        // What ends the notice's own line, or is the notice of the next retry, is no answer.
+        for rest in
+            [" for this model", "s for this model", "\u{26a0}\u{fe0f} API error (attempt 8): RESOURCE_EXHAUSTED (code 429): quota exceeded", "Resets in 30s."]
+        {
+            let mut hold = TrailingNoticeHold::new();
+            assert_eq!(hold.push_chunk(rate_limit), NoticeChunkAction::Hold);
+            assert_eq!(hold.push_chunk(rest), NoticeChunkAction::Hold);
+            assert!(matches!(hold.finish(true, false), TrailingNoticeEnd::ErrorNotice(notice) if notice.ends_with(rest)), "{rest}");
+        }
+        // A plan quota is not waited out: its retry notice ends the turn, also behind an earlier one of a rate limit.
+        let mut hold = TrailingNoticeHold::new();
+        assert_eq!(hold.push_chunk(rate_limit), NoticeChunkAction::Hold);
         assert_eq!(
-            hold.push_chunk("7): RESOURCE_EXHAUSTED (code 429): quota exceeded"),
-            NoticeChunkAction::FatalNotice("RESOURCE_EXHAUSTED (code 429): quota exceeded".to_owned())
+            hold.push_chunk("\nAPI error (attempt 8): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h."),
+            NoticeChunkAction::FatalNotice("RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.".to_owned())
         );
 
         // 4. Split Usage Limit Reached notice -> ErrorNotice on refusal or missing usage, Text on normal turn with usage.
@@ -2962,6 +3062,30 @@ mod tests {
             hold_normal.finish(true, false),
             TrailingNoticeEnd::Text("Usage Limit Reached\n\nYou have reached your current quota for this period.".to_owned())
         );
+    }
+
+    /// Only the later chunks of a notice may name its reset; an answer that speaks of one stays an answer.
+    #[test]
+    fn a_rate_limit_notice_cut_before_its_reset_is_no_answer() {
+        let notice = "API error (attempt 7): RESOURCE_EXHAUSTED (code 429): Rate limited.";
+        let end = |chunks: &[&str]| {
+            let mut hold = TrailingNoticeHold::new();
+            for chunk in std::iter::once(&notice).chain(chunks) {
+                assert_eq!(hold.push_chunk(chunk), NoticeChunkAction::Hold, "{chunk}");
+            }
+            hold.finish(true, false)
+        };
+        for chunks in [
+            &["Your quota will reset after ", "2h36m."][..],
+            &["Your quota will res", "et after 2h36m."],
+            &["Your", " limit will reset", " in", " 3", " days."],
+        ] {
+            assert!(matches!(end(chunks), TrailingNoticeEnd::ErrorNotice(said) if said.ends_with(&chunks.concat())), "{chunks:?}");
+        }
+        for chunks in [&["Hello", ". Your limit resets in 4h."][..], &["Hello", " ", "there", "\n", "\n"], &["Your quota will reset after ", "2h36m.", "Hello"]]
+        {
+            assert_eq!(end(chunks), TrailingNoticeEnd::Text(format!("{notice}{}", chunks.concat())), "{chunks:?}");
+        }
     }
 
     #[test]
@@ -3093,6 +3217,8 @@ mod tests {
                 Some(Duration::from_secs(3 * 86_400)),
             ),
             ("Usage Limit Reached\n\nYou have reached your current quota for this period.", None),
+            ("You have exhausted your quota on this model. Your quota will reset after 2h36m.", Some(Duration::from_secs(2 * 3600 + 36 * 60))),
+            ("Weekly limit reached. Resets after 1h2m3.5s", Some(Duration::from_secs(3600 + 2 * 60 + 3))),
         ] {
             match classify_acp_error(msg, None) {
                 AcpSessionError::Provider(err) => {
@@ -3107,6 +3233,17 @@ mod tests {
                 }
                 other => panic!("expected QuotaExhausted for {msg}, got {other:?}"),
             }
+        }
+
+        // A rate limit keeps the reset it names: the route goes back to this account then, not a minute later.
+        match classify_acp_error("RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 2h36m.", None) {
+            AcpSessionError::Provider(err) => {
+                assert_eq!((err.kind, err.quota_scope), (ErrorKind::RateLimited, None));
+                let named = err.reset_at.expect("the reset named").duration_since(before).unwrap();
+                assert!(named >= Duration::from_secs(9_360) && named < Duration::from_secs(9_365), "{named:?}");
+                assert_eq!(err.retry_after, None, "a wait of hours is no wait of the send loop's");
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
         }
 
         for msg in ["UNAUTHENTICATED: token expired", "Request failed (code 401)", "Authentication required", "OAuth error: invalid_grant"] {
@@ -3402,7 +3539,10 @@ mod tests {
         drop(prompt_handle);
         assert!(!lock(&pending).requests.contains_key(&prompt_id), "dropping PromptHandle must remove pending entry");
 
+        // What the process wrote before a prompt says nothing of how that prompt ends.
+        append_stderr_tail(&mut lock(&client.stderr_tail), b"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.\n");
         let first = client.prompt("s1", &[]).unwrap();
+        assert_eq!(client.stderr_tail(), "");
         let second = client.prompt("s1", &[]).unwrap();
         stdin_rx.recv().await.unwrap();
         stdin_rx.recv().await.unwrap();

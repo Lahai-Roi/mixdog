@@ -654,6 +654,14 @@ export const ProjectEditorDialog = forwardRef<ProjectEditorDialogHandle, Project
               >
                 <div className="projects-memory-editor" aria-busy={memoriesLoading}>
                   <div className={`projects-memory-viewport${memories.length || addingMemory ? '' : ' is-empty'}`}>
+                    {!memoriesLoading && memoryScope?.leftOut && (
+                      <p className="projects-memory-left-out" role="status">
+                        {t(
+                          'Saved memories do not all fit into new conversations. Not fully included: {{ids}}. Shorten or delete some to include them.',
+                          { ids: memoryScope.leftOut.map((id) => `#${id}`).join(', ') }
+                        )}
+                      </p>
+                    )}
                     {/* Add row and saved rows share one vertical shape: text on top,
                     then scope + actions on one line. */}
                     {addingMemory &&

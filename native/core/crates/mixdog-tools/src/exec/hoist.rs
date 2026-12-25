@@ -192,6 +192,53 @@ fn imports_package(body: &str) -> bool {
     false
 }
 
+/// `node -e` makes the built-in modules globals of the script, a file does not (`crypto` is another object there): whether the
+/// body uses one by its name where no declaration read before it surely binds that name. A name binds up to the end of the brackets
+/// it is declared in; a `var` or a function behind a condition may never get its value.
+fn uses_builtin_global(body: &str) -> bool {
+    // The strings of a body that gets here hold no escape, and none is a template. A comment over several lines ends a line.
+    let code = lazy_re!(r"//[^\n]*|/\*[\s\S]*?\*/|'[^'\n]*'", "g")
+        .replace_all_with(body, |m| if m.get(0).is_some_and(|text| text.contains('\n')) { "\n" } else { "''" }.to_owned());
+    let mut depth = 0_usize;
+    // Each name with the depth it is bound at, and the depth of the declaration being read.
+    let mut bound: Vec<(&str, usize)> = Vec::new();
+    let mut declaring: Option<usize> = None;
+    for token in lazy_re!(r"[A-Za-z_]\w*|[(){}\[\];\r\n]", "g").find_iter(&code) {
+        let (before, after) = (mixdog_js::js_trim_end(&code[..token.start]), mixdog_js::js_trim_start(&code[token.end..]));
+        let opens_statement = before.is_empty() || before.ends_with([';', '{', '}']);
+        let name = &code[token];
+        match name {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                bound.retain(|&(_, at)| at <= depth);
+                declaring = declaring.filter(|&at| at <= depth);
+            }
+            ";" => declaring = None,
+            // Without a semicolon the declaration may end with its line, unless a comma or an open bracket carries it on.
+            "\r" | "\n" if !before.ends_with(',') => declaring = declaring.filter(|&at| at < depth),
+            "const" | "let" => declaring = Some(depth),
+            "var" => declaring = opens_statement.then_some(depth),
+            _ => {}
+        }
+        // `console` and `process` are the same in a file.
+        let global = NODE_BUILTINS.contains(&name) && !name.starts_with('_') && !matches!(name, "console" | "process");
+        let property = before.ends_with('.') && !before.ends_with("...") || before.ends_with(['{', ',']) && after.starts_with(':');
+        if !global || property || bound.iter().any(|&(known, _)| known == name) {
+            continue;
+        }
+        let valued = lazy_re!(r"^=[^=>]", "").is_match(after);
+        let variable = declaring == Some(depth)
+            && (lazy_re!(r"\b(?:const|let)$", "").is_match(before) || valued && (before.ends_with(',') || lazy_re!(r"\bvar$", "").is_match(before)));
+        if !variable && !lazy_re!(r"(?:^|[;{}])\s*(?:function|class)$|\bimport\s*(?:(?:\w+\s*,\s*)?\*\s*as)?$", "").is_match(before) {
+            return true;
+        }
+        bound.push((name, depth));
+    }
+    // A bracket in a regular expression leaves the depths of the names unsure.
+    depth != 0 && !bound.is_empty()
+}
+
 /// The hoisted file's extension and the interpreter flags that survive (`--input-type` only
 /// describes an inline body).
 fn file_shape(exe: &str, raw_flags: &str) -> (&'static str, String) {
@@ -372,7 +419,7 @@ pub async fn plan_inline_script_hoist(command: &str, powershell: bool, syntax: &
         return Ok(None);
     }
     let is_node = exe.to_lowercase().starts_with("node");
-    if is_node && imports_package(body) {
+    if is_node && (imports_package(body) || uses_builtin_global(body)) {
         return Ok(None);
     }
     if is_node && !lazy_re!(r"--input-type=module", "").is_match(raw_flags) && node_body_needs_module_syntax(body, syntax, thread).await? {
@@ -558,6 +605,44 @@ mod tests {
             ] {
                 assert_eq!(hoisted(command, powershell).await, None, "{command:?} powershell={powershell}");
             }
+        }
+    }
+
+    /// `node -e` has the built-in modules as globals, a file has not: a script that uses one without loading it stays inline.
+    #[tokio::test]
+    async fn a_script_that_uses_a_built_in_module_it_did_not_load_stays_inline() {
+        for command in [
+            "node -e \"console.log(fs.readFileSync('x', 'utf8'))\"",
+            "node -e \"console.log(os.cpus().length)\"",
+            "node -e \"console.log(crypto.randomBytes(4).toString('hex'))\"",
+            "node -e \"const {join} = path; console.log(join('a', 'b'))\"",
+            "node -e \"child_process.execSync('dir')\"",
+            "node -e \"if (fs == null) process.exit(1)\"",
+            "node -e \"// what's there\nconsole.log({...fs, path: 'x'})\"",
+            // Bound in another scope, or perhaps not at all.
+            "node -e \"if (false) { const fs = null } console.log(fs.existsSync('.'))\"",
+            "node -e \"const f = () => { let fs = 1, os = 2; return fs + os }; console.log(os.cpus())\"",
+            "node -e \"for (const url of ['a']) console.log(1); console.log(url.parse('x'))\"",
+            "node -e \"const f = function url() {}; console.log(url.parse('x'))\"",
+            "node -e \"let a; if (false) a = 1, url = 2; console.log(url.parse('x'))\"",
+            "node -e \"const mock = false\nif (mock) x = 1, fs = null; console.log(fs.existsSync('.'))\"",
+            "node -e \"const mock = false /* no\nmock */ if (mock) x = 1, fs = null; console.log(fs.existsSync('.'))\"",
+            "node -e \"if (false) var os = 1; console.log(os.cpus())\"",
+            "node -e \"var os; console.log(os.cpus())\"",
+            "node -e \"if (false) { const fs = /{/ } console.log(fs.existsSync('.'))\"",
+        ] {
+            assert_eq!(hoisted(command, true).await, None, "{command:?}");
+        }
+        for command in [
+            "node -e \"const fs = require('fs'); console.log(fs.readFileSync('x'))\"",
+            "node -e \"const a = 1, os = require('os'); console.log(a, os.cpus())\"",
+            "node -e \"const a = {\n  b: 1\n}, fs = require('fs'),\r\n  os = require('os')\nconsole.log(a, fs, os)\"",
+            "node -e \"console.log(process.cwd(), a.path, 'fs', {url: 1, os: 2}) // no fs\"",
+            "node --input-type=module -e \"import fs from 'fs'; import * as os from 'os'; console.log(fs, os)\"",
+            "node -e \"(async () => { const fs = require('fs'); if (fs) { console.log(fs.readFileSync('x')) } })()\"",
+            "node -e \"var fs = require('fs'), os = require('os'); function url() {} console.log(fs, os, url)\"",
+        ] {
+            assert!(hoisted(command, true).await.is_some(), "{command:?}");
         }
     }
 

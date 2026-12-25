@@ -2070,7 +2070,7 @@ async fn delayed_usage_update_preserves_unreflected_appended_and_triggers_at_con
     );
     reply.context_reported(&Value::Null, Some((5, ContextUse { used: 40_000, size: 256_000 })), true).await.expect("context_reported");
     assert!(
-        matches!(reply.mid_turn_compact, Some(MidTurnCompact::Withdrawn)),
+        matches!(reply.mid_turn_compact, Some(MidTurnCompact::Withdrawn { .. })),
         "real self-compaction below trigger must withdraw Cancelling: {:?}",
         reply.mid_turn_compact
     );
@@ -2809,15 +2809,25 @@ async fn tool_answer_stays_plain_when_user_message_is_queued() {
 /// settle, and records the prioritized `QueuedId` in `context.send_now` with `stop_reason: "cancelled"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_now_prioritize_cancels_active_prompt_waits_for_settle_and_records_qid() {
-    check_send_now_cancel(true).await;
+    check_send_now_cancel(Some("cancelled")).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn send_now_retires_an_agent_that_ignores_cancel_and_records_qid() {
-    check_send_now_cancel(false).await;
+    check_send_now_cancel(None).await;
 }
 
-async fn check_send_now_cancel(answer_cancel: bool) {
+/// An answer the agent finished as the send-now's cancel was on its way to it is the turn's, and is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_now_keeps_an_answer_the_agent_finished_as_it_was_cancelled() {
+    check_send_now_cancel(Some("end_turn")).await;
+}
+
+/// `stop_reason`: what the agent closes the prompt with once it is told to cancel; `None` leaves it open.
+async fn check_send_now_cancel(stop_reason: Option<&'static str>) {
+    let answer_cancel = stop_reason.is_some();
+    let finished = stop_reason == Some("end_turn");
+    let said = if finished { "The finished answer." } else { "The request was cancelled by the client." };
     use mixdog_core_api::ThreadHandle;
     use mixdog_core_api::call::CallContext;
     use mixdog_core_api::call::CoreRequest;
@@ -2864,10 +2874,10 @@ async fn check_send_now_cancel(answer_cancel: bool) {
                     // Agent echoes a cancel acknowledgement chunk before closing the prompt.
                     session_agent.take(agent_says(json!({
                         "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "The request was cancelled by the client." }
+                        "content": { "type": "text", "text": said }
                     })));
-                    if answer_cancel {
-                        session_agent.take(prompt_ends(prompt_id, "cancelled"));
+                    if let Some(stop_reason) = stop_reason {
+                        session_agent.take(prompt_ends(prompt_id, stop_reason));
                     }
                     written
                 });
@@ -2930,46 +2940,145 @@ async fn check_send_now_cancel(answer_cancel: bool) {
     }
     assert_eq!(observed_send_now.lock().unwrap().as_ref().map(|q| q.as_str()), Some(qid.as_str()), "send_now slot must record the prioritized queuedId");
     let end = observed_end.lock().unwrap().clone().expect("turn end");
+    let shown = if finished { said } else { "" };
     assert!(
-        matches!(end, TurnEnd::Completed { ref text, ref stop_reason, .. } if stop_reason.as_deref() == Some("cancelled") && text.is_empty()),
-        "send-now cancel must settle cleanly without surfacing cancel-ack text: {end:?}"
+        matches!(end, TurnEnd::Completed { ref text, ref stop_reason, .. } if stop_reason.as_deref() == Some("cancelled") && text == shown),
+        "send-now cancel must settle cleanly with a finished answer and without the cancel-ack text: {end:?}"
     );
     directory.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn mid_turn_rollover_retires_an_agent_that_ignores_cancel_even_after_withdrawal() {
-    for withdraw in [false, true] {
-        let (session, mut written, _events, _incoming) = interactive_session().await;
-        let mut ctx = test_context(CancellationToken::new());
-        let left_behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        ctx.mid_turn_compaction = Some(MidTurnCompaction { trigger: Arc::new(|_| Some(500)), after_rollover: false, left_behind: left_behind.clone() });
-        let agent = async {
-            assert_eq!(written.recv().await.unwrap()["method"], "session/prompt");
-            session.take(agent_says(json!({
-                "sessionUpdate": "tool_call", "toolCallId": "r1", "title": "Read a.txt", "kind": "read", "status": "in_progress"
-            })));
-            session.take(context_report(900));
-            session.take(agent_says(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed" })));
-            assert_eq!(written.recv().await.unwrap()["method"], "session/cancel");
-            if withdraw {
+/// How the agent of [`rolled_over`] goes on once its prompt is cancelled for a rollover.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AfterCancel {
+    Silent,
+    /// Reports a context below the trigger, then nothing.
+    Withdrawn,
+    /// Ends a call and answers the cancel, while the turn stores that call's row until past the grace.
+    AnswersABusyTurn,
+    /// Had finished its answer before it read the cancel.
+    HadFinished,
+    /// As `HadFinished`, a call of a Mixdog tool having been refused for the rollover meanwhile.
+    HadFinishedRefused,
+    /// Begins its answer within the grace and finishes it once the turn stopped waiting.
+    FinishesLate,
+    /// As `FinishesLate`, a call of a Mixdog tool having been refused meanwhile.
+    FinishesLateRefused,
+}
+
+/// The end of a turn whose prompt is cancelled for a rollover, its session, whether the turn left that behind, and how many
+/// more cancels the agent was sent.
+async fn rolled_over(after: AfterCancel) -> (TurnEnd, Arc<AgentSession>, bool, usize) {
+    let (session, mut written, _events, _incoming) = interactive_session().await;
+    let mut ctx = test_context(CancellationToken::new());
+    let left_behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    ctx.mid_turn_compaction = Some(MidTurnCompaction { trigger: Arc::new(|_| Some(500)), after_rollover: false, left_behind: left_behind.clone() });
+    let call =
+        |id: &str, status: &str| agent_says(json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "Read a.txt", "kind": "read", "status": status }));
+    let says = |text: &str| agent_says(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }));
+    let agent = async {
+        let prompt = written.recv().await.unwrap();
+        assert_eq!(prompt["method"], "session/prompt");
+        let prompt = prompt["id"].as_u64().expect("the prompt's id");
+        session.take(call("r1", "in_progress"));
+        session.take(context_report(900));
+        session.take(agent_says(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed" })));
+        assert_eq!(written.recv().await.unwrap()["method"], "session/cancel");
+        match after {
+            AfterCancel::Silent => {}
+            AfterCancel::Withdrawn => {
                 session.take(context_report(100));
             }
-        };
-        let turn = run(&session, Arc::new(CloseProbeSurface::new(None, None)), hi(), ctx);
-        let (end, ()) = mixdog_rt::time::timeout(crate::agents::CANCEL_CLOSE_GRACE * 2, async { tokio::join!(turn, agent) })
-            .await
-            .expect("compaction stuck waiting for cancel");
-        if withdraw {
-            assert!(matches!(end, TurnEnd::CompactionWithdrawn { .. }), "{end:?}");
-        } else {
-            assert!(matches!(end, TurnEnd::CompactNeeded { due, effective_window: 1000, .. } if due.used == 900 && due.trigger == 500), "{end:?}");
+            AfterCancel::AnswersABusyTurn => {
+                session.take(call("r2", "completed"));
+                session.take(says("The request was cancelled by the client."));
+                session.take(prompt_ends(prompt, "cancelled"));
+            }
+            AfterCancel::HadFinished | AfterCancel::HadFinishedRefused => {
+                if after == AfterCancel::HadFinishedRefused {
+                    let (answer, _) = tokio::sync::oneshot::channel();
+                    session.take(Incoming::Tool(ToolAsk { name: "read".into(), arguments: json!({}), received: tokio::time::Instant::now(), answer }));
+                }
+                session.take(says("The finished "));
+                session.take(says("answer."));
+                session.take(prompt_ends(prompt, "end_turn"));
+            }
+            AfterCancel::FinishesLate | AfterCancel::FinishesLateRefused => {
+                session.take(says("The finished "));
+                while !session.holds_cancelled_prompt() {
+                    mixdog_rt::time::sleep(Duration::from_millis(10)).await;
+                }
+                if after == AfterCancel::FinishesLateRefused {
+                    let (answer, _) = tokio::sync::oneshot::channel();
+                    session.take(Incoming::Tool(ToolAsk { name: "read".into(), arguments: json!({}), received: tokio::time::Instant::now(), answer }));
+                }
+                session.take(says("answer."));
+                session.take(prompt_ends(prompt, "end_turn"));
+            }
         }
-        assert_eq!(cancels_among(&mut written), 0, "the agent is told to cancel once");
-        assert!(left_behind.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.holds_cancelled_prompt());
-        assert!(session.gone().is_cancelled());
+    };
+    let grace = crate::agents::CANCEL_CLOSE_GRACE;
+    let commit_delay = if after == AfterCancel::AnswersABusyTurn { grace * 2 } else { Duration::ZERO };
+    let surface = TestApproveSurface { commit_delay, ..TestApproveSurface::new(|| ApprovalResolution::Unavailable { at: 0 }) };
+    let turn = run(&session, Arc::new(surface), hi(), ctx);
+    let (end, ()) = mixdog_rt::time::timeout(grace * 20, async { tokio::join!(turn, agent) }).await.expect("compaction stuck waiting for cancel");
+    let cancels = cancels_among(&mut written);
+    (end, session, left_behind.load(std::sync::atomic::Ordering::SeqCst), cancels)
+}
+
+/// An agent that ignores the rollover's cancel does not hold the turn, which goes on to the summary; the agent's session stays
+/// until that stands, for a turn that gets none.
+#[tokio::test(start_paused = true)]
+async fn mid_turn_rollover_goes_on_past_an_agent_that_ignores_cancel_even_after_withdrawal() {
+    for (after, used) in [(AfterCancel::Silent, 900), (AfterCancel::Withdrawn, 100)] {
+        let (end, session, left_behind, cancels) = rolled_over(after).await;
+        assert!(matches!(end, TurnEnd::CompactNeeded { due, effective_window: 1000, .. } if due.used == used && due.trigger == 500), "{end:?}");
+        assert_eq!(cancels, 0, "the agent is told to cancel once");
+        assert!(!left_behind && session.holds_cancelled_prompt() && !session.gone().is_cancelled(), "{after:?}");
     }
+}
+
+/// What the agent sent within the cancel's grace is read, though the turn was busy past it: its answer closed the prompt.
+#[tokio::test(start_paused = true)]
+async fn an_answer_of_the_cancel_sent_in_time_counts_though_the_turn_was_busy_past_the_grace() {
+    let (end, session, left_behind, _) = rolled_over(AfterCancel::AnswersABusyTurn).await;
+    assert!(matches!(end, TurnEnd::CompactNeeded { due, .. } if due.used == 900), "{end:?}");
+    assert!(!left_behind && !session.holds_cancelled_prompt() && !session.gone().is_cancelled());
+}
+
+/// The agent had finished its answer when the rollover's cancel reached it: the turn ends with that answer, and the agent's
+/// session goes on unless a call was refused in it for the rollover.
+#[tokio::test(start_paused = true)]
+async fn an_answer_finished_as_the_rollover_cancelled_it_is_the_turns_answer() {
+    for after in [AfterCancel::HadFinished, AfterCancel::HadFinishedRefused] {
+        let (end, session, left_behind, _) = rolled_over(after).await;
+        assert!(
+            matches!(&end, TurnEnd::Completed { text, stop_reason, .. } if text == "The finished answer." && stop_reason.as_deref() == Some("end_turn")),
+            "{after:?}: {end:?}"
+        );
+        assert_eq!(left_behind, after == AfterCancel::HadFinishedRefused, "{after:?}");
+        assert!(!session.gone().is_cancelled());
+    }
+}
+
+/// An answer the agent finishes only after the turn stopped waiting for the rollover's cancel is kept in full for a turn that
+/// shows it, unless the agent was refused something in it.
+#[tokio::test(start_paused = true)]
+async fn an_answer_finished_after_the_cancels_grace_is_kept_for_the_turn() {
+    let (end, session, left_behind, _) = rolled_over(AfterCancel::FinishesLate).await;
+    assert!(matches!(end, TurnEnd::CompactNeeded { .. }), "{end:?}");
+    assert!(!left_behind && !session.holds_cancelled_prompt());
+    let late = session.take_late_answer().expect("the late answer");
+    let surface = TestApproveSurface::new(|| ApprovalResolution::Unavailable { at: 0 });
+    let end = run(&session, Arc::new(surface), Ask::Answered(late), test_context(CancellationToken::new())).await;
+    assert!(
+        matches!(&end, TurnEnd::Completed { text, stop_reason, .. } if text == "The finished answer." && stop_reason.as_deref() == Some("end_turn")),
+        "{end:?}"
+    );
+    assert!(!session.holds_cancelled_prompt(), "the agent takes the next prompt");
+
+    let (_, session, _, _) = rolled_over(AfterCancel::FinishesLateRefused).await;
+    assert!(session.take_late_answer().is_none());
 }
 
 /// The `session/cancel` messages among what was written and not read yet.

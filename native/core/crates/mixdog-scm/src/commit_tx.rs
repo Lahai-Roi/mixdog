@@ -21,7 +21,10 @@ use tokio_util::sync::CancellationToken;
 use crate::engine::COMMIT_SCRATCH_PREFIX;
 use crate::engine::Repo;
 use crate::error::ScmFailure;
+use crate::git::PATHSPECS_ON_STDIN;
 use crate::git::RunOptions;
+use crate::git::literal;
+use crate::git::literal_list;
 use crate::git::nul_records;
 use crate::inspect::status::GitFileEntry;
 use crate::repo::on_lane;
@@ -29,10 +32,6 @@ use crate::repo::on_lane;
 /// The hooks git runs for `commit -m`, in git's own order.
 const COMMIT_HOOKS: [&str; 4] = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
 const CLEANUP_MODES: [&str; 5] = ["strip", "whitespace", "verbatim", "scissors", "default"];
-
-fn literal(path: &str) -> String {
-    format!(":(literal){path}")
-}
 
 fn comparable(path: &str) -> Cow<'_, str> {
     let already_normal =
@@ -45,19 +44,23 @@ fn comparable(path: &str) -> Cow<'_, str> {
 }
 
 fn assert_commit_path(path: &str) -> Result<(), ScmFailure> {
-    // Argument-injection guard on the caller's exact bytes: a pathspec may never read as an
-    // option, an absolute or drive path, a traversal, or a NUL-spliced value.
+    // Guard on the caller's exact bytes: never an absolute or drive path, a traversal, or a NUL-spliced value. A leading `-`
+    // is a file name: every path reaches git as a literal pathspec or over its input.
     let drive = path.len() >= 3 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':' && matches!(path.as_bytes()[2], b'/' | b'\\');
-    if path.starts_with('-')
-        || path.contains('\0')
-        || path.starts_with(['/', '\\'])
-        || Path::new(path).is_absolute()
-        || drive
-        || path.split(['/', '\\']).any(|part| part == "..")
-    {
+    if path.contains('\0') || path.starts_with(['/', '\\']) || Path::new(path).is_absolute() || drive || path.split(['/', '\\']).any(|part| part == "..") {
         return Err(ScmFailure::invalid("paths", format!("a repository-relative path, not {path}")));
     }
     Ok(())
+}
+
+/// The folders above `path`, topmost first.
+fn folders_of(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(slash, _)| &path[..slash])
+}
+
+/// Whether both names lead to one file; blocking.
+pub(crate) fn same_file(first: &Path, second: &Path) -> bool {
+    matches!((std::fs::canonicalize(first), std::fs::canonicalize(second)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn within_selection(prefixes: &[String], path: &str) -> bool {
@@ -386,11 +389,12 @@ mod tests {
     }
 
     #[test]
-    fn option_like_and_traversing_paths_are_refused() {
-        for bad in ["-x", "../x", "a/../b", "/abs", "C:\\x", "a\0b"] {
+    fn absolute_and_traversing_paths_are_refused() {
+        for bad in ["../x", "a/../b", "/abs", "C:\\x", "a\0b"] {
             assert!(assert_commit_path(bad).is_err(), "{bad}");
         }
         assert!(assert_commit_path("src/ok.rs").is_ok());
+        assert!(assert_commit_path("-x").is_ok());
     }
 
     /// `mkdtemp(<root>/mixdog-commit-<pid>-XXXXXX)`: the owner's pid, then six alphanumerics;
@@ -483,27 +487,27 @@ impl Repo {
         Ok(output.success() && !output.stdout_text().trim().is_empty())
     }
 
-    /// `existsInsideWorktree`: asks git for the work-tree root each time (git-commit-transaction.ts), and answers whether `path`
-    /// lies under it and exists. A git that cannot name a root is "not inside".
-    async fn inside_worktree(&self, path: &str) -> Result<bool, ScmFailure> {
-        let root = match self.scm.git.run(&self.cancel, &self.cwd, &["rev-parse", "--show-toplevel"]).await {
-            Ok(text) => text.trim().to_owned(),
-            Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
-            Err(_) => String::new(),
-        };
-        if root.is_empty() {
-            return Ok(false);
+    /// The work-tree root git names, empty when it names none.
+    async fn named_root(&self) -> Result<String, ScmFailure> {
+        match self.scm.git.run(&self.cancel, &self.cwd, &["rev-parse", "--show-toplevel"]).await {
+            Ok(text) => Ok(text.trim().to_owned()),
+            Err(ScmFailure::Cancelled) => Err(ScmFailure::Cancelled),
+            Err(_) => Ok(String::new()),
         }
-        let absolute: PathBuf = Path::new(&root).join(path).components().collect();
+    }
+
+    /// `existsInsideWorktree`: whether `path` lies under `root` ([`Self::named_root`]) and exists. No root is "not inside".
+    fn inside_worktree(root: &str, path: &str) -> bool {
+        if root.is_empty() {
+            return false;
+        }
+        let absolute: PathBuf = Path::new(root).join(path).components().collect();
         let comparable_text = |text: &str| {
             let normalized = text.replace('\\', "/");
             if cfg!(windows) { normalized.to_lowercase() } else { normalized }
         };
-        let prefix = format!("{}/", comparable_text(&root).trim_end_matches('/'));
-        if !comparable_text(&absolute.to_string_lossy()).starts_with(&prefix) {
-            return Ok(false);
-        }
-        Ok(absolute.exists())
+        let prefix = format!("{}/", comparable_text(root).trim_end_matches('/'));
+        comparable_text(&absolute.to_string_lossy()).starts_with(&prefix) && absolute.exists()
     }
 
     /// Commits `paths` with `message`; the result is git's one-line summary.
@@ -556,9 +560,10 @@ impl Repo {
 
     async fn resolve_addable(&self, requested: &[&String]) -> Result<(Vec<String>, Vec<String>), ScmFailure> {
         let specs = self.resolve_selection(requested).await?;
+        let root = self.named_root().await?;
         let mut addable = Vec::new();
         for spec in &specs {
-            if self.inside_worktree(spec).await? || self.in_head(spec).await? {
+            if Self::inside_worktree(&root, spec) || self.in_head(spec).await? {
                 addable.push(spec.clone());
             } else if !self.in_index(spec).await? {
                 return Err(not_in_repository(std::slice::from_ref(spec)));
@@ -637,7 +642,7 @@ impl Repo {
                     }
                 }
             }
-            if matched.is_empty() && self.inside_worktree(raw).await? {
+            if matched.is_empty() && Self::inside_worktree(&self.named_root().await?, raw) {
                 matched = (*raw).clone();
             }
             if matched.is_empty() {
@@ -794,7 +799,7 @@ impl Repo {
         } else {
             (head.iter().cloned().collect(), Vec::new(), message.to_owned())
         };
-        let prefixes: Vec<String> = specs.iter().map(|spec| comparable(spec).into_owned()).collect();
+        let mut prefixes: Vec<String> = specs.iter().map(|spec| comparable(spec).into_owned()).collect();
         let index_before = self.index_snapshot().await?;
         // A killed commit never ran its cleanup: every commit sweeps the dead processes' leftovers.
         self.scm.sweep_commit_scratch(&self.cancel).await?;
@@ -807,13 +812,16 @@ impl Repo {
             None => vec!["read-tree", "--empty"],
         };
         git.text(&self.cancel, &root, &read_tree, &scratch_options).await?;
+        let (old_names, new_names) = self.commit_case_renames(addable, &index_before, &scratch_options).await?;
+        let addable: Vec<&String> = addable.iter().filter(|path| !old_names.contains(path) && !new_names.contains(path)).collect();
+        // Picking the new name picks the rename.
+        prefixes.extend(old_names.iter().map(|path| comparable(path).into_owned()));
         if !addable.is_empty() {
             // `--all` so a deleted selection records its removal, `--force` so a deliberately
             // selected ignored file is not skipped.
-            let specs_literal: Vec<String> = addable.iter().map(|path| literal(path)).collect();
-            let mut args = vec!["add", "--all", "--force", "--"];
-            args.extend(specs_literal.iter().map(String::as_str));
-            git.text(&self.cancel, &root, &args, &scratch_options).await?;
+            let args = [&["add", "--all", "--force"][..], &PATHSPECS_ON_STDIN].concat();
+            let options = RunOptions { input: Some(literal_list(addable)), ..scratch_options.clone() };
+            git.text(&self.cancel, &root, &args, &options).await?;
         }
         self.hook(&index_file, hooks, "pre-commit", &[], false).await?;
         let prepare_args: &[&str] = if reuse_message { &["commit", "HEAD"] } else { &["message"] };
@@ -872,6 +880,55 @@ impl Repo {
         ))
     }
 
+    /// Moves the scratch index to the user's spelling of the files renamed by letter case alone, and answers the old and the new
+    /// names. Where file names ignore case, `add` keeps the spelling the index has for the file, and for a folder as long as one
+    /// file of it stays, so the rename would never be part of the commit; `update-index` takes the name it is given. A new file
+    /// in a folder renamed that way is among the new names for the same reason.
+    async fn commit_case_renames(
+        &self,
+        addable: &[String],
+        user_index: &HashMap<String, String>,
+        scratch: &RunOptions,
+    ) -> Result<(Vec<String>, Vec<String>), ScmFailure> {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return Ok(Default::default());
+        }
+        let git = &self.scm.git;
+        let root = self.root()?.to_path_buf();
+        let listing = git.text(&self.cancel, &root, &["ls-files", "-z"], scratch).await?;
+        let committed: HashSet<&str> = nul_records(&listing).collect();
+        // A name HEAD has is no new spelling: on a disk that tells case apart, `Foo` and `foo` may both be files.
+        let fresh: Vec<&String> = addable.iter().filter(|path| !committed.contains(path.as_str())).collect();
+        if fresh.is_empty() {
+            return Ok(Default::default());
+        }
+        let staged: HashMap<String, &String> = fresh.iter().filter(|path| user_index.contains_key(**path)).map(|path| (path.to_lowercase(), *path)).collect();
+        let pairs: Vec<(String, String)> = committed
+            .iter()
+            .filter(|path| !user_index.contains_key(**path))
+            .filter_map(|path| staged.get(&path.to_lowercase()).map(|name| ((*path).to_owned(), (*name).clone())))
+            .collect();
+        let place = root.clone();
+        let one_file = move || pairs.into_iter().filter(|(old, new)| same_file(&place.join(old), &place.join(new))).unzip::<_, _, Vec<_>, Vec<_>>();
+        let (old, mut new) = on_lane(self.scm.lane, &self.cancel, one_file).await?;
+        let committed_folders: HashSet<&str> = committed.iter().copied().flat_map(folders_of).collect();
+        let committed_lower: HashSet<String> = committed_folders.iter().map(|folder| folder.to_lowercase()).collect();
+        let user_folders: HashSet<&str> = user_index.keys().flat_map(|path| folders_of(path)).collect();
+        let respelled = |folder: &str| user_folders.contains(folder) && !committed_folders.contains(folder) && committed_lower.contains(&folder.to_lowercase());
+        let beside: Vec<String> =
+            fresh.into_iter().filter(|path| !new.contains(path) && folders_of(path).any(respelled) && !root.join(path).is_dir()).cloned().collect();
+        new.extend(beside);
+        for (mode, names) in [(&["--force-remove"][..], &old), (&["--add", "--remove"][..], &new)] {
+            if !names.is_empty() {
+                let args = [&["update-index"][..], mode, &["-z", "--stdin"][..]].concat();
+                let input = names.iter().flat_map(|path| format!("{path}\0").into_bytes()).collect();
+                let options = RunOptions { input: Some(input), ..scratch.clone() };
+                git.text(&self.cancel, &root, &args, &options).await?;
+            }
+        }
+        Ok((old, new))
+    }
+
     /// The message hooks git runs for `commit -m`, through the file git uses so a hook that
     /// rewrites `$1` is honoured.
     async fn message_through_hooks(&self, index_file: &Path, hooks: bool, message: &str, prepare_args: &[&str]) -> Result<String, ScmFailure> {
@@ -913,10 +970,9 @@ impl Repo {
         .await
         .map_err(|failure| failure.to_string())?
         .map_err(|error| error.to_string())?;
-        let specs: Vec<String> = refreshable.iter().map(|path| literal(path)).collect();
-        let mut args = vec!["reset", "--quiet", commit, "--"];
-        args.extend(specs.iter().map(String::as_str));
-        let options = RunOptions { index_file: Some(staging.to_path_buf()), ..RunOptions::default() };
+        let args = [&["reset", "--quiet"][..], &PATHSPECS_ON_STDIN, &[commit]].concat();
+        let input = Some(literal_list(refreshable.iter().copied()));
+        let options = RunOptions { index_file: Some(staging.to_path_buf()), input, ..RunOptions::default() };
         self.scm.git.text(&self.cancel, self.root().map_err(|failure| failure.to_string())?, &args, &options).await.map_err(|failure| failure.to_string())?;
         #[cfg(test)]
         commit_gate::between_read_and_replace(&self.identity.git_dir).await;

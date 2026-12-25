@@ -241,8 +241,12 @@ fn test_success_summary(command: &str, stdout: &str) -> Option<String> {
         .or_else(|| dotnet_test_success_summary(stdout))
 }
 
+/// Like a test's summary, only for a build whose output is all there is ([`status_owning_command`]).
 fn build_success_summary(command: &str, text: &str) -> Option<String> {
     let cmd = js_trim(command);
+    if !status_owning_command(cmd) {
+        return None;
+    }
     if lazy_re!(r"^cargo\s+(?:build|check)(?:\s|$)", "i").is_match(cmd) {
         if lazy_re!(r"(?:^|\n)\s*(?:warning|error):|\bfailed\b", "im").is_match(text) {
             return None;
@@ -253,8 +257,8 @@ fn build_success_summary(command: &str, text: &str) -> Option<String> {
     }
     if lazy_re!(r"^dotnet\s+build(?:\s|$)", "i").is_match(cmd) {
         if !lazy_re!(r"Build succeeded\.", "i").is_match(text)
-            || !lazy_re!(r"0 Warning\(s\)", "i").is_match(text)
-            || !lazy_re!(r"0 Error\(s\)", "i").is_match(text)
+            || !lazy_re!(r"\b0 Warning\(s\)", "i").is_match(text)
+            || !lazy_re!(r"\b0 Error\(s\)", "i").is_match(text)
         {
             return None;
         }
@@ -344,6 +348,25 @@ mod tests {
         // A pipeline hands back someone else's exit status.
         assert!(super::plan("cargo test | tail", &out, "", &ok()).is_none());
         assert!(super::plan("cargo test", &out, "", &Outcome { exit_code: Some(1), ..ok() }).is_none());
+    }
+
+    /// A build's summary stands only for the build's own output, and only for a build that had nothing to say.
+    #[test]
+    fn a_build_summary_replaces_no_other_output_and_no_warnings() {
+        let lines: String = (0..60).map(|i| format!("   Compiling crate_{i} v0.1.0\n")).collect();
+        let cargo = format!("{lines}    Finished `dev` profile [unoptimized] target(s) in 3.21s\n");
+        let dotnet = |warnings: u32| format!("{lines}Build succeeded.\n    {warnings} Warning(s)\n    0 Error(s)\n");
+        let summary = |command: &str, out: &str| plan(command, out, "", &ok()).map(|plan| plan.stdout);
+        assert_eq!(summary("cargo build 2>&1", &cargo).as_deref(), Some("Cargo build: succeeded in 3.21s"));
+        assert_eq!(summary("dotnet build", &dotnet(0)).as_deref(), Some(".NET build: succeeded with 0 warnings"));
+        for command in ["cargo build 2>&1; type notes.txt", "cargo check 2>&1 && cargo tree", "cargo build 2>&1 | cat"] {
+            assert_eq!(summary(command, &format!("{cargo}the notes\n")), None, "{command}");
+        }
+        assert_eq!(summary("dotnet build; type notes.txt", &format!("{}the notes\n", dotnet(0))), None);
+        for warnings in [1, 10, 120] {
+            assert_eq!(summary("dotnet build", &dotnet(warnings)), None, "{warnings} warnings");
+        }
+        assert_eq!(summary("dotnet build", &dotnet(0).replace("0 Error(s)", "10 Error(s)")), None);
     }
     #[test]
     fn json_loses_only_its_whitespace_and_repeated_lines_fold() {

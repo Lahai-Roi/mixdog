@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde_json::Value;
 
 use crate::memory::error::Result;
+use crate::memory::fts_query::{FtsQuery, fts_query};
 use crate::memory::ingest_shape::{normalize_ingest_role, session_message_content_for_ingest, should_exclude_ingest_message, stable_session_source_ref};
 use crate::memory::pg::db::{Db, transaction};
-use crate::memory::query_terms::build_fts_prefix_query;
 
 const DDL: &str = "
 CREATE SCHEMA IF NOT EXISTS session_search;
@@ -39,6 +39,7 @@ const RECORD_STAMP: &str = "INSERT INTO session_search.backfill (session_id, sta
     ON CONFLICT (session_id) DO UPDATE SET stamp = EXCLUDED.stamp";
 const SNIPPET_START: char = '\u{2}';
 const SNIPPET_STOP: char = '\u{3}';
+const SNIPPET_WORDS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRow {
@@ -403,34 +404,49 @@ impl SessionSearchDb {
         self.search_excluding(query, limit, &[]).await
     }
 
-    /// [`Self::search`] that never answers the sessions of `excluded`, left out before the limit.
+    /// [`Self::search`] that never answers the sessions of `excluded`, left out before the limit. A session that holds a word of the query only
+    /// inside a longer word ("검색" in "세션검색을") comes behind those that hold the words themselves.
     pub async fn search_excluding(&self, query: &str, limit: i64, excluded: &[String]) -> Result<Vec<SessionHit>> {
-        let Some(fts) = build_fts_prefix_query(query) else {
+        let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        let excluded = excluded.to_vec();
+        let mut hits = self.search_words(&fts, limit, excluded).await?;
+        let places = limit - hits.len() as i64;
+        if !fts.inside.is_empty() && places > 0 {
+            let listed: Vec<String> = excluded.iter().chain(hits.iter().map(|hit| &hit.session_id)).cloned().collect();
+            hits.extend(self.search_inside_words(&fts, places, &listed).await?);
+        }
+        Ok(hits)
+    }
+
+    /// The rows that hold more of the query's words come first: `ts_rank_cd` alone puts a row that repeats a common one of them above a
+    /// row that holds them all.
+    async fn search_words(&self, fts: &FtsQuery, limit: i64, excluded: &[String]) -> Result<Vec<SessionHit>> {
+        let words: &[String] = if fts.words.len() > 1 { &fts.words } else { &[] };
         let rows = self
             .waiting(
                 &format!(
                     "WITH q AS (SELECT to_tsquery('simple', $1) AS query),
-                     hits AS (
-                       SELECT m.session_id, m.content, m.position, ts_rank_cd(m.tsv, q.query) AS rank,
-                              row_number() OVER (
-                                PARTITION BY m.session_id
-                                ORDER BY ts_rank_cd(m.tsv, q.query) DESC, m.ordinal DESC
-                              ) AS pick
+                     words AS MATERIALIZED (SELECT to_tsquery('simple', word) AS query FROM unnest($4::text[]) AS word),
+                     found AS (
+                       SELECT m.session_id, m.ordinal, m.content, m.position, ts_rank_cd(m.tsv, q.query) AS rank,
+                              (SELECT count(*) FROM words WHERE m.tsv @@ words.query) AS held
                        FROM session_search.messages m, q
                        WHERE m.tsv @@ q.query AND NOT (m.session_id = ANY($3))
+                     ),
+                     hits AS (
+                       SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY held DESC, rank DESC, ordinal DESC) AS pick
+                       FROM found
                      )
                      SELECT hits.session_id, hits.position, hits.rank::float8 AS rank,
                             ts_headline('simple', hits.content, q.query,
-                              'StartSel={SNIPPET_START}, StopSel={SNIPPET_STOP}, MaxWords=24, MinWords=8, MaxFragments=1') AS snippet
+                              'StartSel={SNIPPET_START}, StopSel={SNIPPET_STOP}, MaxWords={SNIPPET_WORDS}, MinWords=8, MaxFragments=1') AS snippet
                      FROM hits, q
                      WHERE hits.pick = 1
-                     ORDER BY hits.rank DESC
+                     ORDER BY hits.held DESC, hits.rank DESC
                      LIMIT $2"
                 ),
-                &[&fts, &limit, &excluded],
+                &[&fts.matching, &limit, &excluded, &words],
             )
             .await?;
         Ok(rows
@@ -447,6 +463,50 @@ impl SessionSearchDb {
             })
             .collect())
     }
+
+    /// The newest sessions with a message that holds every word of the query, one of them at least inside a longer word. No index leads
+    /// there: the messages are read through.
+    async fn search_inside_words(&self, fts: &FtsQuery, limit: i64, excluded: &[String]) -> Result<Vec<SessionHit>> {
+        let words: Vec<&str> = fts.inside.iter().map(|(word, _)| word.as_str()).collect();
+        // A text is Hangul syllables only, so nothing in it is pattern syntax; the pattern of a word without one matches no message.
+        let patterns: Vec<String> = fts.inside.iter().map(|(_, text)| text.as_ref().map_or_else(String::new, |text| format!("%{text}%"))).collect();
+        let texts: Vec<&str> = fts.inside.iter().filter_map(|(_, text)| text.as_deref()).collect();
+        let rows = self
+            .waiting(
+                "WITH words AS MATERIALIZED (
+                   SELECT to_tsquery('simple', word) AS query, pattern FROM unnest($1::text[], $2::text[]) AS asked(word, pattern)
+                 ),
+                 hits AS (
+                   SELECT DISTINCT ON (m.session_id) m.source_ref, m.ts
+                   FROM session_search.messages m
+                   WHERE m.content LIKE ANY($2::text[]) AND NOT (m.session_id = ANY($3))
+                     AND NOT EXISTS (SELECT 1 FROM words WHERE NOT (m.content LIKE words.pattern OR m.tsv @@ words.query))
+                   ORDER BY m.session_id, m.ordinal DESC
+                 )
+                 SELECT m.session_id, m.position, m.content
+                 FROM (SELECT source_ref FROM hits ORDER BY ts DESC NULLS LAST LIMIT $4) AS newest JOIN session_search.messages m USING (source_ref)
+                 ORDER BY m.ts DESC NULLS LAST",
+                &[&words, &patterns, &excluded, &limit],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| SessionHit {
+                session_id: row.get("session_id"),
+                rank: 0.0,
+                snippet: words_around(row.get("content"), &texts),
+                position: row.get("position"),
+            })
+            .collect())
+    }
+}
+
+/// The words of `content` around the first that holds one of `texts` (`ts_headline` shows whole words it matched only).
+fn words_around(content: &str, texts: &[&str]) -> String {
+    let words: Vec<&str> = js_words(content).collect();
+    let at = words.iter().position(|word| texts.iter().any(|text| word.contains(text))).unwrap_or(0);
+    let start = at.saturating_sub(SNIPPET_WORDS / 2).min(words.len().saturating_sub(SNIPPET_WORDS));
+    words.iter().skip(start).take(SNIPPET_WORDS).copied().collect::<Vec<_>>().join(" ")
 }
 
 fn random_hex() -> String {

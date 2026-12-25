@@ -66,17 +66,18 @@ export function resolveEditorBackup(diskContent: string, backup: DesktopEditorBa
   const backupContent = normalizeEditorModelText(backup.content);
   const expectedContent = normalizeEditorModelText(backup.expectedContent);
   if (backupContent === savedContent || backupContent === expectedContent) {
-    return { content: savedContent, savedContent, recovery: null, discardBackup: true };
+    return { content: savedContent, savedContent, recovery: null, discardBackup: !backup.otherDevice };
   }
   const diskChanged = backup.expectedContent !== diskContent;
+  const restored = !diskChanged && !backup.otherDevice;
   return {
-    content: diskChanged ? savedContent : backupContent,
+    content: restored ? backupContent : savedContent,
     savedContent,
     recovery: {
       ...backup,
       content: backupContent,
       diskChanged,
-      restored: !diskChanged,
+      restored,
     },
     discardBackup: false,
   };

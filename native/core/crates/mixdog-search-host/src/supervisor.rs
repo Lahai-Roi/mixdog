@@ -51,10 +51,12 @@ use crate::link::Link;
 use crate::link::LinkEvent;
 use crate::stream::Event;
 use crate::stream::HostStream;
+use crate::stream::TakenNotice;
 use crate::stream::Yield;
 use crate::stream::settle_lost;
 use crate::wire::Found;
 use crate::wire::FromWorker;
+use crate::wire::Item;
 use crate::wire::PROTOCOL_VERSION;
 use crate::wire::Search;
 use crate::wire::StreamId;
@@ -285,10 +287,11 @@ impl SearchHost {
     fn open<T: Yield>(&self, open: Open) -> Box<dyn EventSource<Result<T, FsError>>> {
         let id = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
         let (sink, events) = mpsc::unbounded_channel();
-        if let Err(mpsc::error::SendError(Command::Open { sink, .. })) = self.commands.send(Command::Open { id, open, sink }) {
+        let notice = Arc::new(TakenNotice::default());
+        if let Err(mpsc::error::SendError(Command::Open { sink, .. })) = self.commands.send(Command::Open { id, open, sink, notice: Arc::clone(&notice) }) {
             settle_lost(&sink, false, None);
         }
-        Box::new(HostStream::new(id, self.commands.clone(), events))
+        Box::new(HostStream::new(id, self.commands.clone(), events, notice))
     }
 }
 
@@ -312,8 +315,9 @@ pub(crate) enum Command {
         id: StreamId,
         open: Open,
         sink: mpsc::UnboundedSender<Event>,
+        notice: Arc<TakenNotice>,
     },
-    /// The stream's consumer took its next item.
+    /// The stream's consumer took items, counted in its [`TakenNotice`].
     Taken {
         id: StreamId,
     },
@@ -354,6 +358,7 @@ impl Open {
 struct Live {
     walks: bool,
     sink: mpsc::UnboundedSender<Event>,
+    notice: Arc<TakenNotice>,
     /// Until it is sent.
     open: Option<Open>,
     /// The generation it was sent to.
@@ -501,7 +506,7 @@ impl Actor {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Open { id, open, sink } => self.open(id, open, sink),
+            Command::Open { id, open, sink, notice } => self.open(id, open, sink, notice),
             Command::Taken { id } => self.taken(id),
             Command::Close { id } => self.close_stream(id),
             Command::Release { id } => self.release(id),
@@ -509,18 +514,23 @@ impl Actor {
         }
     }
 
-    fn open(&mut self, id: StreamId, open: Open, sink: mpsc::UnboundedSender<Event>) {
+    fn open(&mut self, id: StreamId, open: Open, sink: mpsc::UnboundedSender<Event>, notice: Arc<TakenNotice>) {
         if self.closing.is_some() || self.closed.is_some() {
             return settle_lost(&sink, false, None);
         }
         self.idle = None;
-        self.streams.insert(id, Live { walks: open.walks(), sink, open: Some(open), generation: None, ended: false, closing: false });
+        self.streams.insert(id, Live { walks: open.walks(), sink, notice, open: Some(open), generation: None, ended: false, closing: false });
         self.pending.push_back(id);
     }
 
     fn taken(&mut self, id: StreamId) {
-        let Some(number) = self.streams.get(&id).and_then(|live| live.generation) else { return };
-        self.send_to(number, &ToWorker::Taken { id, items: 1 });
+        let Some(live) = self.streams.get(&id) else { return };
+        let items = live.notice.clear_and_take();
+        if let Some(number) = live.generation
+            && items > 0
+        {
+            self.send_to(number, &ToWorker::Taken { id, items });
+        }
     }
 
     fn close_stream(&mut self, id: StreamId) {
@@ -661,7 +671,7 @@ impl Actor {
             LinkEvent::Message(message) if matches!(self.current, Current::Starting(_)) => {
                 self.fail_generation(TransportError::Malformed(format!("{message:?} before Ready")));
             }
-            LinkEvent::Message(FromWorker::Item { id, item }) => self.item(id, item),
+            LinkEvent::Message(FromWorker::Items { id, items }) => self.items(id, items),
             LinkEvent::Message(FromWorker::End { id }) => self.end(id),
             LinkEvent::Message(FromWorker::Closed { id }) => self.closed_stream(id),
             LinkEvent::Eof => self.fail_generation(exit_code.map_or(TransportError::Eof, TransportError::Exited)),
@@ -690,22 +700,24 @@ impl Actor {
         }
     }
 
-    fn item(&mut self, id: StreamId, item: crate::wire::Item) {
+    fn items(&mut self, id: StreamId, items: Vec<Item>) {
         // A stream let go of may still have items on the way.
         let Some(live) = self.streams.get(&id) else { return };
-        let read = match item.read() {
-            Ok(read) => read,
-            Err(error) => return self.fail_generation(TransportError::Malformed(error)),
-        };
-        let fits = match &read {
-            Ok(Found::Entry(_)) => live.walks,
-            Ok(Found::Match(_)) => !live.walks,
-            Err(_) => true,
-        };
-        if !fits || live.ended {
-            return self.fail_generation(TransportError::Malformed(format!("an item stream {id} cannot have")));
+        let read = items.into_iter().map(|item| {
+            let read = item.read()?;
+            let fits = match &read {
+                Ok(Found::Entry(_)) => live.walks,
+                Ok(Found::Match(_)) => !live.walks,
+                Err(_) => true,
+            };
+            if fits && !live.ended { Ok(read) } else { Err(format!("an item stream {id} cannot have")) }
+        });
+        match read.collect::<Result<Vec<_>, String>>() {
+            Ok(items) => {
+                let _ = live.sink.send(Event::Items(items));
+            }
+            Err(error) => self.fail_generation(TransportError::Malformed(error)),
         }
-        let _ = live.sink.send(Event::Item(read));
     }
 
     fn end(&mut self, id: StreamId) {
@@ -902,5 +914,233 @@ impl Actor {
             }
             changed
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "the tests write their folders with blocking calls on the test thread")]
+mod tests {
+    use std::io::PipeReader;
+    use std::io::PipeWriter;
+    use std::io::Write;
+
+    use mixdog_core_api::domain::common::AbsPath;
+    use mixdog_core_api::domain::fs::SearchClass;
+    use mixdog_graph_host::frame;
+    use mixdog_workspace::localfs::QUEUE;
+    use mixdog_workspace::localfs::QUEUE_BYTES;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::worker;
+
+    async fn within<T>(future: impl Future<Output = T>) -> T {
+        mixdog_rt::time::timeout(Duration::from_secs(30), future).await.expect("the awaited event did not come")
+    }
+
+    fn needle(root: &AbsPath) -> SearchRequest {
+        SearchRequest {
+            root: root.clone(),
+            pattern: "needle".to_owned(),
+            regex: true,
+            case_sensitive: true,
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            include_hidden: true,
+            respect_ignore: false,
+            multiline: false,
+            pcre2: false,
+            binary_as_text: false,
+            limit: None,
+            first_per_file: false,
+            only_matching: false,
+            deadline: None,
+            class: SearchClass::Interactive,
+        }
+    }
+
+    fn folder(text: &str) -> (tempfile::TempDir, AbsPath) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), text).unwrap();
+        let root = AbsPath::new(dir.path().canonicalize().unwrap()).unwrap();
+        (dir, root)
+    }
+
+    /// A pipe whose messages pass `see` on their way.
+    fn tapped<M: Serialize + DeserializeOwned>(see: impl Fn(&M) + Send + 'static) -> (PipeReader, PipeWriter) {
+        let (from, near) = std::io::pipe().unwrap();
+        let (far, mut to) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            let mut messages = frame::FrameReader::new(from);
+            while let Ok(Some(message)) = messages.read::<M>() {
+                see(&message);
+                if to.write_all(&frame::encode(&message).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        (far, near)
+    }
+
+    /// A host whose helper serves on a thread of this process, and what crossed between them.
+    struct Watched {
+        host: SearchHost,
+        driver: tokio::task::JoinSet<()>,
+        serving: std::thread::JoinHandle<i32>,
+        /// The items of each [`ToWorker::Taken`].
+        taken: mpsc::UnboundedReceiver<u32>,
+        ended: mpsc::UnboundedReceiver<StreamId>,
+    }
+
+    impl Watched {
+        async fn start() -> Self {
+            let (mut watched, actor) = Self::held().await;
+            watched.driver.spawn(actor.run());
+            watched
+        }
+
+        /// The host and its supervisor, which takes no turn until it is run.
+        async fn held() -> (Self, Actor) {
+            let (take, taken) = mpsc::unbounded_channel();
+            let (end, ended) = mpsc::unbounded_channel();
+            let (helper_input, input) = tapped(move |message: &ToWorker| {
+                if let ToWorker::Taken { items, .. } = message {
+                    let _ = take.send(*items);
+                }
+            });
+            let (output, helper_output) = tapped(move |message: &FromWorker| {
+                if let FromWorker::End { id } = message {
+                    let _ = end.send(*id);
+                }
+            });
+            let (errors, _) = std::io::pipe().unwrap();
+            let serving = std::thread::spawn(move || worker::serve(helper_input, helper_output));
+            // The process the generation holds: it ends by itself, and serves nothing.
+            let (child, _) = OwnedChild::spawn(&OwnedCommand::new(std::env::current_exe().unwrap()).arg("--list")).await.unwrap();
+
+            let (commands, received) = mpsc::unbounded_channel();
+            let (events_tx, events) = mpsc::unbounded_channel();
+            let (status_tx, status) = watch::channel(HostStatus::ABSENT);
+            let mut actor = Actor {
+                command: OwnedCommand::new("unused"),
+                idle_after: IDLE,
+                exit_limit: Duration::from_secs(30),
+                clock: Arc::new(RuntimeClock),
+                observer: None,
+                commands: received,
+                events,
+                events_tx,
+                status: status_tx,
+                generations: 1,
+                current: Current::Launching(1),
+                ending: Vec::new(),
+                streams: HashMap::new(),
+                pending: VecDeque::new(),
+                wakes: FuturesUnordered::new(),
+                idle: None,
+                closing: None,
+                closed: None,
+            };
+            actor.launched(1, Ok((child, OwnedPipes { input, output, errors })));
+            let host = SearchHost { commands, status, streams: AtomicU64::new(0) };
+            (Self { host, driver: tokio::task::JoinSet::new(), serving, taken, ended }, actor)
+        }
+
+        /// Closes the host, which its helper outlives by nothing. The items of each take the helper was told of.
+        async fn finish(mut self) -> Vec<u32> {
+            assert_eq!(within(self.host.close(Duration::from_secs(30))).await, CloseOutcome::Exited);
+            // The driver runs as long as a handle does.
+            drop(self.host);
+            within(self.driver.join_next()).await.unwrap().unwrap();
+            assert_eq!(self.serving.join().unwrap(), worker::EXIT_DONE);
+            let mut takes = Vec::new();
+            while let Some(items) = within(self.taken.recv()).await {
+                takes.push(items);
+            }
+            takes
+        }
+    }
+
+    /// The second row waits for an empty queue: the credit for the first has to reach the helper although its reader asks for
+    /// nothing more.
+    #[tokio::test]
+    async fn a_reader_paused_after_one_row_lets_an_oversized_row_through() {
+        let long = format!("needle e{}", "\u{301}".repeat(600_000));
+        assert!(long.len() > QUEUE_BYTES);
+        let (_dir, root) = folder(&format!("needle\n{long}\n"));
+        let mut watched = Watched::start().await;
+        let mut stream = watched.host.search(needle(&root), false);
+        assert_eq!(within(stream.next()).await.unwrap().unwrap().line, 1);
+
+        within(watched.ended.recv()).await.expect("the helper finished the search");
+        let second = within(stream.next()).await.unwrap().unwrap();
+        assert_eq!((second.line, second.text.len() > QUEUE_BYTES), (2, true));
+        assert!(within(stream.next()).await.is_none());
+        drop(stream);
+        assert_eq!(watched.finish().await, [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_closed_or_dropped_mid_batch_leaves_the_helper_serving() {
+        let (_dir, root) = folder(&"needle\n".repeat(3 * QUEUE));
+        let watched = Watched::start().await;
+        let mut closed = watched.host.search(needle(&root), false);
+        assert_eq!(within(closed.next()).await.unwrap().unwrap().line, 1);
+        within(closed.close()).await;
+        assert!(within(closed.next()).await.is_none());
+        let mut dropped = watched.host.search(needle(&root), false);
+        assert_eq!(within(dropped.next()).await.unwrap().unwrap().line, 1);
+        drop((closed, dropped));
+        within(watched.host.wait_status(|status| status.streams == 0)).await;
+
+        let (_small, root) = folder(&"needle\n".repeat(10));
+        let mut whole = watched.host.search(needle(&root), false);
+        let mut lines = Vec::new();
+        while let Some(item) = within(whole.next()).await {
+            lines.push(item.unwrap().line);
+        }
+        assert_eq!(lines, (1..=10).collect::<Vec<_>>());
+        drop(whole);
+        watched.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_10000_rows_credits_every_row_once() {
+        const ROWS: u32 = 10_000;
+        let (_dir, root) = folder(&"needle\n".repeat(ROWS as usize));
+        let watched = Watched::start().await;
+        let mut stream = watched.host.search(needle(&root), false);
+        for line in 1..=ROWS {
+            assert_eq!(within(stream.next()).await.unwrap().unwrap().line, u64::from(line));
+        }
+        assert!(within(stream.next()).await.is_none());
+        drop(stream);
+        let takes = watched.finish().await;
+        assert_eq!(takes.iter().sum::<u32>(), ROWS);
+        assert!(!takes.contains(&0), "a message that credits nothing");
+    }
+
+    /// The supervisor has passed on every row before the first is taken, and takes no turn until the last is.
+    #[tokio::test]
+    async fn rows_taken_between_two_turns_of_the_supervisor_are_credited_in_one_message() {
+        const ROWS: u32 = QUEUE as u32;
+        let (_dir, root) = folder(&"needle\n".repeat(QUEUE));
+        let (mut watched, mut actor) = Watched::held().await;
+        let mut stream = watched.host.search(needle(&root), false);
+        let opened = within(actor.commands.recv()).await.unwrap();
+        actor.command(opened);
+        while actor.streams.values().any(|live| !live.ended) {
+            actor.pump();
+            let (generation, event) = within(actor.events.recv()).await.unwrap();
+            actor.event(generation, event);
+        }
+        for line in 1..=ROWS {
+            assert_eq!(within(stream.next()).await.unwrap().unwrap().line, u64::from(line));
+        }
+        watched.driver.spawn(actor.run());
+        assert!(within(stream.next()).await.is_none());
+        drop(stream);
+        assert_eq!(watched.finish().await, [ROWS]);
     }
 }

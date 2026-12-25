@@ -4,6 +4,7 @@ import { readGlobalCapabilities } from './global-capability-reads';
 import { currentRemoteConnectionState, subscribeRemoteConnectionState } from './remote-connection-state';
 import { sectionStoreFor } from './section-store';
 import { afterStartupReads } from './startup-reads';
+import { registerUsageDashboardStore } from './usage-dashboard-bridge';
 import { usageTimestamp } from './usage-window-text';
 
 export type UsageApi = Partial<
@@ -545,6 +546,11 @@ export function subscribeUsageDashboardCache(listener: Listener): () => void {
     owner.delete(listener);
   };
 }
+
+registerUsageDashboardStore({
+  getSnapshot: getUsageDashboardSnapshot,
+  subscribeCache: subscribeUsageDashboardCache,
+});
 
 export function getUsageResetVerificationState(): UsageResetVerificationState {
   ensureHost();

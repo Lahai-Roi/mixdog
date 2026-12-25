@@ -560,3 +560,17 @@ test('desktop Electron and desktop remote browsers keep pause/resume intact even
     syncSkinMotion(null, () => {});
   }
 });
+
+test('a skin chosen on a start that had none follows the theme from then on', async (t) => {
+  const { document, window } = installTestDom(t, { actEnvironment: false, expose: ['MutationObserver'] });
+  const root = document.documentElement;
+  const skin = await import('./desktop-skin');
+  skin.setSkin(SKIN_MANIFEST[0].id);
+  const accent = () => root.style.getPropertyValue('--mx-skin-accent');
+  for (const theme of ['light', 'dark']) {
+    root.style.removeProperty('--mx-skin-accent');
+    root.dataset.mixdogTheme = theme;
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    assert.notEqual(accent(), '', `painted again for ${theme}`);
+  }
+});

@@ -96,11 +96,14 @@ export interface CoreRunningWork {
   title: string;
 }
 
-/** `GET /mgmt/status`: the fields the updater reads. */
+/** `GET /mgmt/status`: the fields this app reads. */
 export interface CoreStatus {
   state: string;
   hold: boolean;
   running: CoreRunningWork[];
+  /** The programs started from terminals that end with the core; null when it does not say (it predates the field, or could not read
+   *  them all). */
+  terminalPrograms: string[] | null;
   drain: { drainId: string; confirmToken: string; releasing: boolean } | null;
 }
 
@@ -205,6 +208,7 @@ function statusOf(value: unknown): CoreStatus {
       turnId: work.turnId ?? null,
       title: String(work.title ?? ''),
     })),
+    terminalPrograms: Array.isArray(raw.terminalPrograms) ? raw.terminalPrograms.map(String) : null,
     drain:
       drain && typeof drain.drainId === 'string' && typeof drain.confirmToken === 'string'
         ? { drainId: drain.drainId, confirmToken: drain.confirmToken, releasing: drain.releasing === true }

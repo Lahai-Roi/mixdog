@@ -36,8 +36,12 @@ export function cleanName(value) {
 }
 
 export class PairCodes {
-  constructor({ now = Date.now } = {}) {
+  /** `sharedGuessLimit: false` (a relay with a fixed list of PCs, so a handful
+   *  of live codes): wrong guesses of others never hold back a source that has
+   *  no strike itself, or a few strangers could keep the owner from pairing. */
+  constructor({ now = Date.now, sharedGuessLimit = true } = {}) {
     this.now = now;
+    this.sharedGuessLimit = sharedGuessLimit;
     this.codes = new Map(); // code -> { deviceId, name, expiresAt }
     this.byDevice = new Map(); // deviceId -> code
     this.tickets = new Map(); // ticket -> { deviceId, expiresAt }
@@ -102,8 +106,9 @@ export class PairCodes {
     const state = this.ipState(ip);
     const ipWait = state ? Math.max(0, state.blockedUntil - now) : 0;
     this.globalFails = this.globalFails.filter((stamp) => stamp > now - GLOBAL_FAIL_WINDOW_MS);
+    const shared = this.sharedGuessLimit || Boolean(state?.strikes);
     const globalWait =
-      this.globalFails.length >= GLOBAL_FAIL_LIMIT ? this.globalFails[0] + GLOBAL_FAIL_WINDOW_MS - now : 0;
+      shared && this.globalFails.length >= GLOBAL_FAIL_LIMIT ? this.globalFails[0] + GLOBAL_FAIL_WINDOW_MS - now : 0;
     return Math.max(ipWait, globalWait);
   }
 

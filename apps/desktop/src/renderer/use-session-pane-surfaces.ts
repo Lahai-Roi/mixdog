@@ -1,22 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 
-import { releaseApprovalSessionState } from './ApprovalCard';
+import { releaseApprovalSessionState } from './approval-state';
 import { releaseBrowserPageRequests } from './browser-page-request';
 import { noteBrowserRemoteViewer } from './browser-remote-drive';
-import { releaseSessionDiff } from './session-diff-cache';
 import { releaseFullToolOutputs } from './tool-full-output';
 import { releaseSessionSkillCatalog } from './composer-skill-mentions';
-import { releaseVisualizeSession } from './visualize-store';
+import { releaseVisualizeSession } from './visualize-store-bridge';
 import { releaseComposerSkill } from './composer-skill';
 import { releaseUiOpenSeen } from './app-shell-ui-open-request';
 import { releaseTurnChangesEpoch } from './turn-changes-model';
 import { releaseTurnPreviews } from './turn-preview-model';
-import { releaseTurnReviewRequests } from './turn-review-prefetch';
-import { releaseSessionUndo } from './message-undo';
+import { releaseSessionUndo } from './message-undo-context';
 import { releaseDismissedShellJobs } from './background-jobs-dismissed-store';
 import { releaseSessionTerminalRuns } from './terminal-run-status';
-import { releaseBranchMenuHeights } from './branch-menu';
+import { runSessionReleases } from './session-release-registry';
 import { agentPoolStore, releaseAgentPlaces, startAgentPool } from './agent-activity-model';
 import { releaseIslandSessionUsage } from './island-session-usage';
 import { releaseTranscriptRowLifecycle } from './use-conversation-rows';
@@ -438,7 +436,6 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       // sub-agent keeps its final transcript until the user closes it.
       setAgentSessionPanels((current) => withAgentSessionPanel(current, sessionId, null));
       setPanelViewFront(sessionId, false);
-      releaseSessionDiff(sessionId);
       releaseFullToolOutputs(sessionId);
       releaseApprovalSessionState(sessionId);
       releaseSessionSkillCatalog(sessionId);
@@ -447,11 +444,10 @@ export function useSessionPaneSurfaces(tabSessionIds: readonly string[] = []) {
       releaseUiOpenSeen(sessionId);
       releaseTurnChangesEpoch(sessionId);
       releaseTurnPreviews(sessionId);
-      releaseTurnReviewRequests(sessionId);
       releaseSessionUndo(sessionId);
       releaseDismissedShellJobs(sessionId);
       releaseSessionTerminalRuns(sessionId);
-      releaseBranchMenuHeights(sessionId);
+      runSessionReleases(sessionId);
       releaseAgentPlaces(sessionId);
       releaseIslandSessionUsage(sessionId);
       releaseTranscriptRowLifecycle(sessionId);

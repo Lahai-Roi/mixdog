@@ -2769,6 +2769,41 @@ test('removing the worktree asks in a danger popup and a refusal shows in a popu
   assert.equal(popup().querySelector('p').textContent, 'The worktree has uncommitted changes.');
 });
 
+test('a yes to named ignored files covers those alone: new ones ask again and new work blocks', async (t) => {
+  const { root, document, window } = mount(t);
+  const calls = [];
+  window.mixdogDesktop.invokeCapability = async (request) => {
+    if (request.capability === 'getBranchMenu') return { value: worktreeMenu() };
+    if (request.capability === 'getSessionReviewDiff') return { value: null };
+    if (request.capability === 'previewWorktreeCleanup') return { value: { hasCandidates: true } };
+    calls.push(request.args[0]);
+    const refuse = (details) => {
+      throw new Error(`WORKTREE_DIRTY: refused\n[worktree-details] ${JSON.stringify(details)}`);
+    };
+    // A second ignored file appears while the first question is open, then somebody saves work.
+    if (calls.length === 1) refuse({ reason: 'ignored', count: 0, ignored: ['.env.local'], found: 'f1' });
+    if (calls.length === 2) refuse({ reason: 'ignored', count: 0, ignored: ['.env.local', 'b.local'], found: 'f2' });
+    if (calls.length === 3) refuse({ count: 1, found: 'f3' });
+    return { value: { removed: { removed: true } } };
+  };
+  await act(async () => root.render(React.createElement(ComposerDock, dockProps({ workspace: worktreeWorkspace() }))));
+  const popup = () => document.querySelector('.settings-confirm-dialog');
+  const yes = () => act(async () => popup().querySelector('footer button.danger').click());
+  await act(async () => document.querySelector('.composer-island-seg-worktree').click());
+  await act(async () => document.querySelector('.composer-island-branch-panel [data-action-id="remove"]').click());
+  await yes();
+  assert.match(popup().querySelector('p').textContent, /cannot be restored:\n\.env\.local$/);
+  assert.deepEqual(calls, [{ expectedRevision: 4 }]);
+  await yes();
+  assert.deepEqual(calls[1], { expectedRevision: 4, confirmedFound: 'f1' });
+  assert.match(popup().querySelector('p').textContent, /cannot be restored:\n\.env\.local\nb\.local$/);
+  await yes();
+  assert.deepEqual(calls[2], { expectedRevision: 4, confirmedFound: 'f2' });
+  assert.equal(popup().querySelector('p').textContent, 'The worktree has uncommitted changes.');
+  assert.equal(popup().querySelector('footer button.danger'), null, 'the new work blocks the removal');
+  assert.equal(calls.length, 3);
+});
+
 test('a worktree on an existing branch (no merge target of its own) merges into the project folder branch', async (t) => {
   const { root, document, window } = mount(t);
   const calls = [];

@@ -764,6 +764,72 @@ async fn a_viewer_that_joins_late_gets_the_listening_ports_in_the_section_snapsh
     let ports = snapshot_ports(&frames[0]).expect("the late viewer's first frame is a snapshot with the ports section");
     assert_eq!(ports.iter().map(|port| port["port"].clone()).collect::<Vec<_>>(), [json!(8099)]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ports_feed_omits_ports_section_until_first_sample_and_after_release() {
+    let feeds = scoped();
+    let gate = Arc::new((std::sync::Mutex::new((false, Vec::<ListeningPort>::new())), std::sync::Condvar::new()));
+    let source_gate = Arc::clone(&gate);
+    let service = SystemService::with_source(feeds.clone(), Duration::from_millis(20), move || {
+        let (lock, cvar) = &*source_gate;
+        let guard = cvar.wait_while(lock.lock().unwrap(), |(open, _)| !*open).unwrap();
+        Ok(guard.1.clone())
+    });
+
+    // Viewer 1 joins before the first sample finishes: snapshot has no ports section yet.
+    service.call(request("system/ports/subscribe", json!({}), 7)).await.unwrap();
+    let feed = feeds.find(&mixdog_core_api::ids::FeedId::from("ports")).expect("ports feed created");
+    let first = mixdog_core_api::mock::FeedTap::attach_as(&feed, 7);
+    let frames = tokio::time::timeout(EVENT_DEADLINE, first.notifications_until(|frames| !frames.is_empty())).await.expect("initial snapshot");
+    assert_eq!(frames[0]["params"]["state"]["sections"], json!([]));
+
+    // Empty first sample still marks the feed sampled and publishes value: [].
+    {
+        let (lock, cvar) = &*gate;
+        let mut guard = lock.lock().unwrap();
+        guard.0 = true;
+        guard.1.clear();
+        cvar.notify_all();
+    }
+    let frames = tokio::time::timeout(EVENT_DEADLINE, first.notifications_until(|frames| frames.iter().any(|f| f["method"] == "system/ports/updated")))
+        .await
+        .expect("empty first sample published");
+    let update = frames.iter().find(|f| f["method"] == "system/ports/updated").unwrap();
+    assert_eq!(update["params"]["value"], json!([]));
+
+    // Late viewer sees the sampled empty section.
+    service.call(request("system/ports/subscribe", json!({}), 8)).await.unwrap();
+    let late = mixdog_core_api::mock::FeedTap::attach_as(&feed, 8);
+    let late_frames = tokio::time::timeout(EVENT_DEADLINE, late.notifications_until(|frames| !frames.is_empty())).await.expect("late snapshot");
+    assert_eq!(snapshot_ports(&late_frames[0]), Some(Vec::new()));
+
+    // Release clears sampled even though revision is now > 0.
+    service.call(request("system/ports/unsubscribe", json!({}), 7)).await.unwrap();
+    service.connection_closed(ConnectionId(8));
+    let waiter = Arc::clone(&service);
+    assert!(tokio::task::spawn_blocking(move || waiter.wait_samplers_stopped(EVENT_DEADLINE)).await.unwrap());
+    {
+        let (lock, _) = &*gate;
+        let mut guard = lock.lock().unwrap();
+        guard.0 = false;
+        guard.1 = vec![ListeningPort { port: 4000, addresses: vec!["127.0.0.1".into()], process: None, pid: None }];
+    }
+
+    service.call(request("system/ports/subscribe", json!({}), 9)).await.unwrap();
+    let feed2 = feeds.find(&mixdog_core_api::ids::FeedId::from("ports")).expect("ports feed recreated");
+    let next = mixdog_core_api::mock::FeedTap::attach_as(&feed2, 9);
+    let next_frames = tokio::time::timeout(EVENT_DEADLINE, next.notifications_until(|frames| !frames.is_empty())).await.expect("recreated snapshot");
+    assert_eq!(next_frames[0]["params"]["state"]["sections"], json!([]));
+
+    {
+        let (lock, cvar) = &*gate;
+        lock.lock().unwrap().0 = true;
+        cvar.notify_all();
+    }
+    tokio::time::timeout(EVENT_DEADLINE, next.notifications_until(|frames| frames.iter().any(|f| carries_port(f, 4000))))
+        .await
+        .expect("recreated feed published sampled port");
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn terminal_service_ensures_publishes_tabs_and_disposes() {
     let manager = manager();

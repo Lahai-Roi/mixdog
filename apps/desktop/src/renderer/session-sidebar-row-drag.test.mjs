@@ -18,10 +18,26 @@ function rowContext(calls) {
   };
 }
 
+/** The dragged row's element as the drag start names it. */
+const dragStart = () => ({ currentTarget: new EventTarget() });
+
+test('a drag whose row left the document ends with the native dragend alone', () => {
+  for (const listKey of [undefined, 'recent']) {
+    const calls = [];
+    const start = dragStart();
+    renderSessionRow({ id: 's1', archived: false }, listKey, rowContext(calls)).props.reorder.onDragStart(start);
+    start.currentTarget.dispatchEvent(new Event('dragend'));
+    assert.deepEqual(calls.slice(1), [
+      ['dragged', '', undefined],
+      ['drop', ''],
+    ]);
+  }
+});
+
 test('a session in a list with no order of its own still tells the folders it is being dragged', () => {
   const calls = [];
   const row = renderSessionRow({ id: 's1', archived: false }, undefined, rowContext(calls));
-  row.props.reorder.onDragStart({});
+  row.props.reorder.onDragStart(dragStart());
   row.props.reorder.onDragEnd();
   assert.deepEqual(calls, [
     ['dragged', 's1', undefined],
@@ -43,7 +59,7 @@ test('an archived session and a fork under its original announce no drag', () =>
 test('a session in an ordered list names the list its drag started in', () => {
   const calls = [];
   const row = renderSessionRow({ id: 's4', archived: false }, 'recent', rowContext(calls));
-  row.props.reorder.onDragStart({});
+  row.props.reorder.onDragStart(dragStart());
   assert.deepEqual(calls, [['dragged', 's4', 'recent']]);
 });
 

@@ -10,14 +10,15 @@ installTestDom(null, {
 
 const { sessionSearchResults, mergeSessionContentMatches } = await import('./session-search.ts');
 
-test('content hits follow title matches in rank order, skipping listed and unknown sessions', () => {
+test('content hits follow title matches in rank order; a title match keeps the place of its own hit', () => {
   const sessions = [session('a'), session('b'), session('c'), session('d', { classification: 'agent' }), session('e')];
   const rows = mergeSessionContentMatches(
     sessions,
     [sessions[1]],
     [
       { sessionId: 'c', rank: 0.9, snippet: 'see c' },
-      { sessionId: 'b', rank: 0.8, snippet: 'dup' },
+      { sessionId: 'b', rank: 0.8, snippet: 'see b', position: 'p-b' },
+      { sessionId: 'b', rank: 0.75, snippet: 'lower', position: 'p-low' },
       { sessionId: 'missing', rank: 0.7, snippet: 'x' },
       { sessionId: 'd', rank: 0.6, snippet: 'y' },
       { sessionId: 'a', rank: 0.5, snippet: 'see a' },
@@ -26,11 +27,11 @@ test('content hits follow title matches in rank order, skipping listed and unkno
   );
 
   assert.deepEqual(
-    rows.map(({ session: { id }, snippet }) => [id, snippet]),
+    rows.map(({ session: { id }, snippet, position }) => [id, snippet, position]),
     [
-      ['b', undefined],
-      ['c', 'see c'],
-      ['a', 'see a'],
+      ['b', 'see b', 'p-b'],
+      ['c', 'see c', undefined],
+      ['a', 'see a', undefined],
     ]
   );
 });

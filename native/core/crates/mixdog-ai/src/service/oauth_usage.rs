@@ -19,6 +19,8 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
+use mixdog_core_api::domain::provider::ErrorKind;
+use mixdog_core_api::domain::provider::ProviderError;
 use serde_json::Value;
 
 use super::usage_normalize as norm;
@@ -33,9 +35,12 @@ use super::usage_normalize::or_truthy;
 use super::usage_normalize::soonest_codex_reset_credit;
 use crate::accounts::ACCOUNT_PROVIDERS;
 use crate::accounts::AccountStore;
+use crate::accounts::CredentialState;
 use crate::accounts::QuotaWindowInput;
 use crate::accounts::rotation::UsageProbe;
 use crate::oauth::CredentialIo;
+use crate::oauth::Probe;
+use crate::retry::classify::kind_from_status;
 
 const CACHE_FILE: &str = "gateway-oauth-usage-cache.json";
 const LIVE_CACHE_TTL_MS: i64 = 60_000;
@@ -58,16 +63,46 @@ pub use mixdog_rt::time::now_ms;
 #[error("{message}")]
 pub struct UsageError {
     pub status: Option<u16>,
+    /// The sign-in is dead, as its provider said when it was to be used or renewed: the user signs in again.
+    pub reauth: bool,
+    /// The server answered, with nothing that reads as a usage: asked again, it answers the same.
+    pub unparsable: bool,
+    /// The failure of an earlier read, told again without asking: that answer counted when it came.
+    pub replayed: bool,
     pub message: String,
+}
+
+impl From<ProviderError> for UsageError {
+    fn from(error: ProviderError) -> Self {
+        Self { status: error.status, reauth: error.reauth_required, ..Self::new(error.into_message()) }
+    }
+}
+
+/// Why no reading of a usage could be taken. The order is that of what a choice among several accounts waits for.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+pub enum Unread {
+    /// Nothing answered (no network, a failing server, a file that cannot be read now): it passes, and nothing is known.
+    #[error("{0}")]
+    Unreached(String),
+    /// The sign-in is gone, broken or refused: only the user can repair it.
+    #[error("{0}")]
+    SignedOut(String),
+    /// The server answered: it refused the question, or its answer cannot be read.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl UsageError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { status: None, message: message.into() }
+        Self { status: None, reauth: false, unparsable: false, replayed: false, message: message.into() }
     }
 
-    fn with_status(message: String, status: u16) -> Self {
-        Self { status: Some(status), message }
+    pub(super) fn unparsable(message: impl Into<String>) -> Self {
+        Self { unparsable: true, ..Self::new(message) }
+    }
+
+    pub(super) fn with_status(message: String, status: u16) -> Self {
+        Self { status: Some(status), ..Self::new(message) }
     }
 
     /// The server refused the credential: refresh it and ask again.
@@ -87,7 +122,7 @@ impl UsageResponse {
     }
 
     fn json(&self) -> Result<Value, UsageError> {
-        serde_json::from_str(&self.body).map_err(|e| UsageError::new(e.to_string()))
+        serde_json::from_str(&self.body).map_err(|e| UsageError::unparsable(e.to_string()))
     }
 }
 
@@ -818,13 +853,9 @@ impl OAuthUsage {
     /// `format=credits` is what the official CLI requests: unified-billing
     /// accounts only report their real cadence and reset there; the legacy
     /// shape stays a fallback.
-    async fn probe_grok_billing(&self, headers: &[(String, String)], route: &RouteInfo, refused: &mut Option<u16>) -> Option<Value> {
+    async fn probe_grok_billing(&self, headers: &[(String, String)], route: &RouteInfo, failed: &mut Option<UsageError>) -> Option<Value> {
         for url in ["https://cli-chat-proxy.grok.com/v1/billing?format=credits", "https://cli-chat-proxy.grok.com/v1/billing"] {
-            let Ok(res) = self.deps.http.get(url, headers, FETCH_TIMEOUT).await else { continue };
-            if !res.ok() {
-                note_grok_refusal(url, res.status, refused);
-                continue;
-            }
+            let Some(res) = grok_answer(url, self.deps.http.get(url, headers, FETCH_TIMEOUT).await, failed) else { continue };
             let Ok(data) = res.json() else { continue };
             let config = data.get("config").filter(|c| c.is_object()).unwrap_or(&data);
             let now = now_ms();
@@ -844,7 +875,7 @@ impl OAuthUsage {
         None
     }
 
-    async fn probe_grok_generic(&self, headers: &[(String, String)], route: &RouteInfo, refused: &mut Option<u16>) -> Option<Value> {
+    async fn probe_grok_generic(&self, headers: &[(String, String)], route: &RouteInfo, failed: &mut Option<UsageError>) -> Option<Value> {
         for url in [
             "https://cli-chat-proxy.grok.com/v1/billing",
             "https://api.x.ai/v1/usage",
@@ -853,11 +884,7 @@ impl OAuthUsage {
             "https://cli-chat-proxy.grok.com/v1/usage",
             "https://cli-chat-proxy.grok.com/v1/rate_limits",
         ] {
-            let Ok(res) = self.deps.http.get(url, headers, Duration::from_millis(2500)).await else { continue };
-            if !res.ok() {
-                note_grok_refusal(url, res.status, refused);
-                continue;
-            }
+            let Some(res) = grok_answer(url, self.deps.http.get(url, headers, Duration::from_millis(2500)).await, failed) else { continue };
             let Ok(data) = res.json() else { continue };
             let now = now_ms();
             let parsed = normalize_codex_rate_limits(or_truthy(&data, &["rate_limits", "rateLimits"]), "grok-oauth", now)
@@ -883,20 +910,17 @@ impl OAuthUsage {
         let user_id = or_truthy(&auth, &["user_id", "userId", "principal_id", "principalId"]).and_then(Value::as_str).unwrap_or("").to_owned();
         self.deps.grok.warm().await;
         let cli = Self::grok_headers(&token, &user_id, self.deps.grok.headers());
-        let mut refused = None;
-        if let Some(billing) = self.probe_grok_billing(&cli, route, &mut refused).await {
+        let mut failed = None;
+        if let Some(billing) = self.probe_grok_billing(&cli, route, &mut failed).await {
             return Ok(Some(billing));
         }
         let generic = Self::grok_headers(&token, &user_id, vec![header("User-Agent", "xai-grok-build/mixdog")]);
-        if let Some(usage) = self.probe_grok_generic(&generic, route, &mut refused).await {
+        if let Some(usage) = self.probe_grok_generic(&generic, route, &mut failed).await {
             return Ok(Some(usage));
         }
-        // No probe gave a reading and the proxy refused the token: that is the measurement's answer, so the retry
-        // behind a refused credential runs.
-        match refused {
-            Some(status) => Err(status_error("grok-oauth usage", status)),
-            None => Ok(None),
-        }
+        // No probe gave a reading: what the proxy failed with is the measurement's answer, so the retry behind a refused
+        // credential runs, and a usage that could not be read is not taken for one that reports nothing.
+        failed.map_or(Ok(None), Err)
     }
 
     // measurement
@@ -925,7 +949,11 @@ impl OAuthUsage {
             Err(e) if e.auth_rejection() && self.deps.source.can_refresh(&provider_key(route)) => {
                 // The refresh is for the credential the refused request itself carried.
                 let rejected = sent.take();
-                self.measure_usage(route, rejected.as_ref(), sent).await
+                match self.measure_usage(route, rejected.as_ref(), sent).await {
+                    // Told again without asking: the refusal is this measurement's own.
+                    Err(again) if again.replayed => Err(e),
+                    other => other,
+                }
             }
             other => other,
         }
@@ -933,8 +961,8 @@ impl OAuthUsage {
 
     /// The fallback after a failed measurement, and its bookkeeping. A
     /// credential the server refuses even after a forced refresh cannot vouch
-    /// for the reading it last produced: the recorded quota goes with it.
-    async fn usage_after_failure(&self, err: &UsageError, provider: &str, account_id: &str) -> Option<Value> {
+    /// for the reading it last produced: the recorded quota goes with it. Answers what the failure says.
+    async fn usage_after_failure(&self, err: &UsageError, provider: &str, account_id: &str) -> Unread {
         if err.auth_rejection()
             && ACCOUNT_PROVIDERS.contains(&provider)
             && !crate::accounts::rotation::uses_bound_plan_evidence(provider)
@@ -943,7 +971,25 @@ impl OAuthUsage {
             self.log(&format!("Account usage could not be cleared: {e}"));
         }
         self.warn_throttled(&format!("oauth-usage:{provider}"), &format!("gateway {provider} usage fetch unavailable: {err}"));
-        None
+        let why = err.to_string();
+        let stands = |status| kind_from_status(status) != Some(ErrorKind::Transient);
+        match self.deps.store.credential_state(provider, account_id).await {
+            Ok(CredentialState::Absent) => Unread::SignedOut(why),
+            Ok(CredentialState::Present) if err.replayed => Unread::Unreached(why),
+            Ok(CredentialState::Present) if err.reauth || err.auth_rejection() => Unread::SignedOut(why),
+            Ok(CredentialState::Present) if err.unparsable || matches!(err.status, Some(status @ 400..=499) if stands(status)) => Unread::Refused(why),
+            Ok(CredentialState::Unreadable) if self.sign_in_broken(provider, account_id).await => Unread::SignedOut(why),
+            _ => Unread::Unreached(why),
+        }
+    }
+
+    /// Whether the slot's credential file was read and holds no document: that lasts until a new sign-in replaces it, while a
+    /// file that cannot be read now may hold the sign-in.
+    async fn sign_in_broken(&self, provider: &str, account_id: &str) -> bool {
+        match self.deps.store.credential_file(provider, account_id) {
+            Ok(file) => matches!(file.load_document_checked().await, Ok(Probe::Unreadable)),
+            Err(_) => false,
+        }
     }
 
     /// Caches the reading under the provider key and, when the route names a
@@ -1015,12 +1061,23 @@ impl OAuthUsage {
     /// `None` for a provider that is not an OAuth account or that reports
     /// nothing (`fetchOAuthUsageSnapshot`). `force` bypasses the caches.
     pub async fn fetch_snapshot(self: &Arc<Self>, route: &RouteInfo, force: bool) -> Option<Value> {
+        self.take(route, force).await.reading
+    }
+
+    /// A reading of the route taken now, to decide by. `Err` when none could be taken: that says nothing of the quota.
+    /// `Ok(None)` is an answer: the provider reports nothing.
+    pub async fn measure_now(self: &Arc<Self>, route: &RouteInfo) -> Result<Option<Value>, Unread> {
+        let Taken { reading, failed } = self.take(route, true).await;
+        failed.map_or(Ok(reading), Err)
+    }
+
+    async fn take(self: &Arc<Self>, route: &RouteInfo, force: bool) -> Taken {
         let provider = provider_key(route);
         if provider == "cursor-api" {
-            return self.fetch_cursor_plan(route, force).await;
+            return Taken { reading: self.fetch_cursor_plan(route, force).await, failed: None };
         }
         if !is_oauth_usage_provider(&provider) {
-            return None;
+            return Taken::default();
         }
         let key = route_key(route);
         let provider_only = cache_provider_key(route);
@@ -1029,37 +1086,50 @@ impl OAuthUsage {
             if let Some(cached) = self.cache.measured(&key, &provider_only).await
                 && let Some(own) = self.belongs(route, cached).await
             {
-                return Some(own);
+                return Taken { reading: Some(own), failed: None };
             }
             if self.cache.measured_nothing(&key, &provider_only).await {
                 let now = self.current_stamp(&provider, &route.account_id).await;
                 if self.caches().negative_stamps.get(&provider_only) == Some(&now) {
-                    return None;
+                    return Taken::default();
                 }
             }
         }
         let (ticket, measuring) = {
             let this = Arc::clone(self);
             let (route, key2, provider_only2) = (route.clone(), key.clone(), provider_only.clone());
-            let start = move |ticket: cache::Ticket| -> BoxFuture<'static, Option<Value>> {
+            let start = move |ticket: cache::Ticket| -> BoxFuture<'static, Taken> {
                 async move {
-                    let out = this.measure_and_cache(&route, &provider, &provider_only2, &ticket).await;
+                    let mut failed = None;
+                    let reading = this.measure_and_cache(&route, &provider, &provider_only2, &ticket, &mut failed).await;
                     this.cache.ended(&key2, &ticket);
-                    out
+                    Taken { reading, failed }
                 }
                 .boxed()
             };
             self.cache.measuring(&key, &provider_only, start).await
         };
-        let answer = measuring.await;
+        let Taken { reading, failed } = measuring.await;
         // A measurement whose epoch a retirement ended serves nothing: the caller gets what is current for the route.
-        let answer = self.cache.resolved(&ticket, answer, &key)?;
-        // It is the slot's usage only while the sign-in it was measured under is still the one in force.
-        self.belongs(route, answer).await
+        let reading = match self.cache.resolved(&ticket, reading, &key) {
+            // It is the slot's usage only while the sign-in it was measured under is still the one in force.
+            Some(reading) => self.belongs(route, reading).await,
+            None => None,
+        };
+        Taken { reading, failed }
     }
 
-    async fn measure_and_cache(&self, route: &RouteInfo, provider: &str, provider_only: &str, ticket: &cache::Ticket) -> Option<Value> {
+    /// `failed`: why this measurement took no reading.
+    async fn measure_and_cache(
+        &self,
+        route: &RouteInfo,
+        provider: &str,
+        provider_only: &str,
+        ticket: &cache::Ticket,
+        failed: &mut Option<Unread>,
+    ) -> Option<Value> {
         let key = route_key(route);
+        let started = now_ms();
         let mut sent = None;
         let measured = self.measure_with_auth_retry(route, &mut sent).await;
         // A retirement overtook the measurement: what it brings back, a reading, nothing or a failure, changes nothing
@@ -1071,8 +1141,17 @@ impl OAuthUsage {
         // refreshed or stored on the way.
         let stamp = sent.as_ref().and_then(|auth| auth.doc.as_object()).and_then(|doc| credential_stamp(provider, doc));
         let snapshot = match measured {
-            Ok(s) => s,
-            Err(e) => self.usage_after_failure(&e, provider, &route.account_id).await,
+            Ok(s) => {
+                // Muse Code answers a read that failed with its last good reading: one to show, not one taken now.
+                if s.as_ref().and_then(|s| s.get("fetchedAt")).and_then(Value::as_i64).is_some_and(|at| at < started) {
+                    *failed = Some(Unread::Unreached(format!("the {provider} usage could not be read")));
+                }
+                s
+            }
+            Err(e) => {
+                *failed = Some(self.usage_after_failure(&e, provider, &route.account_id).await);
+                None
+            }
         };
         let snapshot = snapshot.map(|mut reading| {
             stamp_reading(&mut reading, stamp.clone());
@@ -1111,6 +1190,7 @@ impl OAuthUsage {
         // The roster is what the pool and the quota check choose over. A reading it does not hold is a failed reading:
         // it is not returned as measured, and not cached, so the next call measures and records again.
         if ACCOUNT_PROVIDERS.contains(&provider) && !self.record_account_usage(provider, &route.account_id, &snapshot).await {
+            *failed = Some(Unread::Unreached(format!("the {provider} usage could not be recorded")));
             return None;
         }
         if !self.cache.current(ticket) {
@@ -1121,6 +1201,15 @@ impl OAuthUsage {
     }
 }
 
+/// What a measurement of a route ended as.
+#[derive(Clone, Default)]
+struct Taken {
+    /// The reading to show.
+    reading: Option<Value>,
+    /// Why no reading could be taken now: nothing is known of the quota, whatever is shown.
+    failed: Option<Unread>,
+}
+
 fn cursor_route_view(mut reading: Value, route: &RouteInfo) -> Value {
     reading["accountId"] = Value::String(route.account_id.clone());
     if let Some(model) = cache_model_id(Some(&Value::String(route.model.clone()))) {
@@ -1129,12 +1218,24 @@ fn cursor_route_view(mut reading: Value, route: &RouteInfo) -> Value {
     reading
 }
 
-/// Keeps the first 401 the Grok CLI proxy answered a usage probe with: the host the sign-in's token is for. Another
-/// host refusing that token, or any other status, says nothing about the sign-in.
-fn note_grok_refusal(url: &str, status: u16, refused: &mut Option<u16>) {
-    if status == 401 && url.starts_with("https://cli-chat-proxy.grok.com/") {
-        refused.get_or_insert(status);
+/// The answer to a usage probe, keeping what the Grok CLI proxy, the host the sign-in's token is for, failed with: its
+/// first 401, else that it could not be reached or served. Another host's failure, or any other status, says nothing.
+fn grok_answer(url: &str, answer: Result<UsageResponse, UsageError>, failed: &mut Option<UsageError>) -> Option<UsageResponse> {
+    let error = match answer {
+        Ok(res) if res.ok() => return Some(res),
+        Ok(res) => status_error("grok-oauth usage", res.status),
+        Err(error) => error,
+    };
+    if url.starts_with("https://cli-chat-proxy.grok.com/") {
+        match error.status {
+            Some(401) if !failed.as_ref().is_some_and(UsageError::auth_rejection) => *failed = Some(error),
+            None | Some(500..) => {
+                failed.get_or_insert(error);
+            }
+            _ => {}
+        }
     }
+    None
 }
 
 fn grok_provider(route: &RouteInfo) -> String {

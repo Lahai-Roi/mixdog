@@ -3153,7 +3153,7 @@
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "With output the selected pages are written to that file and the session document is unchanged; without it the document becomes that subset."
+        "notes": "With output the selected pages are written to that file and the session document is unchanged; without it the document becomes that subset. An output that exists is refused: pass another."
       },
       "split_pages": {
         "required": [],
@@ -3166,7 +3166,7 @@
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes <name>-001.pdf, -002.pdf … beside the document (or into output), one file per page or per `every` pages; the session document is unchanged."
+        "notes": "Writes <name>-001.pdf, -002.pdf … beside the document (or into output), one file per page or per `every` pages; the session document is unchanged. A file of such a name that exists is refused: pass another output folder."
       },
       "fill_form": {
         "required": [
@@ -3230,7 +3230,7 @@
         "oneOf": [],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes a copy beside the document with every form field outlined and named, plus any boxes:[{ page, x, y, width, height, label }] you propose, for a render to check placement; the document is unchanged."
+        "notes": "Writes a copy beside the document with every form field outlined and named, plus any boxes:[{ page, x, y, width, height, label }] you propose, for a render to check placement; the document is unchanged. An output that exists is refused, so give every repeated preview a new name (preview-1.pdf, preview-2.pdf …)."
       },
       "merge_pdf": {
         "required": [],
@@ -3296,7 +3296,7 @@
         ],
         "propertySets": [],
         "propertyBackends": {},
-        "notes": "Writes an embedded file beside the document (or to output); the document is unchanged."
+        "notes": "Writes an embedded file beside the document (or to output); the document is unchanged. An output that exists is refused: pass another."
       },
       "compress": {
         "required": [],

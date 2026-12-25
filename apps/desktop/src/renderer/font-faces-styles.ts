@@ -4,5 +4,4 @@
 // right before bootstrap-styles, so the cascade order is unchanged.
 import '@fontsource-variable/jetbrains-mono';
 import 'pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css';
-import '@vscode/codicons/dist/codicon.css';
 import './font-faces.css';

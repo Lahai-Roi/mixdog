@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { AgentHandoffBlock } from './agent-task-line';
+import { LazyAgentHandoffBlock } from './agent-chat-lazy';
 import type { RoomMemberLabel } from './agent-room-parts';
 import { RoomMemberFace } from './agent-room-parts';
 import type { AvatarMotionState } from './avatar-motion';
@@ -491,7 +491,7 @@ export function AgentChatRow({
   const lead = side === 'agent' && place?.first && member;
   const time = !card && place?.last && side === 'agent' ? timeText(place.at) : '';
   // The hand-off block takes the time onto its first line.
-  const sharesTime = Boolean(time) && isValidElement(after) && after.type === AgentHandoffBlock;
+  const sharesTime = Boolean(time) && isValidElement(after) && after.type === LazyAgentHandoffBlock;
   const timedAfter = sharesTime ? cloneElement(after as ReactElement<{ time?: string }>, { time }) : null;
   const copy = copyText ? (
     <CopyControl value={copyText} label="Copy response" className="message-actions response-copy mx-chat-copy" />
@@ -514,12 +514,7 @@ export function AgentChatRow({
         data-card={card ? 'routine' : undefined}
       >
         {lead && (
-          <RoomMemberFace
-            member={member}
-            className="mx-chat-face"
-            state={faceState}
-            independent={faceIndependent}
-          />
+          <RoomMemberFace member={member} className="mx-chat-face" state={faceState} independent={faceIndependent} />
         )}
         <div className="mx-chat-column">
           {lead && (

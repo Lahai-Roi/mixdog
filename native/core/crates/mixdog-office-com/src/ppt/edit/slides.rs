@@ -1,10 +1,14 @@
 //! The slide operations of the deck editor: adding, deleting, moving and duplicating slides, importing and keeping slides,
 //! visibility, transitions, animations, the background, the layout, the theme, notes, comments and provenance.
 
+use mixdog_fsio::Unlaned;
+
 use crate::com::Error;
 use crate::com::Result;
 use crate::com::Value as Com;
+use crate::office::NEEDS_PASSWORD;
 use crate::office::get_full_path;
+use crate::office::is_encrypted_package;
 use crate::ps::Value;
 use crate::ps::payload;
 use crate::ps::text;
@@ -97,8 +101,9 @@ pub(crate) fn duplicate_slide(presentation: &Com, op: &Value) -> Result<Value> {
     Ok(record(vec![("op", Value::string("duplicate_slide")), ("changed", Value::Bool(true)), ("slide", Value::Int(slide_index(&copy)?))]))
 }
 
-/// `import_slides`: the slides of another saved deck inserted after a slide (`InsertFromFile`).
-pub(crate) fn import_slides(presentation: &Com, op: &Value) -> Result<Value> {
+/// `import_slides`: the slides of another saved deck inserted after a slide (`InsertFromFile`). A hidden PowerPoint (`allow_ui` false)
+/// is not handed a deck it would ask a password for.
+pub(crate) fn import_slides(presentation: &Com, op: &Value, allow_ui: bool) -> Result<Value> {
     if count(&presentation.member("Slides")?)? == 0 {
         return Err(Error::host("import_slides cannot target a zero-slide presentation; import as the first batch of a new background deck"));
     }
@@ -127,6 +132,9 @@ pub(crate) fn import_slides(presentation: &Com, op: &Value) -> Result<Value> {
             return Err(Error::host("import_slides requires the saved source deck to be closed before import"));
         }
         candidate_index += 1;
+    }
+    if !allow_ui && is_encrypted_package(&Unlaned, &source_path).unwrap_or(false) {
+        return Err(Error::host(NEEDS_PASSWORD));
     }
     let slides = prop(op, "slides");
     if truthy(&slides) {

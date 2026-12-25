@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { registerVisualizeProposalCleanup } from './visualize-store';
 
 import type { VisualizeTabView } from '../shared/visualize';
 import {
@@ -241,3 +242,8 @@ export function resetVisualizeChoiceProposals(): void {
   proposedAt.clear();
   emitProposals();
 }
+
+registerVisualizeProposalCleanup({
+  prune: pruneVisualizeProposals,
+  release: releaseVisualizeProposals,
+});

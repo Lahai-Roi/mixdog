@@ -1,16 +1,18 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::super::dreamina;
+use super::super::provider_run::{Keep, ProviderRun};
 use super::super::store::MediaStore;
 use super::{MediaFailure, MediaJobs};
 
 const JOBS_FILE: &str = "jobs.json";
+const STARTED_REQUESTS_FILE: &str = "request-ids.json";
 const PENDING_DIR: &str = "pending";
-
-/// Persisted metadata for an in-flight Dreamina job so a paid submission can be picked up after restart.
+/// Persisted metadata for an in-flight job so a paid run can be picked up after restart, or said to be lost.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PersistedJob {
@@ -31,6 +33,9 @@ pub(super) struct PersistedJob {
     pub(super) board_id: String,
     #[serde(default)]
     pub(super) account: String,
+    /// Who pays; a Dreamina run keeps its own in its journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) payer: Option<String>,
     #[serde(default)]
     pub(super) session_id: String,
     #[serde(default)]
@@ -49,6 +54,14 @@ pub(super) struct PersistedJob {
     #[serde(default)]
     pub(super) record_last_used: bool,
     pub(super) started_at: i64,
+    /// The run at a provider that can be asked about it by id, once it is started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) run: Option<ProviderRun>,
+    /// The run has its ledger row: collecting it later adds none.
+    #[serde(default)]
+    pub(super) billed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_id: Option<String>,
 }
 
 pub(super) fn media_dir_of(store: &MediaStore) -> PathBuf {
@@ -126,6 +139,100 @@ pub(super) fn remove_each(map: &mut Map<String, Value>, ids: &[String]) -> bool 
     ids.iter().fold(false, |changed, id| map.shift_remove(id).is_some() | changed)
 }
 
+fn started_requests_file(media_dir: &Path) -> PathBuf {
+    media_dir.join(STARTED_REQUESTS_FILE)
+}
+
+fn within_retention(recorded_at: i64, now: i64) -> bool {
+    let retention_ms = i64::try_from(dreamina::RUN_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    now.saturating_sub(recorded_at) < retention_ms
+}
+
+/// Completed `requestId -> jobId` mappings still within [`dreamina::RUN_RETENTION`].
+pub(super) fn read_started_requests(media_dir: &Path, now: i64) -> Vec<(String, String)> {
+    let path = started_requests_file(media_dir);
+    let Ok(Some(Value::Object(map))) = super::super::store::read_state(&path, Value::is_object) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(request_id, value)| {
+            let recorded_at = value.get("recordedAt").and_then(Value::as_i64)?;
+            let job_id = value.get("jobId").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+            within_retention(recorded_at, now).then(|| (request_id, job_id.to_owned()))
+        })
+        .collect()
+}
+
+fn mutate_started_requests(media_dir: &Path, change: impl FnOnce(&mut Map<String, Value>) -> bool) -> std::io::Result<()> {
+    let path = started_requests_file(media_dir);
+    let _hold = lock_jobs_file(&path)?;
+    let mut map = match super::super::store::read_state(&path, Value::is_object) {
+        Ok(Some(Value::Object(map))) => map,
+        Ok(_) => Map::new(),
+        Err(error) => return Err(std::io::Error::other(error.to_string())),
+    };
+    if !change(&mut map) {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&Value::Object(map)).map_err(std::io::Error::other)?;
+    super::super::store::write_atomic(&path, &bytes, true)
+}
+
+/// Archives any `requestId` carried by `ids` in `map` before those records leave `jobs.json`.
+pub(super) fn archive_requests(media_dir: &Path, map: &Map<String, Value>, ids: &[String], now: i64) {
+    let pairs: Vec<(String, String)> = ids
+        .iter()
+        .filter_map(|id| {
+            let request_id = map.get(id)?.get("requestId").and_then(Value::as_str).filter(|request| !request.is_empty())?;
+            Some((request_id.to_owned(), id.clone()))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let _ = mutate_started_requests(media_dir, |started| {
+        started.retain(|_, value| value.get("recordedAt").and_then(Value::as_i64).is_some_and(|at| within_retention(at, now)));
+        for (request_id, job_id) in pairs {
+            started.insert(request_id, json!({ "jobId": job_id, "recordedAt": now }));
+        }
+        true
+    });
+}
+
+fn forget_started_request(media_dir: &Path, request_id: &str) {
+    let _ = mutate_started_requests(media_dir, |started| started.shift_remove(request_id).is_some());
+}
+/// Sets one field of job `id`'s record.
+fn set_field(media_dir: &Path, id: &str, field: &str, value: Value) -> std::io::Result<()> {
+    mutate_persisted_jobs(media_dir, |map| {
+        let Some(Value::Object(entry)) = map.get_mut(id) else { return false };
+        entry.insert(field.into(), value);
+        true
+    })
+}
+
+/// Writes the run of job `id` to its record. A run that cannot be written is still followed by this process.
+pub(super) fn run_keeper(store: &Arc<MediaStore>, id: &str) -> Keep {
+    let (store, id) = (store.clone(), id.to_owned());
+    Box::new(move |run| {
+        let (store, id) = (store.clone(), id.clone());
+        Box::pin(async move {
+            let job = id.clone();
+            let written = store
+                .run(move |store| {
+                    let run = serde_json::to_value(&run).map_err(std::io::Error::other)?;
+                    set_field(&media_dir_of(store), &id, "run", run)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|written| written.map_err(|e| e.to_string()));
+            if let Err(error) = written {
+                mixdog_rt::node_console_error!("[media] the run of job {job} is not kept across a restart: {error}");
+            }
+        })
+    })
+}
+
 impl MediaJobs {
     pub(super) async fn persist_area_mask(&self, id: &str, mask: Vec<u8>) -> Result<(), MediaFailure> {
         let id = id.to_owned();
@@ -197,26 +304,54 @@ impl MediaJobs {
 
     pub(super) async fn clear_persisted_job(&self, id: &str) {
         let id = id.to_owned();
+        let now = (self.store.marks().now)();
         let _ = self
             .store
             .run(move |store| {
                 let dir = media_dir_of(store);
-                let _ = mutate_persisted_jobs(&dir, |map| map.shift_remove(&id).is_some());
+                let _ = mutate_persisted_jobs(&dir, |map| {
+                    archive_requests(&dir, map, std::slice::from_ref(&id), now);
+                    map.shift_remove(&id).is_some()
+                });
                 let _ = dreamina::mutate_submissions(&dir, |map| map.shift_remove(&id).is_some());
                 remove_pending_mask_file(&dir, &id);
             })
             .await;
     }
 
-    pub(super) async fn clear_persisted_job_record(&self, id: &str) {
+    pub(super) async fn mark_billed(&self, id: &str) {
         let id = id.to_owned();
+        let _ = self.store.run(move |store| set_field(&media_dir_of(store), &id, "billed", json!(true))).await;
+    }
+
+    pub(super) async fn clear_persisted_job_record(&self, id: &str) {
+        self.remove_persisted_job_record(id, true).await;
+    }
+
+    pub(super) async fn drop_persisted_job_record(&self, id: &str) {
+        self.remove_persisted_job_record(id, false).await;
+    }
+
+    async fn remove_persisted_job_record(&self, id: &str, remember_request: bool) {
+        let id = id.to_owned();
+        let now = (self.store.marks().now)();
         let _ = self
             .store
             .run(move |store| {
                 let dir = media_dir_of(store);
-                let _ = mutate_persisted_jobs(&dir, |map| map.shift_remove(&id).is_some());
+                let _ = mutate_persisted_jobs(&dir, |map| {
+                    if remember_request {
+                        archive_requests(&dir, map, std::slice::from_ref(&id), now);
+                    }
+                    map.shift_remove(&id).is_some()
+                });
                 remove_pending_mask_file(&dir, &id);
             })
             .await;
+    }
+
+    pub(super) async fn forget_request_id(&self, request_id: &str) {
+        let request_id = request_id.to_owned();
+        let _ = self.store.run(move |store| forget_started_request(&media_dir_of(store), &request_id)).await;
     }
 }

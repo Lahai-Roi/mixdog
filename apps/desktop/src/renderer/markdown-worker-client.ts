@@ -1,5 +1,6 @@
 import type { MarkdownAstRoot } from './markdown-ast';
 import { registerIdleReclaim } from './idle-reclaim';
+import { loadKatexStyles } from './katex-styles-loader';
 import { containsMarkdownMath } from './markdown-math-detect';
 import { DEFAULT_IDLE_TIMEOUT_MS, type MarkdownParsePriority, MarkdownWorkerHost } from './markdown-worker-host';
 export type { MarkdownParsePriority };
@@ -35,6 +36,8 @@ export function readCachedStreamingMarkdownAst(text: string): MarkdownAstRoot | 
 
 function rememberStreamingMarkdownAst(text: string, root: MarkdownAstRoot): void {
   if (!text || text.length > AST_CACHE_MAX_ENTRY_CHARACTERS) return;
+  // A code block whose grammar did not load is parsed again the next time it is shown.
+  if (root.unhighlighted) return;
   astCache.set(text, root);
 }
 
@@ -68,6 +71,7 @@ registerIdleReclaim(() => {
   for (const pending of inFlight.values()) pending.remember = false;
   astCache.clear();
   pageParseFailed.clear();
+  rendererParserModule?.forgetSettledLanguages();
   workerHost.terminateIdle();
 });
 
@@ -143,18 +147,27 @@ export function syncMarkdownParser(): ((text: string) => MarkdownAstRoot | null)
 
 export { containsMarkdownMath };
 
-/** True when `text` can parse synchronously without skipping unloaded math plugins. */
+/** True when `text` can parse synchronously without skipping unloaded math plugins or grammars. */
 export function canSyncParseMarkdown(text: string): boolean {
   if (!rendererParser || pageParseFailed.has(text)) return false;
-  if (!containsMarkdownMath(text)) return true;
-  return rendererParserModule?.isMarkdownMathLoaded() === true;
+  if (containsMarkdownMath(text) && rendererParserModule?.isMarkdownMathLoaded() !== true) return false;
+  if (rendererParserModule && rendererParserModule.unloadedFencedLanguages(text).length > 0) {
+    // Loaded here too, not only in the worker that parses this one: the next reply with it parses in its commit.
+    void rendererParserModule.loadFencedLanguages(text);
+    return false;
+  }
+  return true;
 }
 
 /** Loads KaTeX/remark-math on demand when a live stream begins emitting math. */
 export function preloadMarkdownMath(): Promise<void> {
-  return loadRendererParser(true)
-    .then((module) => module.loadMarkdownMathSupport())
-    .catch(() => undefined);
+  return Promise.all([
+    loadRendererParser(true).then((module) => module.loadMarkdownMathSupport()),
+    loadKatexStyles(),
+  ]).then(
+    () => undefined,
+    () => undefined
+  );
 }
 
 /** Largest text, counted in UTF-16 code units (`String.length`, not bytes and
@@ -227,14 +240,17 @@ export function entryParseWaitMs(units: number): number {
   return (4 * 1.25 * units) / 1024;
 }
 
-/** The page's parse of a reply whose entry waited for the worker long enough. It always ends: a parser, or math, not
- *  loaded yet is waited for, and a text the page cannot parse is plain text. */
+/** The page's parse of a reply whose entry waited for the worker long enough. It always ends: a parser, math or a
+ *  code grammar not loaded yet is waited for, and a text the page cannot parse is plain text. */
 export async function parseLateEntryMarkdownAst(text: string): Promise<MarkdownAstRoot> {
   const now = parseEntryMarkdownAstNow(text);
   if (now) return now;
   try {
     const module = await loadRendererParser();
-    if (containsMarkdownMath(text)) await module.loadMarkdownMathSupport();
+    await Promise.all([
+      containsMarkdownMath(text) ? module.loadMarkdownMathSupport() : undefined,
+      module.loadFencedLanguages(text),
+    ]);
   } catch {
     // Parsed with what did load, below.
   }
@@ -326,7 +342,10 @@ export function parseStreamingMarkdownAst(
     }
     return parseMarkdownOnRenderer(value);
   };
-  const request = parse()
+  // Math parsed in the worker comes without the styles that place it.
+  const styles = containsMarkdownMath(value) ? loadKatexStyles() : undefined;
+  const parsed = styles ? Promise.all([parse(), styles]).then(([root]) => root) : parse();
+  const request = parsed
     .then((root) => {
       if (inFlight.get(value)?.remember) rememberStreamingMarkdownAst(value, root);
       return root;

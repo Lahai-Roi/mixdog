@@ -50,11 +50,8 @@ import {
   zoomView,
 } from './remote-viewport';
 
-/** Travel (CSS px) past which a touch is a move, not a tap. */
-export const TOUCH_SLOP_PX = 9;
-export const TOUCH_LONG_PRESS_MS = 500;
-/** A second tap within this time of the first… */
-export const DOUBLE_TAP_TIMEOUT_MS = 300;
+import { DOUBLE_TAP_TIMEOUT_MS, TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX } from './touch-constants';
+export { DOUBLE_TAP_TIMEOUT_MS, TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX };
 /** …and this close to it (CSS px) reuses its point. A quarter of the
  *  platform's double-tap slop: remote UI is small, a target a finger's width
  *  away is another target. */

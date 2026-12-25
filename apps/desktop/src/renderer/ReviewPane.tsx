@@ -326,7 +326,7 @@ function ReviewFileMenu({
           role="menuitem"
           onClick={() => {
             onClose();
-            void startProjectFileDownload(sessionId, menu.file.path);
+            void startProjectFileDownload(sessionId, cwd, menu.file.path);
           }}
         >
           {t('Download / Share')}

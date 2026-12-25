@@ -44,15 +44,15 @@ test('the allowed rows are the bot allows only, including per-kind browser allow
 test('the card note says exactly what always allow changes per kind', () => {
   assert.equal(
     alwaysAllowNote('Marketer', ['submit']),
-    "With Always allow, Marketer's Submit a form in the browser won't ask again"
+    "Marketer's Submit a form in the browser won't ask again, on any site and in any conversation"
   );
   assert.equal(
     alwaysAllowNote('Marketer', ['post']),
-    "With Always allow, Marketer's Click a send or post button in the browser won't ask again"
+    "Marketer's Click a send or post button in the browser won't ask again, on any site and in any conversation"
   );
   assert.equal(
     alwaysAllowNote('Marketer', ['upload']),
-    "With Always allow, Marketer's Upload files in the browser won't ask again"
+    "Marketer's Upload files in the browser won't ask again, on any site and in any conversation"
   );
 });
 

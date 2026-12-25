@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::lane::on_lane;
 use crate::memory::embed::config;
 use crate::memory::embed::engine::EmbedConfig;
-use crate::model_install::{DownloadError, InstallError, ProgressSink, Spec, download_once, fsio};
+use crate::model_install::{DownloadError, InstallError, ProgressSink, Spec, download_once, fsio, partial_path, remove_abandoned_partials};
 use mixdog_rt::CpuBulk;
 
 pub const HUB: &str = "https://huggingface.co";
@@ -112,14 +112,18 @@ impl Hub<'_> {
     /// optional file, which leaves it absent.
     async fn download(&self, model_id: &str, file: &str, target: &Path, optional: bool) -> Result<(), InstallError> {
         let Hub { lane, url: hub, progress, cancel } = *self;
-        let mut partial_name = target.file_name().unwrap_or_default().to_owned();
-        partial_name.push(format!(".{}.part", std::process::id()));
-        let partial = target.with_file_name(partial_name);
+        let partial = partial_path(target);
         let url = format!("{hub}/{model_id}/resolve/main/{file}");
         let label = format!("embedding model {model_id}/{file}");
         let spec = Spec { url: &url, dest: &partial, max_bytes: MAX_FILE_BYTES, expected_bytes: 0, label: &label, lane };
         match download_once(&spec, progress, cancel).await {
-            Ok(_) => fsio::rename(lane, &partial, target).await.map_err(InstallError::io),
+            Ok(_) => {
+                let placed = fsio::rename(lane, &partial, target).await.map_err(InstallError::io);
+                if placed.is_err() {
+                    let _ = fsio::remove_file(lane, &partial).await;
+                }
+                placed
+            }
             Err(DownloadError::Http { status: 404, .. }) if optional => Ok(()),
             Err(DownloadError::Http { status, .. }) => Err(InstallError::Hub(format!("embedding model download failed: {model_id}/{file} HTTP {status}"))),
             Err(DownloadError::Cancelled) => Err(InstallError::Cancelled),
@@ -131,6 +135,7 @@ impl Hub<'_> {
 /// `ensureModelFile`: the local path of `file`, fetched first when absent or damaged.
 pub async fn ensure_model_file(hub: &Hub<'_>, cache_dir: &Path, model_id: &str, file: &str) -> Result<PathBuf, InstallError> {
     let target = model_path(cache_dir, model_id, file);
+    remove_abandoned_partials(hub.lane, &target).await?;
     if !usable_on(hub.lane, &target).await? {
         hub.download(model_id, file, &target, false).await?;
     }
@@ -145,6 +150,9 @@ pub async fn ensure_model_graph(hub: &Hub<'_>, cache_dir: &Path, model_id: &str,
     let lane = hub.lane;
     let target = model_path(cache_dir, model_id, file);
     let weights = weights_of(&target);
+    for file in [&target, &weights] {
+        remove_abandoned_partials(lane, file).await?;
+    }
     let graph_present = holds_data_on(lane, &target).await?;
     if !graph_present || (fsio::exists(lane, &weights).await.map_err(InstallError::io)? && !holds_data_on(lane, &weights).await?) {
         hub.download(model_id, &format!("{file}_data"), &weights, true).await?;

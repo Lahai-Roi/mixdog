@@ -25,12 +25,10 @@ import {
 import { mcpErrorSummary, mcpErrorWording } from './settings/mcp-editor-dialog';
 import { friendlyCapabilityError } from './settings/remote-capability-guard';
 
-type Row = Record<string, unknown>;
+import { CONNECTORS_CHANGED_EVENT, OPEN_CONNECTORS_EVENT } from './connector-events';
+export { CONNECTORS_CHANGED_EVENT, OPEN_CONNECTORS_EVENT };
 
-/** Fired after a connect, disconnect or add changes the MCP list. */
-export const CONNECTORS_CHANGED_EVENT = 'mixdog:connectors-changed';
-/** Asks the app shell to open Extensions → 커넥터. */
-export const OPEN_CONNECTORS_EVENT = 'mixdog:open-connectors';
+type Row = Record<string, unknown>;
 
 export function openConnectorsTab(): void {
   window.dispatchEvent(new Event(OPEN_CONNECTORS_EVENT));

@@ -20,6 +20,7 @@ pub mod open;
 pub mod registry;
 pub mod working_copy;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use mixdog_rt::CancellationToken;
@@ -376,8 +377,13 @@ pub struct Session {
     pub owner_thread: Option<String>,
     /// The session reads the source itself; the first edit makes the working copy.
     pub reads_source: bool,
-    /// This session created its working copy on disk (copied from `source`), so an unmodified copy can be removed on close.
+    /// This session created its working copy on disk (copied from `source`) and nobody asked to save it, so an unmodified copy can be
+    /// removed on close.
     pub working_copy_created: bool,
+    /// The fingerprint of `target` after the session's own last write; `None` once it holds something the session did not write.
+    pub written: Option<String>,
+    /// The copies `save` wrote to an `output`: their fingerprint then, by document key.
+    pub saved_copies: HashMap<String, String>,
     /// The legacy binary file this package was converted from.
     pub converted_from: String,
     pub create_receipt: Option<Value>,
@@ -427,6 +433,8 @@ impl Session {
             owner_thread: None,
             reads_source: false,
             working_copy_created: false,
+            written: None,
+            saved_copies: HashMap::new(),
             converted_from: String::new(),
             create_receipt: None,
             authored: AuthoredFields::default(),

@@ -30,7 +30,10 @@ export function normalizeBrowserPageControl(value: unknown): DesktopBrowserPageC
         typeof input.accept !== 'boolean' ||
         (input.promptText !== undefined && (typeof input.promptText !== 'string' || input.promptText.length > 2000)) ||
         (input.keepDefault !== undefined && typeof input.keepDefault !== 'boolean') ||
-        (input.remember !== undefined && input.remember !== 'site' && input.remember !== 'all')
+        (input.remember !== undefined && input.remember !== 'site' && input.remember !== 'all') ||
+        [input.username, input.password].some(
+          (entry) => entry !== undefined && (typeof entry !== 'string' || entry.length > 2000)
+        )
       ) {
         throw new TypeError('Browser dialog answer is invalid.');
       }
@@ -43,6 +46,8 @@ export function normalizeBrowserPageControl(value: unknown): DesktopBrowserPageC
         ...(input.keepDefault ? { keepDefault: true } : {}),
         ...(input.deviceId === undefined ? {} : { deviceId: text('deviceId', 200) }),
         ...(input.remember === undefined ? {} : { remember: input.remember }),
+        ...(input.username === undefined ? {} : { username: input.username as string }),
+        ...(input.password === undefined ? {} : { password: input.password as string }),
       };
     }
     case 'choose-files': {
@@ -54,6 +59,12 @@ export function normalizeBrowserPageControl(value: unknown): DesktopBrowserPageC
         requestId: text('requestId', 100),
         cancel: input.cancel,
       };
+    }
+    case 'download': {
+      const { act } = input;
+      if (act !== 'cancel' && act !== 'resume' && act !== 'dismiss')
+        throw new TypeError('Browser download action is invalid.');
+      return { type: input.type, documentId, downloadId: text('downloadId', 80), act };
     }
     case 'new-tab':
       return {

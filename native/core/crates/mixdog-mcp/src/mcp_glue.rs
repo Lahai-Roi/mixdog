@@ -81,6 +81,7 @@ use crate::scope_runtime::request_scope;
 use crate::server::McpServer;
 use crate::server::Ready;
 use crate::server::ServerState;
+use crate::server::connect_order;
 use crate::skill_catalog::SkillCatalog;
 use crate::skills_service::SkillsService;
 
@@ -232,6 +233,8 @@ pub trait McpScopes: Send + Sync {
     /// servers without a declared cwd follow the session's folder, so the scope reconciles for it in place
     /// (`connectConfiguredMcp({ reconcile: true })`). A host with no scopes reconnects nothing.
     async fn cwd_changed(&self, _scope: &str, _cwd: &Path) {}
+    /// A turn begins in `scope`: its servers that never connected are asked once more, without the turn waiting for them.
+    fn turn_begins(&self, _scope: &str) {}
 }
 
 /// A server's toggle chain: the state last asked (`desired`) and the run in flight (`running`), which every
@@ -602,7 +605,13 @@ impl McpGlue {
     /// configuration in its own turn. With no scope open nothing connects: the change is
     /// configuration only, and the next scope opened reads it. The answer is the status now.
     async fn connect_configured(&self, op: Op) -> Value {
-        for task in self.scopes.fan_out(&op) {
+        self.connect_asked(op, connect_order()).await
+    }
+
+    /// [`connect_configured`](Self::connect_configured) as one operation of a request made at `asked`
+    /// ([`ScopeRuntime::fan_out_asked`]).
+    async fn connect_asked(&self, op: Op, asked: u64) -> Value {
+        for task in self.scopes.fan_out_asked(&op, asked) {
             let _ = task.await;
         }
         self.runtime_scoped(self.status_now()).await
@@ -917,39 +926,56 @@ impl McpGlue {
         }
     }
 
-    /// `reconnectOne`: the server (or the accounts of the connector) connects again.
-    async fn reconnect_one(&self, name: &str) -> (bool, Option<String>) {
+    /// `reconnectOne`: the server connects again, or the connector of account `name` with that account's own server. The
+    /// outcome is that of the connect asked for: a connector is ready as soon as any account of it is, so account `name` is
+    /// connected only once its own server is. `stop`: see [`Self::connect_ended`].
+    async fn reconnect_one(&self, name: &str, stop: &CancellationToken) -> (bool, Option<String>) {
         self.connect_configured(Op::Only(name.to_owned(), true)).await;
         let catalog = self.resolve_configured_catalog().await;
+        let ready = |server: &McpServer| matches!(&*server.state(), ServerState::Ready(_));
+        let cause = |server: &McpServer| match &*server.state() {
+            ServerState::Failed { cause } => Some(cause.clone()),
+            _ => None,
+        };
         let mut error = None;
         for target in Self::targets_of(&catalog, name) {
             let Some(server) = self.live_server(&target) else { continue };
-            match &*server.state() {
-                ServerState::Ready(_) => return (true, None),
-                ServerState::Failed { cause } => error = error.or(Some(cause.clone())),
-                _ => {}
+            if let Some(account) = server.account_server(name) {
+                self.account_waits.notify_one();
+                Self::connect_ended(&account, stop).await;
+                if !ready(&account) {
+                    // The connector may still wait for its other accounts, whose outcome was not asked for.
+                    return (false, cause(&server).or_else(|| cause(&account)));
+                }
             }
+            Self::connect_ended(&server, stop).await;
+            if ready(&server) {
+                return (true, None);
+            }
+            error = error.or_else(|| cause(&server));
         }
         (false, error)
     }
 
-    /// Waits until the connect a reconnect scheduled for account `name`'s own server ended, connected or failed. A
-    /// connector answers its reconnect as soon as any account of it is ready, which may be before this one's server
-    /// answered. The wait is as long as that connect: within its startup budget, and with the budget disabled until the
-    /// server settles or the login that waits is cancelled. Not an account, or no such server: no wait.
-    async fn account_connect_settled(&self, catalog: &Catalog, name: &str) {
-        let Some(target) = account_target(&catalog.servers, name) else { return };
-        let Some(server) = self.live_server(&target.server_name).and_then(|connector| connector.account_server(name)) else { return };
-        let scheduled = server.scheduled_start();
-        let Some(ended) = scheduled else { return };
-        // Signalled by the wait itself, when it is first polled: an arm that did not await it signals nothing.
-        let settled = async {
-            self.account_waits.notify_one();
-            ended.cancelled().await;
+    /// Waits until the connect an operation asked of `server` ended, connected or failed: first the start it scheduled, as the
+    /// server shows its last failure until that begins. The operation itself does not wait for an account's own server, nor for
+    /// a connect no limit ends. The wait is as long as the connect: within its startup budget, whatever `stop` says, as the
+    /// sign-in it is made with is stored; without one until `stop` is cancelled, as nothing else may end it.
+    async fn connect_ended(server: &McpServer, stop: &CancellationToken) {
+        let start = server.scheduled_start();
+        let ended = async {
+            if let Some(start) = start {
+                start.cancelled().await;
+            }
+            let _ = server.subscribe().wait_for(|state| !matches!(**state, ServerState::Starting)).await;
         };
-        match server.config().startup_timeout {
-            Some(budget) => drop(mixdog_rt::time::timeout(budget + Duration::from_secs(5), settled).await),
-            None => settled.await,
+        match server.config().startup_timeout.filter(|_| server.start_is_bounded()) {
+            Some(budget) => drop(mixdog_rt::time::timeout(budget + Duration::from_secs(5), ended).await),
+            None => tokio::select! {
+                biased;
+                () = ended => {}
+                () = stop.cancelled() => {}
+            },
         }
     }
 }
@@ -986,6 +1012,10 @@ impl McpScopes for McpGlue {
 
     async fn cwd_changed(&self, scope: &str, cwd: &Path) {
         self.scopes.cwd_changed(scope, &cwd.to_string_lossy()).await;
+    }
+
+    fn turn_begins(&self, scope: &str) {
+        self.scopes.turn_begins(scope);
     }
 
     async fn await_initial(&self, scope: &str) {
@@ -1059,19 +1089,17 @@ impl LoginBackend for Bridge {
         let glue = self.0.upgrade().ok_or_else(|| McpFailure::plain("the MCP runtime is gone"))?;
         // The catalog read here may be newer than the one the request was checked against.
         let catalog = glue.resolve_catalog().await;
-        let (account, named) = sign_in_target(&catalog.servers, name)?;
+        let (_, named) = sign_in_target(&catalog.servers, name)?;
         // The login is in progress for the whole of this start: either reconnect below dials the server whatever is
         // stored, a sign-in the status still lists after its secret went included.
         let _login = glue.oauth_of(&named).map(|oauth| oauth.login_in_progress());
         // 연결 / 다시 인증 of a signed-in server: its stored sign-in (refreshed as needed) is tried first.
         let signed_in = glue.oauth_value(&named).await.is_some_and(|s| s["signedIn"] == json!(true));
+        // Cancelling or replacing the login drops this start, and with it every wait below.
+        let never = CancellationToken::new();
         // A signed-in switch reconnects nothing here.
-        let reconnects = !(signed_in && mode == AccountMode::Switch);
-        if signed_in && mode != AccountMode::Switch {
-            let (connected, _) = glue.reconnect_one(name).await;
-            if connected && (account.is_none() || glue.account_error(&catalog, name).is_empty()) {
-                return Ok(Started::Connected);
-            }
+        if signed_in && mode != AccountMode::Switch && glue.reconnect_one(name, &never).await.0 {
+            return Ok(Started::Connected);
         }
         // The server need not be connected: its sign-in is the one its credential key names (Node reads it from the config too).
         let no_oauth = || McpFailure::coded(McpErrorCode::NoOAuth, format!("MCP server \"{name}\" does not use OAuth sign-in"));
@@ -1079,11 +1107,7 @@ impl LoginBackend for Bridge {
         // `authorizedFetch`: the login starts from the challenge the server answers its own transport's request with now (a
         // 403 asking for more scope included), so a server that is not signed in is asked once more, through that transport.
         if !signed_in {
-            glue.reconnect_one(name).await;
-        }
-        // Only a connect this start caused is waited for.
-        if reconnects {
-            glue.account_connect_settled(&catalog, name).await;
+            glue.reconnect_one(name, &never).await;
         }
         // The account, or its connector server, may have been switched off or removed while it reconnected: what signs in
         // is what the configuration holds now, and nothing that was switched off is contacted.
@@ -1099,7 +1123,14 @@ impl LoginBackend for Bridge {
         }
     }
 
-    async fn settle(&self, name: &str, mode: AccountMode, beside: bool, account: Option<String>) -> (bool, Option<crate::mcp_error_codes::McpFailure>) {
+    async fn settle(
+        &self,
+        name: &str,
+        mode: AccountMode,
+        beside: bool,
+        account: Option<String>,
+        stop: &CancellationToken,
+    ) -> (bool, Option<crate::mcp_error_codes::McpFailure>) {
         use crate::mcp_error_codes::McpFailure;
         let Some(glue) = self.0.upgrade() else { return (false, Some(McpFailure::plain("the MCP runtime is gone"))) };
         let catalog = glue.resolve_catalog().await;
@@ -1114,6 +1145,8 @@ impl LoginBackend for Bridge {
                 }
             }
         };
+        // The outcome of the sign-in is known without the connect of the one put back.
+        let reconnect = || glue.connect_configured(Op::Only(name.to_owned(), true));
         // The same account twice would leave `account` ambiguous.
         if let (Some(target), Some(address)) = (&target, account.as_deref().filter(|a| !a.is_empty())) {
             for other in account_servers(&target.cfg) {
@@ -1123,22 +1156,22 @@ impl LoginBackend for Bridge {
                 let theirs = glue.oauth_value(&other).await.and_then(|s| s["account"].as_str().map(str::to_lowercase)).unwrap_or_default();
                 if theirs == address.to_lowercase() {
                     rollback().await;
-                    glue.reconnect_one(name).await;
+                    reconnect().await;
                     return (false, Some(McpFailure::plain(format!("{address} is already connected"))));
                 }
             }
         }
-        let (connected, error) = glue.reconnect_one(name).await;
-        let account_error = if target.is_some() { glue.account_error(&catalog, name) } else { String::new() };
-        if connected && account_error.is_empty() {
+        let (connected, error) = glue.reconnect_one(name, stop).await;
+        if connected {
             if transactional && let Some(oauth) = glue.oauth_for(&catalog, name) {
                 oauth.keep_switch();
             }
             return (true, None);
         }
         if transactional {
+            let account_error = if target.is_some() { glue.account_error(&catalog, name) } else { String::new() };
             rollback().await;
-            glue.reconnect_one(name).await;
+            reconnect().await;
             return (
                 false,
                 Some(McpFailure::plain(if !account_error.is_empty() {
@@ -1690,10 +1723,11 @@ impl GlueHost {
     }
 
     async fn apply_changes(&self, changes: &[(String, bool)]) -> Value {
+        let asked = connect_order();
         for (name, enabled) in changes {
-            self.glue.connect_configured(Op::Only(name.clone(), *enabled)).await;
+            self.glue.connect_asked(Op::Only(name.clone(), *enabled), asked).await;
         }
-        self.glue.connect_configured(Op::Reconcile).await
+        self.glue.connect_asked(Op::Reconcile, asked).await
     }
 
     async fn do_announce(&self, kind: &str, invalidate: bool) {
@@ -1745,6 +1779,28 @@ impl ExtensionHost for GlueHost {
         status
     }
 
+    async fn restart_mcp_and_announce(&self, only: Option<&str>, cut: bool) -> Value {
+        let asked = connect_order();
+        let operate = async {
+            let op = match (only, cut) {
+                (Some(name), true) => Op::Restart(name.to_owned()),
+                (Some(name), false) => Op::Only(name.to_owned(), true),
+                (None, true) => Op::Reset,
+                (None, false) => Op::Reconcile,
+            };
+            self.glue.connect_asked(op, asked).await;
+            if only.is_some() {
+                self.glue.connect_asked(Op::Reconcile, asked).await;
+            }
+        };
+        // The restart claims its connections in its first poll, before an operation of a scope reads them, so the
+        // operations wait for that connect and make none of their own.
+        futures::future::join(self.glue.scopes.restart(only, cut), operate).await;
+        let status = self.glue.runtime_scoped(self.glue.status_now()).await;
+        self.do_announce("mcp", false).await;
+        status
+    }
+
     async fn schedule_mcp_toggle(&self, name: &str, enabled: bool) -> Value {
         use futures::FutureExt;
         // Node's `scheduleMcpToggle` (`resource-extension-sync.mjs:56`): the state asked is recorded and a toggle
@@ -1782,6 +1838,10 @@ impl ExtensionHost for GlueHost {
 
     async fn connect_configured_mcp(&self, only: &str, enabled: bool) -> Value {
         self.glue.connect_configured(Op::Only(only.to_owned(), enabled)).await
+    }
+
+    async fn hold_plugin_servers(&self, plugin: &str) -> Box<dyn Send> {
+        Box::new(self.glue.hub.hold_plugin(plugin).await)
     }
 
     fn invalidate_skills(&self) {

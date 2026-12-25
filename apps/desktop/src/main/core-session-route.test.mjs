@@ -200,6 +200,17 @@ test('deleteSession is thread/delete, and a session the core does not have is a 
   await assert.rejects(busy.client.deleteSession(SESSION), { message: 'rpc' });
 });
 
+test('a delete of archived sessions carries its condition, and a session that is not archived is a refusal, not a delete', async () => {
+  const { calls, client } = coreClient({ answer: async () => ({ deleted: false, reason: 'not-archived' }) });
+  await assert.rejects(client.deleteSession(SESSION, { ifArchived: true }), { code: 'SESSION_NOT_ARCHIVED' });
+  assert.deepEqual(calls, [{ method: 'thread/delete', params: { threadId: SESSION, ifArchived: true } }]);
+  const working = coreClient({ answer: async () => ({ deleted: false, reason: 'busy' }) });
+  await assert.rejects(working.client.deleteSession(SESSION, { ifArchived: true }), { code: 'SESSION_AT_WORK' });
+  const bot = coreClient({ answer: async () => true });
+  await bot.client.deleteSession(SESSION, { ifRetired: true });
+  assert.deepEqual(bot.calls, [{ method: 'thread/delete', params: { threadId: SESSION, ifRetired: true } }]);
+});
+
 test('continue, schedule and cancel on a session the core does not have raise what Node raised', async () => {
   const refusing = (reason) =>
     createCapabilityLane({

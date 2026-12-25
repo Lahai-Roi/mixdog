@@ -183,6 +183,28 @@ test('the instructions pane names the step of a memory database still opening an
   assert.equal(document.querySelector('.error-notice'), null);
 });
 
+test('the instructions pane names the memories a new conversation does not carry in full', async (t) => {
+  const { settle, pane } = await memoryEditor(t);
+  const entry = (id) => ({ id, summary: `Rule ${id}`, project_id: null, index_revision: 'common-v1' });
+  const page = { entries: [entry(1), entry(2), entry(3)], projectScopes: [], nextOffset: null };
+  await settle(({ resolve }) =>
+    resolve(
+      JSON.stringify({
+        ...page,
+        leftOut: [
+          { id: 2, project_id: null },
+          { id: 3, project_id: null },
+        ],
+      })
+    )
+  );
+  assert.match(pane().querySelector('[role="status"]').textContent, /Not fully included: #2, #3\./);
+  const refresh = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Refresh');
+  await act(async () => refresh.click());
+  await settle(({ resolve }) => resolve(JSON.stringify(page)));
+  assert.equal(pane().querySelector('[role="status"]'), null, 'nothing is told once every memory fits');
+});
+
 /** The text a notice shows once its details are opened. */
 const openedDetails = async (notice) => {
   const show = [...notice.querySelectorAll('button')].find((button) => button.textContent.includes('Show details'));

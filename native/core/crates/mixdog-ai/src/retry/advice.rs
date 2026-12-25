@@ -13,8 +13,11 @@ pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim())
 }
 
-fn positive(millis: f64) -> Option<Duration> {
-    (millis.is_finite() && millis > 0.0).then(|| Duration::from_millis(millis.ceil() as u64))
+/// Longest server-advised retry delay accepted from retry headers or JSON fields.
+pub const MAX_RETRY_ADVICE: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(crate) fn positive_millis(millis: f64) -> Option<Duration> {
+    (millis.is_finite() && millis > 0.0 && millis <= MAX_RETRY_ADVICE.as_millis() as f64).then(|| Duration::from_millis(millis.ceil() as u64))
 }
 
 /// Google `RetryInfo.retryDelay`: a `"12.5s"` string or `{seconds, nanos}`.
@@ -22,7 +25,7 @@ pub fn google_retry_delay(delay: &Value) -> Option<Duration> {
     match delay {
         Value::String(text) => {
             let seconds = text.trim().strip_suffix('s')?.parse::<f64>().ok()?;
-            positive(seconds * 1000.0)
+            positive_millis(seconds * 1000.0)
         }
         Value::Object(fields) => {
             let number = |key: &str| match fields.get(key)? {
@@ -32,7 +35,7 @@ pub fn google_retry_delay(delay: &Value) -> Option<Duration> {
             };
             let seconds = number("seconds").unwrap_or(0.0);
             let nanos = number("nanos").unwrap_or(0.0);
-            positive(seconds * 1000.0 + nanos / 1_000_000.0)
+            positive_millis(seconds * 1000.0 + nanos / 1_000_000.0)
         }
         _ => None,
     }
@@ -40,7 +43,7 @@ pub fn google_retry_delay(delay: &Value) -> Option<Duration> {
 
 /// Typed JSON `resets_in_seconds` / `reset_in_seconds` of an error body.
 pub fn resets_in(error: &Value) -> Option<Duration> {
-    ["resets_in_seconds", "reset_in_seconds"].iter().find_map(|key| error.get(*key)?.as_f64()).and_then(|seconds| positive(seconds * 1000.0))
+    ["resets_in_seconds", "reset_in_seconds"].iter().find_map(|key| error.get(*key)?.as_f64()).and_then(|seconds| positive_millis(seconds * 1000.0))
 }
 
 #[cfg(test)]
@@ -78,6 +81,16 @@ mod tests {
         assert_eq!(from_headers(&headers(&[("retry-after", "-3")]), now), None);
     }
     #[test]
+    fn a_wait_no_clock_can_hold_ends_nothing() {
+        let now = SystemTime::now();
+        for value in ["inf", "NaN", "1e20", "1e308", "Fri, 31 Dec 9999 23:59:59 GMT", "+275760-09-13T00:00:00.000Z"] {
+            assert_eq!(from_headers(&headers(&[("retry-after", value)]), now), None, "retry-after={value}");
+            assert_eq!(from_headers(&headers(&[("retry-after-ms", value)]), now), None, "retry-after-ms={value}");
+        }
+        assert_eq!(google_retry_delay(&json!("1e20s")), None);
+        assert_eq!(resets_in(&json!({"resets_in_seconds": 1e20})), None);
+    }
+    #[test]
     fn http_date_is_relative_to_now() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_717);
         let h = headers(&[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")]);
@@ -90,18 +103,18 @@ mod tests {
 /// an HTTP date relative to `now`.
 pub fn from_headers(headers: &[(String, String)], now: SystemTime) -> Option<Duration> {
     if let Some(ms) = header(headers, "retry-after-ms").and_then(|v| v.parse::<f64>().ok())
-        && let Some(advice) = positive(ms)
+        && let Some(advice) = positive_millis(ms)
     {
         return Some(advice);
     }
     let value = header(headers, "retry-after")?;
     if let Ok(seconds) = value.parse::<f64>() {
-        return positive(seconds * 1000.0);
+        return positive_millis(seconds * 1000.0);
     }
     let at = mixdog_js::time::date_parse(value);
     if !at.is_finite() {
         return None;
     }
-    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at.max(0.0) as u64);
-    at.duration_since(now).ok().filter(|d| !d.is_zero())
+    let at = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(at.max(0.0) as u64))?;
+    at.duration_since(now).ok().filter(|d| !d.is_zero() && *d <= MAX_RETRY_ADVICE)
 }

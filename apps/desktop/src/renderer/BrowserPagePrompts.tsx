@@ -1,5 +1,5 @@
 import { emptyStateHost } from './empty-state-host';
-import { useState, type ReactNode } from 'react';
+import { type RefObject, useRef, useState, type ReactNode } from 'react';
 import { BROWSER_PERMISSION_MAX_SITES } from '../shared/browser-permission-policy';
 import type { DesktopBrowserPageAction, DesktopBrowserPageFrame } from '../shared/contract';
 import { t } from './i18n';
@@ -28,6 +28,8 @@ export function BrowserPagePrompts({
   const [pick, setPick] = useState<{ prompt: string; device: string } | null>(null);
   // The "remember" choice of a permission prompt, for the prompt it was made in.
   const [keep, setKeep] = useState<{ prompt: string; value: '' | 'site' | 'all' } | null>(null);
+  const username = useRef<HTMLInputElement>(null);
+  const password = useRef<HTMLInputElement>(null);
   const answer = async (action: DesktopBrowserPageAction) => {
     if (busy) return;
     setBusy(true);
@@ -50,6 +52,9 @@ export function BrowserPagePrompts({
   // A site asking for a permission: nothing is granted until a person picks
   // Allow, so no button is focused for Enter to press by accident.
   const asking = dialog?.type === 'permission';
+  // A server that asks for a name and password itself, before any page of it.
+  const signingIn = dialog?.type === 'sign-in';
+  const site = signingIn && dialog?.signIn ? dialog.signIn.host : pageHost(frame.url);
   // A device chooser: Connect waits until a person picks one of the devices
   // still offered (one unplugged meanwhile drops out of the list and the pick).
   const devices = asking ? dialog?.permission?.devices : undefined;
@@ -76,7 +81,9 @@ export function BrowserPagePrompts({
         ...(dialog.type === 'prompt' && !edited ? { keepDefault: true } : {}),
         ...(picked ? { deviceId: picked } : {}),
         ...rememberField,
+        ...(signingIn ? { username: username.current?.value ?? '', password: password.current?.value ?? '' } : {}),
       });
+      if (password.current) password.current.value = '';
     }
   };
   const deny = () => {
@@ -103,15 +110,20 @@ export function BrowserPagePrompts({
       origin: withoutScheme(dialog?.permission?.origin ?? ''),
     });
   } else if (asking) body = permissionBody(dialog?.permission);
+  else if (signingIn) body = signInNotes(dialog?.signIn);
   let confirmLabel = t('OK');
   if (leaving) confirmLabel = t('Leave');
   else if (devices) confirmLabel = t('Connect');
   else if (asking) confirmLabel = t('Allow');
+  else if (signingIn) confirmLabel = t('Log in');
+  let title = site;
+  if (leaving) title = t('Leave site?');
+  else if (signingIn) title = t('Sign in to {{name}}', { name: site });
   return (
     <section
       className="browser-page-prompt mx-dialog"
       role={dialog ? 'alertdialog' : 'dialog'}
-      aria-label={dialog ? pageHost(frame.url) : t('Choose files')}
+      aria-label={dialog ? site : t('Choose files')}
       // A permission card takes focus itself, not a button: Escape reaches
       // it and Enter grants nothing.
       tabIndex={asking ? -1 : undefined}
@@ -124,10 +136,11 @@ export function BrowserPagePrompts({
       {dialog ? (
         <>
           <header>
-            <h3>{leaving ? t('Leave site?') : pageHost(frame.url)}</h3>
+            <h3>{title}</h3>
           </header>
           <div className="mx-dialog-body">
-            {asking && !devices ? <div>{body}</div> : <p>{body}</p>}
+            {asking && !devices ? <div>{body}</div> : body && <p>{body}</p>}
+            {signingIn && <SignInFields username={username} password={password} busy={busy} onSubmit={accept} />}
             {devices && dialog && (
               <DeviceChooser
                 promptId={dialog.id}
@@ -176,7 +189,7 @@ export function BrowserPagePrompts({
                 disabled={busy || (devices !== undefined && !picked)}
                 onClick={accept}
                 // biome-ignore lint/a11y/noAutofocus: a page dialog must put focus on its default action
-                autoFocus={dialog.type !== 'prompt' && !asking}
+                autoFocus={dialog.type !== 'prompt' && !asking && !signingIn}
               >
                 {confirmLabel}
               </button>
@@ -193,6 +206,54 @@ export function BrowserPagePrompts({
         )
       )}
     </section>
+  );
+}
+
+/** What to know before typing a password: why it is asked again, who gets it, who else could read it. */
+function signInNotes(signIn: NonNullable<DesktopBrowserPageFrame['dialog']>['signIn']): string {
+  return [
+    signIn?.refused && t('The password was not accepted. Check it and try again.'),
+    signIn?.proxy && t('The proxy of your connection asks for this, not the site.'),
+    signIn?.plain && t('This connection is not encrypted. Others on the network could read the password.'),
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function SignInFields({
+  username,
+  password,
+  busy,
+  onSubmit,
+}: {
+  username: RefObject<HTMLInputElement | null>;
+  password: RefObject<HTMLInputElement | null>;
+  busy: boolean;
+  onSubmit(): void;
+}) {
+  const field = (ref: RefObject<HTMLInputElement | null>, type: 'text' | 'password', label: string) => (
+    <input
+      ref={ref}
+      type={type}
+      aria-label={label}
+      placeholder={label}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && !event.nativeEvent.isComposing) onSubmit();
+      }}
+      maxLength={2000}
+      disabled={busy}
+      autoComplete="off"
+      autoCapitalize="none"
+      spellCheck={false}
+      // biome-ignore lint/a11y/noAutofocus: a page prompt dialog must put focus in its first field
+      autoFocus={type === 'text'}
+    />
+  );
+  return (
+    <>
+      {field(username, 'text', t('Username'))}
+      {field(password, 'password', t('Password'))}
+    </>
   );
 }
 

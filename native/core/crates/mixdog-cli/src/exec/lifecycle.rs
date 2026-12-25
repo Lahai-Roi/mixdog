@@ -121,6 +121,7 @@ pub struct Lifecycle {
     last_assistant_text: String,
     pending_tools: Vec<ToolEntry>,
     completed_tools: HashSet<String>,
+    write_error: std::sync::Mutex<Option<String>>,
 }
 
 fn iso(ms: i64) -> String {
@@ -204,7 +205,12 @@ impl Lifecycle {
             last_assistant_text: String::new(),
             pending_tools: Vec::new(),
             completed_tools: HashSet::new(),
+            write_error: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn take_write_error(&self) -> Option<String> {
+        self.write_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 
     pub fn thread_id(&self) -> &str {
@@ -218,7 +224,12 @@ impl Lifecycle {
     fn emit(&self, event: Vec<(&str, Value)>, at: i64) {
         let mut line = object(vec![("schema_version", json!(1)), ("timestamp", json!(iso(at)))]);
         line.extend(object(event));
-        self.out.out(&format!("{}\n", Value::Object(line)));
+        if let Err(err) = self.out.try_out(&format!("{}\n", Value::Object(line))) {
+            let mut slot = self.write_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(err.to_string());
+            }
+        }
     }
 
     fn turn_event(&self, kind: &str, fields: Vec<(&str, Value)>, at: i64) {

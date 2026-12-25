@@ -167,6 +167,8 @@ interface BrowserProfileImportOptions {
   keyEncryption?: KeyEncryption;
   /** An import stored cookies; an automatic one, some that are new here or hold another value. */
   onSignInsImported?: (imported: ImportedSignIns) => void;
+  /** The sites the app recorded a sign-in on, which an automatic import does not mix with Chrome's. */
+  signInsMadeHere?: () => Promise<ReadonlySet<string>>;
 }
 
 /** How one native cookie import may obtain Chrome's App-Bound key. */
@@ -749,11 +751,21 @@ export class BrowserProfileImportService {
       );
     };
     const marks = await this.importedCookies.read();
+    const signedInHere = automatic ? await this.options.signInsMadeHere?.() : undefined;
     const brought: CookieScope[] = [];
     let outcome: CookieImportOutcome | undefined;
     try {
       outcome = stillSelected
-        ? await importBrowserCookies(partition, cookies, backup, report.failures, stillSelected, marks, brought)
+        ? await importBrowserCookies(
+            partition,
+            cookies,
+            backup,
+            report.failures,
+            stillSelected,
+            marks,
+            brought,
+            signedInHere
+          )
         : await importBrowserCookies(partition, cookies, backup, report.failures, undefined, marks, brought);
     } finally {
       // A partial import wrote cookies too; a mark that is lost only makes later automatic runs leave its cookie alone.

@@ -90,6 +90,7 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   streaming,
   fadeTimeline = null,
   preparsedRoot = null,
+  finishLive = false,
 }: {
   text: string;
   /** How many times the text was rewritten rather than grown (useTranscriptTextReveal): while it stays, each text
@@ -102,6 +103,8 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   fadeTimeline?: StreamFadeTimeline | null;
   /** Final AST already parsed off-thread by the caller (e.g. replies past the AST cache bound). */
   preparsedRoot?: MarkdownAstRoot | null;
+  /** Caller confirmed all of `text` was streamed and may advance a trailing revealed prefix on settle. */
+  finishLive?: boolean;
 }) {
   const [, landed] = useReducer((count: number) => count + 1, 0);
   const offscreen = useContext(MarkdownParseOffscreenContext);
@@ -174,23 +177,33 @@ export const MarkdownResponse = memo(function MarkdownResponse({
   } else if (state.finished && state.text === text) {
     pages = state.finished;
   } else {
-    const root =
-      preparsedRoot ??
-      (ended.current?.text === text ? ended.current.root : null) ??
-      wholeParse(text, Boolean(state.live), offscreen);
-    if (root) {
-      // Built from what shows, so what the parse keeps keeps its elements;
-      // then nothing of the live reply is kept.
-      pages = finishDocument(state.live?.current() ?? state.finished, root, text.length);
+    const assembled = !preparsedRoot && !ended.current ? state.live?.finish(text, finishLive) ?? null : null;
+    if (assembled) {
+      pages = assembled;
       state.live?.retire();
       state.live = null;
       state.finished = pages;
       state.text = text;
       ended.current = null;
     } else {
-      // What showed stays until the parse lands.
-      pages = state.live?.current() ?? state.finished;
-      awaitingWhole = true;
+      const root =
+        preparsedRoot ??
+        (ended.current?.text === text ? ended.current.root : null) ??
+        wholeParse(text, Boolean(state.live), offscreen);
+      if (root) {
+        // Built from what shows, so what the parse keeps keeps its elements;
+        // then nothing of the live reply is kept.
+        pages = finishDocument(state.live?.current() ?? state.finished, root, text.length);
+        state.live?.retire();
+        state.live = null;
+        state.finished = pages;
+        state.text = text;
+        ended.current = null;
+      } else {
+        // What showed stays until the parse lands.
+        pages = state.live?.current() ?? state.finished;
+        awaitingWhole = true;
+      }
     }
   }
   useEffect(() => {

@@ -342,8 +342,9 @@ impl Worktrees {
     /// A ready worktree's dirty and unmerged counts (`u64::MAX` both when they cannot be read: work to keep).
     async fn inspected(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(u64, u64), ScmFailure> {
         let checked: Result<(u64, u64), ScmFailure> = async {
-            let (changed, ignored, _) = self.automatic_keep_paths(record, cancel).await?;
-            Ok(((changed.len() + ignored.len()) as u64, self.checkout_unmerged_count(record, cancel).await?))
+            let kept = self.automatic_keep_paths(record, cancel).await?;
+            let unmerged = self.checkout_unmerged_count(record, cancel).await? + kept.submodules.len() as u64;
+            Ok(((kept.dirty.len() + kept.ignored.len()) as u64, unmerged))
         }
         .await;
         match checked {

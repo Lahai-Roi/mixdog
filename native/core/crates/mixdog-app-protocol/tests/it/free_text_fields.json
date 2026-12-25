@@ -589,6 +589,7 @@
      "source": "native/core/crates/mixdog-core-domains/src/domains/instructions.rs save",
      "fields": [
       "/body",
+      "/bundle",
       "/group",
       "/id",
       "/expectedRevision"
@@ -1079,7 +1080,8 @@
       "/env_http_headers/*",
       "/headers/{}",
       "/env/{}",
-      "/env_http_headers/{}"
+      "/env_http_headers/{}",
+      "/expectedRevision"
      ]
     }
    },
@@ -3490,6 +3492,7 @@
    "class": "refused",
    "reason": "an account id of the provider's roster a route is pinned to: stored on the route (mixdog-ai service/admin_route.rs route_account) and matched against the roster's row ids on every send (mixdog-ai accounts/rotation.rs pinned, registry/key_pool.rs pin_off_roster); a pin holding a lone unit names no account",
    "fields": [
+    "request modelProxy/run /call/account",
     "request modelProxy/run /call/request/options/accountPin",
     "request thread/continueInModel /route/account",
     "request thread/fork /route/account",
@@ -3725,6 +3728,7 @@
     "request thread/undo /forcePaths/*",
     "request transfer/authorizeRead /source/path",
     "request transfer/authorizeRead /source/rel",
+    "request transfer/authorizeRead /source/root",
     "request transfer/beginRead /source/path",
     "request transfer/beginRead /source/projectPath",
     "request transfer/beginRead /source/rel",
@@ -4596,6 +4600,7 @@
     "request mcp/reconnectMcp /threadId",
     "request mcp/removeMcpServer /opId",
     "request mcp/removeMcpServer /threadId",
+    "request mcp/saveMcpServer /input/expectedRevision",
     "request mcp/saveMcpServer /opId",
     "request mcp/saveMcpServer /threadId",
     "request mcp/setMcpServerEnabled /opId",
@@ -5225,6 +5230,13 @@
    "fields": [
     "request mcp/addMcpServer /input/headers/*",
     "request mcp/saveMcpServer /input/headers/*"
+   ]
+  },
+  {
+   "class": "refused",
+   "reason": "a settings bundle as JSON text, which escapes a lone unit: the text itself holds none",
+   "fields": [
+    "request instructions/saveInstructionFile /input/bundle"
    ]
   },
   {

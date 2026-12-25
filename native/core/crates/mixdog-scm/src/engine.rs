@@ -135,7 +135,7 @@ impl Scm {
     pub async fn open(self: &Arc<Self>, cwd: &Path, cancel: &CancellationToken) -> Result<Repo, ScmFailure> {
         let start = cwd.to_path_buf();
         let identity = on_lane(self.lane, cancel, move || repo::discover(&start)).await??;
-        Ok(Repo { scm: self.clone(), cwd: cwd.to_path_buf(), identity, cancel: cancel.clone() })
+        Ok(Repo { scm: self.clone(), cwd: cwd.to_path_buf(), identity, cancel: cancel.clone(), attended: false })
     }
 
     /// The repository containing `cwd`, or `cwd` itself outside one: Node runs the call's git command in the folder it was given and
@@ -168,6 +168,7 @@ impl Scm {
             cwd: place.clone(),
             identity: RepoIdentity { work_tree: Some(place.clone()), git_dir: place.clone(), common_dir: place },
             cancel: cancel.clone(),
+            attended: false,
         }
     }
 }
@@ -238,9 +239,16 @@ pub struct Repo {
     pub cwd: PathBuf,
     pub identity: RepoIdentity,
     pub cancel: CancellationToken,
+    /// The user asked from this machine, so a push or pull may open a sign-in window.
+    pub attended: bool,
 }
 
 impl Repo {
+    #[must_use]
+    pub fn attended(self, attended: bool) -> Self {
+        Self { attended, ..self }
+    }
+
     /// The work tree root; a bare repository has none and cannot be mutated here.
     pub fn root(&self) -> Result<&Path, ScmFailure> {
         self.identity.work_tree.as_deref().ok_or(ScmFailure::NotARepository)

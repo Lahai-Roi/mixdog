@@ -457,11 +457,12 @@ impl CacheWarmSend for AnthropicAdapter {
             ));
         }
         // A warm never threads: Node builds its body with the plain request builder.
-        let mut plain = self.plain(&warm).await.map_err(|e| WarmFailure::new(e.into_message()))?;
+        let mut plain = self.plain(&warm, false).await.map_err(|e| WarmFailure::new(e.into_message()))?;
         plain.write(None);
         let secret = self.credentials.current().await.map_err(|e| WarmFailure::new(e.into_message()))?;
         let wire = plain.wire;
         let manifest = plain.manifest;
+        let speed = plain.speed;
         // Admitted inside the POST, after the warmer's own lane and account checks: a warm never compacts, and on a cold,
         // unproven or rewritten tail at that moment it is not sent.
         let warm_ref = &warm;
@@ -481,7 +482,11 @@ impl CacheWarmSend for AnthropicAdapter {
                 Ok(response)
             })
         });
-        send_cache_warm(ctx, cancel, post, on_usage).await
+        let mut report = |usage: &WarmUsage| on_usage(&WarmUsage { speed, ..usage.clone() });
+        match send_cache_warm(ctx, cancel, post, &mut report).await {
+            Ok(usage) => Ok(WarmUsage { speed, ..usage }),
+            Err(failure) => Err(WarmFailure { usage: failure.usage.map(|usage| WarmUsage { speed, ..usage }), ..failure }),
+        }
     }
 }
 
@@ -604,7 +609,7 @@ impl ProviderAdapter for AnthropicAdapter {
             err.recovery_exhausted = true;
             err
         };
-        let mut plain = self.plain(&request).await.map_err(exhausted)?;
+        let mut plain = self.plain(&request, false).await.map_err(exhausted)?;
         plain.write(None);
         let secret = self.credentials.current().await.map_err(exhausted)?;
         self.non_streaming(&request, plain.wire, &secret, plain.manifest.as_ref(), plain.speed).await
@@ -1488,10 +1493,10 @@ impl AnthropicAdapter {
     /// The request as `prepareAnthropicImages` leaves it: the lowered body with its images fitted, still to be written
     /// ([`Plain::write`]).
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-    async fn plain(&self, request: &ModelRequest) -> Result<Plain, ProviderError> {
+    async fn plain(&self, request: &ModelRequest, compute_prefix: bool) -> Result<Plain, ProviderError> {
         let request = self.prepare(request);
         if let Some(rewriter) = self.engine.as_ref().and_then(|e| e.rewriter.as_ref()) {
-            let mut plain = self.codec.encode_plain(&request)?;
+            let mut plain = self.codec.encode_plain_with_prefix(&request, false)?;
             plain.wire = rewriter.rewrite(plain.wire, &request)?;
             // No cache owner judges an engine's writes: its body's layout is not read.
             plain.body = None;
@@ -1500,7 +1505,7 @@ impl AnthropicAdapter {
             }
             return Ok(plain);
         }
-        let mut built = self.codec.encode_plain_map(&request)?;
+        let mut built = self.codec.encode_plain_map_with_prefix(&request, compute_prefix)?;
         if let Some(fitter) = &self.images {
             fitter.fit_map(&request, &mut built.map).await?;
         }
@@ -1752,8 +1757,7 @@ impl AnthropicAdapter {
         let probe =
             ModelRequest { model: request.model.clone(), messages: vec![Message::new(Role::User, Content::Text("x".into()))], tools: Vec::new(), options };
         let probe = self.prepare(&probe);
-        let body: Value = serde_json::from_slice(&self.codec.encode_plain(&probe).ok()?.wire.body).ok()?;
-        body.get("thinking").cloned()
+        self.codec.encode_plain_map_with_prefix(&probe, false).ok()?.map.get("thinking").cloned()
     }
 
     /// The body to replay at standard speed after `rejected` refused the fast request `body`, when
@@ -2007,7 +2011,9 @@ impl AnthropicAdapter {
         if let Some(preconnect) = &self.preconnect {
             preconnect.warm(ANTHROPIC_ORIGIN);
         }
-        let mut next_plain = Some(self.plain(&request).await?);
+        let session = request.options.usage_session_id.as_deref().filter(|s| !s.is_empty()).or(request.options.session_id.as_deref());
+        let need_prefix = self.engine.is_none() && session.is_some();
+        let mut next_plain = Some(self.plain(&request, need_prefix).await?);
         let mut secret = self.credentials.current().await?;
         let call = self.model_call(&request, false);
         let mut refreshed = false;
@@ -2020,15 +2026,14 @@ impl AnthropicAdapter {
         'plan: loop {
             let mut plain = match next_plain.take() {
                 Some(plain) => plain,
-                None => self.plain(&request).await?,
+                None => self.plain(&request, need_prefix).await?,
             };
             // Diagnostic: per-block prefix hashes of exactly what is sent (`recordAnthropicPrefix(anthropicPrefixSessionId(opts), …)`).
             let options = &request.options;
-            let session = options.usage_session_id.as_deref().filter(|s| !s.is_empty()).or(options.session_id.as_deref());
             let mut plan = self.plan(&request, &mut plain, &secret, directive);
             plain.write(plan.as_ref());
             let Plain { mut wire, prefix, manifest, known_tools, mut speed, .. } = plain;
-            if self.engine.is_none() {
+            if let Some(prefix) = prefix {
                 super::prefix_trace::record_send(session, &options.send_identity, prefix);
             }
             if let Some(max) = shrunk_max_tokens
@@ -2227,5 +2232,141 @@ fn word_oauth_refusal(err: &mut ProviderError, rejected: &ErrorResponse, refusal
         let shown = crate::oauth::scrub::scrubbed_prefix(refusal, &[key], 200);
         mixdog_rt::node_stderr!("[anthropic-oauth] API error {status}: {shown}");
         err.message = format!("Anthropic OAuth API {status}: {shown}");
+    }
+}
+
+#[cfg(test)]
+mod turnpath_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use mixdog_core_api::domain::provider::{Content, DeliveryState, ErrorKind, Message, ModelRequest, ProviderAdapter, ProviderError, RequestOptions, Role};
+
+    use super::*;
+    use crate::transport::{HttpResponse, HttpSend};
+
+    struct FailingKeys;
+
+    #[async_trait]
+    impl ApiKeySource for FailingKeys {
+        async fn key(&self) -> Result<String, ProviderError> {
+            let mut err = ProviderError::new(ErrorKind::Auth, DeliveryState::NotSent);
+            err.message = "missing test api key".to_owned();
+            Err(err)
+        }
+
+        async fn reload(&self) -> Result<String, ProviderError> {
+            self.key().await
+        }
+    }
+
+    struct UnusedHttp;
+
+    #[async_trait]
+    impl HttpSend for UnusedHttp {
+        async fn send(&self, _: WireRequest, _: crate::transport::Exchange) -> Result<HttpResponse, ProviderError> {
+            unreachable!("HTTP send must not be reached when credentials fail")
+        }
+    }
+
+    #[tokio::test]
+    async fn body_validation_runs_before_reading_credentials() {
+        let tokens = mixdog_rt::testing::tokens();
+        let caps: super::super::caps::CapsLookup = Arc::new(|_| {
+            Some(super::super::caps::ModelCaps {
+                manual_thinking: false,
+                adaptive_thinking: true,
+                ..Default::default()
+            })
+        });
+        let adapter = AnthropicAdapter::api_key(AnthropicConfig::new(caps), Arc::new(UnusedHttp), Arc::new(FailingKeys), tokens.cpu_bulk);
+        let req = Arc::new(ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![Message::new(Role::User, Content::Text("hello".into()))],
+            tools: Vec::new(),
+            options: RequestOptions { model_parameters: Some(serde_json::json!({ "thinkingBudgetTokens": 4096 })), ..RequestOptions::default() },
+        });
+
+        let err = adapter.attempt(req).await.err().expect("invalid thinkingBudgetTokens must fail before credentials");
+        assert_eq!(err.kind, ErrorKind::InvalidRequest, "request build error must win over missing credentials");
+    }
+
+    #[tokio::test]
+    async fn engine_and_sessionless_attempts_skip_prefix_trace_fingerprint() {
+        struct StaticKeys;
+        #[async_trait]
+        impl ApiKeySource for StaticKeys {
+            async fn key(&self) -> Result<String, ProviderError> {
+                Ok("sk-ant-fake-test-key".to_owned())
+            }
+
+            async fn reload(&self) -> Result<String, ProviderError> {
+                self.key().await
+            }
+        }
+
+        struct FailSendHttp(AtomicBool);
+        #[async_trait]
+        impl HttpSend for FailSendHttp {
+            async fn send(&self, _: WireRequest, _: crate::transport::Exchange) -> Result<HttpResponse, ProviderError> {
+                self.0.store(true, Ordering::SeqCst);
+                let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::NotSent);
+                err.should_retry = Some(false);
+                Err(err)
+            }
+        }
+
+        let tokens = mixdog_rt::testing::tokens();
+        let http = Arc::new(FailSendHttp(AtomicBool::new(false)));
+        let adapter =
+            AnthropicAdapter::api_key(AnthropicConfig::new(Arc::new(|_| None)), Arc::clone(&http) as Arc<dyn HttpSend>, Arc::new(StaticKeys), tokens.cpu_bulk);
+
+        // Sessionless attempt skips prefix_trace::fingerprint.
+        let sessionless = Arc::new(ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![Message::new(Role::User, Content::Text("hello".into()))],
+            tools: Vec::new(),
+            options: RequestOptions::default(),
+        });
+        let p0 = super::super::prefix_trace::fingerprint_call_count();
+        let _ = adapter.attempt(sessionless).await;
+        let p1 = super::super::prefix_trace::fingerprint_call_count();
+        assert!(http.0.load(Ordering::SeqCst), "request reached transport");
+        assert_eq!(p1 - p0, 0, "sessionless attempt must not compute unused prefix fingerprint");
+
+        // Attempt with session_id computes and records prefix_trace::fingerprint once.
+        let with_session = Arc::new(ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![Message::new(Role::User, Content::Text("hello".into()))],
+            tools: Vec::new(),
+            options: RequestOptions { session_id: Some("sess-t2-verify".into()), ..RequestOptions::default() },
+        });
+        let p2 = super::super::prefix_trace::fingerprint_call_count();
+        let _ = adapter.attempt(with_session).await;
+        let p3 = super::super::prefix_trace::fingerprint_call_count();
+        assert_eq!(p3 - p2, 1, "first-party attempt with session must compute prefix fingerprint once");
+        assert!(super::super::prefix_trace::latest_persistable("sess-t2-verify").is_some());
+
+        // Engine route with session_id drops prefix_trace, so it must not compute prefix fingerprint.
+        let mut engine_adapter =
+            AnthropicAdapter::api_key(AnthropicConfig::new(Arc::new(|_| None)), Arc::clone(&http) as Arc<dyn HttpSend>, Arc::new(StaticKeys), tokens.cpu_bulk);
+        engine_adapter.engine = Some(Engine {
+            rewriter: None,
+            view: None,
+            media: MediaSupport { native_pdf: false, native_documents: None },
+            listing: None,
+            input_excludes_cache: None,
+        });
+        let engine_req = Arc::new(ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![Message::new(Role::User, Content::Text("hello".into()))],
+            tools: Vec::new(),
+            options: RequestOptions { session_id: Some("sess-t2-engine".into()), ..RequestOptions::default() },
+        });
+        let p4 = super::super::prefix_trace::fingerprint_call_count();
+        let _ = engine_adapter.attempt(engine_req).await;
+        let p5 = super::super::prefix_trace::fingerprint_call_count();
+        assert_eq!(p5 - p4, 0, "engine route must not compute unused prefix fingerprint even with session_id");
     }
 }

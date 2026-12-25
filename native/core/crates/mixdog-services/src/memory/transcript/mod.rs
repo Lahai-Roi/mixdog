@@ -15,7 +15,7 @@ use mixdog_rt::{DurabilityIo, MaintenanceIo};
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
-use crate::memory::error::Result;
+use crate::memory::error::{MemoryError, Result};
 use crate::memory::ingest::NowMs;
 use crate::memory::pg::db::Db;
 use crate::memory::schema::{get_meta, set_meta};
@@ -158,11 +158,23 @@ pub struct TranscriptIngest {
     pub(crate) offsets: Offsets,
     /// Per-file serialization: two ingests of one transcript never overlap.
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Per-session serialization, over the session's files of every folder: none is ingested while [`Self::hold`] is held.
+    sessions: mixdog_rt::KeyedGate,
+}
+
+/// The session a transcript file belongs to: the file's name.
+pub(crate) fn session_of(path: &Path) -> String {
+    path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 impl TranscriptIngest {
     pub fn new(db: Db, io: TranscriptIo, now: NowMs) -> Arc<Self> {
-        Arc::new(Self { db, io, now, offsets: Offsets::new(), gates: Mutex::default() })
+        Arc::new(Self { db, io, now, offsets: Offsets::new(), gates: Mutex::default(), sessions: mixdog_rt::KeyedGate::new() })
+    }
+
+    /// Waits out an ingest of any file of `session_id` and keeps the next ones waiting while the guard is held.
+    pub(crate) async fn hold(&self, session_id: &str) -> Result<mixdog_rt::GateGuard> {
+        self.sessions.enter(session_id, &mixdog_rt::CancellationToken::new()).await.map_err(|_| MemoryError::Cancelled)
     }
 
     pub async fn load_transcript_offsets(&self) {
@@ -206,7 +218,10 @@ impl TranscriptIngest {
         let gate = self.gate(&key);
         let outcome = {
             let _turn = gate.acquire().await;
-            tail::ingest_transcript_tail(self, path, cwd).await
+            match self.hold(&session_of(path)).await {
+                Ok(_session) => tail::ingest_transcript_tail(self, path, cwd).await,
+                Err(error) => Err(error),
+            }
         };
         self.release(&key, gate);
         outcome

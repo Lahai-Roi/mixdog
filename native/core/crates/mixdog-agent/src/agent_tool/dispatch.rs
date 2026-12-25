@@ -876,7 +876,6 @@ impl AgentRuntime {
     async fn worktree_copy(
         &self,
         tag: &str,
-        spawn_args: &Value,
         caller: &Caller,
         cancel: &CancellationToken,
     ) -> Result<(super::isolation::IsolatedWorkerInfo, super::isolation::CopyUseGuard), String> {
@@ -901,8 +900,7 @@ impl AgentRuntime {
             }
             drop(guard);
         }
-        let tag_hint = if !tag.is_empty() { tag } else { spawn_args.get("agent").and_then(Value::as_str).unwrap_or("worker") };
-        let created = iso.create_worker(&lead_cwd, owner_session_id, tag_hint, cancel).await.map_err(|e| e.display())?;
+        let created = iso.create_worker(&lead_cwd, owner_session_id, tag, cancel).await.map_err(|e| e.display())?;
         let guard = self.admit_copy_use(&created.worker_id)?;
         Ok((created, guard))
     }
@@ -1060,7 +1058,7 @@ impl AgentRuntime {
             if let Some(map) = spawn_args.as_object_mut() {
                 map.shift_remove("cwd");
             }
-            let (info, guard) = self.worktree_copy(&tag, &spawn_args, caller, cancel).await?;
+            let (info, guard) = self.worktree_copy(&tag, caller, cancel).await?;
             (Some(info), Some(guard))
         } else if respawned {
             self.inherited_copy(&clean(spawn_args.get("cwd")), caller, cancel).await?

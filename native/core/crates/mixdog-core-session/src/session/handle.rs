@@ -636,6 +636,13 @@ impl SessionHandle {
         }
     }
 
+    /// The thread's damaged log, repaired for the person whose message waits ([`super::actor`]'s `repair`).
+    async fn repair(&self) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_to_actor(Inbox::Repair { tx }).await?;
+        rx.await.map_err(|_| self.closing())?
+    }
+
     async fn turn_start(&self, mut req: CoreRequest) -> Result<Reply, CoreError> {
         let _starting = super::directory::InFlight::enter(&self.cell.starting_turns);
         let cancel = req.ctx.cancel.clone();
@@ -662,6 +669,12 @@ impl SessionHandle {
         }
         // Cold open refreshes the resumed tool surface and MCP scope asynchronously; promote a non-use open and wait before starting a turn.
         self.start_wait(&cancel, "resume-tools", self.resumed_tools_ready()).await?;
+        if matches!(req.ctx.caller, Caller::Connection(_)) && self.cell.repairable.load(std::sync::atomic::Ordering::SeqCst) {
+            self.start_wait(&cancel, "log-repair", self.repair()).await??;
+            // The damaged log refused the refreshed tool surface: it is refreshed again on the repaired one.
+            self.resumed_tools.rearm_after_reopen();
+            self.start_wait(&cancel, "resume-tools", self.resumed_tools_ready()).await?;
+        }
         // An admitted start (`admitted`, turn-gate.mjs): the idle-only delete refuses while one is
         // in its intake, and the thread refuses starts while that delete runs.
         let directory = self.directory.upgrade().ok_or_else(|| self.closing())?;
@@ -1050,8 +1063,8 @@ impl SessionHandle {
         Ok(Reply::Value(Value::Object(reply)))
     }
 
-    /// `thread/delete`: `deleteSession` (`true` once the session is gone, `false` when nothing
-    /// was deleted), or with `ifIdle` the desktop's `deleteSessionIfIdle` (`{deleted, reason?}`).
+    /// `thread/delete`: `deleteSession` (`true` once the session is gone, `false` when there was none
+    /// to delete), or with `ifIdle` the desktop's `deleteSessionIfIdle` (`{deleted, reason?}`).
     async fn delete(&self, req: &CoreRequest) -> Result<Reply, CoreError> {
         let directory = self.directory.upgrade().ok_or_else(|| self.closing())?;
         super::delete::serve(&directory, &req.params, &req.ctx.cancel).await
@@ -1720,16 +1733,23 @@ impl SessionHandle {
         req: CoreRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply, CoreError>> + Send + 'a>> {
         Box::pin(async move {
+            // Read before the actor takes the entries out for good: one whose attachment cannot be read now stays queued, whole.
+            let text = |key: &str| req.params.get(key).and_then(Value::as_str);
+            let taken: Vec<super::actor::Taken> =
+                super::actor::restore_taken(&self.cell.queue.load(), text("queuedId")).iter().map(super::actor::Taken::of).collect();
+            let read = self.with_attachments(super::actor::restored_reply(&taken, text("currentText"))).await?;
             let Reply::Value(raw) = self.to_actor(req).await? else {
                 return Err(CoreError::InvalidParams { path: "reply".into(), expected: "a value".into() });
             };
-            let store = self.deps.attachments.clone();
-            // The actor has taken the entries out: their attachments are read back whether or not the caller still waits.
-            let hydrated =
-                on_lane_wait(self.deps.lanes.io, &mixdog_rt::CancellationToken::new(), move |lane| super::restore_hydrate::hydrate(&store, lane, raw))
-                    .await??;
-            Ok(Reply::Value(hydrated))
+            // Other entries were taken: the queue moved on since, or a retry is answered what its first call took.
+            Ok(Reply::Value(if raw["ids"] == read["ids"] { read } else { self.with_attachments(raw).await? }))
         })
+    }
+
+    /// A hand-back's reply with its attachments' bytes, read whether or not the caller still waits.
+    async fn with_attachments(&self, reply: Value) -> Result<Value, CoreError> {
+        let store = self.deps.attachments.clone();
+        on_lane_wait(self.deps.lanes.io, &mixdog_rt::CancellationToken::new(), move |lane| super::restore_hydrate::hydrate(&store, lane, reply)).await?
     }
 
     #[inline(never)]

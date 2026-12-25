@@ -20,6 +20,7 @@ use std::fmt;
 
 pub use obj::Enumeration;
 pub use obj::Obj;
+pub use obj::changes_sent;
 pub use safearray::Dim;
 pub use safearray::SafeArray;
 pub use value::Decimal;

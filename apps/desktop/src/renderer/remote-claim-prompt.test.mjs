@@ -4,7 +4,7 @@ import React, { act } from 'react';
 
 import { installTestDom } from './test-support/test-dom.mjs';
 import { setRemoteClaimPromptActive } from './remote-claim-prompt-state.ts';
-import { updateClaimQueue } from './remote-claim-store.ts';
+import { claimQueueSnapshot, resolveClaim, updateClaimQueue } from './remote-claim-store.ts';
 import { RemoteClaimPrompt } from './RemoteClaimPrompt.tsx';
 import { takeConnectionDialogRequest } from './settings/connection-intent.ts';
 
@@ -82,4 +82,16 @@ test('an answered request disappears from the notice (the dialog and the notice 
   const { document } = await mountPrompt(t, claimFor({}));
   await act(async () => updateClaimQueue((current) => current.filter((row) => row.claimId !== 'c1')));
   assert.equal(document.querySelector('.remote-claim-notice'), null);
+});
+
+test('an answer to a request the host no longer holds leaves the other phones’ requests on the list', async (t) => {
+  const { window } = await mountPrompt(t, claimFor({}));
+  window.mixdogDesktop.resolveRemoteClientClaim = () => Promise.resolve(false);
+  const mine = claimFor({ claimId: 'c2', clientId: 'c2' });
+  await act(async () => updateClaimQueue((current) => [...current, mine]));
+  await act(async () => assert.equal(await resolveClaim(claimQueueSnapshot()[0], true), false));
+  assert.deepEqual(
+    claimQueueSnapshot().map((row) => row.claimId),
+    ['c2']
+  );
 });

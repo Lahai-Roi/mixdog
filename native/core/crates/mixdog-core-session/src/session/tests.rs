@@ -1769,7 +1769,7 @@ struct NoUsage;
 
 #[async_trait::async_trait]
 impl super::quota_resume_host::QuotaUsage for NoUsage {
-    async fn usable(&self, _: &str, _: &str) -> Result<bool, super::quota_resume_scheduler::UsageError> {
+    async fn usable(&self, _: &super::quota_resume_scheduler::SessionRoute) -> Result<bool, mixdog_ai::service::oauth_usage::Unread> {
         unreachable!("the fire is driven directly")
     }
 }

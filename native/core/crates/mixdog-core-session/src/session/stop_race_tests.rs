@@ -2024,3 +2024,62 @@ async fn prompt_rewound_resets_acp_session_header() {
     assert!(!live.contains_key(super::turn_ops::AGENT_SESSION), "PromptRewound must clear acpSession from header so next turn opens fresh: {live:?}");
     directory.shutdown().await;
 }
+
+/// Stopping an outputless second prompt immediately after an outputless completed prompt emits the previous row's
+/// `clientSubmissionId` (matching `mixdog-session-view`), not its internal item id.
+#[tokio::test(start_paused = true)]
+async fn stop_rewind_names_the_previous_submission_id() {
+    let rig = Rig::new();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let gate = Arc::new(Notify::new());
+    rig.set_script(Arc::new({
+        let seen = seen.clone();
+        let gate = gate.clone();
+        move |run| {
+            let seen = seen.clone();
+            let gate = gate.clone();
+            Box::pin(async move {
+                let text = text_of(&run.input);
+                seen.lock().unwrap().push(text.clone());
+                run.port.input_durable().await.expect("input durable");
+                if text == "first" {
+                    return RunOutcome::Completed(Default::default());
+                }
+                gate.notify_one();
+                run.cancel.cancelled().await;
+                RunOutcome::Interrupted
+            })
+        }
+    }));
+    // The rig's text transcript shows no submission id; the real one reads it from the row's `meta.transcript`.
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.transcript = Arc::new(super::testing::RecordTranscript::new());
+    let directory = SessionDirectory::new(Arc::new(deps));
+    let handle = start_thread(&directory).await;
+    handle
+        .request(super::tests::request(
+            "turn/start",
+            json!({ "threadId": handle.id, "opId": "op-prev", "input": { "prompt": "first", "options": { "clientSubmissionId": "sub-prev" } } }),
+            "op-prev",
+        ))
+        .await
+        .expect("first turn");
+    eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+
+    handle
+        .request(super::tests::request(
+            "turn/start",
+            json!({ "threadId": handle.id, "opId": "op-stop", "input": { "prompt": "second", "options": { "clientSubmissionId": "sub-stop" } } }),
+            "op-stop",
+        ))
+        .await
+        .expect("second turn");
+    awaiting(|| "the second turn to be ready".to_owned(), gate.notified()).await;
+    let _ = awaiting(|| "the Stop's reply".to_owned(), stop(&handle)).await.expect("stop task");
+    eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+
+    let frames = rig.feeds.frames(handle.id.as_str());
+    let reset = frames.iter().rev().find(|(_, method, _)| method == "thread/historyReset").expect("historyReset");
+    assert_eq!(reset.2["fromItemId"], json!("sub-prev"), "rewind must emit the previous user message's submission id: {reset:?}");
+    directory.shutdown().await;
+}

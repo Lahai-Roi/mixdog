@@ -755,6 +755,22 @@ export function DesktopPetPublisher({
   );
 }
 
+export function DesktopPetHost({
+  focusKey = '',
+  mixyFocused = false,
+  onSessionIds,
+}: {
+  focusKey?: string;
+  mixyFocused?: boolean;
+  onSessionIds?: (ids: string[]) => void;
+}) {
+  const ids = useDesktopPetSessionIds();
+  useEffect(() => {
+    onSessionIds?.(ids);
+  }, [ids, onSessionIds]);
+  return <DesktopPetPublisher focusKey={focusKey} mixyFocused={mixyFocused} />;
+}
+
 /** Whether the representative bot exists — the same answer the Bots page
  *  uses (mixy-first.tsx): the overlay appears only with it. Unknown (not read
  *  yet) sends nothing; main starts from "no". */

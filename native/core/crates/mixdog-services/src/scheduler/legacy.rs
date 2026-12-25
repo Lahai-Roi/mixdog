@@ -18,9 +18,8 @@
 //! ([`import_legacy_deliveries`], marker `migration:legacyDeliveries`), so an installation whose
 //! routines step is already recorded gets it without the schedules and endpoints being read again.
 //!
-//! A schedule that was due while the profile sat in the old tables is not replayed: a recurring one
-//! arms for its next slot after now, and a one-shot whose instant has passed fires once, as the
-//! scheduler treats any past-due one-shot at start.
+//! A schedule that was due while the profile sat in the old tables is not replayed: the scheduler
+//! records its passed slots as missed at start, and a recurring one arms for its next slot after now.
 
 #[cfg(test)]
 use std::sync::Arc;

@@ -17,6 +17,7 @@ use super::download::{AdapterError, Limits, PublicFetch, download_public_media, 
 use super::image_api::{GeneratedImage, truthy};
 use super::jobs::MediaClip;
 use super::lanes::LaneError;
+use super::provider_run::{ProviderRun, StatusChecks};
 use super::references::{References, Target, account_of};
 use super::upstream::{decode_base64_media, upstream_error};
 use super::usage::{reported_usage, xai_usage};
@@ -215,7 +216,8 @@ async fn submit(http: &dyn JsonPost, auth: &Auth, route: &str, body: Value, canc
     request_id.ok_or_else(|| media("xAI video start returned no request id".to_owned(), "MEDIA_UPSTREAM_FAILED", 502))
 }
 
-/// `generateVideo({ lane, model, prompt, options, references, signal, onProgress })`.
+/// `generateVideo({ lane, model, prompt, options, references, signal, onProgress })`: starts one video and follows it to
+/// its end, for a caller that keeps no record of the run between the two.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_video(
@@ -223,13 +225,28 @@ pub async fn generate_video(
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
     auth: &Auth,
-    (model, controls): (&str, &Value),
+    model: (&str, &Value),
     prompt: &str,
     options: &Value,
     references: &References,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let run = start_video(http, auth, model, prompt, options, references, cancel).await?;
+    collect_video(http, public, pacer, auth, &run, cancel, on_progress).await
+}
+
+/// Starts one video and answers the run.
+#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
+pub async fn start_video(
+    http: &dyn JsonPost,
+    auth: &Auth,
+    (model, controls): (&str, &Value),
+    prompt: &str,
+    options: &Value,
+    references: &References,
+    cancel: &CancellationToken,
+) -> Result<ProviderRun, AdapterError> {
     // How the pictures are used is settled before any is read; how many the model takes is its own limit on them.
     let max_frames = controls["maxFrames"].as_u64().map_or(1, |frames| frames as usize);
     let guides = guided(options, references.len(), max_frames)?;
@@ -287,12 +304,11 @@ pub async fn generate_video(
     if options.get("audio").and_then(Value::as_str) == Some("off") {
         body.insert("generate_audio".into(), json!(false));
     }
-    let request_id = submit(http, auth, "videos/generations", Value::Object(body), cancel).await?;
-    follow(http, public, pacer, auth, &request_id, (duration as f64, resolution), cancel, on_progress).await
+    let id = submit(http, auth, "videos/generations", Value::Object(body), cancel).await?;
+    Ok(ProviderRun { id, seconds: Some(duration as f64), resolution: Some(resolution.to_owned()), paid_in_usd: true })
 }
 
-/// Edits or extends one video (`options.videoOperation`): an edit keeps the clip's length and changes
-/// what the prompt names; an extension continues it from its last frame by `duration` seconds.
+/// Edits or extends one video and follows it to its end, as [`generate_video`] does.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn transform_video(
@@ -307,6 +323,22 @@ pub async fn transform_video(
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let run = start_transform(http, auth, model, prompt, options, source, cancel).await?;
+    collect_video(http, public, pacer, auth, &run, cancel, on_progress).await
+}
+
+/// Starts an edit or an extension of one video (`options.videoOperation`): an edit keeps the clip's length and changes
+/// what the prompt names; an extension continues it from its last frame by `duration` seconds.
+#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
+pub async fn start_transform(
+    http: &dyn JsonPost,
+    auth: &Auth,
+    model: &str,
+    prompt: &str,
+    options: &Value,
+    source: &MediaClip,
+    cancel: &CancellationToken,
+) -> Result<ProviderRun, AdapterError> {
     let video = json!({ "url": format!("data:{};base64,{}", source.mime, base64::engine::general_purpose::STANDARD.encode(&source.bytes)) });
     let source_seconds = source.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64()).unwrap_or(0.0);
     let (route, body, seconds) = match options.get("videoOperation").and_then(Value::as_str) {
@@ -318,40 +350,38 @@ pub async fn transform_video(
         }
         other => return Err(media(format!("xAI cannot {} a video.", other.unwrap_or("rework")), "MEDIA_OPTION_UNSUPPORTED", 400)),
     };
-    let request_id = submit(http, auth, route, body, cancel).await?;
-    follow(http, public, pacer, auth, &request_id, (seconds, "720p"), cancel, on_progress).await
+    let id = submit(http, auth, route, body, cancel).await?;
+    Ok(ProviderRun { id, seconds: Some(seconds), resolution: Some("720p".to_owned()), paid_in_usd: true })
 }
 
-/// Follows a video request to its end and downloads what it made; `expected` is the length and size
-/// asked for, billed when the answer does not report its own.
-#[allow(clippy::too_many_arguments, reason = "one poll loop's whole input")]
+/// Follows a started run to its end and downloads what it made; the length and size it was asked for are billed when the
+/// answer does not report its own.
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
-async fn follow(
+pub async fn collect_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
     auth: &Auth,
-    request_id: &str,
-    (duration, resolution): (f64, &str),
+    run: &ProviderRun,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
     let headers = headers(auth);
+    let duration = run.seconds.unwrap_or_default();
     let deadline = pacer.now() + TOTAL_TIMEOUT_MS;
+    let mut checks = StatusChecks::default();
     loop {
         if cancel.is_cancelled() {
             return Err(media("canceled".to_owned(), "MEDIA_CANCELED", 499));
         }
         if pacer.now() > deadline {
-            return Err(media("xAI video poll budget exceeded".to_owned(), "MEDIA_TIMEOUT", 504));
+            return Err(checks.over("xAI video"));
         }
         pacer.sleep(POLL_INTERVAL_MS).await;
         let remaining = (deadline - pacer.now()).max(1);
         let timeout = Duration::from_millis(remaining.min(POLL_REQUEST_TIMEOUT_MS) as u64);
-        let poll = http.get(&format!("{}/videos/{request_id}", auth.base_url), &headers, timeout, cancel).await.map_err(AdapterError::from_http)?;
-        if !is_ok(&poll) && poll.status != 202 {
-            return Err(upstream_error("xAI video poll", poll.status, &read_error(&poll)).into());
-        }
+        let answer = http.get(&format!("{}/videos/{}", auth.base_url, run.id), &headers, timeout, cancel).await;
+        let Some(poll) = checks.reply("xAI video poll", answer)? else { continue };
         let data: Value = mixdog_js::json_parse(&poll.body).unwrap_or_else(|_| json!({}));
         if let Some(progress) = data.get("progress").and_then(Value::as_f64) {
             on_progress(progress);
@@ -365,14 +395,15 @@ async fn follow(
                 let seconds = if reported.is_nan() || reported == 0.0 { duration } else { reported };
                 let mut usage = xai_usage(data.get("usage").unwrap_or(&Value::Null)).and_then(|v| v.as_object().cloned()).unwrap_or_default();
                 usage.insert("seconds".into(), json_number(seconds));
-                usage.insert("resolution".into(), json!(resolution));
+                usage.insert("resolution".into(), json!(run.resolution));
                 let usage = Value::Object(usage);
                 let with_usage = |mut error: AdapterError| {
                     error.usage = reported_usage(Some(usage.clone())).map(Box::new);
                     error
                 };
                 if !truthy(video.get("url")) {
-                    return Err(with_usage(media("xAI video finished without a URL".to_owned(), "MEDIA_EMPTY_RESULT", 502)));
+                    let error = with_usage(media("xAI video finished without a URL".to_owned(), "MEDIA_EMPTY_RESULT", 502));
+                    return Err(AdapterError { run_ended: true, ..error });
                 }
                 let bytes = download_public_media(public, &value_to_string(&video["url"]), &Limits { label: "xAI video", ..Limits::default() }, cancel)
                     .await
@@ -383,6 +414,7 @@ async fn follow(
                 let code = data.get("error").and_then(|e| e.get("code")).filter(|c| truthy(Some(c))).map(value_to_string);
                 let suffix = code.map(|c| format!(": {c}")).unwrap_or_default();
                 let mut error = media(format!("xAI video {status}{suffix}"), "MEDIA_UPSTREAM_FAILED", 502);
+                error.run_ended = true;
                 error.usage = reported_usage(xai_usage(data.get("usage").unwrap_or(&Value::Null))).map(Box::new);
                 return Err(error);
             }

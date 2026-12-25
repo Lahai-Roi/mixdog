@@ -477,6 +477,7 @@ pub fn build_exec(
         // Node's default shell on Windows is PowerShell.
         powershell: cfg!(windows),
         warm_standby: true,
+        task_id: mixdog_tools::exec::task_id_of,
         wake: wakes.clone(),
         policy: Arc::new(NodeCommandPolicy),
         now_ms: Arc::new(now_ms),

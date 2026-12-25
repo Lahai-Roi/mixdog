@@ -106,7 +106,7 @@ async fn a_rename_onto_a_taken_name_changes_nothing_and_the_old_timer_still_fire
 #[tokio::test(start_paused = true)]
 async fn a_failed_reload_after_the_row_moved_leaves_nothing_armed_under_the_old_name() {
     let w = world(vec![one_shot("old", 60)]);
-    let moved = one_shot("new", 60);
+    let moved = one_shot("new", 1_200);
     let result = w
         .sched
         .rename_locked("old", "new", || async { ScheduleRecords::rename(&*w.store, "old", &moved, false).await }, || async { Err("reload broke".to_owned()) })
@@ -115,9 +115,8 @@ async fn a_failed_reload_after_the_row_moved_leaves_nothing_armed_under_the_old_
     advance(600).await;
     assert!(ran(&w).is_empty(), "the old name must not run, and the new one is not armed until a reload");
     w.sched.reload_config(vec![moved.clone()], true);
-    advance(1).await;
-    assert_eq!(ran(&w).len(), 1, "the next reload arms the new name");
-    assert_eq!(ran(&w)[0].0, "new");
+    advance(600).await;
+    assert_eq!(ran(&w), vec![("new".to_owned(), 1_200)], "the next reload arms the new name");
 }
 
 #[tokio::test(start_paused = true)]

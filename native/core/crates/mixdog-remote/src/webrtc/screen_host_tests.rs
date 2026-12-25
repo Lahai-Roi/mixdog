@@ -65,6 +65,7 @@ fn connection() -> ConnectionRef {
 struct Screen {
     log: Log,
     session: u64,
+    stopped_here: Arc<AtomicU64>,
 }
 
 impl Screen {
@@ -77,6 +78,10 @@ impl Screen {
 impl VideoSource for Screen {
     fn screen_session(&self) -> Option<u64> {
         Some(self.session)
+    }
+
+    fn refused(&self) -> bool {
+        self.stopped_here.load(Ordering::Relaxed) == self.session
     }
 
     fn start(&self) {
@@ -132,6 +137,8 @@ struct Env {
     /// Every report, as `<event> <data>`.
     reports: Log,
     session: AtomicU64,
+    /// The session the person at this PC stopped; 0: none.
+    stopped_here: Arc<AtomicU64>,
     peers: AtomicU64,
     /// The phone's relay connection is only kept for its return.
     away: AtomicBool,
@@ -155,15 +162,18 @@ impl HostEnv for Env {
         if let DesktopSignal::Offer { connection, .. } = signal {
             self.note(format!("offer {client} {}", connection.generation));
         }
-        if let DesktopSignal::Close { reason, retry_after_ms, .. } = signal {
-            self.note(format!("told {} retry {retry_after_ms:?}", reason.wire_name()));
+        if let DesktopSignal::Close { reason, retry_after_ms, viewer_attempt, .. } = signal {
+            let attempt = viewer_attempt.map(|_| format!(" attempt {viewer_attempt:?}")).unwrap_or_default();
+            self.note(format!("told {} retry {retry_after_ms:?}{attempt}", reason.wire_name()));
         }
         Box::pin(async { Ok(()) })
     }
 
     fn source(&self, source: &Source, _client: &str, _signal: &str) -> Option<Arc<dyn VideoSource>> {
-        matches!(source, Source::Screen { screen_id } if screen_id == "0" || screen_id == "1")
-            .then(|| Arc::new(Screen { log: self.log.clone(), session: self.session.load(Ordering::Relaxed) }) as Arc<dyn VideoSource>)
+        matches!(source, Source::Screen { screen_id } if screen_id == "0" || screen_id == "1").then(|| {
+            let (session, stopped_here) = (self.session.load(Ordering::Relaxed), self.stopped_here.clone());
+            Arc::new(Screen { log: self.log.clone(), session, stopped_here }) as Arc<dyn VideoSource>
+        })
     }
 
     fn open(&self, connection_id: &str, source_key: &str, _ice_servers: &[IceServer], _receive_codecs: &[String]) {
@@ -217,6 +227,11 @@ impl HostEnv for Env {
     fn away(&self, _client: &str) -> bool {
         self.away.load(Ordering::Relaxed)
     }
+
+    /// `<phone>_<connection>`.
+    fn phone(&self, client: &str) -> String {
+        client.split('_').next().unwrap_or(client).to_owned()
+    }
 }
 
 fn host_with_env() -> (LiveHost, Arc<Env>) {
@@ -225,6 +240,7 @@ fn host_with_env() -> (LiveHost, Arc<Env>) {
         log,
         reports: Log::default(),
         session: AtomicU64::new(1),
+        stopped_here: Arc::default(),
         peers: AtomicU64::new(0),
         away: AtomicBool::new(false),
         timer: Mutex::default(),
@@ -301,7 +317,8 @@ async fn a_screen_cancel_after_the_peer_is_gone_releases_only_its_own_start() {
         video_limit: None,
         viewer_attempt: Some(viewer_attempt),
     };
-    let close = |viewer_attempt| ClientSignal::CancelScreen { source: source(), viewer_attempt, connection: None };
+    let close =
+        |viewer_attempt| ClientSignal::CancelScreen { source: source(), viewer_attempt, reason: super::signal::CloseReason::ViewerLeft, connection: None };
     host.signal(CLIENT, &ready(1), &[]).await.unwrap();
     host.sender_event(SenderEvent::Failed { connection_id: CONNECTION.into(), reason: super::signal::CloseReason::IceFailed, detail: None });
     assert!(saw(&log, "close connection"));
@@ -467,7 +484,7 @@ async fn replacing_a_display_session_retires_the_previous_clients_without_stoppi
     assert!(saw(log, "stop session 1"));
     assert!(saw(log, "source-closed screen:0 session 1"));
     assert!(saw(log, "open connection-id-0003"));
-    let cancel = ClientSignal::CancelScreen { source: source(), viewer_attempt: 1, connection: None };
+    let cancel = ClientSignal::CancelScreen { source: source(), viewer_attempt: 1, reason: super::signal::CloseReason::ViewerLeft, connection: None };
     host.signal(CLIENT, &cancel, &[]).await.unwrap();
     assert!(!saw(log, "close connection-id-0003"));
     assert!(!saw(log, "stop session 2"));
@@ -575,6 +592,139 @@ async fn the_screen_ending_stops_its_viewer() {
     host.geometry_changed("screen:0", None);
     settle().await;
     assert!(saw(&log, "signal close") && saw(&log, "source-closed screen:0"), "{:?}", entries(&log));
+}
+
+fn opened(log: &Log) -> usize {
+    entries(log).iter().filter(|entry| entry.starts_with("open ")).count()
+}
+
+fn cancel(attempt: u64) -> ClientSignal {
+    ClientSignal::CancelScreen { source: source(), viewer_attempt: attempt, reason: super::signal::CloseReason::ViewerLeft, connection: None }
+}
+
+fn refusal_ack(attempt: u64) -> ClientSignal {
+    ClientSignal::CancelScreen { source: source(), viewer_attempt: attempt, reason: super::signal::CloseReason::Unauthorized, connection: None }
+}
+
+/// The person at this PC stopped the screen before its channel was up, or between two attempts: the phone is told by the close which of
+/// its attempts was refused, under an id of its own where none runs, and never that it may try again.
+#[tokio::test]
+async fn a_screen_stopped_here_before_its_channel_is_up_refuses_the_phones_attempt() {
+    for between_attempts in [false, true] {
+        let (host, env) = host_with_env();
+        host.signal(CLIENT, &screen_ready(4), &[]).await.unwrap();
+        if between_attempts {
+            peer_fails(&host, CONNECTION);
+        }
+        env.stopped_here.store(1, Ordering::Relaxed);
+        host.geometry_changed("screen:0", None);
+        settle().await;
+        let told: Vec<String> = entries(&env.log).into_iter().filter(|entry| entry.starts_with("told ")).collect();
+        assert_eq!(told.last().map(String::as_str), Some("told unauthorized retry None attempt Some(4)"), "{told:?}");
+        assert!(saw(&env.log, "source-closed screen:0"));
+    }
+}
+
+/// The stop frees the display at once and its events are applied later: a `ready` in between, on the same connection or a new one, was
+/// sent before the phone could know of the stop. It is refused, and the session made for it ends. The phone's next one is its user's.
+#[tokio::test]
+async fn a_ready_that_overtakes_a_stop_here_is_refused() {
+    for back in [CLIENT, "client-1_again"] {
+        let (host, env) = host_with_env();
+        host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+        env.stopped_here.store(1, Ordering::Relaxed);
+        env.session.store(2, Ordering::Relaxed);
+        host.signal(back, &screen_ready(2), &[]).await.unwrap();
+        settle().await;
+        assert_eq!(opened(&env.log), 1, "{back}: {:?}", entries(&env.log));
+        assert!(saw(&env.log, "stop session 2") && saw(&env.log, "source-closed screen:0 session 2"));
+        assert!(saw(&env.log, "told unauthorized retry None attempt Some(1)") && saw(&env.log, "told unauthorized retry None attempt Some(2)"));
+        host.signal(back, &refusal_ack(2), &[]).await.unwrap();
+        host.signal(back, &screen_ready(3), &[]).await.unwrap();
+        assert_eq!(opened(&env.log), 2, "{back}: the user asked again");
+    }
+}
+
+/// The display is free after a stop: another phone's user may have it.
+#[tokio::test]
+async fn a_stop_here_does_not_refuse_another_phone() {
+    let (host, env) = host_with_env();
+    host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+    env.stopped_here.store(1, Ordering::Relaxed);
+    env.session.store(2, Ordering::Relaxed);
+    host.signal("client-2", &screen_ready(1), &[]).await.unwrap();
+    assert_eq!(opened(&env.log), 2);
+    assert!(!saw(&env.log, "stop session 2"));
+}
+
+/// A refusal the phone did not answer may never have reached it: every following `ready` is refused without a session until the phone
+/// confirms one of its refused attempts. A phone that answered is served.
+#[tokio::test]
+async fn a_refusal_stands_until_the_phone_answers_it() {
+    for confirmed in [None, Some(1), Some(2)] {
+        let (host, env) = host_with_env();
+        host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+        env.stopped_here.store(1, Ordering::Relaxed);
+        host.geometry_changed("screen:0", None);
+        env.session.store(2, Ordering::Relaxed);
+        if confirmed == Some(1) {
+            // An ordinary departure never clears a stop refusal; only an unauthorized refusal ack does.
+            host.signal(CLIENT, &cancel(1), &[]).await.unwrap();
+            host.signal("client-1_again", &screen_ready(2), &[]).await.unwrap();
+            assert_eq!(opened(&env.log), 1, "ordinary viewer-left must not clear refusal");
+            host.signal("client-1_again", &refusal_ack(1), &[]).await.unwrap();
+            host.signal("client-1_third", &screen_ready(3), &[]).await.unwrap();
+            assert_eq!(opened(&env.log), 2);
+            continue;
+        }
+        host.signal("client-1_again", &screen_ready(2), &[]).await.unwrap();
+        assert_eq!(opened(&env.log), 1);
+        assert!(!saw(&env.log, "stop session 2"), "no session is made for a refused one");
+        assert!(saw(&env.log, "attempt Some(2)"));
+        // A second automatic reconnect after the previous close was dropped stays refused.
+        host.signal("client-1_third", &screen_ready(3), &[]).await.unwrap();
+        assert_eq!(opened(&env.log), 1);
+        assert!(saw(&env.log, "attempt Some(3)"));
+        if let Some(attempt) = confirmed {
+            host.signal("client-1_third", &cancel(attempt), &[]).await.unwrap();
+            host.signal("client-1_fourth", &screen_ready(4), &[]).await.unwrap();
+            assert_eq!(opened(&env.log), 1, "ordinary viewer-left must not clear refusal");
+            host.signal("client-1_fourth", &refusal_ack(attempt), &[]).await.unwrap();
+            host.signal("client-1_fifth", &screen_ready(5), &[]).await.unwrap();
+            assert_eq!(opened(&env.log), 2);
+        } else {
+            host.signal("client-1_fourth", &screen_ready(4), &[]).await.unwrap();
+            assert_eq!(opened(&env.log), 1);
+        }
+    }
+}
+
+/// An ordinary phone departure (`viewer-left`) after a lost Stop refusal must not clear it; only `unauthorized` does.
+#[tokio::test]
+async fn an_ordinary_departure_does_not_clear_a_pc_stop_refusal() {
+    let (host, env) = host_with_env();
+    host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+    env.stopped_here.store(1, Ordering::Relaxed);
+    host.geometry_changed("screen:0", None);
+    env.session.store(2, Ordering::Relaxed);
+    host.signal(CLIENT, &cancel(1), &[]).await.unwrap();
+    host.signal("client-1_again", &screen_ready(2), &[]).await.unwrap();
+    assert_eq!(opened(&env.log), 1, "ordinary viewer-left must not clear refusal");
+    assert!(saw(&env.log, "told unauthorized retry None attempt Some(2)"));
+    host.signal("client-1_again", &refusal_ack(2), &[]).await.unwrap();
+    host.signal("client-1_third", &screen_ready(3), &[]).await.unwrap();
+    assert_eq!(opened(&env.log), 2, "unauthorized refusal ack clears refusal");
+}
+
+/// The phone leaves (its page is hidden) before the stop's events are applied: it is refused, not only let go.
+#[tokio::test]
+async fn a_phone_that_leaves_as_its_screen_is_stopped_here_is_refused() {
+    let (host, env) = host_with_env();
+    host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+    env.stopped_here.store(1, Ordering::Relaxed);
+    host.signal(CLIENT, &cancel(1), &[]).await.unwrap();
+    settle().await;
+    assert!(saw(&env.log, "told unauthorized retry None attempt Some(1)"), "{:?}", entries(&env.log));
 }
 
 fn parsed(value: Value) -> Result<ScreenMessage, String> {

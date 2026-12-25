@@ -87,7 +87,7 @@ pub(super) fn retry_after_ms(headers: &[(String, String)]) -> Option<f64> {
 }
 
 fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
-    retry_after_ms(headers).map(|ms| Duration::from_millis(ms.ceil() as u64))
+    retry_after_ms(headers).and_then(crate::retry::advice::positive_millis)
 }
 
 /// `anthropicQuotaError`'s message (`anthropic-oauth-request/initial-status.mjs`): the text a
@@ -114,7 +114,7 @@ pub(crate) fn quota_error_text(response: &ErrorResponse, secrets: &[&str]) -> St
 /// The unified rate-limit window reset (epoch seconds).
 fn reset_at(headers: &[(String, String)]) -> Option<SystemTime> {
     let secs = mixdog_js::string_to_number(header(headers, RESET_HEADER)?);
-    (secs.is_finite() && secs > 0.0).then(|| SystemTime::UNIX_EPOCH + Duration::from_millis((secs * 1000.0).ceil() as u64))
+    (secs.is_finite() && secs > 0.0).then(|| Duration::from_millis((secs * 1000.0).ceil() as u64)).and_then(|at| SystemTime::UNIX_EPOCH.checked_add(at))
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {

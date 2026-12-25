@@ -143,6 +143,11 @@ fn optional_boolean(obj: &Obj, key: &str, name: &str) -> Checked {
     Ok(())
 }
 
+/// The `found` of the refusal the person answered.
+fn confirmed_found(obj: &Obj, name: &str) -> Checked {
+    if obj.has("confirmedFound") { ref_text(obj, "confirmedFound", &format!("{name}.confirmedFound")) } else { Ok(()) }
+}
+
 /// `String(input[key])`, which is how the branch action is compared.
 fn js_string(obj: &Obj, key: &str) -> String {
     obj.map.get(key).map_or_else(|| "undefined".to_owned(), value_to_string)
@@ -302,8 +307,9 @@ fn merge_workspace(params: &Value) -> Checked {
 fn remove_worktree(params: &Value) -> Checked {
     let name = "removeWorktree input";
     with_object(params, "input", name, true, |input| {
-        allow_keys(input, &["force", "expectedRevision"], name)?;
+        allow_keys(input, &["force", "expectedRevision", "confirmedFound"], name)?;
         optional_boolean(input, "force", name)?;
+        confirmed_found(input, name)?;
         optional_revision(input, name)
     })
 }
@@ -341,9 +347,10 @@ fn set_worktree_settings(params: &Value) -> Checked {
 fn delete_worktree(params: &Value) -> Checked {
     let name = "deleteWorktree input";
     with_object(params, "input", name, false, |input| {
-        allow_keys(input, &["entryId", "force"], name)?;
+        allow_keys(input, &["entryId", "force", "confirmedFound"], name)?;
         ref_text(input, "entryId", "deleteWorktree input.entryId")?;
-        optional_boolean(input, "force", name)
+        optional_boolean(input, "force", name)?;
+        confirmed_found(input, name)
     })
 }
 

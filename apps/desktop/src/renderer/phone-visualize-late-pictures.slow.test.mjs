@@ -7,6 +7,7 @@ const HARNESS = `
   import { createRoot } from 'react-dom/client';
   import { createRemotePageCache, readRemoteVisualizePane } from './remote-file-preview';
   import { remoteConnectionInterruptedError, REMOTE_CONNECTION_READY_EVENT, setRemoteConnectionState } from './remote-connection-state';
+  import './transcript-visualize-card';
   import { VisualizePane } from './VisualizePane';
   import { applyVisualizeEvent } from './visualize-store';
   const encode = (text) => new TextEncoder().encode(text);

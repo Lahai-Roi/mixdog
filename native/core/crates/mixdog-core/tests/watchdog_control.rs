@@ -216,6 +216,7 @@ fn stale_kill_runs_off_control_runtime_and_its_result_is_observed() {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(move || now_ms),
     });
     let shell = ShellTool::new(runtime.clone());

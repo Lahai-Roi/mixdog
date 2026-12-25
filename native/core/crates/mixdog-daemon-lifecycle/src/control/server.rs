@@ -230,7 +230,13 @@ impl Shared {
         let control_stalled_ms = self.lifecycle.control_stalled_ms();
         Response::json(
             200,
-            &StatusReply { status: (*status).clone(), stalled_ms: work_stalled_ms.max(control_stalled_ms), work_stalled_ms, control_stalled_ms },
+            &StatusReply {
+                status: (*status).clone(),
+                stalled_ms: work_stalled_ms.max(control_stalled_ms),
+                work_stalled_ms,
+                control_stalled_ms,
+                terminal_programs: self.lifecycle.terminal_programs(),
+            },
         )
     }
 

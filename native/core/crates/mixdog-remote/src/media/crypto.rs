@@ -5,9 +5,22 @@
 //! its AAD binds the asset id, variant and position, so a frame cannot move to another asset,
 //! offset or size; another session has another key.
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use serde_json::{Value, json};
+
+#[cfg(test)]
+thread_local! {
+    static KEY_SCHEDULES_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn key_schedules_built() -> usize {
+    KEY_SCHEDULES_BUILT.with(Cell::get)
+}
 
 const MEDIA_CONTEXT: &str = "mixdog-relay-media-v1";
 const NONCE_BYTES: usize = 12;
@@ -50,57 +63,85 @@ fn data_aad(asset_id: &str, variant: &str, offset: u64, size: u64) -> Vec<u8> {
     format!("{MEDIA_CONTEXT}\0data\0{asset_id}\0{variant}\0{offset}\0{size}").into_bytes()
 }
 
-fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
-    let cipher = Aes256Gcm::new(key.into());
-    let mut nonce = [0u8; NONCE_BYTES];
-    rand::fill(&mut nonce[..]);
-    // AES-GCM encryption of in-memory bytes only fails past 2^36 bytes.
-    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad }).unwrap_or_default();
-    let mut frame = Vec::with_capacity(LENGTH_BYTES + NONCE_BYTES + sealed.len());
-    frame.extend_from_slice(&((NONCE_BYTES + sealed.len()) as u32).to_be_bytes());
-    frame.extend_from_slice(&nonce);
-    frame.extend_from_slice(&sealed);
-    frame
+/// Reusable AES-256-GCM key schedule for encrypting/decrypting all frames of one media transfer.
+pub struct MediaCipher {
+    cipher: Aes256Gcm,
 }
 
-fn open(key: &[u8; 32], body: &[u8], aad: &[u8]) -> Result<Vec<u8>, MediaCryptoError> {
-    if body.len() < NONCE_BYTES + TAG_BYTES {
-        return Err(MediaCryptoError::Truncated);
+impl MediaCipher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        #[cfg(test)]
+        KEY_SCHEDULES_BUILT.with(|count| count.set(count.get() + 1));
+        Self { cipher: Aes256Gcm::new(key.into()) }
     }
-    Aes256Gcm::new(key.into()).decrypt(Nonce::from_slice(&body[..NONCE_BYTES]), Payload { msg: &body[NONCE_BYTES..], aad }).map_err(|_| MediaCryptoError::Auth)
+
+    fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+        let mut nonce = [0u8; NONCE_BYTES];
+        rand::fill(&mut nonce[..]);
+        // AES-GCM encryption of in-memory bytes only fails past 2^36 bytes.
+        let sealed = self.cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad }).unwrap_or_default();
+        let mut frame = Vec::with_capacity(LENGTH_BYTES + NONCE_BYTES + sealed.len());
+        frame.extend_from_slice(&((NONCE_BYTES + sealed.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&nonce);
+        frame.extend_from_slice(&sealed);
+        frame
+    }
+
+    fn open(&self, body: &[u8], aad: &[u8]) -> Result<Vec<u8>, MediaCryptoError> {
+        if body.len() < NONCE_BYTES + TAG_BYTES {
+            return Err(MediaCryptoError::Truncated);
+        }
+        self.cipher.decrypt(Nonce::from_slice(&body[..NONCE_BYTES]), Payload { msg: &body[NONCE_BYTES..], aad }).map_err(|_| MediaCryptoError::Auth)
+    }
+
+    pub fn encrypt_meta(&self, asset_id: &str, variant: &str, meta: &MediaWindowMeta) -> Vec<u8> {
+        let mut body = json!({ "size": meta.size, "mime": meta.mime, "start": meta.start, "end": meta.end as i64 });
+        if let (Some(version), Some(map)) = (&meta.version, body.as_object_mut()) {
+            map.insert("version".into(), Value::from(version.as_str()));
+        }
+        self.seal(body.to_string().as_bytes(), &meta_aad(asset_id, variant, meta.start))
+    }
+
+    pub fn encrypt_segment(&self, asset_id: &str, variant: &str, offset: u64, size: u64, plaintext: &[u8]) -> Vec<u8> {
+        self.seal(plaintext, &data_aad(asset_id, variant, offset, size))
+    }
+
+    pub fn decrypt_meta(&self, asset_id: &str, variant: &str, expected_start: u64, body: &[u8]) -> Result<MediaWindowMeta, MediaCryptoError> {
+        let plaintext = self.open(body, &meta_aad(asset_id, variant, expected_start))?;
+        let value: Value = serde_json::from_slice(&plaintext).map_err(|_| MediaCryptoError::InvalidWindow)?;
+        let field = |name: &str| value.get(name).and_then(Value::as_u64);
+        let (Some(size), Some(start), Some(mime)) = (field("size"), field("start"), value.get("mime").and_then(Value::as_str)) else {
+            return Err(MediaCryptoError::InvalidWindow);
+        };
+        let end = value.get("end").and_then(Value::as_i64).ok_or(MediaCryptoError::InvalidWindow)?;
+        let end = i128::from(end);
+        if start != expected_start || end < i128::from(start) - 1 || end >= i128::from(size) {
+            return Err(MediaCryptoError::InvalidWindow);
+        }
+        Ok(MediaWindowMeta { size, mime: mime.to_owned(), start, end, version: value.get("version").and_then(Value::as_str).map(str::to_owned) })
+    }
+
+    pub fn decrypt_segment(&self, asset_id: &str, variant: &str, offset: u64, size: u64, body: &[u8]) -> Result<Vec<u8>, MediaCryptoError> {
+        self.open(body, &data_aad(asset_id, variant, offset, size))
+    }
 }
 
 pub fn encrypt_media_meta(key: &[u8; 32], asset_id: &str, variant: &str, meta: &MediaWindowMeta) -> Vec<u8> {
-    let mut body = json!({ "size": meta.size, "mime": meta.mime, "start": meta.start, "end": meta.end as i64 });
-    if let (Some(version), Some(map)) = (&meta.version, body.as_object_mut()) {
-        map.insert("version".into(), Value::from(version.as_str()));
-    }
-    seal(key, body.to_string().as_bytes(), &meta_aad(asset_id, variant, meta.start))
+    MediaCipher::new(key).encrypt_meta(asset_id, variant, meta)
 }
 
 pub fn encrypt_media_segment(key: &[u8; 32], asset_id: &str, variant: &str, offset: u64, size: u64, plaintext: &[u8]) -> Vec<u8> {
-    seal(key, plaintext, &data_aad(asset_id, variant, offset, size))
+    MediaCipher::new(key).encrypt_segment(asset_id, variant, offset, size, plaintext)
 }
 
 /// `expected_start` is the segment-aligned offset the caller asked for: a meta frame answering
 /// another request fails authentication.
 pub fn decrypt_media_meta(key: &[u8; 32], asset_id: &str, variant: &str, expected_start: u64, body: &[u8]) -> Result<MediaWindowMeta, MediaCryptoError> {
-    let plaintext = open(key, body, &meta_aad(asset_id, variant, expected_start))?;
-    let value: Value = serde_json::from_slice(&plaintext).map_err(|_| MediaCryptoError::InvalidWindow)?;
-    let field = |name: &str| value.get(name).and_then(Value::as_u64);
-    let (Some(size), Some(start), Some(mime)) = (field("size"), field("start"), value.get("mime").and_then(Value::as_str)) else {
-        return Err(MediaCryptoError::InvalidWindow);
-    };
-    let end = value.get("end").and_then(Value::as_i64).ok_or(MediaCryptoError::InvalidWindow)?;
-    let end = i128::from(end);
-    if start != expected_start || end < i128::from(start) - 1 || end >= i128::from(size) {
-        return Err(MediaCryptoError::InvalidWindow);
-    }
-    Ok(MediaWindowMeta { size, mime: mime.to_owned(), start, end, version: value.get("version").and_then(Value::as_str).map(str::to_owned) })
+    MediaCipher::new(key).decrypt_meta(asset_id, variant, expected_start, body)
 }
 
 pub fn decrypt_media_segment(key: &[u8; 32], asset_id: &str, variant: &str, offset: u64, size: u64, body: &[u8]) -> Result<Vec<u8>, MediaCryptoError> {
-    open(key, body, &data_aad(asset_id, variant, offset, size))
+    MediaCipher::new(key).decrypt_segment(asset_id, variant, offset, size, body)
 }
 
 /// Re-frames an arbitrarily chunked byte stream into frame bodies (nonce + ciphertext),

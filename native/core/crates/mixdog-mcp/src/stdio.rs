@@ -1135,7 +1135,7 @@ mod tests {
             loop {
                 match incoming.recv().await {
                     Some(Incoming::Closed(cause)) => return cause,
-                    Some(Incoming::Message(_)) => {}
+                    Some(_) => {}
                     None => panic!("the transport ended without its cause"),
                 }
             }
@@ -1234,7 +1234,7 @@ mod tests {
         loop {
             match incoming.try_recv() {
                 Ok(Incoming::Closed(cause)) => return cause,
-                Ok(Incoming::Message(_)) => {}
+                Ok(_) => {}
                 Err(error) => panic!("the transport ended without its cause: {error}"),
             }
         }
@@ -1348,7 +1348,7 @@ mod tests {
             loop {
                 match incoming.recv().await {
                     Some(Incoming::Closed(cause)) => return cause,
-                    Some(Incoming::Message(_)) => {}
+                    Some(_) => {}
                     None => panic!("the transport ended without its cause"),
                 }
             }

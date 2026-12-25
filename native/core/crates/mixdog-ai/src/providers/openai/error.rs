@@ -154,7 +154,7 @@ pub(super) fn classify_compact_403(response: &ErrorResponse, error: &mut Provide
 }
 
 fn retry_after(headers: &[(String, String)], now_ms: u64) -> Option<Duration> {
-    let positive = |ms: f64| (ms.is_finite() && ms > 0.0).then(|| Duration::from_millis(ms.ceil() as u64));
+    let positive = crate::retry::advice::positive_millis;
     if let Some(ms) = header(headers, "retry-after-ms").and_then(|v| v.parse::<f64>().ok())
         && let Some(wait) = positive(ms)
     {
@@ -177,11 +177,11 @@ fn reset_at(sources: &[&Value], now_ms: u64) -> Option<SystemTime> {
             .filter(|n| *n > 0.0);
         if let Some(n) = absolute {
             let ms = if n < 1e12 { n * 1000.0 } else { n };
-            return Some(UNIX_EPOCH + Duration::from_millis(ms.round() as u64));
+            return UNIX_EPOCH.checked_add(Duration::from_millis(ms.round() as u64));
         }
         let relative = ["resets_in_seconds", "reset_in_seconds"].iter().find_map(|key| source.get(*key)).and_then(Value::as_f64).filter(|n| *n > 0.0);
         if let Some(seconds) = relative {
-            return Some(UNIX_EPOCH + Duration::from_millis(now_ms) + Duration::from_millis((seconds * 1000.0).round() as u64));
+            return (UNIX_EPOCH + Duration::from_millis(now_ms)).checked_add(Duration::from_millis((seconds * 1000.0).round() as u64));
         }
     }
     None

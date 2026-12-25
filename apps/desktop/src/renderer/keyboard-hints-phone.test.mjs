@@ -68,7 +68,7 @@ test('a mounted surface follows the phone marker both ways as the layout flips',
   });
 });
 
-test('the question card hint names Enter and ← on desktop and only the selection count on the phone', async () => {
+test('the question card hint names Enter and ← on desktop and only the selection count on the phone', async (t) => {
   const questions = [
     { question: 'Which?', header: 'W', multi_select: true, options: [{ label: 'A', description: '' }] },
     { question: 'Keep?', header: 'K', options: [{ label: 'Yes', description: '' }] },
@@ -81,6 +81,9 @@ test('the question card hint names Enter and ← on desktop and only the selecti
   await onSurface({ phone: false, build }, (document) => assert.equal(hint(document), 'Enter Skip'));
   await onSurface({ phone: true, build }, async (document) => {
     assert.equal(hint(document), '');
+    // A question takes no click for a moment after it came up (SETTLE_MS, approval-prompt.tsx).
+    const settled = Date.now() + 450;
+    t.mock.method(Date, 'now', () => settled);
     await act(async () => document.querySelector('.question-option').click());
     assert.equal(hint(document), '1 selected', 'the count stays; the key names go');
   });

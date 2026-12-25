@@ -112,7 +112,7 @@ export function createBrowserPageFixture(frameOrigin: () => string): {
         <button onclick="setTimeout(() => { const state = document.querySelector('#state'); const count = Number(state.dataset.spa || 0) + 1; state.dataset.spa = count; state.textContent = 'SPA done ' + count; }, 100)">Update SPA</button>
         <button onclick="document.querySelector('#state').textContent = confirm('Proceed with fixture?') ? 'Dialog accepted' : 'Dialog dismissed'">Open dialog</button>        <a href="${origin}/popup" target="_blank">Open popup</a>
         <button onclick="setTimeout(() => { const target = document.querySelector('#self-heal'); target.replaceWith(target.cloneNode(true)); }, 700)">Arm rerender</button>
-        <button id="self-heal" onclick="document.querySelector('#state').textContent = 'Self-heal clicked'">Self-heal target</button>
+        <a id="self-heal" href="?self-heal" onclick="event.preventDefault(); document.querySelector('#state').textContent = 'Self-heal clicked'">Self-heal target</a>
         <label>First name <input aria-label="First name"></label>
         <label>Last name <input aria-label="Last name"></label>
         <label>Preferred role <select aria-label="Preferred role" onchange="document.querySelector('#state').textContent = 'Role ' + this.value"><option value="designer">Designer</option><option value="engineer">Engineer</option></select></label>

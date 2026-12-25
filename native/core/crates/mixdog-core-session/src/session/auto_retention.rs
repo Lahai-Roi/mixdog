@@ -26,8 +26,6 @@ use mixdog_rt::TaskClass;
 use mixdog_store::sqlite::SqliteStore;
 use mixdog_store::sqlite::lead::LeadFilter;
 use mixdog_store::sqlite::lead::LeadRow;
-use mixdog_store::sqlite::lead::decode_catalog_cursor;
-use mixdog_store::sqlite::lead::encode_catalog_cursor;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -46,8 +44,6 @@ use super::thread_settings::settle_read_cursor;
 const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 /// `AWAITING_USER_GRACE_MS`: a session waiting on the user stays out of the archive this long.
 const AWAITING_USER_GRACE_MS: f64 = DAY_MS;
-/// `catalog` page size of the listing the pass reads.
-const PAGE: usize = 500;
 const CALLER: &str = "session-auto-retention";
 /// `SESSION_RETENTION_INTERVAL_MS`: how often a pass falls due.
 pub const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -689,15 +685,8 @@ impl DirectoryAutoRetention {
     async fn read_agent_rows(&self) -> Result<AgentRows, String> {
         let mut adjacency = Adjacency::default();
         self.directory.join_created(&mut adjacency);
-        let rows = self.store.agent_only_sessions().await.map_err(|error| error.to_string())?;
-        let rows: Vec<(String, Map<String, Value>)> = rows
-            .iter()
-            .filter_map(|row| match serde_json::from_str::<Value>(row).ok()? {
-                Value::Object(map) => Some((text(map.get("id")), map)),
-                _ => None,
-            })
-            .filter(|(id, _)| !id.is_empty())
-            .collect();
+        let rows: Vec<(String, Map<String, Value>)> =
+            self.store.agent_only_retention_rows().await.map_err(|error| error.to_string())?.into_iter().filter(|(id, _)| !id.is_empty()).collect();
         adjacency.rows(&rows);
         Ok(AgentRows { rows, adjacency, stamps: HashMap::new() })
     }
@@ -849,15 +838,7 @@ impl AutoRetentionHost for DirectoryAutoRetention {
     async fn sessions(&self) -> Result<Listing, String> {
         let mut agent_rows = self.read_agent_rows().await?;
         let flight = self.directory.in_flight();
-        let mut listed = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self.store.lead_page(after, LeadFilter::default(), PAGE).await.map_err(|error| error.to_string())?;
-            let cursor = page.rows.last().filter(|_| page.more).map(|last| encode_catalog_cursor(&last.row));
-            listed.extend(page.rows);
-            let Some(encoded) = cursor else { break };
-            after = decode_catalog_cursor(Some(encoded.as_str())).map_err(|error| error.to_string())?;
-        }
+        let listed = self.store.non_agent_lead_rows(LeadFilter::default()).await.map_err(|error| error.to_string())?;
         let (stamps, archived) = self.stamps(&listed, &agent_rows.rows).await;
         agent_rows.stamps = archived;
         let sessions = listed.iter().zip(stamps).map(|(listed, stamp)| self.facts(listed, &flight, stamp)).collect();

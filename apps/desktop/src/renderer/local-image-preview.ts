@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { openEditorFileExternally } from './editor-external-file';
 import { verifyLocalLink, type ResolvedLocalLink } from './local-link-resolver';
-import { useBlobPreviewLease, useMediaSessionEpoch } from './remote-file-preview';
+import { useBlobPreviewLease, useMediaSessionEpoch } from './remote-preview-lease';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 
 export interface LocalImagePreview {
@@ -103,6 +102,7 @@ export function useLocalImagePreview(
 
 /** Launches a Project file in the OS default app, through the same call as
  *  the editor's own "open externally" button. */
-export function openProjectFileInDefaultApp(target: ResolvedLocalLink): Promise<void> {
+export async function openProjectFileInDefaultApp(target: ResolvedLocalLink): Promise<void> {
+  const { openEditorFileExternally } = await import('./editor-external-file');
   return openEditorFileExternally(target.project, target.path, target.accessToken);
 }

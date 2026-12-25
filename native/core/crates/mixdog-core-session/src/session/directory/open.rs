@@ -1,5 +1,7 @@
 //! Opening a thread: its load, the actor it spawns, its control cell, and the resumed tools it refreshes.
 
+use super::super::recovery_mark;
+use super::super::recovery_mark::Recovery;
 use super::*;
 
 impl DirInner {
@@ -134,6 +136,7 @@ impl DirInner {
     pub(super) async fn load_for_open(&self, thread: &ThreadId, for_use: bool) -> Loaded {
         let began = self.deps.clock.now_ms();
         self.settle_teardowns(thread).await;
+        self.deps.store.retire_cold_writer(self.deps.lanes.durability, Some(thread)).await;
         if let Some(there) = self.arriving.get().and_then(|arriving| arriving.arriving(thread)) {
             there.await;
         }
@@ -305,6 +308,19 @@ impl DirInner {
         let (store, thread) = (deps.store.clone(), id.clone());
         let head = on_lane_wait(deps.lanes.io, &token, move |lane| store.read_head(lane, &thread)).await??;
         let headed = std::time::Instant::now();
+        let unfinished = deps.store.unfinished(id, &head);
+        let (recovery, head) = match unfinished {
+            None => (Recovery::default(), head),
+            Some(unfinished) => match recovery_mark::begin(deps.lanes.io, &unfinished).await? {
+                Recovery::LeftOut(mark) => {
+                    deps.store.unheld(id).await;
+                    let (store, thread) = (deps.store.clone(), id.clone());
+                    let head = on_lane_wait(deps.lanes.io, &token, move |lane| store.set_drafts_aside(lane, &thread, head, &unfinished.dir)).await??;
+                    (Recovery::LeftOut(mark), head)
+                }
+                marked => (marked, head),
+            },
+        };
         deps.store.unheld(id).await;
         let (store, thread) = (deps.store.clone(), id.clone());
         let (head, window) = on_lane_wait(deps.lanes.io, &token, move |lane| {
@@ -353,7 +369,7 @@ impl DirInner {
             opened.log_id,
             opened.next_ordinal,
             opened.log,
-            Init::Open { fenced, ready },
+            Init::Open { fenced, ready, recovery },
             opened.seeded_tail,
             if for_use { ResumedToolsMode::Armed } else { ResumedToolsMode::PendingOpen },
             for_use,
@@ -582,6 +598,7 @@ impl DirInner {
             turn_pending: Default::default(),
             queue_holds_work: Default::default(),
             undo_blocking: Default::default(),
+            repairable: std::sync::atomic::AtomicBool::new(state.damage.is_some()),
             ui_busy: Default::default(),
             compacting: Default::default(),
             live_rows: self.live_rows.clone(),

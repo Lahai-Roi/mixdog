@@ -2,15 +2,17 @@
 //! application's exact document in `live` mode, a new hidden application's otherwise), runs one action on it and answers; the
 //! `finally` closes what the host opened and quits an application it started when nothing else is open in it.
 
+use std::cell::Cell;
+
 use mixdog_fsio::WriteProof;
 
 use super::Actions;
 use super::apply::Batch;
 use super::apply::apply_operations;
 use super::document::render_document;
-use super::document::restore_excel_checkpoint;
 use super::document::rollback_live_document;
 use super::document::save_document_copy;
+use super::document::take_back_workbook;
 use super::failed_cleanup;
 use super::path_extension;
 use super::preview::assert_preview_not_encrypted;
@@ -26,6 +28,7 @@ use crate::host::OneShotHandler;
 use crate::office::Applications;
 use crate::office::Env;
 use crate::office::active_application;
+use crate::office::assert_no_password;
 use crate::office::close_office_document;
 use crate::office::find_open_document;
 use crate::office::get_full_path;
@@ -138,6 +141,8 @@ fn open_document<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, reque
     let read_only = convert::equals(&payload::property(request, "readOnly"), &Value::Bool(true));
     if read_only {
         assert_preview_not_encrypted(actions, path)?;
+    } else {
+        assert_no_password(actions.proof, format, path)?;
     }
     let app = new_hidden_application(&actions.env, format, prog_id).map_err(text)?;
     held.created_app = true;
@@ -157,13 +162,21 @@ fn batch<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, document: &Ob
     let format = held.format.clone();
     let mode = if live { "live" } else { "background" };
     let mut excel_checkpoint = String::new();
+    let mut was_saved = false;
     if live && format == "xlsx" {
+        was_saved = saved(document).unwrap_or(false);
         excel_checkpoint = actions.temporary_name("mixdog-excel-batch", path_extension(path));
         save_document_copy(document, &format, &excel_checkpoint).map_err(text)?;
     }
     let operations = payload::property(request, "operations");
-    let spec =
-        Batch { operations: &operations, live, require_changes: convert::to_bool(&payload::property(request, "requireChanges")), allow_ui_activation: live };
+    let changed = Cell::new(false);
+    let spec = Batch {
+        operations: &operations,
+        live,
+        require_changes: convert::to_bool(&payload::property(request, "requireChanges")),
+        allow_ui_activation: live,
+        changed: &changed,
+    };
     let outcome = apply_operations(actions, &mut held.chart_excel, document, &format, &spec).and_then(|applied| {
         let save = !live || convert::to_bool(&payload::property(request, "save"));
         if save {
@@ -174,13 +187,19 @@ fn batch<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, document: &Ob
             vec![("saved", Value::Bool(save)), ("results", payload::property(&applied, "results")), ("undoUnits", payload::property(&applied, "undoUnits"))],
         ))
     });
-    if outcome.is_err() && !excel_checkpoint.is_empty() {
-        let _ = restore_excel_checkpoint(actions, document, &excel_checkpoint);
+    if excel_checkpoint.is_empty() {
+        return outcome;
     }
-    if !excel_checkpoint.is_empty() {
-        actions.remove_quietly(&excel_checkpoint);
+    match outcome {
+        Ok(answer) => {
+            actions.remove_quietly(&excel_checkpoint);
+            Ok(answer)
+        }
+        Err(failure) => {
+            let put_back = take_back_workbook(document, was_saved, changed.get(), &excel_checkpoint).map_err(text);
+            Err(actions.settle_failed_batch(failure, put_back, &excel_checkpoint))
+        }
     }
-    outcome
 }
 
 fn run<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, out: &mut Emitter, request: &Value) -> Result<Value, String> {
@@ -236,7 +255,7 @@ fn run<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, out: &mut Emitt
             }
             let checkpoint = convert::to_ps_string(&payload::property(request, "checkpoint"));
             let undo_units = convert::to_int(&payload::property(request, "undoUnits"))?;
-            rollback_live_document(actions, &document, &format, &checkpoint, undo_units).map_err(text)?;
+            rollback_live_document(&document, &format, &checkpoint, undo_units).map_err(text)?;
             let value = actions.snapshot(&document, &format, request).map_err(text)?;
             Ok(answer("live", vec![("rolledBack", Value::Bool(true)), ("value", value)]))
         }

@@ -21,6 +21,8 @@ pub mod info;
 pub mod object_streams;
 pub mod outline;
 pub mod pages;
+mod removal;
+pub use removal::LeftBehind;
 mod serialize;
 pub mod store;
 
@@ -128,6 +130,10 @@ impl DecryptorFactory for CipheredAsStored {
 pub struct PdfDocument {
     pub(crate) store: ObjectStore,
     encrypted: bool,
+    /// Cancels the long walks over the document's objects.
+    guard: Arc<Guard>,
+    /// See [`PdfDocument::take_left_behind`].
+    left_behind: LeftBehind,
 }
 
 /// `Type /ObjStm` and `Type /XRef` streams hold the file's own bookkeeping: the objects of the first are read out
@@ -208,7 +214,7 @@ impl PdfDocument {
             _ => None,
         };
         store.trailer = TrailerInfo { root, encrypt, info, id };
-        Ok(PdfDocument { store, encrypted })
+        Ok(PdfDocument { store, encrypted, guard: options.guard.clone(), left_behind: LeftBehind::default() })
     }
 
     /// `PDFDocument.create()` at the current time: a catalog and a page tree with no page, and the metadata a new
@@ -231,7 +237,7 @@ impl PdfDocument {
         catalog.set("Pages", Obj::Ref(pages_ref));
         let catalog_ref = store.register(Obj::Dict(Arc::new(catalog)));
         store.trailer.root = Some(catalog_ref);
-        let mut document = PdfDocument { store, encrypted: false };
+        let mut document = PdfDocument { store, encrypted: false, guard: Guard::unbounded(), left_behind: LeftBehind::default() };
         document.update_info_dict(now_unix_seconds);
         document
     }
@@ -239,6 +245,11 @@ impl PdfDocument {
     /// `PDFDocument.isEncrypted`: the file had an `Encrypt` dictionary (its strings and streams stay ciphered).
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    /// Gives the document the cancellation of the call that edits it.
+    pub fn set_guard(&mut self, guard: Arc<Guard>) {
+        self.guard = guard;
     }
 
     pub fn store(&self) -> &ObjectStore {

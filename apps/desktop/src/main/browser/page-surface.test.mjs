@@ -134,6 +134,40 @@ test('a popup whose opener shows a dialog is presented without asking its blocke
   assert.deepEqual(unblocked.fileChooser, { id: 'prompt_2', multiple: false });
 });
 
+test("a frame carries the session's shown downloads, and ending one needs no page", async () => {
+  const guest = {
+    id: 8,
+    isDestroyed: () => false,
+    getURL: () => 'https://a/files',
+    getTitle: () => 'Files',
+    isLoadingMainFrame: () => false,
+    navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+  };
+  const rows = [{ id: 'd1', name: 'a.iso', folder: 'D', state: 'running', received: 1, total: 2 }];
+  const acts = [];
+  let pages = 0;
+  const surface = createBrowserPageSurface({
+    ensureGuest: async () => {
+      pages += 1;
+      return guest;
+    },
+    currentGuest: () => guest,
+    downloads: {
+      list: (sessionId) => (sessionId === 'owner' ? rows : []),
+      act: (...args) => void acts.push(args),
+    },
+    state: { pageId: () => 'p2', for: () => ({ documentGeneration: 1 }) },
+    viewport: () => ({ width: 800, height: 600, zoom: 1, pixels: { width: 800, height: 600 } }),
+  });
+  assert.deepEqual((await surface.frame.metadata('owner')).downloads, rows);
+  assert.equal('downloads' in (await surface.frame.metadata('other')), false);
+  const input = { type: 'download', documentId: 'p1:9', downloadId: 'd1', act: 'cancel' };
+  assert.deepEqual(normalizeBrowserPageControl(input), input);
+  assert.throws(() => normalizeBrowserPageControl({ ...input, act: 'open' }), /download action/);
+  await surface.control('owner', input);
+  assert.deepEqual([acts, pages], [[['owner', 'd1', 'cancel']], 2]);
+});
+
 test('a dialog that opens while a frame read waits on the page answers with the dialog, not a timeout', async () => {
   // A popup selected as it opens alerts while the pane first reads it: the
   // metrics request waits on the renderer the alert now holds.

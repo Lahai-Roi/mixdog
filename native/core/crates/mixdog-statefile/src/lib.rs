@@ -50,6 +50,7 @@ pub use json::peek_recovered;
 pub use json::quarantine_path;
 pub use json::read_json;
 pub use json::rename_with_retry;
+pub use json::rename_with_retry_if;
 pub use json::update_json;
 pub use json::with_lock;
 pub use json::write_file;

@@ -58,18 +58,18 @@ impl ReplayBuffer {
     }
 
     pub fn append(&mut self, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        if units.is_empty() {
+        let count = if text.is_ascii() { text.len() } else { text.chars().map(char::len_utf16).sum() };
+        if count == 0 {
             return;
         }
-        self.appended += units.len() as u64;
-        if units.len() >= self.limit {
+        self.appended += count as u64;
+        if count >= self.limit {
             self.units.clear();
-            self.units.extend(&units[units.len() - self.limit..]);
+            self.units.extend(text.encode_utf16().skip(count - self.limit));
         } else {
-            self.units.extend(units);
-            let overflow = self.units.len().saturating_sub(self.limit);
+            let overflow = (self.units.len() + count).saturating_sub(self.limit);
             self.units.drain(..overflow);
+            self.units.extend(text.encode_utf16());
         }
         let oldest = self.oldest();
         while self.grids.len() > 1 && self.grids[1].at <= oldest {

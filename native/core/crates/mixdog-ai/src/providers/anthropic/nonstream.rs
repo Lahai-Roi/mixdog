@@ -44,9 +44,33 @@ fn tool_call(block: &Value) -> StreamEvent {
     })
 }
 
+/// Whether the reply ended before the model had ended it, so that its last block may be the first part of one.
+fn ended_early(stop: Option<&str>) -> bool {
+    matches!(stop, Some("max_tokens" | "model_context_window_exceeded" | "refusal"))
+}
+
+/// A call the end of the reply may have cut, as the streamed turn carries one whose arguments did not parse: never run,
+/// answered so that the model issues it again. The response holds what had arrived of the input as an object that parses,
+/// so nothing but the stop tells it from a whole one.
+fn refuse_cut_call(blocks: &mut [Value], stop: Option<&str>) {
+    if !ended_early(stop) {
+        return;
+    }
+    if let Some(last) = blocks.last_mut().filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use")) {
+        let arrived = last.get("input").map(Value::to_string).unwrap_or_default();
+        last["input"] = json!({
+            "__invalidToolArgs": true,
+            "__rawArguments": arrived,
+            "__parseError": format!("the reply ended ({}) before the arguments were complete", stop.unwrap_or_default()),
+        });
+    }
+}
+
 /// `relays_updates`: the request was sent asking for progress updates ([`super::betas::sent_display_updates`]).
 pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relays_updates: bool) -> Vec<StreamEvent> {
-    let blocks: Vec<Value> = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    let stop = message.get("stop_reason").and_then(Value::as_str);
+    let mut blocks: Vec<Value> = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+    refuse_cut_call(&mut blocks, stop);
     let kind = |block: &Value| block.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
     let fallbacks: Vec<(Value, String)> = blocks.iter().filter_map(fallback_record).collect();
     let mut out = Vec::new();
@@ -110,6 +134,6 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relay
         has_thinking: blocks.iter().any(replay_blocks::is_thinking),
         block_types: blocks.iter().map(kind).filter(|k| !k.is_empty()).collect(),
     });
-    out.push(StreamEvent::Completed { pricing_model: None, request_ms: None, stop: stop_reason(message.get("stop_reason").and_then(Value::as_str)) });
+    out.push(StreamEvent::Completed { pricing_model: None, request_ms: None, stop: stop_reason(stop) });
     out
 }

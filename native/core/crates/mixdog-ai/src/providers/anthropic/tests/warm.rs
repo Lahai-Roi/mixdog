@@ -193,6 +193,35 @@ async fn a_warm_posts_the_request_attempt_builds_once_and_plain() {
     assert_eq!(serde_json::from_slice::<Value>(&sent[0].body).unwrap()["max_tokens"], 1);
 }
 
+/// A warm says at which speed its own request went out, in every usage it reports: as it arrives, when it ends, and with a
+/// failure after it.
+#[tokio::test]
+async fn a_warms_usage_names_the_speed_its_request_asked_for() {
+    const START: &[u8] = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":9}}}\n\n";
+    const BLOCK: &[u8] = b"data: {\"type\":\"content_block_start\"}\n\n";
+    const REFUSED: &[u8] = b"data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}\n\n";
+    for (fast, end) in [(true, BLOCK), (true, REFUSED), (false, BLOCK)] {
+        let http = Arc::new(WarmHttp::default());
+        http.script.lock().unwrap().push_back(Reply::Sse(vec![START.to_vec(), end.to_vec()]));
+        let mut config = AnthropicConfig::new(Arc::new(|_: &str| Some(ModelCaps { fast_mode: true, ..sonnet_caps() })));
+        config.base_url = "https://api.anthropic.com".to_owned();
+        config.fast_mode = Arc::new(crate::providers::anthropic::fast_mode::FastMode::new());
+        let adapter = AnthropicAdapter::api_key(config, http.clone(), Arc::new(FixedKey), cpu_bulk());
+        let real = request(base_messages(), RequestOptions { fast, ..RequestOptions::default() });
+        let gate = Refusals::default();
+        let ctx = WarmContext { gate: &gate, target: &target("anthropic", ""), deadlines: Deadlines::DEFAULT, report: &|_| {} };
+        let mut heard = Vec::new();
+        let outcome =
+            adapter.send_cache_warm(&real, &ctx, &CancellationToken::new(), &mut |usage: &crate::warmer::stream::WarmUsage| heard.push(usage.speed)).await;
+        let speed = if fast { "fast" } else { "" };
+        let ended = outcome.map_or_else(|failure| failure.usage.expect("the usage before the failure"), |usage| usage);
+        assert_eq!((ended.speed, ended.cached), (speed, 9.0));
+        assert_eq!(heard, [speed]);
+        let body: Value = serde_json::from_slice(&http.sent.lock().unwrap()[0].body).unwrap();
+        assert_eq!(body.get("speed").and_then(Value::as_str), fast.then_some("fast"), "{body}");
+    }
+}
+
 /// A model whose thinking is a token budget cannot keep it under the warm's one-token cap, and the cache keys every
 /// message entry on the thinking configuration: that warm would write an entry no turn reads, so it is not sent. A model
 /// whose thinking is adaptive sends the same configuration under the cap and is warmed.

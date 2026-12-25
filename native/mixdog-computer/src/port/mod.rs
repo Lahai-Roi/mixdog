@@ -40,6 +40,7 @@ pub(crate) mod windows;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 /// What a refused submission answers.
 pub const REVOKED: &str = "computer_scope_revoked: Computer Use was switched off; nothing more is done under this session";
@@ -338,6 +339,13 @@ impl Scope {
     /// The early refusal of a request read after the revocation. Not a fence: every effect is arbitrated by its port.
     pub fn check(&self) -> Result<(), String> {
         if self.is_revoked() { Err(REVOKED.into()) } else { Ok(()) }
+    }
+
+    /// Waits `duration`, or until the scope closes: the refusal then.
+    pub(crate) fn pause(&self, duration: Duration) -> Result<(), String> {
+        let wake = locked(&self.0.wake);
+        drop(self.0.changed.wait_timeout_while(wake, duration, |()| !self.is_revoked()).unwrap_or_else(|poisoned| poisoned.into_inner()));
+        self.check()
     }
 
     /// Fences an executor of another process by this scope: false (and nothing registered) once closed, in which case the

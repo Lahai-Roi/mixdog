@@ -42,7 +42,7 @@ import {
   type RemotePairingKeys,
 } from './remote-pairing-recovery';
 import { createRemotePageCache, type RemotePageCache } from './remote-page-cache';
-import { createRemoteTransportMediaClient, type RemoteTransportMediaClient } from './remote-transport-media-client';
+import type { createRemoteTransportMediaClient, RemoteTransportMediaClient } from './remote-transport-media-client';
 import { createRemoteSessionInbox } from './remote-session-inbox';
 import type { RemoteTransportPeer } from './remote-transport-peer';
 import type { SendAttempt, SendLink } from './remote-shim-call-watch';
@@ -107,7 +107,7 @@ export interface RemoteShimState {
   /** The transport session's media adapter client (1D), beside `transport`. */
   transportMedia: RemoteTransportMediaClient | null;
   /** Builds it per transport session; tests substitute a fake. */
-  createTransportMedia: typeof createRemoteTransportMediaClient;
+  createTransportMedia?: typeof createRemoteTransportMediaClient;
   connectionReady: boolean;
   peerViewSync: boolean;
   /** The current host advertised `remoteParity` in its challenge: it serves
@@ -260,7 +260,8 @@ export interface RemoteShimServices {
   currentToken: () => string;
   waitForCredential: () => Promise<void>;
   wsUrl: () => string;
-  ensureClientRegistration: () => Promise<void>;
+  /** `signal` ends the request; the promise settles only then, so the next one never runs beside it. */
+  ensureClientRegistration: (signal?: AbortSignal) => Promise<void>;
   // Spelled out, not taken from remote-pairing-screen.ts: its surface probes import React, which the phone's own check never installs.
   showPairingScreen: (message: string, autoAsk?: boolean, title?: string, recovery?: 'reload' | ReleaseOffer) => void;
   adoptApproval: (credential: string, material: RelayE2EEPairingMaterial) => Promise<boolean>;
@@ -429,7 +430,6 @@ export const createRemoteShimContext = (): RemoteShimContext => {
     secureChannel: null,
     transport: null,
     transportMedia: null,
-    createTransportMedia: createRemoteTransportMediaClient,
     connectionReady: false,
     peerViewSync: false,
     peerRemoteParity: false,

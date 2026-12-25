@@ -24,8 +24,10 @@ mod apply;
 #[cfg(test)]
 mod batch_tests;
 mod catalog;
+mod catalog_view;
 mod gate;
 mod history;
+mod hot;
 pub mod lead;
 pub mod listing;
 #[cfg(test)]
@@ -148,7 +150,7 @@ pub const PAGE_MAX_BYTES: u64 = 4 << 20;
 /// Session search: the empty query lists this many rows.
 pub const RECENT_SESSION_ROWS: usize = 10;
 
-const READ_POOL: usize = 4;
+const READ_POOL: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -256,6 +258,8 @@ struct Shared {
     purge_lock: tokio::sync::Mutex<()>,
     /// The read pool and the writer channel, with the sessions still owed a repair.
     gate: gate::Gate,
+    /// Validated in-memory catalog projection shared with the writer thread.
+    catalog: catalog_view::SharedCatalog,
     rows: RowSinkCell,
     /// The archive authority's snapshot, which the writer resolves each row through and the lead listing reads.
     archive: ArchiveCell,
@@ -404,11 +408,19 @@ impl SqliteStore {
         let workers = worker_order(&writer.conn)?;
         boot_steps.push(("repairs-listed", Instant::now()));
         let rebuilding = !rebuild.is_empty();
+        if !rebuilding
+            && dirty.is_empty()
+            && let Ok(dv) = writer.conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0))
+            && let Ok(state) = catalog_view::CatalogState::load_from(&writer.conn, dv, 0)
+        {
+            *writer.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+        }
         let progress = progress.filter(|_| rebuilding).cloned();
         if let Some(progress) = &progress {
             progress.begin(dirty.len());
         }
         let rows = writer.sink.clone();
+        let catalog = writer.catalog.clone();
         let archive = writer.archive.clone();
         let archive_reads = writer.archive_reads.clone();
         let ranks = writer.ranks.clone();
@@ -433,6 +445,7 @@ impl SqliteStore {
                 path: path.to_path_buf(),
                 purge_lock: tokio::sync::Mutex::new(()),
                 gate,
+                catalog,
                 rows,
                 archive,
                 archive_owed: Mutex::default(),
@@ -702,6 +715,16 @@ impl SqliteStore {
         // writer applies what it reads a transaction at a time, behind the serving core's writes.
         let (pool, sender) = self.shared.gate.private();
         pool.run_in_lane(move |_, _| replay_rewritten(&sender, &rewrite).map_err(DbError::Write)).await
+    }
+
+    /// The status and the damage the index holds of `session`.
+    #[cfg(feature = "test-support")]
+    pub async fn status_of(&self, session: &str) -> Result<(String, Option<String>), DbError> {
+        let id = session.to_owned();
+        self.read_of(&[session], move |c| {
+            Ok(c.prepare_cached("SELECT status, damage FROM sessions WHERE id = ?1")?.query_row([&id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        })
+        .await
     }
 
     /// Refuse the next request to replace a rewritten session's rows.
@@ -1071,6 +1094,18 @@ impl SqliteStore {
         .await
     }
 
+    /// The sessions whose logs begin on frames of `session`'s. Answered once every projection owed at open is settled: a fork
+    /// not projected yet would be missed.
+    pub async fn forks_of(&self, session: &str) -> Result<Vec<String>, DbError> {
+        let id = session.to_owned();
+        self.read(Need::All, move |c| {
+            let mut stmt = c.prepare_cached("SELECT child FROM fork_edges WHERE base = ?1")?;
+            let rows = stmt.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Whether a session owed its rows at open is not ready: queued, running, held for its rewrite, or failed. While
     /// one is, a missing fork edge or reference proves nothing, and nothing is removed for the lack of one.
     pub fn owes_projection(&self) -> bool {
@@ -1237,43 +1272,110 @@ impl SqliteStore {
         .await
     }
 
+    /// Runs `f` against the validated in-memory `CatalogView`, reloading from SQLite only on
+    /// first access or when another connection/process modified the database (`PRAGMA data_version`).
+    pub(super) async fn with_catalog<T>(&self, need: Need, f: impl FnOnce(&catalog_view::CatalogState) -> Result<T, DbError>) -> Result<T, DbError> {
+        self.shared.gate.settled(need.clone()).await?;
+        let (ack, rx) = oneshot::channel();
+        self.shared.gate.send_raw(Command::CatalogCheck { ack: writer::CatalogCheckAck::Async(ack) })?;
+        let (valid, dv, commit_gen) = rx.await.map_err(|_| DbError::Stopped)??;
+        if valid {
+            let guard = self.shared.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.loaded && guard.writer_data_version == dv && guard.commit_gen == commit_gen {
+                return f(&guard);
+            }
+        }
+        let snapshot = self.read(need, move |c| catalog_view::CatalogState::load_from(c, dv, commit_gen)).await?;
+        let out = f(&snapshot);
+        if out.is_ok() {
+            let (pub_ack, pub_rx) = oneshot::channel();
+            if self.shared.gate.send_raw(Command::CatalogPublish { expected_dv: dv, expected_gen: commit_gen, state: Box::new(snapshot), ack: pub_ack }).is_ok()
+            {
+                let _ = pub_rx.await;
+            }
+        }
+        out
+    }
+
+    /// Synchronous `listed_many` fast path for callers requesting only `["archivedAt"]`, validated via `CatalogView`.
+    pub fn listed_archived_at_many_cached(
+        &self,
+        _lane: &InLane<InteractiveIo>,
+        sessions: &[String],
+    ) -> Result<Option<Vec<Option<Option<serde_json::Map<String, serde_json::Value>>>>>, DbError> {
+        let unavailable = self.shared.gate.unavailable();
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        if self.shared.gate.send_raw(Command::CatalogCheck { ack: writer::CatalogCheckAck::Sync(ack) }).is_err() {
+            return Ok(None);
+        }
+        let Ok(Ok((valid, dv, commit_gen))) = rx.recv() else {
+            return Ok(None);
+        };
+        if !valid {
+            return Ok(None);
+        }
+        let guard = self.shared.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.loaded && guard.writer_data_version == dv && guard.commit_gen == commit_gen {
+            return Ok(Some(guard.listed_archived_at_many(sessions, &unavailable)));
+        }
+        Ok(None)
+    }
+
+    /// Compact retention headers for all listed agent-only sessions, served from `CatalogView` (0 SQLite pages).
+    pub async fn agent_only_retention_rows(&self) -> Result<Vec<(String, serde_json::Map<String, serde_json::Value>)>, DbError> {
+        self.with_catalog(Need::Workers, |catalog| Ok(catalog.agent_only_retention_rows())).await
+    }
+
     /// Candidate worker maps that could change under stale-worker settlement, without reading `summary`.
     pub async fn settlement_worker_maps(&self, dead_only: bool, own_pid: u64) -> Result<Vec<(String, serde_json::Map<String, serde_json::Value>)>, DbError> {
-        let pid_param = exact_pid_param(own_pid);
-        self.read(Need::Workers, move |c| {
-            let sql = if dead_only { crate::worker::SETTLE_DEAD_MAPS_SQL } else { crate::worker::SETTLE_ALL_MAPS_SQL };
-            let mut stmt = c.prepare_cached(sql)?;
-            let rows = stmt.query_map(params![pid_param], worker_map_row)?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
-        .await
+        let own_pid_opt = exact_pid_param(own_pid).map(|v| v as u64);
+        let (mut hot, cold) = self.with_catalog(Need::Workers, |catalog| Ok(catalog.settlement_candidates(dead_only, own_pid_opt))).await?;
+        if cold.is_empty() {
+            return Ok(sort_stamped_worker_maps(hot));
+        }
+        let fetched = self.fetch_stamped_worker_maps_by_ids(cold).await?;
+        hot.extend(fetched);
+        Ok(sort_stamped_worker_maps(hot))
     }
 
     /// Worker maps failed with `process-restart` (`unnotified_only`: still awaiting notification), without reading `summary`.
     pub async fn restart_failure_worker_maps(&self, unnotified_only: bool) -> Result<Vec<(String, serde_json::Map<String, serde_json::Value>)>, DbError> {
-        self.read(Need::Workers, move |c| {
-            let sql = if unnotified_only { crate::worker::PENDING_RESTART_FAILURE_MAPS_SQL } else { crate::worker::RESTART_FAILURE_MAPS_SQL };
-            let mut stmt = c.prepare_cached(sql)?;
-            let rows = stmt.query_map([], worker_map_row)?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
-        .await
+        let (mut hot, cold) = self.with_catalog(Need::Workers, |catalog| Ok(catalog.restart_failure_candidates(unnotified_only))).await?;
+        if cold.is_empty() {
+            return Ok(sort_stamped_worker_maps(hot));
+        }
+        let fetched = self.fetch_stamped_worker_maps_by_ids(cold).await?;
+        hot.extend(fetched);
+        Ok(sort_stamped_worker_maps(hot))
     }
 
     /// Candidate worker maps whose `ownerSessionId` may match `owner` and whose restart notice is not stamped,
     /// without reading `summary`.
     pub async fn owner_notice_worker_maps(&self, owner: &str) -> Result<Vec<(String, serde_json::Map<String, serde_json::Value>)>, DbError> {
-        let owner = owner.to_owned();
+        let (mut hot, cold) = self.with_catalog(Need::Workers, |catalog| Ok(catalog.owner_notice_candidates(owner))).await?;
+        if cold.is_empty() {
+            return Ok(sort_stamped_worker_maps(hot));
+        }
+        let fetched = self.fetch_stamped_worker_maps_by_ids(cold).await?;
+        hot.extend(fetched);
+        Ok(sort_stamped_worker_maps(hot))
+    }
+
+    async fn fetch_stamped_worker_maps_by_ids(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<(String, Option<f64>, serde_json::Map<String, serde_json::Value>)>, DbError> {
         self.read(Need::Workers, move |c| {
-            if owner.is_empty() {
-                let mut stmt = c.prepare_cached(crate::worker::OWNER_NOTICE_EMPTY_MAPS_SQL)?;
-                let rows = stmt.query_map([], worker_map_row)?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            } else {
-                let mut stmt = c.prepare_cached(crate::worker::OWNER_NOTICE_MAPS_SQL)?;
-                let rows = stmt.query_map([&owner], worker_map_row)?;
-                Ok(rows.collect::<Result<_, _>>()?)
+            let own = read_snapshot(c)?;
+            let tx: &Connection = own.as_deref().unwrap_or(c);
+            let mut stmt = tx.prepare_cached(crate::worker::MAP_BY_ID_SQL)?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(row) = stmt.query_row([&id], stamped_worker_map_row).optional()? {
+                    out.push(row);
+                }
             }
+            Ok(out)
         })
         .await
     }
@@ -1289,6 +1391,51 @@ impl SqliteStore {
     pub async fn worker_index_since(&self, since: Option<(u64, u64)>, also: Vec<String>) -> Result<crate::worker::WorkerIndexRead, DbError> {
         #[cfg(test)]
         let hold = self.shared.worker_read_hold.lock().expect("hold").take();
+        #[cfg(test)]
+        let allow_fast = hold.is_none();
+        #[cfg(not(test))]
+        let allow_fast = true;
+        if allow_fast {
+            match self.with_catalog(Need::Workers, |catalog| Ok(catalog.worker_index_read(since, &also))).await? {
+                catalog_view::CatalogWorkerRead::Ready(read) => return Ok(read),
+                catalog_view::CatalogWorkerRead::DeltaWithCold { generation, revision, slots } => {
+                    return self
+                        .read(Need::Workers, move |c| {
+                            let own = read_snapshot(c)?;
+                            let tx: &Connection = own.as_deref().unwrap_or(c);
+                            let (cur_rev, cur_floor, cur_gen) = tx.query_row(crate::worker::REVISION_SQL, [], |r| {
+                                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64))
+                            })?;
+                            if cur_gen != generation || cur_rev != revision {
+                                let full = since.is_none_or(|(held, rev)| held != cur_gen || rev > cur_rev || rev < cur_floor);
+                                let sessions = if full {
+                                    let mut stmt = tx.prepare_cached(crate::worker::INDEXED_ALL_SQL)?;
+                                    stmt.query_map([], indexed_session)?.collect::<Result<_, _>>()?
+                                } else {
+                                    indexed_since(tx, since.map_or(0, |(_, rev)| rev) as i64, also)?
+                                };
+                                return Ok(crate::worker::WorkerIndexRead { revision: cur_rev, generation: cur_gen, full, sessions });
+                            }
+                            let mut by_id = tx.prepare_cached(crate::worker::INDEXED_ONE_SQL)?;
+                            let mut sessions = Vec::with_capacity(slots.len());
+                            for slot in slots {
+                                match slot {
+                                    catalog_view::DeltaSlot::Hot(session) => sessions.push(session),
+                                    catalog_view::DeltaSlot::Cold(id) => {
+                                        sessions.push(match by_id.query_row([&id], indexed_session).optional()? {
+                                            Some(session) => session,
+                                            None => crate::worker::IndexedSession { session: id, created_at: None, worker: None, log_id: None, agent: None },
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(crate::worker::WorkerIndexRead { revision, generation, full: false, sessions })
+                        })
+                        .await;
+                }
+                catalog_view::CatalogWorkerRead::FallbackFull => {}
+            }
+        }
         self.read(Need::Workers, move |c| {
             let own = read_snapshot(c)?;
             let tx: &Connection = own.as_deref().unwrap_or(c);
@@ -1339,6 +1486,19 @@ impl SqliteStore {
             ],
         )
         .expect("the other connection's write");
+    }
+
+    /// Test support: upserts a catalog row from a separate SQLite connection, simulating an older
+    /// v1.5.8 process writing to the index after this store has opened.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn upsert_session_elsewhere(&self, head: crate::summary::CatalogHead) {
+        let mut conn = Connection::open(&self.shared.path).expect("the index opens");
+        let tx = conn.transaction().expect("external tx");
+        let stats =
+            crate::summary::MessageStats { count: head.header.get("messageCount").and_then(serde_json::Value::as_u64).unwrap_or(0), ..Default::default() };
+        let row = crate::summary::catalog_row(&head, &stats, now_ms());
+        catalog::write_row(&tx, &row, DirtyMark::Clear, &PlaceholderLabels::default()).expect("external row write");
+        tx.commit().expect("external commit");
     }
 
     /// The newest session `owner` ran under `tag` (1.4.5 `lastTagSession`, open or closed),

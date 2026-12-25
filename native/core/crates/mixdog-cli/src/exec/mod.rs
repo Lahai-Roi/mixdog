@@ -40,6 +40,10 @@ pub use mixdog_launch::command::quoted;
 /// Where the exec writes: the answer (or the JSON events) and its errors.
 pub trait Sink: Send + Sync {
     fn out(&self, text: &str);
+    fn try_out(&self, text: &str) -> std::io::Result<()> {
+        self.out(text);
+        Ok(())
+    }
     fn err(&self, text: &str);
 }
 
@@ -186,10 +190,13 @@ pub struct StdSink;
 
 impl Sink for StdSink {
     fn out(&self, text: &str) {
+        let _ = self.try_out(text);
+    }
+    fn try_out(&self, text: &str) -> std::io::Result<()> {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
+        out.write_all(text.as_bytes())?;
+        out.flush()
     }
     fn err(&self, text: &str) {
         use std::io::Write;

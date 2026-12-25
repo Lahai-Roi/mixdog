@@ -11,6 +11,7 @@ import { browserCaptureTransient, browserPageTransition } from './browser-page-r
 import { createBrowserDisplayHealth } from './browser-display-health';
 import { createBrowserPresentationLoop } from './browser-presentation-loop';
 import { createBrowserPixelPresentation } from './browser-pixel-presentation';
+import { BrowserDownloads } from './BrowserDownloads';
 import { BrowserPagePrompts } from './BrowserPagePrompts';
 import './desktop/browser-isolated-view.css';
 
@@ -217,7 +218,8 @@ export const IsolatedBrowserView = forwardRef<
     const clearRect = (): Rect | null => {
       const face = surface.current;
       const page = client.metadata();
-      if (!face || !page || page.dialog || page.fileChooser || document.visibilityState === 'hidden') return null;
+      if (!face || !page || document.visibilityState === 'hidden') return null;
+      if (page.dialog || page.fileChooser || page.downloads?.length) return null;
       const bounds = face.getBoundingClientRect();
       const left = Math.max(0, bounds.left);
       const top = Math.max(0, bounds.top);
@@ -355,6 +357,7 @@ export const IsolatedBrowserView = forwardRef<
           active={active}
         />
       )}
+      <BrowserDownloads downloads={frame?.downloads} control={client.control} />
       {(failure || metadataFailure || actionFailure || unconfirmedText) && (
         <div className="browser-remote-status">
           <ErrorNotice

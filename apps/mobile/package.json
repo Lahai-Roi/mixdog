@@ -10,7 +10,7 @@
     "typecheck:shell": "tsc --noEmit -p tsconfig.shell.json",
     "test": "node scripts/run-tests.mjs unit",
     "test:e2e": "node scripts/run-tests.mjs e2e",
-    "test:java": "node scripts/test-origin-policy-java.mjs",
+    "test:java": "node scripts/test-origin-policy-java.mjs && node scripts/test-app-scenes-java.mjs",
     "verify:native": "node scripts/verify-native-config.mjs",
     "check:source": "npm run typecheck:shell && npm test && npm run verify:native",
     "check": "npm run check:source && npm run build:web",

@@ -428,9 +428,12 @@ const MAX_BACKUP_FILES: usize = 100;
 /// Where the profile migration put the backups before it moved them under the user-data folder, relative to the data dir.
 const MIGRATED_BACKUPS: &str = "desktop/editor-backups";
 
+/// One device's unsaved drafts: the PC's as `<digest>.json`, a paired device's as `<digest>.<device>.json` beside them. Each device
+/// writes and deletes its own; another's is only offered ([`Backups::read`]) and discarded as offered ([`Backups::discard_offered`]).
 pub struct Backups {
     dir: PathBuf,
     clock: fn() -> i64,
+    device: Option<String>,
 }
 
 /// The app's internal "no project" working folder, created on demand.
@@ -497,6 +500,25 @@ mod tests {
         assert_eq!(backups.read(&source).unwrap()["content"], "mine");
         backups.delete(&source).unwrap();
         assert_eq!(backups.read(&source).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn drafts_of_two_devices_saved_in_the_same_millisecond_are_discarded_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let pc = Backups::with_clock(dir.path(), || 1_780_819_750_000);
+        let source = dir.path().join("file.txt").to_string_lossy().into_owned();
+        pc.write(&source, "pc", "disk").unwrap();
+        pc.of_device("phone-1").write(&source, "phone 1", "disk").unwrap();
+        let reader = pc.of_device("phone-2");
+        let mut left = Vec::new();
+        for _ in 0..2 {
+            let offered = reader.read(&source).unwrap();
+            left.push(offered["content"].as_str().unwrap().to_owned());
+            reader.discard_offered(&source, offered["updatedAt"].as_f64().unwrap()).unwrap();
+        }
+        left.sort();
+        assert_eq!(left, ["pc", "phone 1"]);
+        assert_eq!(reader.read(&source).unwrap(), Value::Null);
     }
 
     /// The user-level settings file is read where the migration puts it (`<data>/userdata/User/settings.json`).
@@ -745,6 +767,21 @@ pub fn now_ms() -> i64 {
     }
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
+fn hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `<64 hex digits>.json`, or `<64 hex digits>.<16 hex digits>.json`.
+fn is_backup_name(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    let is_hex = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match parts[..] {
+        [digest, "json"] => is_hex(digest, 64),
+        [digest, device, "json"] => is_hex(digest, 64) && is_hex(device, 16),
+        _ => false,
+    }
+}
+
 impl Backups {
     /// The backups of `user_data` (`<data>/userdata`). Read, write and delete adopt
     /// `<data>/desktop/editor-backups` first; construction and path lookup perform no I/O.
@@ -754,7 +791,12 @@ impl Backups {
 
     /// [`Backups::new`] stamping and aging backups on `clock` (epoch milliseconds) instead of [`now_ms`].
     pub fn with_clock(user_data: &Path, clock: fn() -> i64) -> Self {
-        Self { dir: user_data.join("editor-backups"), clock }
+        Self { dir: user_data.join("editor-backups"), clock, device: None }
+    }
+
+    /// The backups as the paired device of this id has them.
+    pub fn of_device(&self, id: &str) -> Self {
+        Self { dir: self.dir.clone(), clock: self.clock, device: Some(hex(id)[..16].to_owned()) }
     }
 
     fn adopt(&self) -> WsResult<()> {
@@ -770,9 +812,11 @@ impl Backups {
         if !source.is_absolute() {
             return Err(WsError::invalid("Editor backup path is invalid."));
         }
-        let key = comparable(&lexical(source)).to_string_lossy().into_owned();
-        let digest: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        Ok(self.dir.join(format!("{digest}.json")))
+        let digest = hex(&comparable(&lexical(source)).to_string_lossy());
+        Ok(self.dir.join(match &self.device {
+            Some(device) => format!("{digest}.{device}.json"),
+            None => format!("{digest}.json"),
+        }))
     }
 
     fn valid(value: &Value) -> bool {
@@ -780,10 +824,61 @@ impl Backups {
         text("content") && text("expectedContent") && value.get("updatedAt").and_then(Value::as_f64).is_some_and(|n| n > 0.0)
     }
 
+    /// This device's draft of `source`; without one, another device's newest, marked `otherDevice`.
     pub fn read(&self, source: &str) -> WsResult<Value> {
         let path = self.path_of(source)?;
         self.adopt()?;
-        let bytes = match std::fs::read(&path) {
+        let own = self.load(&path)?;
+        if !own.is_null() {
+            return Ok(own);
+        }
+        let mut offered = Value::Null;
+        for (_, draft) in self.others(&path)? {
+            if offered.is_null() || draft["updatedAt"].as_f64() > offered["updatedAt"].as_f64() {
+                offered = draft;
+            }
+        }
+        if !offered.is_null() {
+            offered["otherDevice"] = json!(true);
+        }
+        Ok(offered)
+    }
+
+    /// Deletes another device's draft of `source` that was offered as `updated_at`; one it has written since stays.
+    pub fn discard_offered(&self, source: &str, updated_at: f64) -> WsResult<()> {
+        let path = self.path_of(source)?;
+        for (other, draft) in self.others(&path)? {
+            if draft["updatedAt"].as_f64() == Some(updated_at) {
+                std::fs::remove_file(other)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The other devices' drafts of the file whose backup of this device is `own`.
+    fn others(&self, own: &Path) -> WsResult<Vec<(PathBuf, Value)>> {
+        let digest = own.file_name().map(|name| name.to_string_lossy()[..64].to_owned()).unwrap_or_default();
+        let read = match std::fs::read_dir(&self.dir) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut found = Vec::new();
+        for entry in read.filter_map(Result::ok) {
+            let (name, path) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
+            if path != own && is_backup_name(&name) && name.starts_with(&digest) {
+                let draft = self.load(&path)?;
+                if !draft.is_null() {
+                    found.push((path, draft));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The draft a backup file holds; `Null` when there is none, or none that can be used (its file is removed).
+    fn load(&self, path: &Path) -> WsResult<Value> {
+        let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
             Err(e) => return Err(e.into()),
@@ -792,7 +887,7 @@ impl Backups {
         match serde_json::from_slice::<Value>(&mixdog_js::json_well_formed(&bytes)) {
             Ok(v) if Self::valid(&v) && (self.clock)() - v["updatedAt"].as_f64().unwrap_or(0.0) as i64 <= MAX_BACKUP_AGE_MS => Ok(v),
             _ => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path);
                 Ok(Value::Null)
             }
         }
@@ -803,10 +898,7 @@ impl Backups {
         let now = SystemTime::now();
         let mut rows: Vec<(PathBuf, SystemTime)> = read
             .filter_map(Result::ok)
-            .filter(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                n.len() == 69 && n.ends_with(".json") && n[..64].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+            .filter(|e| is_backup_name(&e.file_name().to_string_lossy()))
             .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.1));
@@ -824,7 +916,13 @@ impl Backups {
         }
         let path = self.path_of(source)?;
         self.adopt()?;
-        let backup = json!({ "content": content, "expectedContent": expected, "updatedAt": (self.clock)() });
+        let mut updated_at = (self.clock)();
+        // Two drafts of one file never share a time: a draft is discarded by the time it was offered with.
+        let others = self.others(&path)?;
+        while others.iter().any(|(_, draft)| draft["updatedAt"].as_f64() == Some(updated_at as f64)) {
+            updated_at += 1;
+        }
+        let backup = json!({ "content": content, "expectedContent": expected, "updatedAt": updated_at });
         std::fs::create_dir_all(&self.dir)?;
         self.prune();
         let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));

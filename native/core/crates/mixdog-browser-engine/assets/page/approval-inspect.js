@@ -510,6 +510,12 @@ __MIXDOG_ACCNAME__
     const formContainer = formOwner || (typeof el.closest === 'function' ? el.closest('[role="form"]') : null);
     const docBase = (doc && (doc.baseURI || (doc.location && doc.location.href))) || (typeof location !== 'undefined' ? location.href : '') || '';
     let hasCredentialField = isCredentialControl(el);
+    if (!formContainer && isButtonLike) {
+      const root = rootOf(el);
+      hasCredentialField = typeof root.querySelectorAll === 'function' && [...root.querySelectorAll('input')].some(isCredentialControl);
+    }
+    // What Enter in the field presses. In a textarea it is a line break.
+    const submitter = tag === 'INPUT' && !isButtonLike ? defaultSubmitterOf(formOwner, doc) : null;
     let isDeleteForm =
       (isSubmitControl &&
         (attr(el, 'formmethod').trim().toLowerCase() === 'delete' ||
@@ -623,6 +629,7 @@ __MIXDOG_ACCNAME__
       isNavigatingLink,
       hasCredentialField,
       isDeleteForm,
+      submitterName: submitter ? textOf(submitter) : '',
       receiverUrl,
       elementKey,
       ...(rect ? { rect } : {}),

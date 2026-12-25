@@ -1578,3 +1578,420 @@ async fn a_repeat_search_cut_short_leaves_the_row_an_earlier_search_showed() {
     assert!(!failed, "the first search reached the model whole: {out}");
     assert_eq!(s.disk("a.txt").lines().nth(19), Some("twenty"));
 }
+
+/// The session's file service, watched and disturbed as a test asks.
+struct WatchedFiles {
+    inner: Arc<dyn FileService>,
+    stats: std::sync::atomic::AtomicUsize,
+    reads: std::sync::atomic::AtomicUsize,
+    /// Stats of any path but this one wait here for each other.
+    stat_barrier: Option<(AbsPath, tokio::sync::Barrier)>,
+    /// How long a read of the file of this name takes, in milliseconds.
+    slow: Vec<(String, u64)>,
+    /// Each stat answers a version of its own, as if the file were written between any two: nothing a call read is taken
+    /// for the file at a later stat.
+    restamped: bool,
+    /// Another writer's text for the file of this name, written once it has been read.
+    rewrite: std::sync::Mutex<Option<(String, String)>>,
+}
+
+impl WatchedFiles {
+    fn over(inner: Arc<dyn FileService>) -> Self {
+        Self {
+            inner,
+            stats: std::sync::atomic::AtomicUsize::default(),
+            reads: std::sync::atomic::AtomicUsize::default(),
+            stat_barrier: None,
+            slow: Vec::new(),
+            restamped: false,
+            rewrite: std::sync::Mutex::default(),
+        }
+    }
+
+    fn take_reads(&self) -> usize {
+        self.reads.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Session {
+    fn watch(&self, watched: impl FnOnce(Arc<dyn FileService>) -> WatchedFiles) -> Arc<WatchedFiles> {
+        let mut ctx = self.ctx.take().expect("between calls");
+        let files = Arc::new(watched(ctx.files));
+        ctx.files = files.clone();
+        self.ctx.set(Some(ctx));
+        files
+    }
+}
+
+#[async_trait::async_trait]
+impl FileService for WatchedFiles {
+    async fn stat(&self, lane: mixdog_rt::InteractiveIo, path: AbsPath) -> Result<mixdog_core_api::domain::fs::FileStat, FsError> {
+        let nth = self.stats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some((free, barrier)) = &self.stat_barrier
+            && path != *free
+        {
+            barrier.wait().await;
+        }
+        let mut stat = self.inner.stat(lane, path).await?;
+        if self.restamped {
+            stat.modified = stat.modified.map(|at| at + std::time::Duration::from_millis(nth as u64));
+        }
+        Ok(stat)
+    }
+    async fn read(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+        range: mixdog_core_api::domain::fs::ReadRange,
+    ) -> Result<mixdog_core_api::domain::fs::FileBytes, FsError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let named = |name: &str| path.as_path().file_name().is_some_and(|file| file.eq_ignore_ascii_case(name));
+        if let Some((_, ms)) = self.slow.iter().find(|(name, _)| named(name)) {
+            mixdog_rt::time::sleep(std::time::Duration::from_millis(*ms)).await;
+        }
+        let read = self.inner.read(lane, path.clone(), range).await;
+        if let Some((_, text)) = self.rewrite.lock().unwrap().take_if(|(name, _)| named(name)) {
+            std::fs::write(path.as_path(), text).unwrap();
+        }
+        read
+    }
+    async fn list_dir(&self, lane: mixdog_rt::InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
+        self.inner.list_dir(lane, path).await
+    }
+    async fn write(&self, lane: mixdog_rt::DurabilityIo, request: WriteRequest) -> Result<mixdog_core_api::domain::fs::FileStat, FsError> {
+        self.inner.write(lane, request).await
+    }
+    async fn write_batch(&self, lane: mixdog_rt::DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<mixdog_core_api::domain::fs::FileStat>, FsError> {
+        self.inner.write_batch(lane, requests).await
+    }
+    async fn create_dir(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+        self.inner.create_dir(lane, path, recursive).await
+    }
+    async fn rename(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+        self.inner.rename(lane, from, to, overwrite).await
+    }
+    async fn copy(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+        self.inner.copy(lane, from, to, overwrite).await
+    }
+    async fn remove(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+        self.inner.remove(lane, path, recursive).await
+    }
+    fn walk(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        request: mixdog_core_api::domain::fs::WalkRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<DirEntry, FsError>>> {
+        self.inner.walk(lane, request)
+    }
+    fn search_text(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        request: mixdog_core_api::domain::fs::SearchRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<mixdog_core_api::domain::fs::SearchMatch, FsError>>> {
+        self.inner.search_text(lane, request)
+    }
+}
+
+/// A row's tag comes from the bytes the call read for it: no file is read a second time to be tagged.
+#[tokio::test]
+async fn a_read_tags_its_rows_without_reading_the_file_again() {
+    let s = session(&[("a.txt", "alpha\nbeta\ngamma\n"), ("b.txt", "one\ntwo\n"), ("c.txt", "three\nfour\n"), ("d.txt", "five\nsix\n")], true);
+    let files = s.watch(WatchedFiles::over);
+    let first = tag(&s.read("a.txt").await);
+    assert_eq!(files.take_reads(), 1);
+    assert_eq!(tag(&s.read("a.txt").await), first);
+    assert_eq!(files.take_reads(), 1, "an answer from the read cache checks the file's bytes once");
+    let (_, head) = s.read_with(json!({ "path": "a.txt", "mode": "head", "n": 2 })).await;
+    assert_eq!((tag(&head), files.take_reads()), (first, 1));
+    let (failed, batch) = s.read_with(json!({ "file_path": ["b.txt", "c.txt", "d.txt"] })).await;
+    assert!(!failed && ["[b.txt#", "[c.txt#", "[d.txt#"].iter().all(|view| batch.contains(view)), "{batch}");
+    assert_eq!(files.take_reads(), 3);
+}
+
+/// Another writer replaces the file between a call's read of it and the tag: a row no longer in the file gets no tag, and one
+/// still there the tag of the text that holds it now.
+#[tokio::test]
+async fn a_file_rewritten_between_its_read_and_its_tag_is_tagged_as_it_is_then() {
+    let now = "l1\nl2\nchanged\nl4\n";
+    for (window, tagged) in [(json!({ "file_path": "a.txt", "offset": 1, "limit": 2 }), true), (json!({ "file_path": "a.txt" }), false)] {
+        let s = session(&[("a.txt", numbered(4).as_str())], true);
+        let files = s.watch(|inner| WatchedFiles { rewrite: std::sync::Mutex::new(Some(("a.txt".into(), now.into()))), ..WatchedFiles::over(inner) });
+        let (failed, out) = s.read_with(window).await;
+        assert!(!failed && out.contains("1\tl1\n2\tl2") && !out.contains("changed"), "{out}");
+        assert_eq!(files.take_reads(), 2, "the file is not the one the call read");
+        let held = super::view::tag_of_lines(&super::view::text_lines(now));
+        assert_eq!(out.contains(&format!("[a.txt#{held}]")), tagged, "{out}");
+        assert_eq!(out.contains("[a.txt#"), tagged, "{out}");
+    }
+}
+
+/// Two sessions over the same files: one tags its rows from what it read, the other reads each file again for them.
+struct Twice {
+    kept: (Session, Arc<WatchedFiles>),
+    again: (Session, Arc<WatchedFiles>),
+}
+
+impl Twice {
+    fn over(files: &[(String, Vec<u8>)], slow: &[(&str, u64)]) -> Self {
+        let one = |restamped| {
+            let s = session(&[], true);
+            let written = std::time::SystemTime::now() - std::time::Duration::from_secs(1_000_000);
+            for (at, (name, bytes)) in (0..).zip(files) {
+                let path = s.root.as_path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                // A glob answers newest first.
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(written + std::time::Duration::from_secs(at * 3600)).unwrap();
+            }
+            let slow = slow.iter().map(|(name, ms)| ((*name).to_owned(), *ms)).collect();
+            let watched = s.watch(|inner| WatchedFiles { restamped, slow, ..WatchedFiles::over(inner) });
+            (s, watched)
+        };
+        Self { kept: one(false), again: one(true) }
+    }
+
+    /// The answer both give to `args`, and the reads each made for it.
+    async fn read(&self, args: JsonValue) -> (String, usize, usize) {
+        let (mut outs, mut reads) = (Vec::new(), Vec::new());
+        for (s, files) in [&self.kept, &self.again] {
+            let (failed, out) = s.read_with(args.clone()).await;
+            outs.push((failed, out.replace(&*s._dir.path().file_name().unwrap().to_string_lossy(), "<dir>")));
+            reads.push(files.take_reads());
+        }
+        assert_eq!(outs[0], outs[1], "{args}");
+        (outs.remove(0).1, reads[0], reads[1])
+    }
+}
+
+#[tokio::test]
+async fn a_read_answers_as_one_that_reads_each_file_again_for_its_tag() {
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("one\r\ntwo\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let long = "a line of a file longer than the read cache takes\n".repeat(1500);
+    let wide = |name: &str| (1..=160).map(|i| format!("{name} row {i} {}\n", "w".repeat(480))).collect::<String>().into_bytes();
+    let files: Vec<(String, Vec<u8>)> = [
+        ("a.txt", numbered(40).into_bytes()),
+        ("crlf.txt", b"one\r\ntwo\r\nthree".to_vec()),
+        ("u16.txt", utf16),
+        ("bom.txt", "\u{feff}one\ntwo\n".into()),
+        ("boms.txt", "\u{feff}\u{feff}one\ntwo\n".into()),
+        ("bad.txt", b"one\ntwo \xff\n".to_vec()),
+        ("bin.dat", b"one\0two\n".to_vec()),
+        ("empty.txt", Vec::new()),
+        ("wide.txt", "w".repeat(3000).into_bytes()),
+        ("docs/y.md", numbered(60).into_bytes()),
+        ("big1.txt", long.clone().into_bytes()),
+        ("big2.txt", long.clone().into_bytes()),
+        ("big3.txt", long.clone().into_bytes()),
+        ("big4.txt", long.clone().into_bytes()),
+        ("big5.txt", long.clone().into_bytes()),
+        ("big6.txt", long.clone().into_bytes()),
+        ("big7.txt", long.clone().into_bytes()),
+        ("docs/x.md", wide("docs/x.md")),
+        ("lone/z.md", wide("lone/z.md")),
+        // Past the size a view may have.
+        ("huge.txt", long.repeat(60).into_bytes()),
+    ]
+    .map(|(name, bytes)| (name.to_owned(), bytes))
+    .into();
+    let kinds = files.iter().map(|(name, _)| name.as_str()).take_while(|name| *name != "big2.txt");
+    let twice = Twice::over(&files, &[("a.txt", 4), ("x.md", 4)]);
+    let (mut kept_reads, mut again_reads) = (0, 0);
+    // Twice, so the second round meets the read cache and the views of the first.
+    for round in 0..2 {
+        for name in kinds.clone().chain(["docs/*.md", "lone/*.md", "none/*.md", "gone.txt", "docs", "a.txt:3", "./A.txt"]) {
+            for args in [
+                json!({ "file_path": name }),
+                json!({ "file_path": name, "offset": 2, "limit": 1 }),
+                json!({ "file_path": name, "tail": 1 }),
+                json!({ "file_path": [name, "a.txt"] }),
+                json!({ "file_path": [{ "file_path": name, "offset": 1, "limit": 1 }, { "file_path": name, "offset": 30, "limit": 1 }] }),
+                json!({ "path": [name, "crlf.txt"] }),
+                json!({ "path": name, "mode": "head", "n": 2 }),
+                json!({ "path": name, "mode": "tail", "n": 1 }),
+                json!({ "path": name, "mode": "summary" }),
+            ] {
+                let (_, kept, again) = twice.read(args.clone()).await;
+                assert!(kept <= again, "round {round}, {args}: {kept} reads, {again} before");
+                kept_reads += kept;
+                again_reads += again;
+            }
+        }
+        let (huge, ..) = twice.read(json!({ "file_path": ["huge.txt", "a.txt"], "limit": 2 })).await;
+        assert!(huge.contains("[a.txt#") && !huge.contains("[huge.txt#"), "{huge}");
+        let (public, ..) = twice.read(json!({ "file_path": ["docs/*.md", "lone/*.md", "big1.txt"] })).await;
+        assert!(public.contains("[big1.txt#") && !public.contains("[docs/") && !public.contains("[lone/"), "a glob in an object batch shows no view: {public}");
+        // Seven files beside the globs take them over their shares of the output, so what the globs first gave is rendered
+        // again within its share: fewer rows than without those files.
+        for object in [true, false] {
+            let batch = |names: &[&str]| {
+                let items: Vec<JsonValue> = names.iter().map(|name| if object { json!({ "path": name }) } else { json!(name) }).collect();
+                twice.read(json!({ "path": items, "limit": 300 }))
+            };
+            let shown = |out: &str, name: &str| (1..=25).filter(|i| out.contains(&format!("\t{name} row {i} "))).count();
+            let (roomy, ..) = batch(&["docs/*.md", "lone/*.md"]).await;
+            let (crowded, ..) = batch(&["big1.txt", "docs/*.md", "lone/*.md", "big2.txt", "big3.txt", "big4.txt", "big5.txt", "big6.txt", "big7.txt"]).await;
+            for name in ["docs/x.md", "lone/z.md"] {
+                let (alone, beside) = (shown(&roomy, name), shown(&crowded, name));
+                assert!(0 < beside && beside < alone, "object {object}: {beside} rows of {name}, {alone} without the files: {crowded}");
+            }
+            for name in ["docs/x.md", "docs/y.md", "lone/z.md"] {
+                assert_eq!(crowded.contains(&format!("[{name}#")), !object, "a glob in an object batch shows no view: {crowded}");
+            }
+            assert!(crowded.contains("[big7.txt#"), "{crowded}");
+        }
+        let (cased, ..) = twice.read(json!({ "path": ["a.txt", "A.txt", "./a.txt"] })).await;
+        assert!(cased.contains("[a.txt#") && (!cfg!(windows) || cased.contains("[A.txt#")), "each spelling keeps its own view line: {cased}");
+    }
+    assert!(kept_reads < again_reads, "{kept_reads} reads, {again_reads} before");
+}
+
+/// What the views of one call may hold together: each window is charged its whole file, in the order the answer shows them,
+/// and what the call kept of its reads is capped apart from that and changes nothing of it.
+#[tokio::test]
+async fn views_past_the_calls_memory_get_no_tag_in_the_order_of_the_answer() {
+    let text = |i: usize| format!("file {i}\n{}{}", numbered(600), "x".repeat(3_900_000));
+    let fit = super::view::MAX_TOTAL_BYTES / super::view::text_lines(&text(0)).bytes();
+    assert_eq!(fit, 17);
+    let named = |out: &str, name: &str| out.contains(&format!("[{name}#"));
+
+    let flat: Vec<(String, Vec<u8>)> = (0..10).map(|i| (format!("f{i}.txt"), text(i).into_bytes())).collect();
+    let twice = Twice::over(&flat, &[("f0.txt", 60), ("f1.txt", 30)]);
+    let windows: Vec<JsonValue> = (0..10).flat_map(|i| [1, 300].map(|at| json!({ "file_path": format!("f{i}.txt"), "offset": at, "limit": 1 }))).collect();
+    let (out, kept, again) = twice.read(json!({ "file_path": windows })).await;
+    assert!(named(&out, "f8.txt") && !named(&out, "f9.txt"), "{fit} of 20 windows fit: {out}");
+    // 32 MiB hold eight of the ten files; the two windows of each other one are read again.
+    assert_eq!((kept, again), (24, 40));
+    drop(twice);
+
+    let nested: Vec<(String, Vec<u8>)> = (0..18).map(|i| (if i < 10 { format!("docs/g{i}.txt") } else { format!("o{i}.txt") }, text(i).into_bytes())).collect();
+    let twice = Twice::over(&nested, &[("g0.txt", 60), ("g9.txt", 30)]);
+    let paths: Vec<String> = (10..14).map(|i| format!("o{i}.txt")).chain(["docs/*.txt".into()]).chain((14..18).map(|i| format!("o{i}.txt"))).collect();
+    let (out, ..) = twice.read(json!({ "path": paths })).await;
+    assert!((0..10).all(|i| named(&out, &format!("docs/g{i}.txt"))), "a nested glob is tagged before the files beside it: {out}");
+    assert!(named(&out, "o16.txt") && !named(&out, "o17.txt"), "{out}");
+}
+
+/// `head` drops a second BOM that the file's first line keeps, so its row 1 is no row of the view; `tail` shows no first line.
+#[tokio::test]
+async fn the_glance_modes_tag_a_file_with_two_boms_by_its_own_lines() {
+    let s = session(&[("bom.txt", "\u{feff}\u{feff}first\nsecond\n")], true);
+    let view = tag(&s.read("bom.txt").await);
+    let (failed, head) = s.read_with(json!({ "path": "bom.txt", "mode": "head", "n": 2 })).await;
+    assert!(!failed && head.contains("1\tfirst") && !head.contains("[bom.txt#"), "{head}");
+    let (failed, tail) = s.read_with(json!({ "path": "bom.txt", "mode": "tail", "n": 1 })).await;
+    assert!(!failed, "{tail}");
+    assert_eq!(tag(&tail), view);
+    let (failed, out) = s.lines("bom.txt", &view, json!([{ "lines": [2, 2], "text": "SECOND" }])).await;
+    assert!(!failed, "{out}");
+    assert_eq!(s.disk("bom.txt"), "\u{feff}\u{feff}first\nSECOND\n");
+}
+
+struct CaseSensitiveStatFileService {
+    inner: Arc<dyn FileService>,
+    statted: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl FileService for CaseSensitiveStatFileService {
+    async fn stat(&self, _lane: mixdog_rt::InteractiveIo, path: AbsPath) -> Result<mixdog_core_api::domain::fs::FileStat, FsError> {
+        let name = path.as_path().file_name().unwrap().to_string_lossy().into_owned();
+        self.statted.lock().unwrap().push(name.clone());
+        let (len, secs, inode) = if name == "A.txt" { (11, 100, 1) } else { (22, 200, 2) };
+        let ts = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        Ok(mixdog_core_api::domain::fs::FileStat {
+            kind: mixdog_core_api::domain::fs::EntryKind::File,
+            len,
+            modified: ts,
+            ctime: ts,
+            inode,
+            device: 1,
+            readonly: false,
+        })
+    }
+    async fn read(
+        &self,
+        lane: mixdog_rt::InteractiveIo,
+        path: AbsPath,
+        range: mixdog_core_api::domain::fs::ReadRange,
+    ) -> Result<mixdog_core_api::domain::fs::FileBytes, FsError> {
+        self.inner.read(lane, path, range).await
+    }
+    async fn list_dir(&self, lane: mixdog_rt::InteractiveIo, path: AbsPath) -> Result<Vec<DirEntry>, FsError> {
+        self.inner.list_dir(lane, path).await
+    }
+    async fn write(&self, lane: mixdog_rt::DurabilityIo, request: WriteRequest) -> Result<mixdog_core_api::domain::fs::FileStat, FsError> {
+        self.inner.write(lane, request).await
+    }
+    async fn write_batch(&self, lane: mixdog_rt::DurabilityIo, requests: Vec<WriteRequest>) -> Result<Vec<mixdog_core_api::domain::fs::FileStat>, FsError> {
+        self.inner.write_batch(lane, requests).await
+    }
+    async fn create_dir(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+        self.inner.create_dir(lane, path, recursive).await
+    }
+    async fn rename(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+        self.inner.rename(lane, from, to, overwrite).await
+    }
+    async fn copy(&self, lane: mixdog_rt::DurabilityIo, from: AbsPath, to: AbsPath, overwrite: bool) -> Result<(), FsError> {
+        self.inner.copy(lane, from, to, overwrite).await
+    }
+    async fn remove(&self, lane: mixdog_rt::DurabilityIo, path: AbsPath, recursive: bool) -> Result<(), FsError> {
+        self.inner.remove(lane, path, recursive).await
+    }
+    fn walk(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        request: mixdog_core_api::domain::fs::WalkRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<DirEntry, FsError>>> {
+        self.inner.walk(lane, request)
+    }
+    fn search_text(
+        &self,
+        lane: mixdog_rt::MaintenanceIo,
+        request: mixdog_core_api::domain::fs::SearchRequest,
+    ) -> Box<dyn mixdog_core_api::domain::common::EventSource<Result<mixdog_core_api::domain::fs::SearchMatch, FsError>>> {
+        self.inner.search_text(lane, request)
+    }
+}
+
+#[tokio::test]
+async fn note_search_rows_batch_stats_distinct_cased_paths_separately() {
+    let s = session(&[("a.txt", "beta\ngamma\n")], true);
+    let statted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut ctx = s.ctx.take().unwrap();
+    ctx.files = Arc::new(CaseSensitiveStatFileService { inner: ctx.files, statted: Arc::clone(&statted) });
+    ctx.options.response = Some(1);
+    ctx.call_id = ToolCallId::from("c1");
+
+    s.state
+        .views()
+        .note_search_rows_batch(
+            &ctx,
+            vec![
+                ("A.txt".to_owned(), vec![(1, "alpha".to_owned())]),
+                ("a.txt".to_owned(), vec![(1, "beta".to_owned())]),
+                ("./a.txt".to_owned(), vec![(2, "gamma".to_owned())]),
+            ],
+            1,
+        )
+        .await;
+
+    let calls = statted.lock().unwrap().clone();
+    assert_eq!(calls, vec!["A.txt".to_owned(), "a.txt".to_owned()], "A.txt and a.txt must each be statted, while ./a.txt dedups with a.txt");
+    let abs_a = super::common::resolve_path(&ctx.cwd, "a.txt").unwrap();
+    let key_a = super::read_state::canonical_key(&super::common::fwd(abs_a.as_path()));
+    let ver = s.state.views().searched_row_version(ctx.thread_id.as_str(), &key_a, 2).expect("row 2 recorded");
+    assert_eq!(ver.size, 22, "a.txt must keep its own FileVersion, not A.txt's");
+}
+
+#[tokio::test]
+async fn grep_note_rows_stats_multiple_files_concurrently() {
+    let s = session(&[("a.txt", "needle\n"), ("b.txt", "needle\n")], true);
+    // Both files' stats have to be in flight at once to pass.
+    let files = s.watch(|inner| WatchedFiles { stat_barrier: Some((s.root.clone(), tokio::sync::Barrier::new(2))), ..WatchedFiles::over(inner) });
+
+    let (failed, found) = tokio::time::timeout(std::time::Duration::from_secs(5), s.grep(json!({ "pattern": "needle", "context": 0 })))
+        .await
+        .expect("note_search_rows_batch must stat files concurrently without deadlocking at the 2-way barrier");
+    assert!(!failed && found.contains("a.txt") && found.contains("b.txt"), "{found}");
+    assert!(files.stats.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+}

@@ -105,6 +105,10 @@ impl LeadFilter {
         self.archived.is_none_or(|archived| row.archived == archived)
             && self.cwd.as_deref().is_none_or(|cwd| get(&row.row, "cwd").and_then(Value::as_str) == Some(cwd))
     }
+
+    pub(super) fn keeps_pub(&self, row: &LeadRow) -> bool {
+        self.keeps(row)
+    }
 }
 
 /// One page of the lead-visible listing.
@@ -141,6 +145,10 @@ fn resolved_archived(archive: Option<&crate::archive_state::ArchiveSnapshot>, id
     archive.and_then(|archive| archive.entry(id)).map_or(indexed, |entry| entry.archived_at().is_some())
 }
 
+pub(super) fn resolved_archived_pub(archive: Option<&crate::archive_state::ArchiveSnapshot>, id: &str, indexed: bool) -> bool {
+    resolved_archived(archive, id, indexed)
+}
+
 fn id_of(row: &Map<String, Value>) -> String {
     row.get("id").and_then(Value::as_str).unwrap_or_default().to_owned()
 }
@@ -160,6 +168,10 @@ fn list_row(summary: &str, withheld: bool) -> Result<Map<String, Value>, DbError
     };
     withhold(withheld, &mut row);
     Ok(row)
+}
+
+pub(super) fn list_row_pub(summary: &str, withheld: bool) -> Result<Map<String, Value>, DbError> {
+    list_row(summary, withheld)
 }
 
 /// Rows read from the table per round trip while looking for lead-visible ones.
@@ -251,5 +263,11 @@ impl SqliteStore {
             }
         })
         .await
+    }
+
+    /// All non-agent-only lead-visible rows served from the validated in-memory `CatalogView` (0 SQLite pages).
+    pub async fn non_agent_lead_rows(&self, filter: LeadFilter) -> Result<Vec<LeadRow>, DbError> {
+        let archive = self.archive_snapshot();
+        self.with_catalog(super::Need::All, move |catalog| catalog.non_agent_lead_rows(archive.as_deref(), &filter)).await
     }
 }

@@ -1,15 +1,17 @@
 // Group-room pieces every room surface shares: who the members are (name and
 // face from the contacts), the tiled room face, and one member's face.
 import { useMemo } from 'react';
-import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
 import { contactAgentRows } from '../shared/agent-contacts';
-import { AgentAvatar } from './agent-avatar';
 import type { AvatarMotionState } from './avatar-motion';
 import { type AgentContact, agentContacts } from './agent-contacts-model';
 import { useArchivedBotIdentities } from './archived-bot-identity';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import { t } from './i18n';
 import { useSidebarReferences } from './sidebar-reference-cache';
 import './agent-rooms.css';
+
+const agentRoomFaceModule = deferredModule(() => import('./agent-room-face'));
 
 const CONTACT_KEYS = ['agents'] as const;
 const NO_SESSIONS: never[] = [];
@@ -54,23 +56,16 @@ export function useRoomContacts(
 }
 
 /** One member's face. */
-export function RoomMemberFace({
-  member,
-  className = '',
-  state,
-  independent,
-}: {
+export function RoomMemberFace(props: {
   member: RoomMemberLabel;
   className?: string;
   /** A motion to ask for (agent-avatar.tsx); still by default. */
   state?: AvatarMotionState;
   independent?: boolean;
 }) {
-  return (
-    <span className={`agent-room-face ${className}`.trim()}>
-      <AgentAvatar agentId={member.id} avatar={member.avatar} state={state} independent={independent} />
-    </span>
-  );
+  const mod = useDeferredModule(agentRoomFaceModule, { retry: true });
+  if (!mod) return <span className={`agent-room-face ${props.className ?? ''}`.trim()} />;
+  return <mod.RoomMemberFaceImpl {...props} />;
 }
 
 /** A room's face: a cluster of its members' round faces in stored order, up

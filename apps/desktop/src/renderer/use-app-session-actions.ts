@@ -1,5 +1,11 @@
-import { useCallback, useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import type { DesktopSessionSummary, SessionSnapshot } from '../shared/contract';
+import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import type { DesktopSessionDeleteOptions, DesktopSessionSummary, SessionSnapshot } from '../shared/contract';
+import {
+  SESSION_AT_WORK,
+  SESSION_BOT_RESTORED,
+  SESSION_NOT_ARCHIVED,
+  SESSION_NOT_DELETED,
+} from '../shared/session-delete-codes';
 import { isAgentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { sessionSummaryTitle } from '../shared/session-title.mjs';
 import { t } from './i18n';
@@ -9,11 +15,46 @@ import { forgetComposerScope } from './composer-draft';
 import { errorMessage } from './editor-pane-session-errors';
 import { deleteSessionImagePreviews } from './image-preview-store';
 import type { NavigationSelection, WorkspaceTab } from './navigation';
-import { purgeSessionChanges } from './session-changes-store';
+import { sessionDisplayTitle } from './session-display-title';
 import type { SessionTabsClosed } from './session-tab-cleanup';
 import { navigationKey } from './text-format';
 import { useStableEvent } from './use-stable-event';
 import { logViewChange, viewLabel } from './view-change-log';
+
+/** What the core holds of one field of a session while changes of it are in flight: what a refused one goes back to. */
+interface SavedField<T> {
+  value: T;
+  open: number;
+  last: number;
+}
+type SavedFields<T> = Map<string, SavedField<T>>;
+
+/** Starts a change of a session's field that shows `current`: the value under the first open change is the saved one,
+ *  a later change shows the one before it. */
+function beginChange<T>(fields: SavedFields<T>, sessionId: string, current: T) {
+  const field = fields.get(sessionId) ?? { value: current, open: 0, last: 0 };
+  fields.set(sessionId, field);
+  field.open += 1;
+  field.last += 1;
+  const turn = field.last;
+  const end = () => {
+    field.open -= 1;
+    if (field.open === 0) fields.delete(sessionId);
+  };
+  return {
+    latest: () => field.last === turn,
+    accepted(value: T) {
+      field.value = value;
+      end();
+    },
+    refused(): T {
+      end();
+      return field.value;
+    },
+  };
+}
+
+const errorCode = (reason: unknown): unknown => (reason as { code?: unknown } | null)?.code;
 
 export function useAppSessionActions({
   sessions,
@@ -67,6 +108,10 @@ export function useAppSessionActions({
   setSelection: Dispatch<SetStateAction<NavigationSelection>>;
   lastSessionStorageKey: string;
 }) {
+  const savedTitles = useRef<SavedFields<{ title: string; tabTitle: string | undefined }>>(new Map());
+  const savedArchives = useRef<SavedFields<boolean | undefined>>(new Map());
+  const savedFavorites = useRef<SavedFields<boolean | undefined>>(new Map());
+
   const renameSession = useCallback(
     async (sessionId: string, rawTitle: string) => {
       const title = rawTitle.trim();
@@ -74,7 +119,10 @@ export function useAppSessionActions({
       const previousSession = sessions.find((session) => session.id === sessionId);
       if (!previousSession || sessionSummaryTitle(previousSession) === title) return;
       const tabKey = navigationKey({ kind: 'session', id: sessionId });
-      const previousTabTitle = tabs.find((tab) => tab.key === tabKey)?.title;
+      const change = beginChange(savedTitles.current, sessionId, {
+        title: previousSession.title,
+        tabTitle: tabs.find((tab) => tab.key === tabKey)?.title,
+      });
       const pending = { title };
       pendingRenames.current.set(sessionId, pending);
       setSessions((current) => current.map((session) => (session.id === sessionId ? { ...session, title } : session)));
@@ -82,20 +130,21 @@ export function useAppSessionActions({
       setError('');
       try {
         await window.mixdogDesktop.renameSession(sessionId, title);
+        change.accepted({ title, tabTitle: title });
       } catch (reason) {
+        const saved = change.refused();
         if (pendingRenames.current.get(sessionId) !== pending) return;
         pendingRenames.current.delete(sessionId);
         invalidateSessionListings();
         setSessions((current) =>
           current.map((session) =>
-            session.id === sessionId && session.title === title ? { ...session, title: previousSession.title } : session
+            session.id === sessionId && session.title === title ? { ...session, title: saved.title } : session
           )
         );
-        if (previousTabTitle !== undefined) {
+        const { tabTitle } = saved;
+        if (tabTitle !== undefined) {
           setTabs((current) =>
-            current.map((tab) =>
-              tab.key === tabKey && tab.title === title ? { ...tab, title: previousTabTitle } : tab
-            )
+            current.map((tab) => (tab.key === tabKey && tab.title === title ? { ...tab, title: tabTitle } : tab))
           );
         }
         setError(errorMessage(reason));
@@ -193,7 +242,6 @@ export function useAppSessionActions({
       deleteSessionImagePreviews(sessionId);
       forgetHomeSessionAvatarImages(sessionId);
       releaseSessionSurfaceData(sessionId);
-      purgeSessionChanges(sessionId);
       pendingRenames.current.delete(sessionId);
       closeTabsAndFollow(sessionId, true, elsewhere);
     },
@@ -210,6 +258,7 @@ export function useAppSessionActions({
     async (sessionId: string, archived: boolean) => {
       const previousSession = sessions.find((session) => session.id === sessionId);
       if (!previousSession || previousSession.archived === archived) return;
+      const change = beginChange(savedArchives.current, sessionId, previousSession.archived);
       const pending = { archived };
       pendingArchives.current.set(sessionId, pending);
       invalidateSessionListings();
@@ -219,15 +268,15 @@ export function useAppSessionActions({
       setError('');
       try {
         await window.mixdogDesktop.setSessionArchived?.(sessionId, archived);
+        change.accepted(archived);
       } catch (reason) {
+        const saved = change.refused();
         if (pendingArchives.current.get(sessionId) !== pending) return;
         pendingArchives.current.delete(sessionId);
         invalidateSessionListings();
         setSessions((current) =>
           current.map((session) =>
-            session.id === sessionId && session.archived === archived
-              ? { ...session, archived: previousSession.archived }
-              : session
+            session.id === sessionId && session.archived === archived ? { ...session, archived: saved } : session
           )
         );
         setError(errorMessage(reason));
@@ -245,6 +294,7 @@ export function useAppSessionActions({
     async (sessionId: string, favorite: boolean) => {
       const previousSession = sessions.find((session) => session.id === sessionId);
       if (!previousSession || Boolean(previousSession.favorite) === favorite) return;
+      const change = beginChange(savedFavorites.current, sessionId, previousSession.favorite);
       invalidateSessionListings();
       setSessions((current) =>
         current.map((session) => (session.id === sessionId ? { ...session, favorite } : session))
@@ -252,13 +302,14 @@ export function useAppSessionActions({
       setError('');
       try {
         await window.mixdogDesktop.setSessionFavorite?.(sessionId, favorite);
+        change.accepted(favorite);
       } catch (reason) {
+        const saved = change.refused();
+        if (!change.latest()) return;
         invalidateSessionListings();
         setSessions((current) =>
           current.map((session) =>
-            session.id === sessionId && session.favorite === favorite
-              ? { ...session, favorite: previousSession.favorite }
-              : session
+            session.id === sessionId && session.favorite === favorite ? { ...session, favorite: saved } : session
           )
         );
         setError(errorMessage(reason));
@@ -286,43 +337,87 @@ export function useAppSessionActions({
     [invalidateSessionListings, sessions, setError]
   );
 
-  const deleteSession = useCallback(
-    async (sessionId: string) => {
-      const previousSession = sessions.find((session) => session.id === sessionId);
-      if (!previousSession || pendingDeletes.current.has(sessionId)) return;
-      pendingDeletes.current.add(sessionId);
-      setError('');
-      let next: SessionSnapshot;
+  /** Deletes the session and clears what this window holds of it; one that was not deleted keeps all of it, and rejects. */
+  const removeSession = useStableEvent(async (sessionId: string, options?: DesktopSessionDeleteOptions) => {
+    const previousSession = sessions.find((session) => session.id === sessionId);
+    if (!previousSession || pendingDeletes.current.has(sessionId)) return;
+    if (options?.ifArchived && !previousSession.archived) return;
+    pendingDeletes.current.add(sessionId);
+    let next: SessionSnapshot;
+    try {
+      next = await (options
+        ? window.mixdogDesktop.deleteSession(sessionId, options)
+        : window.mixdogDesktop.deleteSession(sessionId));
+    } catch (reason) {
+      pendingDeletes.current.delete(sessionId);
+      // A catalog that arrived meanwhile left the row out.
+      void refreshSessions().catch(() => {});
+      throw reason;
+    }
+    invalidateSessionListings();
+    applySnapshot(next);
+    setSessions((current) => current.filter((session) => session.id !== sessionId));
+    forgetDeletedSession(sessionId);
+    try {
+      await refreshSessions();
+    } catch {
+      // The successful deletion remains authoritative if reconciliation is unavailable.
+    } finally {
+      pendingDeletes.current.delete(sessionId);
+    }
+  });
+
+  const nameOf = (sessionId: string): string => {
+    const session = sessions.find((entry) => entry.id === sessionId);
+    return session ? sessionDisplayTitle(session, t('Untitled session')) : sessionId;
+  };
+
+  const deleteSession = async (sessionId: string, options?: DesktopSessionDeleteOptions) => {
+    const name = nameOf(sessionId);
+    setError('');
+    try {
+      await removeSession(sessionId, options);
+    } catch (reason) {
+      const code = errorCode(reason);
+      if (code === SESSION_BOT_RESTORED) setError(t('"{{name}}" was not deleted: the bot was restored.', { name }));
+      else if (code === SESSION_NOT_DELETED) setError(t('"{{name}}" could not be deleted. Try again.', { name }));
+      else setError(errorMessage(reason));
+      throw reason;
+    }
+  };
+
+  /** "Delete all archived": one after another, each only while it is archived and idle; what stayed is told once, at the end. */
+  const deleteArchivedSessions = async (sessionIds: readonly string[]) => {
+    const rows = sessionIds.map((id) => ({
+      id,
+      name: nameOf(id),
+      bot: sessions.find((session) => session.id === id)?.agentDeleted === true,
+    }));
+    const failed: string[] = [];
+    const restored: string[] = [];
+    const working: string[] = [];
+    setError('');
+    for (const { id, name, bot } of rows) {
       try {
-        next = await window.mixdogDesktop.deleteSession(sessionId);
+        await removeSession(id, { ifArchived: true });
       } catch (reason) {
-        pendingDeletes.current.delete(sessionId);
-        setError(errorMessage(reason));
-        throw reason;
+        const code = errorCode(reason);
+        if (code === SESSION_AT_WORK) working.push(name);
+        else if (code === SESSION_BOT_RESTORED || (code === SESSION_NOT_ARCHIVED && bot)) restored.push(name);
+        // One restored since the user was asked stays as the restore wanted.
+        else if (code !== SESSION_NOT_ARCHIVED) failed.push(name);
       }
-      invalidateSessionListings();
-      applySnapshot(next);
-      setSessions((current) => current.filter((session) => session.id !== sessionId));
-      forgetDeletedSession(sessionId);
-      try {
-        await refreshSessions();
-      } catch {
-        // The successful deletion remains authoritative if reconciliation is unavailable.
-      } finally {
-        pendingDeletes.current.delete(sessionId);
-      }
-    },
-    [
-      applySnapshot,
-      forgetDeletedSession,
-      invalidateSessionListings,
-      pendingDeletes,
-      refreshSessions,
-      sessions,
-      setError,
-      setSessions,
-    ]
-  );
+    }
+    const told: string[] = [];
+    if (failed.length > 0) told.push(t('Not deleted: {{names}}. Try again.', { names: failed.join(', ') }));
+    if (restored.length > 0) {
+      told.push(t('Kept because the bot was restored: {{names}}.', { names: restored.join(', ') }));
+    }
+    if (working.length > 0) {
+      told.push(t('Kept because work is in progress: {{names}}.', { names: working.join(', ') }));
+    }
+    if (told.length > 0) setError(told.join(' '));
+  };
 
   // Handed to the memoised session sidebars and tab strips: each action reads
   // the latest sessions/tabs/selection when called, so their identities need
@@ -333,5 +428,6 @@ export function useAppSessionActions({
     favoriteSession: useStableEvent(favoriteSession),
     moveSessionToProject: useStableEvent(moveSessionToProject),
     deleteSession: useStableEvent(deleteSession),
+    deleteArchivedSessions: useStableEvent(deleteArchivedSessions),
   };
 }

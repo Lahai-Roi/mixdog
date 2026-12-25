@@ -508,7 +508,8 @@ for (const phone of [true, false]) {
     const refused = { refusedProvider: 'Google' };
     const { ApprovalCard } = await import('./ApprovalCard.tsx');
     const { onBrowserPageRevealRequested } = await import('./browser-page-request.ts');
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    // The phone's test decides 900 ms ahead on its own clock, and no press counts for 400 ms after a decision.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + (phone ? 0 : 900) });
     // A sub-agent's page is on view already; the conversation's own is opened by the request itself.
     for (const owner of ['task', 'conv']) {
       await mountSignIn(

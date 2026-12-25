@@ -1599,3 +1599,75 @@ fn the_tool_mode_defaults_to_full_and_an_unknown_mode_is_refused() {
     assert_eq!(parse(&["--tool-mode", "bogus", "go"]).unwrap_err(), "unknown option --tool-mode");
     assert_eq!(parse(&["--readonly", "go"]).unwrap_err(), "option --readonly is not supported for mixdog exec");
 }
+
+/// If writing the final answer to stdout fails, exec reports the error on stderr and exits non-zero.
+#[tokio::test]
+async fn failing_stdout_write_exits_nonzero() {
+    struct FailingOut(Mutex<Vec<String>>);
+
+    impl Sink for FailingOut {
+        fn out(&self, _text: &str) {}
+        fn try_out(&self, _text: &str) -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn err(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_owned());
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = parse(&["--provider", "anthropic", "--model", "claude-sonnet-4-6", "--cwd", "/work", "go"]).unwrap();
+    let launcher = FakeLauncher::new("sess_exec_broken_pipe", vec![Turn::Events(vec![assistant("answer"), completed()])]);
+    let sink = Arc::new(FailingOut(Mutex::new(Vec::new())));
+    let host = Host {
+        launcher: &launcher,
+        credentials: &Creds,
+        host_env: host_env(),
+        host_data_dir: dir.path().join("host-data"),
+        agents_dir: dir.path().join("agents"),
+        temp_dir: dir.path().join("tmp"),
+        sink: sink.clone(),
+        now: fixed_clock(),
+    };
+    std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(dir.path().join("host-data")).unwrap();
+    let code = run_exec(opts, host, never()).await;
+    assert_eq!(code, 1);
+    assert_eq!(*sink.0.lock().unwrap(), vec!["mixdog: stdout write failed: broken pipe\n".to_owned()]);
+}
+
+/// If writing JSON lifecycle events to stdout fails, exec --json reports the error on stderr and exits non-zero.
+#[tokio::test]
+async fn failing_json_stdout_write_exits_nonzero() {
+    struct FailingOut(Mutex<Vec<String>>);
+
+    impl Sink for FailingOut {
+        fn out(&self, _text: &str) {}
+        fn try_out(&self, _text: &str) -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn err(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_owned());
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = parse(&["--json", "--provider", "anthropic", "--model", "claude-sonnet-4-6", "--cwd", "/work", "go"]).unwrap();
+    let launcher = FakeLauncher::new("sess_exec_json_broken_pipe", vec![Turn::Events(vec![assistant("answer"), completed()])]);
+    let sink = Arc::new(FailingOut(Mutex::new(Vec::new())));
+    let host = Host {
+        launcher: &launcher,
+        credentials: &Creds,
+        host_env: host_env(),
+        host_data_dir: dir.path().join("host-data"),
+        agents_dir: dir.path().join("agents"),
+        temp_dir: dir.path().join("tmp"),
+        sink: sink.clone(),
+        now: fixed_clock(),
+    };
+    std::fs::create_dir_all(dir.path().join("tmp")).unwrap();
+    std::fs::create_dir_all(dir.path().join("host-data")).unwrap();
+    let code = run_exec(opts, host, never()).await;
+    assert_eq!(code, 1);
+    assert_eq!(*sink.0.lock().unwrap(), vec!["mixdog: stdout write failed: broken pipe\n".to_owned()]);
+}

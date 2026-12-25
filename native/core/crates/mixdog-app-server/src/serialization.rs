@@ -4,6 +4,10 @@
 //! - Exclusive requests of a key run one at a time, in arrival order.
 //! - Leading shared reads of a key run together; a read behind an exclusive request waits for
 //!   it, and an exclusive request waits for the reads before it.
+//! - An exclusive request its owner reports under way (`CallContext::underway`) gives its place
+//!   up: the requests behind it start beside it, but for those that wait for its end
+//!   ([`Behind::End`]). The same call sent again meanwhile ([`Call`]) waits for nothing and holds
+//!   nothing back: its op gate answers it with the outcome of the one under way.
 //! - A queue lives only while it holds work, and requests of a connection that closed while
 //!   queued are dropped at dequeue.
 //!
@@ -20,6 +24,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use mixdog_app_protocol::SerializationScope;
+use mixdog_core_api::ids::OpId;
 use mixdog_rt::CancellationToken;
 use mixdog_rt::TaskClass;
 
@@ -32,6 +37,22 @@ pub(crate) type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub(crate) enum Access {
     Exclusive,
     SharedRead,
+}
+
+/// What a request waits for of the exclusive requests before it that are under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Behind {
+    /// Nothing: their place is settled.
+    Place,
+    /// Their end.
+    End,
+}
+
+/// A mutation as its client names it: sent again after a lost link, it is the same method under the same op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Call {
+    pub method: &'static str,
+    pub op: OpId,
 }
 
 /// The queue a request joins. `global(k)` and `shared_read(k)` of one name are one queue, so
@@ -57,7 +78,10 @@ impl QueueKey {
 
 struct Job {
     access: Access,
+    behind: Behind,
+    call: Option<Call>,
     cancel: CancellationToken,
+    underway: CancellationToken,
     run: BoxFuture,
 }
 
@@ -66,6 +90,8 @@ struct KeyState {
     waiting: VecDeque<Job>,
     running_shared: usize,
     running_exclusive: bool,
+    /// Exclusive requests still running that hold no place: those that gave it up, and their repeats.
+    underway: Vec<Option<Call>>,
     /// Set, with the removal of the key's map entry, when the key went idle: a caller that
     /// still holds this cell finds a new one instead.
     retired: bool,
@@ -74,6 +100,8 @@ struct KeyState {
 /// What one pass over a key's queue decided; acted on after the key's lock is released.
 struct Step {
     ready: Vec<Job>,
+    /// Repeats of requests under way.
+    repeats: Vec<Job>,
     /// Jobs of closed connections, dropped unrun.
     cancelled: Vec<Job>,
 }
@@ -88,6 +116,11 @@ impl KeyState {
     fn advance(&mut self) -> Step {
         let mut ready = Vec::new();
         let mut cancelled = Vec::new();
+        let mut repeats = Vec::new();
+        while let Some(at) = self.waiting.iter().position(|job| job.call.is_some() && self.underway.contains(&job.call)) {
+            self.underway.push(self.waiting[at].call.clone());
+            repeats.extend(self.waiting.remove(at));
+        }
         while let Some(front) = self.waiting.front() {
             if front.cancel.is_cancelled() {
                 cancelled.extend(self.waiting.pop_front());
@@ -95,14 +128,14 @@ impl KeyState {
             }
             match front.access {
                 Access::Exclusive => {
-                    if self.running_shared == 0 && !self.running_exclusive {
+                    if self.running_shared == 0 && !self.running_exclusive && (self.underway.is_empty() || front.behind == Behind::Place) {
                         self.running_exclusive = true;
                         ready.extend(self.waiting.pop_front());
                     }
                     break;
                 }
                 Access::SharedRead => {
-                    if self.running_exclusive {
+                    if self.running_exclusive || !self.underway.is_empty() {
                         break;
                     }
                     self.running_shared += 1;
@@ -110,11 +143,11 @@ impl KeyState {
                 }
             }
         }
-        Step { ready, cancelled }
+        Step { ready, repeats, cancelled }
     }
 
     fn idle(&self) -> bool {
-        self.waiting.is_empty() && self.running_shared == 0 && !self.running_exclusive
+        self.waiting.is_empty() && self.running_shared == 0 && !self.running_exclusive && self.underway.is_empty()
     }
 }
 
@@ -134,11 +167,28 @@ impl KeyedQueues {
         Self { keys: Arc::new(Sharded::with_shards(shards)) }
     }
 
-    /// Queues `run` under `key`. `cancel` is the owning connection's token: a job whose token
-    /// is cancelled before it starts is dropped unrun.
+    /// [`Self::enqueue_call`] of a job that never reports itself under way and waits for the end of those before it.
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, key: QueueKey, access: Access, cancel: CancellationToken, run: BoxFuture) {
+        self.enqueue_call(key, access, Behind::End, None, cancel, CancellationToken::new(), run);
+    }
+
+    /// Queues `run` under `key`. `cancel` is the owning connection's token: a job whose token
+    /// is cancelled before it starts is dropped unrun. An exclusive job gives its place up once
+    /// `underway` is cancelled.
+    #[allow(clippy::too_many_arguments, reason = "the fields of one queued job")]
+    pub(crate) fn enqueue_call(
+        &self,
+        key: QueueKey,
+        access: Access,
+        behind: Behind,
+        call: Option<Call>,
+        cancel: CancellationToken,
+        underway: CancellationToken,
+        run: BoxFuture,
+    ) {
         let key = Arc::new(key);
-        let mut job = Some(Job { access, cancel, run });
+        let mut job = Some(Job { access, behind, call, cancel, underway, run });
         let (cell, step) = loop {
             let cell = self.cell(&key);
             let mut state = lock(&cell.state);
@@ -176,37 +226,66 @@ impl KeyedQueues {
     /// ones.
     fn act(&self, key: &Arc<QueueKey>, cell: &Arc<KeyCell>, step: Step) {
         drop(step.cancelled);
-        for job in step.ready {
-            let finished = Finished { queues: self.clone(), key: Arc::clone(key), cell: Arc::clone(cell), access: job.access };
+        let started = step.ready.into_iter().map(|job| (job, false)).chain(step.repeats.into_iter().map(|job| (job, true)));
+        for (job, underway) in started {
+            let mut place = Place { queues: self.clone(), key: Arc::clone(key), cell: Arc::clone(cell), access: job.access, call: job.call, underway };
             mixdog_rt::spawn("serialized_request", TaskClass::Work, async move {
-                let _finished = finished;
-                if !job.cancel.is_cancelled() {
-                    job.run.await;
+                if job.cancel.is_cancelled() {
+                    return;
                 }
+                let mut run = job.run;
+                if job.access == Access::Exclusive && !place.underway {
+                    if job.underway.run_until_cancelled(&mut run).await.is_some() {
+                        return;
+                    }
+                    place.give_up();
+                }
+                run.await;
             });
         }
     }
 }
 
-/// Frees the running slot of a job when its task ends, however it ends, and starts what the
-/// slot was blocking.
-struct Finished {
+/// The running slot of a job: freed when its task ends, however it ends, or given up before that. Either starts what the slot
+/// was blocking.
+struct Place {
     queues: KeyedQueues,
     key: Arc<QueueKey>,
     cell: Arc<KeyCell>,
     access: Access,
+    call: Option<Call>,
+    underway: bool,
 }
 
-impl Drop for Finished {
-    fn drop(&mut self) {
+impl Place {
+    fn change(&self, change: impl FnOnce(&mut KeyState)) {
         let step = {
             let mut state = lock(&self.cell.state);
-            match self.access {
-                Access::Exclusive => state.running_exclusive = false,
-                Access::SharedRead => state.running_shared -= 1,
-            }
+            change(&mut state);
             self.queues.advance(&self.key, &mut state)
         };
         self.queues.act(&self.key, &self.cell, step);
+    }
+
+    fn give_up(&mut self) {
+        self.underway = true;
+        self.change(|state| {
+            state.running_exclusive = false;
+            state.underway.push(self.call.clone());
+        });
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let (access, underway) = (self.access, self.underway);
+        self.change(|state| match access {
+            _ if underway => {
+                let at = state.underway.iter().position(|call| *call == self.call).expect("a request under way is noted until it ends");
+                state.underway.swap_remove(at);
+            }
+            Access::Exclusive => state.running_exclusive = false,
+            Access::SharedRead => state.running_shared -= 1,
+        });
     }
 }

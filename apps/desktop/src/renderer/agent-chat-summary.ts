@@ -96,6 +96,12 @@ function publishTimeColumnWidth(): void {
   document.documentElement.style.setProperty('--agent-contact-time-ems', (width / 100 + 0.2).toFixed(3));
 }
 
+/** Local midnight after `clock`, when today/yesterday chat labels turn over. */
+export function nextLocalMidnight(clock: number): number {
+  const date = new Date(clock);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+}
+
 /** Messenger-list time in the UI locale: the clock today ("오후 2:08"),
  *  "Yesterday", month and day earlier this year ("10월 17일", "Oct 17"), and
  *  the full numeric date before that ("2025. 10. 17."). The month is the

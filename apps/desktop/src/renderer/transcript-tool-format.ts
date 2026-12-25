@@ -1,9 +1,9 @@
-import { VISUALIZE_INLINE_KINDS } from '../shared/visualize';
+import { VISUALIZE_INLINE_KINDS } from '../shared/visualize-light';
 import { shortMachineId, TOOL_ACTIVITY_ROUTINE_RESULT } from '../shared/tool-output-facts';
 import { t } from './i18n';
 import { asRecord, formatElapsed, oneLine } from './text-format';
 import { boundedTextOf } from './transcript-tool-core';
-import { visualizeInlineKindLabel } from './visualize-card-model';
+import { visualizeInlineKindLabel } from './visualize-card-bridge';
 
 export { shortMachineId, TOOL_ACTIVITY_ROUTINE_RESULT };
 

@@ -71,9 +71,9 @@ test('the listing keeps only harness items, marks the active preset, and is empt
   );
   assert.equal(listing.presets[2].problem, 'invalid');
   assert.deepEqual(listing.presets[2].diagnostics, ['bad key']);
-  assert.deepEqual(parseHarnessListing(LIST.slice(0, 1)), { active: undefined, presets: [] });
-  assert.deepEqual(parseHarnessListing(undefined), { active: undefined, presets: [] });
-  assert.deepEqual(parseHarnessListing({ error: 'boom' }), { active: undefined, presets: [] });
+  assert.deepEqual(parseHarnessListing(LIST.slice(0, 1)), { active: undefined, presets: [], archivedIds: [] });
+  assert.deepEqual(parseHarnessListing(undefined), { active: undefined, presets: [], archivedIds: [] });
+  assert.deepEqual(parseHarnessListing({ error: 'boom' }), { active: undefined, presets: [], archivedIds: [] });
 });
 
 test('role overrides parse only on a core that reports them; preset items carry their assigned roles', () => {
@@ -183,6 +183,9 @@ test('a clone id follows the core grammar, avoids reserved and taken ids', () =>
   assert.equal(presetIdFor('Freedog', []), 'freedog-2');
   assert.equal(presetIdFor('Active', []), 'active-2');
   assert.match(presetIdFor('x'.repeat(80), []), /^[a-z0-9][a-z0-9-]{0,31}$/);
+  assert.equal(presetIdFor('con', []), 'con-2', 'Windows reserves the name: such a preset could not be exported');
+  const { archivedIds } = parseHarnessListing([{ ...LIST[1], archivedIds: ['preset-1'] }]);
+  assert.equal(presetIdFor('내 프리셋', archivedIds), 'preset-2', 'an archived id is not given again');
   assert.equal(presetIdFor('--Über  Fast!!--', []), 'uber-fast');
 });
 

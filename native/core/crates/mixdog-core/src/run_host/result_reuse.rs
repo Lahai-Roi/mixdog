@@ -610,11 +610,8 @@ impl ToolResultReuse {
     fn patch_base(args: &JsonValue, cwd: &str) -> String {
         match args.get("base_path").and_then(|b| b.as_str()) {
             Some(base) if !base.is_empty() => {
-                if is_abs(base) {
-                    base.to_owned()
-                } else {
-                    PathBuf::from(cwd).join(base).to_string_lossy().into_owned()
-                }
+                let base = mixdog_tools::fs::expand_path_spelling(base.trim());
+                if is_abs(&base) { base } else { PathBuf::from(cwd).join(base).to_string_lossy().into_owned() }
             }
             _ => cwd.to_owned(),
         }
@@ -911,6 +908,15 @@ mod tests {
     fn touched_paths_follow_the_diff_headers() {
         let patch = "*** Update File: a.txt\n--- a/b.txt\n+++ b/b.txt\n--- a/c.txt\n+++ /dev/null\n";
         assert_eq!(touched_paths(patch), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn a_patch_base_from_the_home_folder_is_the_folder_it_names() {
+        for base in ["~/proj", " ~/proj "] {
+            let args = json!({ "patch": "*** Delete File: a.txt\n", "base_path": base });
+            let (_, base) = ToolResultReuse::written_paths("apply_patch", &args, Path::new("/ws")).unwrap();
+            assert_eq!(base, PathBuf::from(mixdog_tools::fs::expand_path_spelling("~/proj")));
+        }
     }
 
     #[test]

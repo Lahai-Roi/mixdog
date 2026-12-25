@@ -43,11 +43,17 @@ import {
   splitAskUser,
   toolCallsOf,
 } from './ask-user-record';
-import { PreviewedTurnChangesCard, type TurnPreviewContext } from './transcript-visualize-card';
-import { ToolTurnProvider, TurnChangesFooterPill } from './TurnChangesCard';
+import type { TurnPreviewContext } from './trailing-turn-key';
+import { PreviewedTurnChangesCard, ToolTurnProvider, TurnChangesFooterPill } from './TurnChangesCard';
 import { turnRecordOf, type TurnChangesRef } from './turn-changes-model';
 import { desktopPromptDisplayText, pendingPromptImages, type PendingPromptItem } from './conversation-prompt-items';
-import { nextComposerSubmissionId, trackSendingPrompt } from './composer-draft';
+import {
+  keepUnsentPrompt,
+  nextComposerSubmissionId,
+  noteUnsentPrompt,
+  resolveComposerSubmissionRecovery,
+  trackSendingPrompt,
+} from './composer-draft';
 
 declareDrawnFromProps(ToolTurnProvider, TranscriptAssistantRow);
 
@@ -262,14 +268,15 @@ export function useConversationComposerActions({
     const acceptedStartedAt = performance.now();
     // The bubble owns the failed message (and its retry); the composer treats
     // it as sent.
+    const sentInto = routeSessionIdRef.current;
+    const retry = { content, options: { ...options, id: submissionId } };
+    const unsent = { ...optimistic, queuedBehindTurn: true, steer: 'failed' as const, retry };
+    const sentFromBubble = noteUnsentPrompt(unsent);
     const keepFailedSteer = () => {
       setOptimisticPrompts((current) =>
-        current.map((item) =>
-          String(item.id) === submissionId
-            ? { ...item, steer: 'failed' as const, retry: { content, options: { ...options, id: submissionId } } }
-            : item
-        )
+        current.map((item) => (String(item.id) === submissionId ? { ...item, steer: 'failed' as const, retry } : item))
       );
+      keepUnsentPrompt(sentInto, unsent);
       return true;
     };
     const rollbackPendingFlags = () => {
@@ -293,6 +300,7 @@ export function useConversationComposerActions({
     } catch (error) {
       rollbackPendingFlags();
       if (optimistic.queuedBehindTurn) return keepFailedSteer();
+      if (sentFromBubble) resolveComposerSubmissionRecovery(submissionId);
       setOptimisticPrompts((current) => settlePrompt(current, optimistic, false));
       throw error;
     }
@@ -300,6 +308,7 @@ export function useConversationComposerActions({
     // a failed send stays there as "Not sent · Send again" (with the composer
     // cleared) instead of moving back into the editor.
     if (accepted !== true && optimistic.queuedBehindTurn) return keepFailedSteer();
+    if (sentFromBubble) resolveComposerSubmissionRecovery(submissionId);
     if (accepted !== true) rollbackPendingFlags();
     const acceptContext = acceptSnapshotContextRef?.current;
     setOptimisticPrompts((current) => settlePrompt(current, optimistic, accepted, acceptContext));

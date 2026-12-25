@@ -6,6 +6,8 @@ interface PendingPrediction {
   /** Rendered predictions already painted the screen; their echo bytes are
    *  consumed on match instead of being written a second time. */
   rendered: boolean;
+  /** The reader it was typed to (TerminalLocalEcho.reader). */
+  reader: number;
   at: number;
 }
 
@@ -17,14 +19,11 @@ interface TerminalLocalEchoHooks {
   renderAnchor(): number | null;
   cols(): number;
   now?(): number;
-  /** Consecutive clean echoes required before predictions render. Defaults to
-   *  the conservative streak below; a relay surface pays a full round trip per
-   *  keystroke, so it may start predicting one confirmed echo earlier. */
-  validationStreak?: number;
 }
 
 /** Consecutive clean echo matches required before predictions become visible
- *  (mosh-style validation: the first keystrokes only measure the shell). */
+ *  (mosh-style validation: the first keystrokes only measure the shell). A
+ *  single one may be a password field's mask or a piece of a prompt. */
 const VALIDATION_STREAK = 2;
 /** A prediction whose echo never arrives (dropped frame, silent shell) must
  *  not leave ghost glyphs behind. */
@@ -60,12 +59,21 @@ function eraseAlternatives(width: 1 | 2): string[] {
   return width === 2 ? ['\b\b  \b\b', '\b\b\x1b[K'] : ['\b \b', '\b\x1b[K'];
 }
 
+/** Erases one character of that width, drawn at the end of the line. */
+const eraseGlyph = (width: 1 | 2): string => (width === 2 ? '\b\b  \b\b' : '\b \b');
+
 type HeadMatch = { kind: 'match'; length: number } | { kind: 'partial' } | { kind: 'no' };
 
 export class TerminalLocalEcho {
   private pending: PendingPrediction[] = [];
   private carry = '';
+  /** Echoes in a row by the program reading the keys now, each of another character than the one before: a masked field prints the same one
+   *  for every key. Whatever may hand the keys to another program starts it anew, so the first key of a password (after `ssh host`, a `sudo`
+   *  in a script) waits for an echo that never comes, and none of the next is drawn. */
   private streak = 0;
+  private lastEcho = '';
+  /** Counts those hand-overs: the echo of a key typed before the last one confirms nothing. */
+  private reader = 0;
   /** Screen column where the still-unconfirmed rendered region starts. */
   private anchorCol = -1;
   private timer: ReturnType<typeof setTimeout> | 0 = 0;
@@ -73,37 +81,61 @@ export class TerminalLocalEcho {
   constructor(private readonly hooks: TerminalLocalEchoHooks) {}
 
   reset(): void {
-    this.pending = [];
-    this.carry = '';
-    this.streak = 0;
-    this.anchorCol = -1;
+    this.forget();
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = 0;
     }
   }
 
-  /** Keystroke on its way to the PTY. */
+  private forget(): void {
+    this.pending = [];
+    this.carry = '';
+    this.distrust();
+    this.anchorCol = -1;
+  }
+
+  private distrust(): void {
+    this.streak = 0;
+    this.lastEcho = '';
+  }
+
+  /** Input on its way to the PTY. */
   onInput(data: string): void {
     this.expire();
     if (data === '\x7f') {
       this.predictBackspace();
       return;
     }
-    if (!predictableChar(data)) return;
-    const width = cellWidth(data);
-    let rendered = false;
-    const required = Math.max(1, Math.floor(this.hooks.validationStreak ?? VALIDATION_STREAK));
-    if (this.streak >= required && this.pending.every((p) => p.rendered)) {
-      const col = this.pending.length ? this.anchorCol + this.renderedNetWidth() : this.hooks.renderAnchor();
-      if (col !== null && col >= 0 && col + width <= this.hooks.cols() - 2) {
-        if (!this.pending.length) this.anchorCol = col;
-        this.hooks.write(data);
-        rendered = true;
-      }
+    if (!predictableChar(data)) {
+      // Enter, a control key, a paste, a whole command.
+      this.reader += 1;
+      this.distrust();
+      return;
     }
-    this.pending.push({ kind: 'char', text: data, width, rendered, at: this.now() });
+    this.pending.push({
+      kind: 'char',
+      text: data,
+      width: cellWidth(data),
+      rendered: false,
+      reader: this.reader,
+      at: this.now(),
+    });
+    if (this.streak >= VALIDATION_STREAK) this.drawPending();
     this.armTimer();
+  }
+
+  /** Draws the keys typed since the last one drawn: also those typed faster than the echoes that confirmed the shell came back. */
+  private drawPending(): void {
+    const first = this.pending.findIndex((p) => !p.rendered);
+    const undrawn = this.pending.slice(first);
+    if (undrawn.some((p) => p.rendered)) return;
+    const col = first ? this.anchorCol + this.netWidth(this.pending.slice(0, first)) : this.hooks.renderAnchor();
+    const width = this.netWidth(undrawn.filter((p) => p.kind === 'char'));
+    if (col === null || col < 0 || col + width > this.hooks.cols() - 2) return;
+    if (!first) this.anchorCol = col;
+    this.hooks.write(undrawn.map((p) => (p.kind === 'char' ? p.text : eraseGlyph(p.width))).join(''));
+    for (const p of undrawn) p.rendered = true;
   }
 
   /** Server output; returns what should actually reach xterm (rollback
@@ -111,7 +143,10 @@ export class TerminalLocalEcho {
   onIncoming(data: string): string {
     this.expire();
     if (!data) return data;
-    if (!this.pending.length && !this.carry) return data;
+    if (!this.pending.length && !this.carry) {
+      this.noteOutput(data);
+      return data;
+    }
     let input = this.carry + data;
     this.carry = '';
     let out = '';
@@ -128,7 +163,10 @@ export class TerminalLocalEcho {
         input = input.slice(head.length);
         if (!p.rendered) out += eaten;
         else if (p.kind === 'char') this.anchorCol += p.width;
-        this.streak = Math.min(this.streak + 1, 99);
+        if (p.reader === this.reader && p.text !== this.lastEcho) {
+          this.streak = Math.min(this.streak + 1, 99);
+          this.lastEcho = p.text;
+        }
         if (!this.pending.length) this.anchorCol = -1;
         continue;
       }
@@ -145,7 +183,21 @@ export class TerminalLocalEcho {
       }
       return this.mismatch(out, input);
     }
+    this.noteOutput(input);
     return out + input;
+  }
+
+  /** Output that is no echo: a prompt may be among it. */
+  private noteOutput(data: string): void {
+    for (let at = 0; at < data.length; ) {
+      const skip = this.safeSkip(data.slice(at));
+      if (skip === 'partial') return;
+      if (skip === null) {
+        this.distrust();
+        return;
+      }
+      at += skip;
+    }
   }
 
   private predictBackspace(): void {
@@ -159,13 +211,14 @@ export class TerminalLocalEcho {
     const target = stack.at(-1);
     if (!target) return;
     if (target.rendered) {
-      this.hooks.write(target.width === 2 ? '\b\b  \b\b' : '\b \b');
+      this.hooks.write(eraseGlyph(target.width));
     }
     this.pending.push({
       kind: 'erase',
       text: target.text,
       width: target.width,
       rendered: target.rendered,
+      reader: this.reader,
       at: this.now(),
     });
     this.armTimer();
@@ -217,10 +270,7 @@ export class TerminalLocalEcho {
 
   private mismatch(out: string, rest: string): string {
     const rollback = this.rollbackSequence();
-    this.pending = [];
-    this.carry = '';
-    this.streak = 0;
-    this.anchorCol = -1;
+    this.forget();
     return rollback + out + rest;
   }
 
@@ -229,9 +279,9 @@ export class TerminalLocalEcho {
     return `\x1b[${this.anchorCol + 1}G\x1b[K`;
   }
 
-  private renderedNetWidth(): number {
+  private netWidth(keys: readonly PendingPrediction[]): number {
     let width = 0;
-    for (const p of this.pending) width += p.kind === 'char' ? p.width : -p.width;
+    for (const p of keys) width += p.kind === 'char' ? p.width : -p.width;
     return width;
   }
 
@@ -243,10 +293,7 @@ export class TerminalLocalEcho {
     const oldest = this.pending[0];
     if (oldest && this.now() - oldest.at > PREDICTION_TIMEOUT_MS) {
       const rollback = this.rollbackSequence();
-      this.pending = [];
-      this.carry = '';
-      this.streak = 0;
-      this.anchorCol = -1;
+      this.forget();
       if (rollback) this.hooks.write(rollback);
       return;
     }

@@ -1,7 +1,7 @@
 import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import { readDesktopNotice } from '../shared/desktop-notice';
 import { requiredString } from '../shared/remote-arguments';
-import { failure } from './remote-protocol-files';
+import { failure } from './remote-rpc-helpers';
 import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
 
 type Client = ProtocolClient<SessionFold>;

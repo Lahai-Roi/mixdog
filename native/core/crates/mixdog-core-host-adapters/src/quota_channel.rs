@@ -11,15 +11,17 @@
 //! A PC that is gone is `ChannelError::Unavailable` with Node's `ModelProxyUnavailableError`
 //! text (`model proxy unavailable: <detail>`), the one table of `model_proxy_unavailable_text`
 //! (no client, disconnected, did not pick up, stopped responding). The PC's own failure is
-//! `ChannelError::Failed` with the PC error's message.
+//! `ChannelError::Failed` with the PC error's message and what it says of the quota ([`unread_in`]).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_app_protocol::v2::host::ModelProxyResult;
-use mixdog_app_protocol::v2::model_proxy::{ProxyAnswer, ProxyCall, ProxyFailure};
+use mixdog_app_protocol::v2::model_proxy::{ProxyAnswer, ProxyCall, ProxyErrorKind, ProxyFailure};
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::{HostCapability, HostChannel, HostError, model_proxy_unavailable_text};
+use mixdog_core_domains::domains::ai_admin::model_proxy::PROVIDER_UNAVAILABLE;
 use serde_json::{Value, json};
 
 use super::quota_usage::{ChannelError, QuotaChannel};
@@ -48,10 +50,25 @@ pub(super) fn failure_message(data: Option<Value>) -> String {
     data.and_then(|data| serde_json::from_value::<ProxyFailure>(data).ok()).map_or_else(|| UNREADABLE_FAILURE.to_owned(), message_of)
 }
 
+/// What the PC's failure says of the quota: a provider the PC has no sign-in in use for, or whose sign-in it was refused,
+/// is the user's to repair; a question it turns down has its answer; anything else may pass.
+fn unread_in(failure: ProxyFailure) -> Unread {
+    let signed_out = failure.reauth_required || failure.code.as_deref() == Some(PROVIDER_UNAVAILABLE);
+    let refused = failure.should_retry == Some(false) || failure.kind == ProxyErrorKind::InvalidRequest;
+    let message = message_of(failure);
+    if signed_out {
+        Unread::SignedOut(message)
+    } else if refused {
+        Unread::Refused(message)
+    } else {
+        Unread::Unreached(message)
+    }
+}
+
 #[async_trait]
 impl QuotaChannel for HostQuotaChannel {
-    async fn quota_usable(&self, provider: &str, model: &str) -> Result<Value, ChannelError> {
-        let call = ProxyCall::QuotaUsable { provider: provider.to_owned(), model: model.to_owned() };
+    async fn quota_usable(&self, provider: &str, model: &str, account: Option<&str>) -> Result<Value, ChannelError> {
+        let call = ProxyCall::QuotaUsable { provider: provider.to_owned(), model: model.to_owned(), account: account.map(str::to_owned) };
         let call = serde_json::to_value(call).expect("a typed call serializes");
         // A quota answer streams nothing; the streamed request is the one the PC cancels when this future is dropped.
         let mut no_events = |_: Value| {};
@@ -59,12 +76,15 @@ impl QuotaChannel for HostQuotaChannel {
         match reply {
             Ok(result) => match serde_json::from_value::<ModelProxyResult>(result).map(|result| result.result) {
                 Ok(ProxyAnswer::Usable { usable }) => Ok(Value::Bool(usable)),
-                Ok(ProxyAnswer::Failed { failure }) => Err(ChannelError::Failed(message_of(failure))),
+                Ok(ProxyAnswer::Failed { failure }) => Err(ChannelError::Failed(unread_in(failure))),
                 // Node reads any answer but `true` as not usable.
                 _ => Ok(Value::Null),
             },
             Err(HostError::Core(error)) => Err(ChannelError::Unavailable(model_proxy_unavailable_text(&error).to_owned())),
-            Err(HostError::Rpc { data, .. }) => Err(ChannelError::Failed(failure_message(data))),
+            Err(HostError::Rpc { data, .. }) => {
+                let failure = data.and_then(|data| serde_json::from_value::<ProxyFailure>(data).ok());
+                Err(ChannelError::Failed(failure.map_or_else(|| Unread::Unreached(UNREADABLE_FAILURE.to_owned()), unread_in)))
+            }
         }
     }
 }
@@ -73,7 +93,7 @@ impl QuotaChannel for HostQuotaChannel {
 mod tests {
     use std::sync::Mutex;
 
-    use mixdog_app_protocol::v2::model_proxy::{ProxyDelivery, ProxyErrorKind, ProxyOutcome};
+    use mixdog_app_protocol::v2::model_proxy::{ProxyDelivery, ProxyOutcome};
     use mixdog_core_api::CoreError;
 
     use super::*;
@@ -152,12 +172,29 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_that_is_not_a_usable_is_not_usable_and_a_blank_failure_has_nodes_text() {
-        let ask = |reply| async move { HostQuotaChannel::new(Pc::answering(reply)).quota_usable("openai-oauth", "").await };
+        let ask = |reply| async move { HostQuotaChannel::new(Pc::answering(reply)).quota_usable("openai-oauth", "", None).await };
         assert!(matches!(ask(answer(ProxyAnswer::Sent { attempts: 1 })).await, Ok(Value::Null)));
         assert!(matches!(ask(Ok(json!({ "unexpected": true }))).await, Ok(Value::Null)));
-        assert!(
-            matches!(ask(rpc(Some(serde_json::to_value(failure("")).unwrap()))).await, Err(ChannelError::Failed(text)) if text == "model proxy call failed")
-        );
-        assert!(matches!(ask(answer(ProxyAnswer::Failed { failure: failure("PC broke") })).await, Err(ChannelError::Failed(text)) if text == "PC broke"));
+        let blank = ask(rpc(Some(serde_json::to_value(failure("")).unwrap()))).await;
+        assert!(matches!(blank, Err(ChannelError::Failed(Unread::Unreached(text))) if text == "model proxy call failed"));
+        let broken = ask(answer(ProxyAnswer::Failed { failure: failure("PC broke") })).await;
+        assert!(matches!(broken, Err(ChannelError::Failed(Unread::Unreached(text))) if text == "PC broke"));
+    }
+
+    /// What the PC could not read reaches the server as what it was: a sign-in to repair on the PC, a question it refuses,
+    /// or a failure that may pass.
+    #[test]
+    fn the_pcs_failure_keeps_whether_its_sign_in_is_dead_or_its_answer_stands() {
+        let dead = ProxyFailure { reauth_required: true, ..failure("m") };
+        let none = ProxyFailure { kind: ProxyErrorKind::InvalidRequest, code: Some(PROVIDER_UNAVAILABLE.into()), ..failure("m") };
+        for signed_out in [dead, none] {
+            assert_eq!(unread_in(signed_out), Unread::SignedOut("m".into()));
+        }
+        let stands = ProxyFailure { should_retry: Some(false), ..failure("m") };
+        let not_allowed = ProxyFailure { kind: ProxyErrorKind::InvalidRequest, ..failure("m") };
+        for refused in [stands, not_allowed] {
+            assert_eq!(unread_in(refused), Unread::Refused("m".into()));
+        }
+        assert_eq!(unread_in(failure("m")), Unread::Unreached("m".into()));
     }
 }

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { registerHooks } from 'node:module';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { _setDictationClockForTest, useComposerDictation } from './use-composer-dictation.ts';
 import { SurfaceActiveContext } from './surface-activity.ts';
-import { stashedComposerDraft } from './composer-draft.ts';
+import { stashComposerDraft, stashedComposerDraft } from './composer-draft.ts';
 import { remoteCallTimeoutError } from './remote-call-deadline.ts';
 import { remoteConnectionInterruptedError } from './remote-connection-state.ts';
 import { watchLocalCoreLink } from './local-core-link.ts';
-import { hasUnsentInput } from './unsent-input.ts';
+import { hasUnsentInput, reloadLosesInput } from './unsent-input.ts';
 import { provideConnectionHold } from './connection-hold.ts';
 import { waitFor } from './test-support/wait-for.mjs';
 
@@ -89,7 +90,14 @@ function fakeNativeHost(window, starts) {
 }
 
 async function withDictation(
-  { muted = false, nativeStarts, sessionId, projectScope, firstProbeFails = false } = {},
+  {
+    muted = false,
+    nativeStarts,
+    sessionId,
+    projectScope,
+    firstProbeFails = false,
+    module = { _setDictationClockForTest, useComposerDictation },
+  } = {},
   run
 ) {
   const dom = new JSDOM("<div id='root'></div><button>Send</button><textarea></textarea>", {
@@ -250,7 +258,7 @@ async function withDictation(
   ctx.surfaceActive = true;
   ctx.keysActive = true;
   function Harness() {
-    ctx.hook = useComposerDictation({
+    ctx.hook = module.useComposerDictation({
       keysActive: ctx.keysActive,
       identityScope: 'session-a',
       sessionId,
@@ -298,7 +306,7 @@ async function withDictation(
     });
     return event.defaultPrevented;
   };
-  _setDictationClockForTest(() => (ctx.clock += ctx.clockStep));
+  module._setDictationClockForTest(() => (ctx.clock += ctx.clockStep));
   try {
     await act(async () => {
       root.render(tree());
@@ -312,7 +320,7 @@ async function withDictation(
       root.unmount();
     });
     dom.window.close();
-    _setDictationClockForTest();
+    module._setDictationClockForTest();
     for (const [key, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
@@ -1247,6 +1255,7 @@ test('words of a take whose conversation the composer left wait in that draft an
     assert.equal(ctx.draft, '', "B's draft is not written");
     assert.equal(ctx.submissions, 0, 'nothing is sent');
     assert.equal(stashedComposerDraft('session-a'), 'first words', 'A gets its words back when shown again');
+    stashComposerDraft('session-a', '');
 
     // A take in B, whose draft then becomes session C: the same conversation keeps recording and gets its words.
     await ctx.openMic();
@@ -1316,6 +1325,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
   await withDictation({}, async (ctx) => {
     // Empty result (e.g. non-speech filtered to whitespace): neutral info notice, nothing drafted or sent.
     ctx.transcriptValue = '   ';
+    await act(async () => ctx.hook.cancelDictation());
     await ctx.openMic();
     await ctx.fireStart();
     const emptyNotice = ctx.waitForNotice();
@@ -1330,6 +1340,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
 
     // Timed-out remote transcription: error notice with timeout wording.
     ctx.transcriptError = remoteCallTimeoutError();
+    await act(async () => ctx.hook.cancelDictation());
     await ctx.openMic();
     await ctx.fireStart();
     const timeoutNotice = ctx.waitForNotice();
@@ -1342,6 +1353,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
 
     // Connection dropped mid-transcription: error notice with connection-lost wording.
     ctx.transcriptError = remoteConnectionInterruptedError();
+    await act(async () => ctx.hook.cancelDictation());
     await ctx.openMic();
     await ctx.fireStart();
     const lostNotice = ctx.waitForNotice();
@@ -1364,6 +1376,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
       Object.assign(new Error('host future failure detail'), { code: 'VOICE_FUTURE_UNKNOWN' }),
     ]) {
       ctx.transcriptError = err;
+      await act(async () => ctx.hook.cancelDictation());
       await ctx.openMic();
       await ctx.fireStart();
       const notice = ctx.waitForNotice();
@@ -1387,6 +1400,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
       ['VOICE_TRANSCRIPTION_FAILED', 'Transcription failed. Try again.'],
     ]) {
       ctx.transcriptError = Object.assign(new Error('arbitrary host detail'), { code });
+      await act(async () => ctx.hook.cancelDictation());
       await ctx.openMic();
       await ctx.fireStart();
       const notice = ctx.waitForNotice();
@@ -1403,6 +1417,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
       ipcErrorEnvelope(Object.assign(new Error('arbitrary host detail'), { code: 'VOICE_RECORDING_TOO_LONG' }))
     );
     ctx.transcriptError = new Error(ipcCarried.message);
+    await act(async () => ctx.hook.cancelDictation());
     await ctx.openMic();
     await ctx.fireStart();
     const trailerNotice = ctx.waitForNotice();
@@ -1416,6 +1431,7 @@ test('empty, timed-out, interrupted, and failed transcriptions each surface a co
     // Host-cancelled transcription returns to idle quietly without surfacing an error notice.
     const noticesBeforeCancel = ctx.notices.length;
     ctx.transcriptError = Object.assign(new Error('transcription cancelled'), { code: 'VOICE_CANCELLED' });
+    await act(async () => ctx.hook.cancelDictation());
     await ctx.openMic();
     await ctx.fireStart();
     await act(async () => {
@@ -1519,5 +1535,217 @@ test('dictation forwards sessionId when present and falls back to projectPath in
     });
     assert.equal(ctx.uploadedSessionId, undefined);
     assert.equal(ctx.uploaded.projectPath, '/repo/mixdog-draft');
+  });
+});
+
+test('a recording whose transcription failed is kept: the mic sends it again and its words join the draft', async () => {
+  await withDictation({ sessionId: 'sess-1' }, async (ctx) => {
+    await ctx.openMic();
+    await ctx.fireStart();
+    ctx.transcriptError = remoteConnectionInterruptedError();
+    await act(async () => {
+      ctx.hook.stopDictationAndSend();
+      await ctx.waitForNotice();
+    });
+    assert.equal(ctx.hook.dictationState, 'idle');
+    assert.equal(ctx.hook.recordingKept, true);
+    assert.equal(reloadLosesInput(), true, 'a reload would lose it');
+    const firstTry = ctx.uploaded;
+
+    // Another conversation shows no recording of this one, and has a mic of its own.
+    await act(async () => ctx.hook.moveTo('session-b', false));
+    assert.equal(ctx.hook.recordingKept, false);
+    await act(async () => ctx.hook.moveTo('session-a', false));
+    assert.equal(ctx.hook.recordingKept, true);
+
+    // Failing again keeps it still.
+    await act(async () => ctx.hook.toggleDictation());
+    assert.equal(ctx.hook.recordingKept, true);
+
+    ctx.transcriptError = null;
+    await act(async () => ctx.hook.toggleDictation());
+    assert.equal(ctx.micRequests, 1, 'no new take is recorded over it');
+    assert.equal(ctx.uploaded.data, firstTry.data);
+    assert.equal(ctx.uploadedSessionId, 'sess-1');
+    assert.equal(ctx.draft, 'first words');
+    assert.equal(ctx.submissions, 0, 'words that come late are not sent by themselves');
+    assert.equal(ctx.hook.recordingKept, false);
+    assert.equal(ctx.hook.dictationState, 'idle');
+    assert.equal(reloadLosesInput(), false);
+  });
+});
+
+test('a kept recording goes only when the user discards it, not when voice is turned off or an undo starts', async () => {
+  await withDictation({}, async (ctx) => {
+    const transcribing = async () => {
+      ctx.holdTranscript();
+      await act(async () => {
+        void ctx.hook.toggleDictation();
+        await ctx.transcriptAsked;
+      });
+      assert.equal(ctx.hook.dictationState, 'transcribing');
+    };
+    const setVoice = (enabled) =>
+      act(async () => {
+        ctx.dom.window.dispatchEvent(
+          new ctx.dom.window.CustomEvent('mixdog:voice-runtime-changed', { detail: { installed: true, enabled } })
+        );
+      });
+    await ctx.openMic();
+    await ctx.fireStart();
+    await transcribing();
+    await setVoice(false);
+    assert.equal(ctx.uploadedSignal.aborted, true);
+    assert.equal(ctx.hook.recordingKept, true);
+    await setVoice(true);
+    const lateAnswer = ctx.releaseTranscript;
+    await transcribing();
+    await act(async () => ctx.hook.interruptDictation());
+    assert.equal(ctx.hook.recordingKept, true);
+    await act(async () => {
+      lateAnswer();
+      ctx.releaseTranscript();
+      await tick();
+    });
+    assert.equal(ctx.draft, '', 'a take set aside writes nothing until it is sent again');
+
+    await transcribing();
+    await act(async () => ctx.hook.cancelDictation());
+    assert.equal(ctx.hook.recordingKept, false, 'the user threw it away');
+    await act(async () => {
+      ctx.releaseTranscript();
+      await tick();
+    });
+    assert.equal(reloadLosesInput(), false);
+    await ctx.openMic();
+    assert.equal(ctx.micRequests, 2, 'the mic records anew');
+  });
+});
+
+test('rejected and cancelled transcription errors do not keep the recording for re-upload', async () => {
+  for (const code of [
+    'VOICE_CANCELLED',
+    'VOICE_RECORDING_TOO_LONG',
+    'VOICE_RECORDING_TOO_LARGE',
+    'VOICE_CONVERSION_FAILED',
+  ]) {
+    await withDictation({}, async (ctx) => {
+      await ctx.openMic();
+      await ctx.fireStart();
+      ctx.transcriptError = Object.assign(new Error('host detail'), { code });
+      await act(async () => {
+        await ctx.hook.toggleDictation();
+        await tick();
+      });
+      await waitFor(() => ctx.hook.dictationState === 'idle' && !reloadLosesInput());
+      assert.equal(ctx.hook.recordingKept, false, `${code} must not keep the recording`);
+      assert.equal(reloadLosesInput(), false, `${code} must not block reload`);
+      await ctx.openMic();
+      assert.equal(ctx.micRequests, 2, `${code} lets the mic record anew instead of re-uploading`);
+    });
+  }
+});
+
+test('a detached transcription after voice is turned off keeps the recording instead of landing late words', async () => {
+  await withDictation({}, async (ctx) => {
+    await ctx.openMic();
+    await ctx.fireStart();
+    ctx.holdTranscript();
+    await act(async () => {
+      void ctx.hook.toggleDictation();
+      await ctx.transcriptAsked;
+    });
+    // Switch conversations (detaches the running transcription), then disable voice.
+    await act(async () => ctx.hook.moveTo('session-b', false));
+    await act(async () => {
+      ctx.dom.window.dispatchEvent(
+        new ctx.dom.window.CustomEvent('mixdog:voice-runtime-changed', {
+          detail: { installed: true, enabled: false },
+        })
+      );
+    });
+    await act(async () => {
+      ctx.releaseTranscript();
+      await tick();
+    });
+    await act(async () => ctx.hook.moveTo('session-a', false));
+    assert.equal(ctx.draft, '', 'late transcript must not land after voice is disabled');
+    assert.equal(ctx.hook.recordingKept, true, 'detached recording is retained safely');
+  });
+});
+
+/** A composer on a page that has not loaded the transcription's code yet: `answer` runs for each import of it. */
+async function freshDictation(t, name, answer) {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (!context.parentURL?.endsWith(`?${name}`) || !specifier.includes('composer-dictation-engine')) {
+        return nextResolve(specifier, context);
+      }
+      return answer(nextResolve(specifier, context).url);
+    },
+  });
+  t.after(() => hooks.deregister());
+  return import(`./use-composer-dictation.ts?${name}`);
+}
+
+test('a take whose transcription code fails to load is kept, and the next tap loads it and brings the words', async (t) => {
+  let offline = true;
+  const module = await freshDictation(t, 'engine-offline', (url) => {
+    if (offline) throw new Error('Failed to fetch dynamically imported module');
+    return { url, shortCircuit: true };
+  });
+  await withDictation({ module }, async (ctx) => {
+    await ctx.openMic();
+    await ctx.fireStart();
+    assert.equal(ctx.hook.dictationState, 'recording', 'the mic waits for no download');
+    const notice = ctx.waitForNotice();
+    await act(async () => {
+      await ctx.hook.toggleDictation();
+      await notice;
+      await tick();
+    });
+    assert.deepEqual(ctx.notices, ['Transcription failed. Try again.']);
+    assert.equal(ctx.hook.recordingKept, true);
+    assert.equal(ctx.called('transcribeAudio'), 0);
+    offline = false;
+    await act(async () => {
+      await ctx.hook.toggleDictation();
+      await tick();
+    });
+    assert.equal(ctx.draft, 'first words');
+    assert.equal(ctx.micRequests, 1, 'the kept recording was sent, not a new one');
+    assert.equal(ctx.hook.recordingKept, false);
+  });
+});
+
+test('a take discarded while its transcription code still loads is never uploaded', async (t) => {
+  let release;
+  globalThis.dictationEngineGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  t.after(() => delete globalThis.dictationEngineGate);
+  const module = await freshDictation(t, 'engine-slow', (url) => ({
+    url: `data:text/javascript,${encodeURIComponent(`await globalThis.dictationEngineGate; export * from ${JSON.stringify(url)};`)}`,
+    format: 'module',
+    shortCircuit: true,
+  }));
+  await withDictation({ module }, async (ctx) => {
+    await ctx.openMic();
+    await ctx.fireStart();
+    await act(async () => {
+      await ctx.hook.toggleDictation();
+      await tick(5);
+    });
+    assert.equal(ctx.hook.dictationState, 'transcribing');
+    await act(async () => ctx.hook.cancelDictation());
+    assert.equal(ctx.hook.dictationState, 'idle');
+    await act(async () => {
+      release();
+      await tick(5);
+    });
+    assert.equal(ctx.called('transcribeAudio'), 0);
+    assert.equal(ctx.draft, '');
+    assert.equal(ctx.hook.recordingKept, false, 'the user threw it away');
+    assert.deepEqual(ctx.notices, []);
   });
 });

@@ -1029,6 +1029,7 @@ fn shell_runtime(jobs: &std::path::Path, owner: &Arc<WokenOwner>) -> Arc<ExecRun
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 2_000),
     })
 }
@@ -1081,7 +1082,7 @@ async fn an_adopted_job_whose_process_goes_away_is_one_completion_and_one_final_
     let lives = Arc::new(AtomicBool::new(true));
     let probe = Arc::clone(&lives);
     tokio::time::pause();
-    shells.reconcile_lost_jobs(Arc::new(move |_| probe.load(Ordering::SeqCst))).await;
+    shells.reconcile_lost_jobs(Arc::new(move |_| probe.load(Ordering::SeqCst).then_some(0))).await;
     rig.reattach().await;
     rig.pass(Duration::from_secs(60)).await;
     assert!(owner.told.lock().unwrap().is_empty() && rig.reports().is_empty(), "its process still runs");
@@ -1093,6 +1094,6 @@ async fn an_adopted_job_whose_process_goes_away_is_one_completion_and_one_final_
     rig.pass(Duration::from_secs(5 * 60)).await;
     assert_eq!(rig.reports(), vec![("r1".to_owned(), AFTER_THE_LOSS.to_owned())]);
 
-    shell_runtime(&jobs, &owner).reconcile_lost_jobs(Arc::new(|_| false)).await;
+    shell_runtime(&jobs, &owner).reconcile_lost_jobs(Arc::new(|_| None)).await;
     assert_eq!(owner.told.lock().unwrap().len(), 1, "its record says it ended: a later start tells nothing");
 }

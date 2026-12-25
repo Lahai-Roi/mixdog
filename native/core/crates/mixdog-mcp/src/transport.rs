@@ -17,6 +17,11 @@ pub struct CloseCause {
 #[derive(Debug)]
 pub enum Incoming {
     Message(Value),
+    /// No answer to request `id` can come any more, unless it came before this. The connection itself goes on.
+    Unanswered {
+        id: Value,
+        reason: String,
+    },
     Closed(CloseCause),
 }
 
@@ -63,6 +68,9 @@ pub enum TransportError {
     AuthRequired,
     #[error("{0}")]
     Other(String),
+    /// The failure of a message that was not put on the wire.
+    #[error("{0}")]
+    NotSent(Box<TransportError>),
 }
 
 impl TransportError {
@@ -70,9 +78,41 @@ impl TransportError {
     pub fn os_code(&self) -> Option<&'static str> {
         match self {
             Self::Socket { code, .. } => Some(*code),
+            Self::NotSent(failure) => failure.os_code(),
             _ => None,
         }
     }
+
+    /// Whether the peer certainly did not act on the message: it never left, or the peer refused it (a 4xx, a timeout aside).
+    /// Every other failure leaves that open.
+    pub fn never_acted(&self) -> bool {
+        match self {
+            Self::NotSent(_) | Self::AuthRequired | Self::Spawn { .. } | Self::LaneFull | Self::Unsupported(_) => true,
+            Self::Http { status, .. } => (400..500).contains(status) && *status != 408,
+            Self::Closed | Self::Request(_) | Self::Socket { .. } | Self::Other(_) => false,
+        }
+    }
+
+    /// This failure, of a step before the message was sent.
+    pub(crate) fn before_send(self) -> Self {
+        if self.never_acted() { self } else { Self::NotSent(Box::new(self)) }
+    }
+}
+
+/// Whether a request sent with [`resent_redirects`], or with no redirects, failed before a server could act on it: it was not
+/// built or no server was reached.
+pub(crate) fn never_left(error: &reqwest::Error) -> bool {
+    error.is_builder() || error.is_connect()
+}
+
+/// The redirects of a client that sends requests that act. A 307 or 308 says that the server did nothing and names where to send
+/// the same request, so what follows is that address's answer. After a 301, 302 or 303 the next request would be a GET, and the
+/// server may have acted: that answer is the last one.
+pub(crate) fn resent_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| match attempt.status().as_u16() {
+        307 | 308 => reqwest::redirect::Policy::default().redirect(attempt),
+        _ => attempt.stop(),
+    })
 }
 
 /// Authorization of requests to one remote server (MCP OAuth). The token is sent only to the

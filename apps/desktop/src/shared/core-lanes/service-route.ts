@@ -336,10 +336,10 @@ interface Need {
   readonly generation: Generation;
 }
 
-/** A thread the core does not have (Node's `session <id> is not available`). */
+/** A thread the core does not have (Node's `session <id> is not available`), or whose log is damaged. */
 const unavailable = (error: unknown): boolean => {
   const detail = (error as { detail?: { kind?: unknown; data?: { reason?: unknown } } } | null)?.detail;
-  return detail?.kind === 'rpc' && detail.data?.reason === 'threadNotFound';
+  return detail?.kind === 'rpc' && (detail.data?.reason === 'threadNotFound' || detail.data?.reason === 'storeDamaged');
 };
 
 /** A client event as the lane reads it (`ConnectionClientEvent` of the connection). */

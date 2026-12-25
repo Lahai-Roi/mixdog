@@ -21,7 +21,6 @@ import type { Snapshot } from '../desktop-types';
 import type { useDesktopState } from '../app-desktop-state';
 import type { useAppShellPanels } from '../use-app-shell-panels';
 import { paneSize } from './workspace-targets';
-import { setBranchIntent } from '../worktree-branch-model';
 import { NEW_TASK_IN_WORKTREE_EVENT, type NewTaskInWorktreeDetail } from '../worktree-session-events';
 import { recordNavigationVisit, type NavigationHistory } from '../navigation-history';
 import { PANE_SPLIT_SHORTCUT } from '../app-workspace-shortcuts';
@@ -331,7 +330,9 @@ export function useAppTaskLifecycle({
     });
     persistDraftPanePrefs();
     setDraftPrefsVersion((value) => value + 1);
-    setBranchIntent(key, branch, false);
+    void import('../worktree-branch-model')
+      .then(({ setBranchIntent }) => setBranchIntent(key, branch, false))
+      .catch(() => undefined);
     startTask(draft);
   });
   useEffect(() => {

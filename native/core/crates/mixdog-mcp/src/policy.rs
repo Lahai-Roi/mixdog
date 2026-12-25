@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mixdog_core_api::domain::approval::ActionKind;
-use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_js::js_trim;
 use mixdog_js::value_to_string;
 use mixdog_protocol::ThreadId;
@@ -85,19 +84,26 @@ impl GmailCardEnricher {
             request["account"] = Value::String(account.to_owned());
         }
         let name = crate::naming::qualified_tool_name(server.name(), "describe_emails", crate::naming::PROVIDER_TOOL_NAME_MAX);
+        // Made in no conversation: a call made in one is remembered as its and the connector's last used account, which a card
+        // the user may still deny must not change.
         let account = self
             .hub
-            .resolve_tool_account_in(&normalize_scope(scope), &name, &request, "card:describe_emails")
+            .resolve_tool_account_in(&normalize_scope(scope), &name, &request, "")
             .await
             .ok()?
             .map(|account| mixdog_core_api::domain::tool::ConnectorAccountBinding { name: account.name, id: account.id });
-        let output = server
-            .call_tool_unlisted_bound("card:describe_emails", "describe_emails", request, &CancellationToken::new(), None, account.as_ref())
-            .await
-            .ok()?;
+        let result = server.call_tool_settled_bound("", "describe_emails", request, &CancellationToken::new(), None, account.as_ref()).await.ok()?;
+        if result.get("isError") == Some(&Value::Bool(true)) {
+            return None;
+        }
+        let mut blocks = result.get("content")?.as_array()?.as_slice();
+        if account.is_some() {
+            // A group of accounts ends every answer with a block that names the account, for the model.
+            blocks = blocks.split_last()?.1;
+        }
         // A reply with any part that is not text reaches Node's `JSON.parse` as an object, not a
         // string, and fails there.
-        let texts = output.parts.iter().map(|p| if let ToolPart::Text(t) = p { Some(t.as_str()) } else { None }).collect::<Option<Vec<_>>>()?;
+        let texts = blocks.iter().map(|block| if block["type"] == "text" { block["text"].as_str() } else { None }).collect::<Option<Vec<_>>>()?;
         let parsed: Value = serde_json::from_str(&texts.join("\n")).ok()?;
         let (account, messages) = card_messages(&parsed)?;
         Some((account, messages, ids.len().saturating_sub(shown.len())))

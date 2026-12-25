@@ -479,6 +479,23 @@ async fn a_paired_device_reaches_no_secret_file_by_any_route() {
     assert_eq!(desktop["content"], SECRET);
 }
 
+/// The file of another registered project than the conversation's comes from the project the device names, not from the
+/// conversation's of the same path; a folder that is no project is refused, and a device that names none keeps the conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_is_the_file_of_the_project_it_is_shown_in() {
+    let (env, home) = paired_env(true).await;
+    std::fs::write(home.join("a.txt"), "the conversation's\n").unwrap();
+    let shown = json!({ "kind": "file", "root": env.root.to_string_lossy(), "rel": "a.txt" });
+    let authorized = call(&env, "transfer/authorizeRead", download(shown)).await.unwrap();
+    assert_eq!(downloaded(&env, &authorized).await, b"one\n");
+    let unnamed = call(&env, "transfer/authorizeRead", download(json!({ "kind": "file", "rel": "a.txt" }))).await.unwrap();
+    assert_eq!(downloaded(&env, &unnamed).await, "the conversation's\n".as_bytes());
+    let (env, home) = paired_env(false).await;
+    let outside = json!({ "kind": "file", "root": home.join("outside").to_string_lossy(), "rel": "note.txt" });
+    let refused = call(&env, "transfer/authorizeRead", download(outside)).await;
+    assert!(matches!(&refused, Err(CoreError::DomainError { code, .. }) if code.as_deref() == Some("file-download:outside-project")), "{refused:?}");
+}
+
 /// What a paired device keeps: an ordinary project file and a granted file outside every project read, stat, search, preview and
 /// download as before, and a folder's archive leaves nothing out.
 #[tokio::test(flavor = "multi_thread")]
@@ -2343,6 +2360,45 @@ async fn a_relay_backup_of_a_project_file_is_written_read_and_deleted() {
         Step::new("readEditorBackup", "proj", "src/a.ts", false, "", "", no_backup()),
     ])
     .await;
+}
+
+/// The PC and each paired device write and delete their own draft of one file; a device without one is offered the newest of the
+/// others, marked so, and discards exactly the one it was offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_device_keeps_its_own_draft_and_is_offered_the_others() {
+    static NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1_780_819_750_000);
+    let env = env_on(None, || NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    env.service.set_phone_grants(
+        Arc::new(mixdog_workspace::grants::GrantStore::new(Arc::new(mixdog_workspace::transfer::SystemClock), Arc::new(NoneGone))),
+        Arc::new(|connection: ConnectionId| Some(format!("phone-{}", connection.0))),
+    );
+    let file = env.root.join("a.txt").to_string_lossy().into_owned();
+    let at = || json!({ "sourcePath": file });
+    let draft = |text: &str| json!({ "sourcePath": file, "content": text, "expectedContent": "one\n" });
+    call_local(&env, "projectFs/backup/write", draft("pc")).await.unwrap();
+    let folder = env.root.parent().unwrap().join("userData").join("editor-backups");
+    let names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.len() == 1 && names[0].len() == 69, "the PC's draft keeps the name the versions before gave every draft: {names:?}");
+
+    let offered = call_as(&env, 1, "projectFs/backup/read", at()).await.unwrap();
+    assert_eq!((offered["content"].clone(), offered["otherDevice"].clone()), (json!("pc"), json!(true)));
+    call_as(&env, 1, "projectFs/backup/write", draft("phone 1")).await.unwrap();
+    let own = call_as(&env, 1, "projectFs/backup/read", at()).await.unwrap();
+    assert_eq!((own["content"].clone(), own.get("otherDevice")), (json!("phone 1"), None));
+    let pc = call_local(&env, "projectFs/backup/read", at()).await.unwrap();
+    assert_eq!((pc["content"].clone(), pc.get("otherDevice")), (json!("pc"), None), "a phone's draft replaces no other");
+
+    call_local(&env, "projectFs/backup/delete", at()).await.unwrap();
+    assert_eq!(call_as(&env, 1, "projectFs/backup/read", at()).await.unwrap()["content"], "phone 1", "a save on the PC takes no phone's draft");
+    let offered = call_as(&env, 2, "projectFs/backup/read", at()).await.unwrap();
+    assert_eq!((offered["content"].clone(), offered["otherDevice"].clone()), (json!("phone 1"), json!(true)));
+    call_as(&env, 1, "projectFs/backup/write", draft("phone 1, later")).await.unwrap();
+    let discard = json!({ "sourcePath": file, "updatedAt": offered["updatedAt"] });
+    call_as(&env, 2, "projectFs/backup/delete", discard).await.unwrap();
+    let kept = call_as(&env, 2, "projectFs/backup/read", at()).await.unwrap();
+    assert_eq!(kept["content"], "phone 1, later", "a draft written since the offer stays");
+    call_as(&env, 2, "projectFs/backup/delete", json!({ "sourcePath": file, "updatedAt": kept["updatedAt"] })).await.unwrap();
+    assert_eq!(call_as(&env, 1, "projectFs/backup/read", at()).await.unwrap(), Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread")]

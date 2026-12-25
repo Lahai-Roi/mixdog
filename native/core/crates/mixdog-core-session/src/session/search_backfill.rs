@@ -26,11 +26,13 @@ use mixdog_store::schema::record::Header;
 use mixdog_store::sqlite::lead::LeadRow;
 
 use super::SessionLanes;
+use super::archive_trees::Adjacency;
 use super::delete::is_session_id;
 use super::run::read_context;
 use super::seams::ThreadStore;
 use super::store::StoreThreads;
 use super::store::search_session;
+use super::sub_agent_retention::AgentOnlyIndex;
 
 /// The session-search backfill's view of the thread store.
 pub struct StoredSearchSessions {
@@ -149,6 +151,12 @@ impl StoredSessions for StoredSearchSessions {
         // The context reader can restart between pages; neither a restarted context
         // nor a changed fork base can be paired with an earlier header.
         shape.is_current().then(|| search_session(&id, &header, search_messages(messages)))
+    }
+
+    async fn agents_below(&self, sessions: &[String]) -> Result<Vec<Vec<String>>> {
+        let rows = self.threads.index().agent_only_rows().await.map_err(|e| failed("list sub-agent sessions", format!("{e:?}")))?;
+        let tree = Adjacency::of(&rows);
+        Ok(sessions.iter().map(|session| tree.descendants(session)).collect())
     }
 }
 

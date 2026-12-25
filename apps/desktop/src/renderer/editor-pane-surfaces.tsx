@@ -348,6 +348,14 @@ export function EditorPanePreviewSurface({
   );
 }
 
+function recoveryText(recovery: EditorRecovery): string {
+  if (recovery.restored) return t('Unsaved changes were restored from the previous session.');
+  if (!recovery.otherDevice) return t('Unsaved backup conflicts with the current disk version.');
+  return recovery.diskChanged
+    ? t('Another device has unsaved changes to an earlier version of this file.')
+    : t('Another device has unsaved changes to this file.');
+}
+
 export function EditorPaneAlerts({
   recovery,
   diskChanged,
@@ -378,12 +386,8 @@ export function EditorPaneAlerts({
     <>
       {recovery && (
         <div className="editor-pane-recovery" role="status">
-          <span>
-            {recovery.diskChanged && !recovery.restored
-              ? t('Unsaved backup conflicts with the current disk version.')
-              : t('Unsaved changes were restored from the previous session.')}
-          </span>
-          {recovery.diskChanged && !recovery.restored ? (
+          <span>{recoveryText(recovery)}</span>
+          {!recovery.restored ? (
             <>
               <button type="button" onClick={onRestoreBackup}>
                 {t('Restore Backup')}

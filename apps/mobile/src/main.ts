@@ -55,6 +55,8 @@ interface AppUpdateReply {
   receivedBytes?: number;
   totalBytes?: number;
   dismissed?: boolean;
+  /** `available`, and it downloads by itself once on Wi-Fi. */
+  waiting?: boolean;
 }
 type UpdateCall = (method: string, args?: unknown) => Promise<unknown>;
 /** Statuses the pairing screen offers an update for. */
@@ -424,6 +426,8 @@ async function onUpdateEvent(): Promise<void> {
 async function advanceUpdate(state: AppUpdateReply | null): Promise<void> {
   const previous = lastUpdateStatus;
   lastUpdateStatus = state?.status ?? '';
+  // Held for Wi-Fi after all: the next tap starts it over mobile data.
+  if (state?.waiting) updateRequested = false;
   if (!updateRequested) {
     if (launching) return;
     const before = ui.update;
@@ -557,18 +561,23 @@ async function boot(): Promise<void> {
   // side owns the release lookup; the launch only reads its cached state (a
   // notification Allow / Deny lands here too and must not wait on the network)
   // and a lookup that finishes later arrives as a `mixdognativeupdate` event.
+  let downloadsItself = false;
   if (Capacitor.getPlatform() === 'android') {
     window.addEventListener('mixdognativeupdate', () => void onUpdateEvent());
     const cached = await readUpdate('getAppUpdate');
     lastUpdateStatus = cached?.status ?? '';
     applyUpdate(cached);
+    downloadsItself = cached?.waiting === true;
   }
-  // A download running by itself does not hold the launch: the PC page shows
-  // its progress. Only an offer that needs the user (Install, retry) stops here.
-  const holds = ui.update !== undefined && ui.update.phase !== 'downloading';
+  // A download running by itself, or waiting for Wi-Fi to, does not hold the
+  // launch: the PC page shows it. Only an offer that needs the user (Install,
+  // retry) stops here.
+  const holds = ui.update !== undefined && ui.update.phase !== 'downloading' && !downloadsItself;
   if (holds) render();
-  if (!manage && !holds && book.last) await launch();
-  else if (book.hosts.length > 0) {
+  if (!manage && !holds && book.last) {
+    // A pairing link the app was started with is already opening its PC.
+    if (openGeneration === 0) await launch();
+  } else if (book.hosts.length > 0) {
     // The list is on screen: mark which saved PCs are online.
     await readPresence();
     if (ui.step === 'start' && !navigating) render();

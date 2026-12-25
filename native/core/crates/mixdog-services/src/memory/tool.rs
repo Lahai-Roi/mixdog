@@ -18,7 +18,7 @@ use mixdog_tools::orch::service::ToolService;
 use mixdog_tools::orch::util::PortError;
 use serde_json::Value;
 
-use crate::memory::core::{action, store::DeleteSettlement};
+use crate::memory::core::{action, store::WriteSettlement};
 use crate::memory::recall::RecallOutcome;
 use crate::memory::service::LocalMemory;
 use crate::memory::service::MemoryModule;
@@ -91,7 +91,7 @@ struct MemoryToolService(Arc<Host>);
 #[async_trait]
 impl ToolService for MemoryToolService {
     fn settles_cancellation(&self, args: &Value) -> bool {
-        check_memory_operation(args).is_ok() && action::is_delete(args)
+        check_memory_operation(args).is_ok() && action::is_write(args)
     }
 
     async fn call(&self, call: ServiceCall<'_>) -> Result<Vec<ToolPart>, PortError> {
@@ -104,7 +104,7 @@ impl ToolService for MemoryToolService {
             () = call.cancel.cancelled() => return Err(PortError::Cancelled),
             args = self.0.args(&call) => args,
         };
-        let settlement = self.settles_cancellation(&args).then(|| Arc::new(DeleteSettlement::default()));
+        let settlement = self.settles_cancellation(&args).then(|| Arc::new(WriteSettlement::default()));
         let request = call.cancel.child_token();
         let _cancel_on_exit = request.clone().drop_guard();
         let work = self.0.memory.memory_reply_settled(&args, &request, settlement.clone());
@@ -141,14 +141,14 @@ impl Host {
 
     /// What Node's proxy puts around a tool call: the wait for the runtime ([`RUNTIME_READY_WAIT`] from the call's arrival), refused with the
     /// opening's step and running time while it still runs or with its cause when it failed, then `work` under the call's own cap
-    /// (`calls.mjs:94`). An interrupted delete whose commit won still settles.
+    /// (`calls.mjs:94`). An interrupted change whose commit won still settles.
     ///
     /// [`RUNTIME_READY_WAIT`]: crate::memory::service::RUNTIME_READY_WAIT
     async fn within_proxy<T>(
         &self,
         call: &ServiceCall<'_>,
         capability: &str,
-        settlement: Option<&DeleteSettlement>,
+        settlement: Option<&WriteSettlement>,
         work: impl std::future::Future<Output = T>,
     ) -> Result<T, PortError> {
         let failed = |message: &str| PortError::Failed { capability: capability.into(), message: message.into() };
@@ -173,7 +173,7 @@ impl Host {
 }
 
 async fn wait_for_reply<T>(
-    settlement: Option<&DeleteSettlement>,
+    settlement: Option<&WriteSettlement>,
     interrupted: impl std::future::Future<Output = PortError>,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, PortError> {
@@ -183,7 +183,7 @@ async fn wait_for_reply<T>(
         error = interrupted => error,
         result = &mut work => return Ok(result),
     };
-    if settlement.is_none_or(DeleteSettlement::interrupt) { Err(error) } else { Ok(work.await) }
+    if settlement.is_none_or(WriteSettlement::interrupt) { Err(error) } else { Ok(work.await) }
 }
 
 /// The proxy's cap on one tool call (`calls.mjs:94`, `MIXDOG_MEMORY_TOOL_TIMEOUT_MS` unset).
@@ -221,7 +221,7 @@ mod tests {
                 true
             }
             async fn call(&self, call: ServiceCall<'_>) -> Result<Vec<ToolPart>, PortError> {
-                let settlement = DeleteSettlement::default();
+                let settlement = WriteSettlement::default();
                 wait_for_reply(
                     Some(&settlement),
                     async {

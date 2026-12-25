@@ -16,6 +16,30 @@ if (remoteBrowser) installShellUpdateState();
 // detection, language code and first-screen CSS overlap this fetch instead of
 // forming four relay round trips in a row.
 const remoteShimReady = remoteBrowser ? import('./remote-shim') : undefined;
+// Overlap language and CSS fetches with mobile-surface detection on installed
+// phone/web launches to eliminate a serial cold-start round trip.
+const likelyInstalledWeb =
+  remoteBrowser &&
+  (Boolean(nativeAppInfo()) ||
+    (() => {
+      try {
+        return (
+          localStorage.getItem('mixdog.directBrowser') === '1' ||
+          window.matchMedia?.('(display-mode: standalone)').matches === true ||
+          (navigator as Navigator & { standalone?: boolean }).standalone === true
+        );
+      } catch {
+        return false;
+      }
+    })());
+let earlyLanguageReady: Promise<void> | undefined;
+if (likelyInstalledWeb) {
+  if (nativeAppInfo()) void import('./native-download-hook').then((hook) => hook.installNativeDownloadHook(document));
+  earlyLanguageReady = import('./i18n').then((module) => module.initUiLanguage());
+  earlyLanguageReady.catch(() => undefined);
+  void import('./font-faces-styles').catch(() => undefined);
+  void import('./bootstrap-styles').catch(() => undefined);
+}
 let launchApplication = true;
 if (remoteBrowser) {
   const { isInstalledMobileWebAppSurface, isMobileDeviceSurface } = await import('./mobile-surface');
@@ -40,11 +64,13 @@ if (remoteBrowser) {
 if (launchApplication) {
   // Inside the phone apps a stray `<a download>` is dropped by the WebView:
   // route it to the native save bridge instead.
-  if (nativeAppInfo()) void import('./native-download-hook').then((hook) => hook.installNativeDownloadHook(document));
-  const languageReady = import('./i18n').then((module) => module.initUiLanguage());
+  if (!likelyInstalledWeb && nativeAppInfo()) {
+    void import('./native-download-hook').then((hook) => hook.installNativeDownloadHook(document));
+  }
+  const languageReady = earlyLanguageReady ?? import('./i18n').then((module) => module.initUiLanguage());
   // Web-only early CSS fetch: bootstrap still imports this module and remains
   // the readiness owner. The Electron path keeps its existing load order.
-  if (remoteBrowser) {
+  if (remoteBrowser && !likelyInstalledWeb) {
     void import('./font-faces-styles').catch(() => undefined);
     void import('./bootstrap-styles').catch(() => undefined);
   }

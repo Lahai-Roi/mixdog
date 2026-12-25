@@ -1,6 +1,6 @@
 import type { TranscriptItem } from './desktop-types';
 import { turnReviewScope } from './turn-review-scope';
-import { adoptLastTurnReview, nextLastTurnRequest } from './session-changes-store';
+import { nextLastTurnRequest } from './last-turn-ticket';
 import {
   leadReviewSnapshotKindCache,
   releaseTurnReviewCache,
@@ -43,6 +43,8 @@ export function endTurnReviewRequest(scopeKey: string, generation: number): bool
   return latest;
 }
 
+import { registerSessionRelease } from './session-release-registry';
+
 /** A deleted session's requests and prefetches (scope keys start with its id). */
 export function releaseTurnReviewRequests(sessionId: string): void {
   releaseTurnReviewCache(sessionId);
@@ -51,6 +53,8 @@ export function releaseTurnReviewRequests(sessionId: string): void {
     for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
   }
 }
+
+registerSessionRelease(releaseTurnReviewRequests);
 
 export function turnReviewPrefetch(scopeKey: string) {
   return prefetchesInFlight.get(scopeKey);
@@ -74,7 +78,9 @@ export function recordTurnReviewAnswer(
   // new prompt, that brought the old diff back above the composer.
   if (checkpointId && requestedCheckpoint !== 'none' && checkpointId !== requestedCheckpoint) return null;
   // The "Last turn changes" source follows this same read.
-  void adoptLastTurnReview(sessionId, decoded, ticket);
+  void import('./session-changes-store')
+    .then(({ adoptLastTurnReview }) => adoptLastTurnReview(sessionId, decoded, ticket))
+    .catch(() => undefined);
   // A `none` scope names no turn, so nothing read under it is kept for
   // a later mount to show as its own review.
   if (requestedCheckpoint !== 'none') {

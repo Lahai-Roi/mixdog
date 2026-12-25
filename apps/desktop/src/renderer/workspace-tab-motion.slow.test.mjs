@@ -33,6 +33,7 @@ test('tab creation keeps fitting runs anchored and still reveals genuine overflo
       // that throw "React is not defined" as soon as the probe mounts.
       jsx: 'automatic',
       define: { 'process.env.NODE_ENV': '"production"' },
+      loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
       // Surface prefetch is unrelated to tab layout. Keep this isolated
       // fixture from loading editors or connecting to the user's daemon. The
       // tab strip reaches the pane chunks through the session-open intent's

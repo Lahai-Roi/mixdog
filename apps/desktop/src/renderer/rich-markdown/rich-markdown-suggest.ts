@@ -24,7 +24,7 @@ function typedTrigger(state: EditorState): { kind: 'slash' | 'emoji'; query: str
     Math.max(0, $from.parentOffset - 48),
     $from.parentOffset,
     undefined,
-    '\ufffc'
+    (leaf) => (leaf.attrs.soft ? '\n' : '\ufffc')
   );
   const slash = /(?:^|\s)\/([\p{L}\p{N}-]{0,24})$/u.exec(before);
   if (slash) return { kind: 'slash', query: slash[1], from: $from.pos - slash[1].length - 1, to: $from.pos };

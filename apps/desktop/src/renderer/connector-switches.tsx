@@ -17,7 +17,7 @@ import { ErrorNotice, errorMessageText } from './ErrorNotice';
 import { t } from './i18n';
 import { createKeyedReadCache } from './keyed-read-cache';
 import { subscribeSetupChanges } from './setup-change-refresh';
-import { CompactSwitch } from './settings/capability-controls';
+import { CompactSwitch, trackSwitchSave } from './settings/capability-controls';
 
 export type ConnectorSwitchApi = Partial<Pick<DesktopApi, 'invokeCapability'>>;
 interface ConnectorSwitch {
@@ -179,7 +179,7 @@ function ConnectorSwitches({
           expanded={Boolean(agentId) && opened.has(row.id)}
           busy={busy}
           onToggleOpened={() => toggleOpened(row.id)}
-          onToggle={(enabled) => void toggle(row.ids, enabled)}
+          onToggle={(enabled) => void trackSwitchSave(toggle(row.ids, enabled))}
           onChoose={(tool, permission) => void choose(row.ids[0], tool, permission)}
         />
       ))}

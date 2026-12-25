@@ -158,7 +158,7 @@ const OP_MAP: &[(&str, Option<Spec>)] = &[
 /// The table the lexer joins commands by and the inline-image end search counts operands with. pdf.js's `null`
 /// entries are known to the lexer but name no operator, so the search treats them as unknown (an operand count no
 /// run reaches); `BI` and `ID` take none.
-fn known_commands() -> Arc<KnownCommands> {
+pub(crate) fn known_commands() -> Arc<KnownCommands> {
     static KNOWN: OnceLock<Arc<KnownCommands>> = OnceLock::new();
     KNOWN
         .get_or_init(|| {

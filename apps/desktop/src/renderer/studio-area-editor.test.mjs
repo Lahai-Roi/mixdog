@@ -755,3 +755,98 @@ test('phone/web Back closes the area editor before the detail viewer underneath'
     host.remove();
   }
 });
+
+test('a refused area edit keeps the editor with its area and words, says why, and closes once a start is taken', async () => {
+  imageBehavior = 'load';
+  const { useStudioPaneEdits } = await import('./studio-pane-edits.ts');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const requests = [];
+  let answer;
+  const lanes = [
+    {
+      id: 'gemini',
+      label: 'Gemini',
+      authType: 'api',
+      authenticated: true,
+      kinds: ['image'],
+      image: { models: [{ id: 'image-model', label: 'Image model', controls: {}, edits: { area: {}, retouch: {} } }] },
+      video: null,
+    },
+  ];
+  function Harness() {
+    const [painting, setPainting] = useState(assets[0]);
+    const [error, setError] = useState('');
+    const { editImage } = useStudioPaneEdits({
+      activeModel: 'image-model',
+      assetUrl: () => 'https://mixdog.test/picture.png',
+      creditLimit: null,
+      lane: lanes[0],
+      lanes,
+      painting,
+      preview: { id: '', url: '', failed: false },
+      readOriginalMedia: async () => null,
+      setError,
+      setKind: () => {},
+      setPainting,
+      setSelected: () => {},
+      startQueuedRequest: (request) => {
+        setError('');
+        requests.push(request);
+        return new Promise((resolve) => {
+          answer = (started) => {
+            if (!started) setError('The lane is busy.');
+            resolve(started);
+          };
+        });
+      },
+    });
+    return painting
+      ? React.createElement(StudioAreaEditor, {
+          url: 'https://mixdog.test/picture.png',
+          engine,
+          creditLimit: null,
+          error,
+          onCancel: () => setPainting(null),
+          onSubmit: (edit) => editImage(painting, edit),
+        })
+      : null;
+  }
+  const size = { clientWidth: 400, clientHeight: 300 };
+  const originals = Object.keys(size).map((key) => [
+    key,
+    Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, key),
+  ]);
+  for (const [key, value] of Object.entries(size)) {
+    Object.defineProperty(dom.window.HTMLElement.prototype, key, { configurable: true, get: () => value });
+  }
+  try {
+    await act(async () => {
+      root.render(React.createElement(Harness));
+      await flush();
+    });
+    await act(async () => host.querySelector('.studio-paint-presets button').click());
+    const words = host.querySelector('.studio-paint-prompt').value;
+    assert.ok(words);
+    const go = () => host.querySelector('.studio-paint-go');
+    await act(async () => go().click());
+    assert.equal(requests.length, 1);
+    assert.equal(go().disabled, true, 'one start at a time');
+    await act(async () => answer(false));
+    assert.equal(host.querySelector('.studio-paint-prompt').value, words);
+    assert.match(host.querySelector('.studio-paint [role="alert"]').textContent, /The lane is busy\./);
+    await act(async () => go().click());
+    assert.equal(host.querySelector('.studio-paint [role="alert"]'), null);
+    await act(async () => answer(true));
+    assert.equal(host.querySelector('.studio-paint'), null, 'the editor closes once the edit started');
+    assert.equal(requests.length, 2);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    for (const [key, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(dom.window.HTMLElement.prototype, key, descriptor);
+      else delete dom.window.HTMLElement.prototype[key];
+    }
+  }
+});

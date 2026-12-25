@@ -44,6 +44,11 @@ pub(crate) fn uses_bound_plan_evidence(provider: &str) -> bool {
     matches!(provider, "openai-oauth" | "anthropic-oauth" | "antigravity-oauth" | "acp-antigravity" | "cursor-oauth" | "opencode-go-oauth")
 }
 
+/// Whether `usage` holds a reading of `provider` that may still steer the roster.
+fn reading_steers(provider: &str, usage: &super::model::Usage, now: i64) -> bool {
+    !usage.windows.is_empty() && (!uses_bound_plan_evidence(provider) || policy::quota_reading_fresh(usage.checked_at, now))
+}
+
 /// The cooldown an account's provider asks for when the server named none.
 const INFERRED_COOLDOWN_MS: i64 = 5 * 60_000;
 /// Cooldown applied to an account row that failed auth/entitlement in automatic pool mode.
@@ -156,13 +161,11 @@ impl SendContext {
     /// A pinned send sees a roster of its pinned account alone, held by hand: the manual policy's walk then never
     /// rotates to a sibling, never binds a session elsewhere and never commits a selection (the account is the
     /// selected one of this view only). An account the roster no longer has leaves the view empty.
-    fn pinned(&self, mut pool: Pool) -> Pool {
-        if let Some(pin) = self.account_pin.as_deref() {
-            pool.accounts.retain(|row| row.id == pin);
-            pool.selected_id = Some(pin.to_owned());
-            pool.set_policy(Policy::Manual);
+    fn pinned(&self, pool: Pool) -> Pool {
+        match self.account_pin.as_deref() {
+            Some(pin) => pool.pinned(pin),
+            None => pool,
         }
-        pool
     }
 
     /// The pinned account is gone from the roster.
@@ -491,8 +494,9 @@ impl AccountRotation {
     async fn measure_once(&self, provider: &str, row: &Account) {
         let key = format!("{provider}:{}", row.id);
         {
+            let now = self.now();
             let mut state = self.state();
-            if row.usage.as_ref().is_some_and(|u| !u.windows.is_empty()) {
+            if row.usage.as_ref().is_some_and(|u| reading_steers(provider, u, now)) {
                 state.measured.remove(&key);
                 return;
             }
@@ -522,22 +526,22 @@ impl AccountRotation {
     ) -> Result<Verdict, AccountError> {
         let error = &failed.error;
         let now = self.now();
-        let delay = error.retry_after.map_or(0, |d| d.as_millis() as i64);
-        let reset_at = error.reset_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+        let delay = error.retry_after.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let reset_at = error.reset_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         let floor = policy.map_or(0, |p| clamp_ms(p.floor_ms, 0));
         let until_for = |with_reset: bool, reason: &str| -> (i64, bool, bool) {
             if with_reset && reset_at > now {
                 return (reset_at, true, true);
             }
             if delay > 0 {
-                return (now + delay.max(floor), true, false);
+                return (now.saturating_add(delay.max(floor)), true, false);
             }
             match policy {
                 Some(p) => {
                     let ms = self.policy_cooldown_ms(p, &format!("{provider}:{}", row.id), reason);
-                    (now + ms.max(floor), false, false)
+                    (now.saturating_add(ms.max(floor)), false, false)
                 }
-                None => (now + INFERRED_COOLDOWN_MS, false, false),
+                None => (now.saturating_add(INFERRED_COOLDOWN_MS), false, false),
             }
         };
         let blocked = |evidence: bool, reason: &str, with_reset: bool| {
@@ -657,7 +661,8 @@ impl AccountRotation {
     }
 
     /// `pool` as the service sees it: scoped to whether plan meters apply, and a plan reading kept only for the sign-in it
-    /// describes.
+    /// describes. An old reading's figures steer nothing, but which models each of its meters gates still says whose limit
+    /// a block is: without it a limit one model earned would hold the whole account.
     async fn scoped_pool(&self, provider: &str, pool: Pool, plan_meters_apply: bool) -> Pool {
         let mut pool = SendContext::scope(pool, plan_meters_apply);
         if !plan_meters_apply || !uses_bound_plan_evidence(provider) {
@@ -666,14 +671,16 @@ impl AccountRotation {
         let now = self.now();
         for row in &mut pool.accounts {
             let Some(usage) = row.usage.as_mut() else { continue };
-            if !policy::quota_reading_fresh(usage.checked_at, now) {
-                row.usage = None;
-                continue;
-            }
             let stamp = self.store.quota_credential(provider, &row.id).await;
             usage.windows.retain(|window| {
                 stamp.as_deref().is_some_and(|stamp| window.extra.get(super::model::CREDENTIAL).and_then(serde_json::Value::as_str) == Some(stamp))
             });
+            if !policy::quota_reading_fresh(usage.checked_at, now) {
+                for window in &mut usage.windows {
+                    (window.used_pct, window.reset_at) = (None, None);
+                    window.extra.shift_remove(super::model::REMAINING);
+                }
+            }
         }
         pool
     }
@@ -976,11 +983,8 @@ impl AccountRotation {
         }
         let credits = pool.uses_credits();
         let row = ctx.implicit_plan_usage.as_ref()?;
-        if row.usage.as_ref().is_some_and(|u| {
-            !u.windows.is_empty()
-                && !policy::stale_quota_windows(provider, &u.windows)
-                && (!uses_bound_plan_evidence(provider) || policy::quota_reading_fresh(u.checked_at, now))
-        }) && policy::account_exhausted(row, now, &ctx.model, credits)
+        if row.usage.as_ref().is_some_and(|u| !policy::stale_quota_windows(provider, &u.windows) && reading_steers(provider, u, now))
+            && policy::account_exhausted(row, now, &ctx.model, credits)
         {
             return Some(PoolError {
                 cause: Cause::AccountsExhausted { use_credits: credits },

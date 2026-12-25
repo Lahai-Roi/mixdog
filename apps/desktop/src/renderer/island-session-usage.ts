@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DesktopAgentPoolRow } from '../shared/contract';
+import type { IslandAgentRow } from './agent-activity-model';
 import { registerIdleReclaim } from './idle-reclaim';
 import { record } from './record-utils';
 import { usageFloor } from './usage-stats-model';
@@ -237,4 +238,36 @@ export function useIslandSessionUsage(
     };
   }, [open, sessionId, idsKey, cue]);
   return known;
+}
+
+function useSettledTurns(busy: boolean): number {
+  const wasBusy = useRef(busy);
+  const [settled, setSettled] = useState(0);
+  useEffect(() => {
+    if (wasBusy.current && !busy) setSettled((count) => count + 1);
+    wasBusy.current = busy;
+  }, [busy]);
+  return settled;
+}
+
+/** The agents list's usage (its footer line and each row's total), read while
+ *  the list is shown: the island's panel and the session panel's category. */
+export function useAgentsUsage({
+  sessionId,
+  agentRows,
+  poolRows,
+  busy,
+  open,
+}: {
+  sessionId: string;
+  agentRows: readonly IslandAgentRow[];
+  poolRows: Parameters<typeof islandUsageCue>[0];
+  busy: boolean;
+  open: boolean;
+}): IslandUsageSummary {
+  const agentSessionIds = useMemo(() => agentRows.map(({ node }) => node.sessionId).filter(Boolean), [agentRows]);
+  const settledTurns = useSettledTurns(busy);
+  const usageCue = islandUsageCue(poolRows, sessionId, settledTurns);
+  const sessionUsage = useIslandSessionUsage(sessionId, agentSessionIds, open, usageCue);
+  return useMemo(() => islandUsageSummary(sessionUsage, agentSessionIds), [sessionUsage, agentSessionIds]);
 }

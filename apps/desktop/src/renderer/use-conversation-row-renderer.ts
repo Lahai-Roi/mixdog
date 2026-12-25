@@ -1,3 +1,4 @@
+import { lazyComponent } from './deferred-module';
 import {
   createElement,
   Fragment,
@@ -36,19 +37,16 @@ import {
   taskWaitPromptAt,
 } from './agent-chat-place';
 import {
-  AgentBotFolded,
-  AgentChatRow,
-  AgentRoutineBody,
-  AgentRoutineCard,
-  AgentRoutineTrigger,
-  AgentTypingRow,
-} from './agent-chat-row';
-import {
-  AgentHandoffBlock,
-  HandoffQuestionsContext,
-  RoomHandoffQuestions,
-  TaskWaitStateContext,
-} from './agent-task-line';
+  LazyAgentBotFolded as AgentBotFolded,
+  LazyAgentChatRow as AgentChatRow,
+  LazyAgentHandoffBlock as AgentHandoffBlock,
+  LazyAgentRoutineBody as AgentRoutineBody,
+  LazyAgentRoutineCard as AgentRoutineCard,
+  LazyAgentRoutineTrigger as AgentRoutineTrigger,
+  LazyAgentTypingRow as AgentTypingRow,
+  LazyRoomHandoffQuestions as RoomHandoffQuestions,
+} from './agent-chat-lazy';
+import { HandoffQuestionsContext, TaskWaitStateContext } from './handoff-questions-context';
 import { useSessionsNeedingUser } from './session-attention-index';
 import { askUserCardKey, questionCardCallId, splitAskUser } from './ask-user-record';
 import {
@@ -62,10 +60,12 @@ import { TerminalPeekLines } from './terminal-peek-line';
 import { useSessionTerminalRunsHold } from './terminal-run-status';
 import { ChildSurfacePeekLines, childSurfacePeeksAt, useChildSurfacePeeks } from './child-surface-peeks';
 import { desktopToolActivityTerminalRuns } from './transcript-tool-core';
-import { ConnectorChatCard } from './connector-card';
+const LazyConnectorChatCard = lazyComponent(() =>
+  import('./connector-card').then((module) => module.ConnectorChatCard)
+);
 import { HeightSeat } from './transcript-height-motion';
 import { paintsNothing } from './transcript-list-row-nodes';
-import { connectorCardIds } from './connectors-model';
+import { connectorCardIds } from './connector-card-ids';
 import { useRoomContacts } from './agent-room-parts';
 import { type AvatarMotionState, useArrivalPulse } from './avatar-motion';
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
@@ -87,11 +87,20 @@ import {
   type TurnLoop,
   turnLoopOf,
 } from './turn-loop';
-import { ToolVisualizeCards, type TurnPreviewContext } from './transcript-visualize-card';
+import {
+  LazyToolVisualizeCards as ToolVisualizeCards,
+  preloadTranscriptVisualizeCards,
+  type TurnPreviewContext,
+} from './trailing-turn-key';
 import { turnCardsRevealed, turnOf, turnRowsRevealOf } from './conversation-turn-index';
 import { carriedLast } from './list-carry';
 import { runningTurnKeyOf } from './turn-preview-model';
-import { visualizeCardCalls, visualizedTargets, withWorkerOpens } from './visualize-card-model';
+import {
+  useVisualizeCardBridgeVersion,
+  visualizeCardCalls,
+  visualizedTargets,
+  withWorkerOpens,
+} from './visualize-card-bridge';
 import { useConversationRetry } from './use-conversation-retry';
 
 const NO_TOOL_ITEMS: readonly TranscriptItem[] = [];
@@ -349,8 +358,10 @@ function turnCards(
           replyText: turn.replyText,
         }
       : undefined;
+  const hasVisualizeCalls = Boolean(tools && visualizeCardCalls(tools).length);
+  if (hasVisualizeCalls) preloadTranscriptVisualizeCards();
   const cards =
-    tools && (changesRef || visualizeCardCalls(tools).length)
+    tools && (changesRef || hasVisualizeCalls)
       ? createElement(ToolVisualizeCards, {
           items: tools,
           sessionId: disclosureScope,
@@ -587,6 +598,7 @@ export function useConversationRowRenderer({
   questionCard: ReactNode;
 }) {
   const { retryTurn } = useConversationRetry(settledItems, settledTurnKeys, submit, resumeTurn);
+  const visualizeCardVersion = useVisualizeCardBridgeVersion();
   const latestCompletion = liveItems[lastTurnEnd(liveItems)];
   const snapshotBusy = Boolean(snapshot.busy);
   const snapshotSessionId = String(snapshot.sessionId || '').trim();
@@ -770,7 +782,7 @@ export function useConversationRowRenderer({
         // A `setup connect_connector` call leaves its connect card under the round.
         const connectorIds = targetRow._tag === 'ToolActivity' && !readOnly ? connectorCardIds(targetRow.items) : [];
         const connectorCards = connectorIds.length
-          ? connectorIds.map((id) => createElement(ConnectorChatCard, { key: id, id }))
+          ? connectorIds.map((id) => createElement(LazyConnectorChatCard, { key: id, id }))
           : null;
         if (!agentMode) {
           // A task report a hand-off line already shows paints nothing; the
@@ -899,6 +911,7 @@ export function useConversationRowRenderer({
       spinnerFeed,
       stableOnOpenSettings,
       stableRetryTurn,
+      visualizeCardVersion,
       waiting,
     ]
   );

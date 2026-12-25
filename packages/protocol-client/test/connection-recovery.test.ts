@@ -185,21 +185,93 @@ test('a restore the core refuses for a passing reason is tried again, not given 
   await client.close();
 });
 
-test('a restore the core refuses because the thread is gone still drops the subscription', async () => {
+for (const reason of ['threadNotFound', 'storeDamaged'])
+  test(`a restore the core refuses for good (${reason}) drops that subscription alone, on the connection it has`, async () => {
+    const r = rig();
+    const first = await r.handshake();
+    const client = await r.connecting;
+    await follow(client, first, 't1');
+    first.serverClose(1006);
+    const second = await r.handshake();
+    const settled = r.line('link-restore-settled');
+    const refused = JSON.parse(await second.nextSent());
+    second.serverSend({ id: refused.id, error: { code: -32600, message: reason, data: { reason, threadId: 't1' } } });
+    await settled;
+    assert.equal(r.of('link-restore-settled')[0]!.fields.threadsLost, 1);
+    assert.equal(second.clientClose, undefined);
+    await client.close();
+  });
+
+test('a thread restore refused three times for a transient reason drops that subscription alone, while the app feed still drops the link', async () => {
   const r = rig();
   const first = await r.handshake();
   const client = await r.connecting;
+  const appSub = client.subscribeApp();
+  const appReq = JSON.parse(await first.nextSent());
+  first.serverSend({
+    id: appReq.id,
+    result: { subscription: { id: 'as', mode: 'snapshot', epoch: 'ae', startSeq: 1 } },
+  });
+  await appSub;
   await follow(client, first, 't1');
+  const lost: Array<{ threadId: string; reason?: string }> = [];
+  client.on((event) => {
+    if (event.type === 'subscriptionLost') {
+      lost.push({ threadId: event.threadId, reason: event.error.kind === 'rpc' ? event.error.reason : undefined });
+    }
+  });
   first.serverClose(1006);
   const second = await r.handshake();
   const settled = r.line('link-restore-settled');
-  const refused = JSON.parse(await second.nextSent());
-  second.serverSend({
-    id: refused.id,
-    error: { code: -32600, message: 'gone', data: { reason: 'threadNotFound', threadId: 't1' } },
-  });
+  let threadRefusals = 0;
+  let appRefusals = 0;
+  for (let i = 0; i < 4; i++) {
+    const req = JSON.parse(await second.nextSent());
+    if (req.method === 'app/subscribe') {
+      appRefusals++;
+      second.serverSend({
+        id: req.id,
+        result: { subscription: { id: 'as', mode: 'snapshot', epoch: 'ae', startSeq: 1 } },
+      });
+    } else if (req.method === 'thread/resume' && req.params.threadId === 't1') {
+      threadRefusals++;
+      second.serverSend({
+        id: req.id,
+        error: { code: -32603, message: 'locked', data: { reason: 'internal', incidentId: `i-${threadRefusals}` } },
+      });
+    }
+  }
   await settled;
+  assert.equal(threadRefusals, 3);
+  assert.equal(appRefusals, 1);
+  assert.equal(second.clientClose, undefined, 'repeated transient refusals on one thread must not drop the connection');
   assert.equal(r.of('link-restore-settled')[0]!.fields.threadsLost, 1);
+  assert.equal(r.of('link-restore-settled')[0]!.fields.appRestored, true);
+  assert.deepEqual(lost, [{ threadId: 't1', reason: 'internal' }]);
+  assert.equal(client.threadSubscription('t1').followed, false);
+  assert.equal((client as unknown as { lostWindows: Map<string, unknown> }).lostWindows.has('t1'), true);
+
+  second.serverClose(1006);
+  const third = await r.handshake();
+  const appClosed = new Promise<void>((resolve) => {
+    const check = setInterval(() => {
+      if (third.clientClose) {
+        clearInterval(check);
+        resolve();
+      }
+    }, 5);
+  });
+  for (let i = 0; i < 3; i++) {
+    const req = JSON.parse(await third.nextSent());
+    assert.equal(req.method, 'app/subscribe');
+    third.serverSend({
+      id: req.id,
+      error: { code: -32603, message: 'busy', data: { reason: 'internal', incidentId: `app-${i}` } },
+    });
+  }
+  await appClosed;
+  assert.equal(third.clientClose?.code, 1000);
+  assert.equal((third.clientClose as { reason: string } | undefined)?.reason, 'feed restore refused');
   await client.close();
 });
 

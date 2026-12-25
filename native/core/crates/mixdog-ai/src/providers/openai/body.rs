@@ -30,6 +30,7 @@ use super::profile::SystemPlacement;
 use super::profile::ToolChoicePolicy;
 use super::profile::ToolLowering;
 use super::profile::build_body;
+use crate::providers::compat::schema::SchemaMemo;
 use crate::providers::compat::schema::report_exclusion;
 
 const DEFAULT_INSTRUCTIONS: &str = "You are a helpful assistant.";
@@ -66,7 +67,7 @@ pub(super) fn known_tool_names(config: &OpenAiConfig, request: &ModelRequest) ->
     let facts = config.facts.facts(&request.model);
     let caps = Capabilities::resolve(route, &facts);
     let lowering = if caps.native_tool_search { ToolLowering::NativeClient } else { ToolLowering::Function };
-    super::profile::known_tool_names(request, lowering, true, "[openai] tool", None)
+    super::profile::known_tool_names(request, lowering, true, "[openai] tool", Some(SchemaMemo::shared()))
 }
 
 pub fn build(config: &OpenAiConfig, request: &ModelRequest) -> BuiltBody {
@@ -159,6 +160,7 @@ fn build_resolved(config: &OpenAiConfig, request: &ModelRequest, resolved: &Reso
         &profile,
         &BuildInputs {
             effort: resolved.effort,
+            schemas: Some(SchemaMemo::shared()),
             keep_full_tool_outputs: resolved.keep_full_tool_outputs,
             now_ms: Some(resolved.now_ms),
             prompt_cache_key: Some(resolved.prompt_cache_key),

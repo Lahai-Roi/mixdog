@@ -590,7 +590,7 @@ impl Inner {
         command: &Value,
         page: &PageCtx,
         approval: &mut ApprovalCommand,
-        recovery: Option<&mut RefRecoveryContext>,
+        mut recovery: Option<&mut RefRecoveryContext>,
     ) -> Result<BoundTargets, RunError> {
         enum Slot {
             Top,
@@ -658,7 +658,16 @@ impl Inner {
         if targets.is_empty() {
             return Ok(bound);
         }
-        let inspected = inspect_targets_on_page(page, recovery, &targets).await?;
+        let inspected = inspect_targets_on_page(page, recovery.as_deref_mut(), &targets).await?;
+        if let Some(ctx) = recovery {
+            for (target, dom) in targets.iter().zip(&inspected) {
+                if let Some(dom) = dom.as_ref().filter(|dom| dom.resolved && !dom.element_key.is_empty())
+                    && let Some(node) = target.r#ref.as_ref().and_then(|ref_id| ctx.clicked.get_mut(ref_id))
+                {
+                    *node = Some(dom.element_key.clone());
+                }
+            }
+        }
         bound.targets = targets;
         for (slot, dom) in slots.into_iter().zip(inspected) {
             let step_idx = match slot {

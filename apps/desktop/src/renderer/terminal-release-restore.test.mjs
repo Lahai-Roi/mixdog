@@ -239,6 +239,7 @@ const { default: TerminalPane, disposeTerminalPane, prewarmTerminal } = await im
 const { createTerminalApi } = await import('./core-direct/api-terminal.ts');
 const { terminalPaneModule } = await import('./lazy-widgets.ts');
 await terminalPaneModule.load();
+const { windowSectionStore } = await import('./section-store-model.ts');
 const { SessionTerminalTabs } = await import('./SessionTerminalTabs.tsx');
 const { openSessionTerminalTab, selectSessionTerminalTab, getSessionTerminalTabs } = await import(
   './session-terminal-tabs.ts'
@@ -546,64 +547,6 @@ test('unmounting TerminalPane disposes Terminal before WebglAddon to avoid synch
       root.render(React.createElement(TerminalPane, { terminalId: 'term-webgl-hide', cwd: 'C:/proj', active: false }));
     });
     assert.deepEqual(xtermState.disposeOrder, ['contextLoss.dispose', 'webgl.dispose']);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-  }
-});
-
-test('unmounting TerminalPane while shell-change termDispose is pending skips spawning a replacement PTY', async () => {
-  xtermState.terminals.length = 0;
-  xtermState.fits.length = 0;
-  const desktop = installFakeDesktop();
-  const host = document.createElement('div');
-  document.body.append(host);
-  const root = createRoot(host);
-
-  try {
-    await act(async () => {
-      root.render(
-        React.createElement(TerminalPane, {
-          terminalId: 'term-shell-race',
-          cwd: 'C:/proj',
-          shell: 'pwsh',
-          active: true,
-        })
-      );
-    });
-    await flush();
-    assert.equal(desktop.ensured.length, 1);
-
-    let resolveDispose;
-    window.mixdogDesktop.termDispose = (id) => {
-      desktop.disposed.push(id);
-      return new Promise((resolve) => {
-        resolveDispose = resolve;
-      });
-    };
-
-    // Change shell to trigger termDispose, then unmount before termDispose settles.
-    await act(async () => {
-      root.render(
-        React.createElement(TerminalPane, {
-          terminalId: 'term-shell-race',
-          cwd: 'C:/proj',
-          shell: 'bash',
-          active: true,
-        })
-      );
-    });
-    await flush();
-    assert.equal(typeof resolveDispose, 'function', 'shell change awaits termDispose');
-
-    await act(async () => {
-      root.render(null);
-    });
-    resolveDispose();
-    await flush();
-
-    assert.deepEqual(desktop.disposed, ['term-shell-race']);
-    assert.equal(desktop.ensured.length, 1, 'disposed pane must not call termEnsure after awaiting termDispose');
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -1593,6 +1536,106 @@ test('real open on a prewarmed pane applies snapshot replay when ensure spawns a
     host.remove();
   }
 });
+
+for (const path of ['the same client finds the new core', 'the ended client is replaced']) {
+  test(`an open terminal gets a new shell once the PC window's core is back from a restart: ${path}`, async () => {
+    xtermState.terminals.length = 0;
+    const { createRendererConnection } = await import('./core-direct/renderer-connection.ts');
+    const { createDirectContext } = await import('./core-direct/context.ts');
+    const terminalId = `term-core-restart-${path}`;
+    const calls = [];
+    // The core of each run: its shells end with it.
+    let run = 1;
+    let shells = new Set();
+    const shellOf = (id) => ({
+      id,
+      replay: `shell of run ${run}\r\n`,
+      terminal: { core: `run-${run}`, incarnation: 1 },
+    });
+    let client;
+    const connection = createRendererConnection({
+      open: async () => {
+        const listeners = new Set();
+        client = {
+          status: { state: 'ready' },
+          store: {
+            sections: () => [],
+            section: () => undefined,
+            appFeed: () => undefined,
+            subscribe: () => () => undefined,
+          },
+          call: async (method, params) => {
+            calls.push(method);
+            if (method === 'terminal/ensure') {
+              const spawned = !shells.has(params.tabId);
+              shells.add(params.tabId);
+              return { ...shellOf(params.tabId), spawned };
+            }
+            if (method === 'terminal/attach') {
+              if (!shells.has(params.tabId)) return null;
+              return {
+                ...shellOf(params.tabId),
+                subscription: { mode: 'snapshot', epoch: `feed-${run}`, startSeq: 1 },
+              };
+            }
+            return {};
+          },
+          notify: (method, params) => calls.push([method, params]),
+          subscribeApp: async () => undefined,
+          on: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          close: async () => undefined,
+          become: (state) => {
+            client.status = { state };
+            for (const listener of [...listeners]) listener({ type: 'status', status: { state } });
+          },
+        };
+        return client;
+      },
+    });
+    window.mixdogCorePort = {};
+    const { localCoreLink, watchLocalCoreLink } = await import('./local-core-link.ts');
+    watchLocalCoreLink(connection);
+    await connection.start();
+    assert.equal(localCoreLink(), 'open');
+    window.mixdogDesktop = createTerminalApi(createDirectContext(connection));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(React.createElement(TerminalPane, { terminalId, cwd: 'C:/proj', active: true }));
+      });
+      await flush();
+      const term = xtermState.terminals[0];
+      assert.equal(term.writes.join(''), 'shell of run 1\r\n');
+      const ensures = () => calls.filter((method) => method === 'terminal/ensure').length;
+      assert.equal(ensures(), 1, 'the start asks for the shell once');
+
+      await act(async () => {
+        client.become(path === 'the ended client is replaced' ? 'closed' : 'reconnecting');
+      });
+      run = 2;
+      shells = new Set();
+      await act(async () => {
+        if (path === 'the ended client is replaced') await connection.ensureOpen();
+        else client.become('ready');
+      });
+      await flush();
+      assert.equal(ensures(), 2);
+      assert.equal(term.writes.join(''), 'shell of run 2\r\n', 'the pane shows the new shell');
+      assert.equal(window.mixdogDesktop.isTerminalAttached(terminalId), true, 'and reads its output');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      await connection.close();
+      delete window.mixdogCorePort;
+    }
+  });
+}
 
 test('reattached snapshot reset runs inside the write pump barrier so queued old-shell writes cannot land after reset', async () => {
   xtermState.terminals.length = 0;
@@ -2807,6 +2850,347 @@ test('the terminal tab menu renames (also by double-click), restarts, clears and
     await act(async () => root.unmount());
     releaseSessionTerminalTabs(sid);
     host.remove();
+  }
+});
+
+/** The terminals of a core two devices work on: each ensure waits for `answer()`, and `log` has what the core did, in order. */
+function fakeSharedCore(running) {
+  const desktop = installFakeDesktop();
+  const shells = new Map(running.map((id) => [id, { opener: undefined }]));
+  const log = [];
+  const waiting = [];
+  window.mixdogDesktop.termEnsure = async (id, _cwd, _shell, ask) => {
+    await new Promise((resolve) => waiting.push(resolve));
+    const opener = ask?.opener;
+    const base = id.replace(/:\d+$/, '');
+    const own = opener && [...shells].find(([, shell]) => shell.opener === opener)?.[0];
+    let answered = own || id;
+    for (let n = 2; opener && !own && shells.has(answered); n += 1) answered = `${base}:${n}`;
+    if (!shells.has(answered)) {
+      shells.set(answered, { opener });
+      log.push(`start ${answered}`);
+    }
+    return { id: answered, replay: '' };
+  };
+  window.mixdogDesktop.termDispose = async (id) => {
+    log.push(`end ${id}`);
+    shells.delete(id);
+  };
+  window.mixdogDesktop.termWrite = (id, data) => log.push(`type ${data} into ${id}`);
+  const listeners = new Set();
+  let revision = 0;
+  const entry = () => ({
+    section: 'terminalTabs',
+    key: null,
+    revision,
+    value: [...shells].map(([id, { incarnation = 1 }]) => ({
+      id,
+      tab: Number(/:(\d+)$/.exec(id)?.[1] ?? 1),
+      shell: 'pwsh',
+      cwd: 'C:/proj',
+      terminal: { core: 'run', incarnation },
+    })),
+  });
+  return {
+    desktop,
+    log,
+    shells,
+    waiting,
+    /** From here on the window follows the core's list, as it stands at each call. */
+    async list() {
+      window.mixdogDesktop.sections ??= {
+        snapshot: async () => ({ status: { state: 'ready' }, entries: [entry()] }),
+        subscribe: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+      revision += 1;
+      await windowSectionStore().ready();
+      await act(async () => {
+        for (const listener of [...listeners])
+          listener({ kind: 'sections', changes: [{ section: 'terminalTabs', key: null, entry: entry() }] });
+      });
+      await flush();
+    },
+    async answer() {
+      await act(async () => waiting.shift()());
+      await flush();
+    },
+  };
+}
+
+/** A session's terminal as the dock shows it. */
+async function mountSessionTerminal(sid, props = {}) {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(React.createElement(SessionTerminalTabs, { sessionId: sid, cwd: 'C:/proj', active: true, ...props }))
+  );
+  await flush();
+  const tab = (id) => host.querySelector(`[data-terminal-id="${id}"]`)?.closest('.browser-tab');
+  return {
+    async pick(id, label) {
+      await act(async () =>
+        tab(id).dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+      );
+      await act(async () =>
+        [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent === label).click()
+      );
+      await flush();
+    },
+    async unmount() {
+      const { releaseSessionTerminalTabs } = await import('./session-terminal-tabs.ts');
+      await act(async () => root.unmount());
+      releaseSessionTerminalTabs(sid);
+      host.remove();
+    },
+  };
+}
+
+test('a shown tab whose number another device took goes on with that terminal, and until it shows it ends nothing', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const sid = 'number-reused';
+  const first = sessionTerminalId(sid);
+  const core = fakeSharedCore([first, `${first}:2`]);
+  await core.list();
+  const dock = await mountSessionTerminal(sid);
+  try {
+    await core.answer();
+    core.shells.delete(first);
+    await core.list();
+    assert.equal(core.waiting.length, 0, 'closed elsewhere it stays as it was');
+
+    core.shells.set(first, { opener: 'the phone', incarnation: 2 });
+    await core.list();
+    assert.equal(core.waiting.length, 1, 'the pane asks for the terminal that runs now');
+    await dock.pick(first, 'Restart');
+    await dock.pick(first, 'Close tab');
+    await flush();
+    assert.deepEqual(core.log, []);
+    while (core.waiting.length) await core.answer();
+    await core.list();
+    assert.equal(core.waiting.length, 0, 'it shows it now');
+    await dock.pick(first, 'Close tab');
+    await untilTrue(() => core.log.length > 0, 'the tab ends the terminal it shows');
+    assert.deepEqual(core.log, [`end ${first}`]);
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('a terminal replaced while its pane is being answered or draws the answer is taken up right after', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const { Terminal } = await import('@xterm/xterm');
+  const sid = 'replaced-in-flight';
+  const first = sessionTerminalId(sid);
+  const core = fakeSharedCore([first]);
+  const asked = [];
+  // The core answers with the terminal it has when it is asked; the answer is on its way until `core.answer()`.
+  window.mixdogDesktop.termEnsure = async (id) => {
+    const { incarnation = 1 } = core.shells.get(id);
+    asked.push(incarnation);
+    await new Promise((resolve) => core.waiting.push(resolve));
+    return { id, replay: `screen ${incarnation}`, terminal: { core: 'run', incarnation } };
+  };
+  const { write } = Terminal.prototype;
+  const drawn = [];
+  await core.list();
+  const dock = await mountSessionTerminal(sid);
+  try {
+    core.shells.set(first, { incarnation: 2 });
+    await core.list();
+    assert.deepEqual(asked, [1]);
+    await core.answer();
+    assert.deepEqual(asked, [1, 2], 'replaced during the call');
+
+    // The next answer's screen is still being written when the terminal is replaced again.
+    Terminal.prototype.write = function slowly(data, done) {
+      if (String(data).startsWith('screen')) drawn.push(() => write.call(this, data, done));
+      else write.call(this, data, done);
+    };
+    await core.answer();
+    await untilTrue(() => drawn.length === 1, 'the screen is being written');
+    core.shells.set(first, { incarnation: 3 });
+    await core.list();
+    Terminal.prototype.write = write;
+    await act(async () => drawn[0]());
+    await flush();
+    assert.deepEqual(asked, [1, 2, 3], 'replaced while the answer was drawn');
+    await core.answer();
+    await core.list();
+    assert.equal(core.waiting.length, 0);
+    assert.equal(xtermState.terminals.at(-1).writes.join(''), 'screen 3');
+  } finally {
+    Terminal.prototype.write = write;
+    await dock.unmount();
+  }
+});
+
+test('Restart while the first shell is still starting ends that shell, never the one the restart starts', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const sid = 'restart-starting';
+  const first = sessionTerminalId(sid);
+  const core = fakeSharedCore([]);
+  const dock = await mountSessionTerminal(sid);
+  try {
+    assert.equal(core.waiting.length, 1);
+    await dock.pick(first, 'Restart');
+    await core.answer();
+    await untilTrue(() => core.waiting.length === 1, 'the restarted tab asks for its shell');
+    await core.answer();
+    assert.deepEqual(core.log, [`start ${first}`, `end ${first}`, `start ${first}`]);
+    assert.equal(core.shells.has(first), true, 'the restarted shell runs');
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('a new tab never shows, types into or closes the terminal another device opened under its number', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const { requestTerminalCommand } = await import('./terminal-command-request.ts');
+  const sid = 'other-device-number';
+  const first = sessionTerminalId(sid);
+  const theirs = `${first}:2`;
+  const core = fakeSharedCore([first, theirs]);
+  const dock = await mountSessionTerminal(sid);
+  try {
+    await core.answer();
+    await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+    await flush();
+    requestTerminalCommand(sid, 'npm test');
+    await core.answer();
+    // The pane of the number the core gave it asks for the terminal it now is.
+    await core.answer();
+    const mine = `${first}:3`;
+    assert.equal(getSessionTerminalTabs(sid).activeId, mine);
+    assert.deepEqual(core.log, [`start ${mine}`, `type npm test\r into ${mine}`]);
+    await dock.pick(mine, 'Close tab');
+    assert.deepEqual(core.log.slice(2), [`end ${mine}`]);
+    // The first tab, shown again.
+    await core.answer();
+
+    // Closed before the core has answered: the terminal it starts is ended, by its own number.
+    core.log.length = 0;
+    const early = await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+    await flush();
+    core.shells.set(early.id, { opener: 'the other device' });
+    await dock.pick(early.id, 'Close tab');
+    assert.deepEqual(core.log, [], 'nothing is ended by the number it asked for');
+    await core.answer();
+    assert.equal(core.log.length, 2);
+    assert.equal(core.log[1], core.log[0].replace('start', 'end'));
+    assert.deepEqual([...core.shells.keys()], [first, theirs, early.id], 'the terminals of the other device run on');
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('opening a tab never ends the shell another device restarted it with', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const sid = 'restarted-elsewhere';
+  const first = sessionTerminalId(sid);
+  const core = fakeSharedCore([first]);
+  await core.list();
+  const dock = await mountSessionTerminal(sid);
+  try {
+    await core.answer();
+    await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+    await flush();
+    await core.answer();
+    // The phone restarts the first tab: gone from the list, then listed with the shell the new one runs.
+    core.shells.delete(first);
+    await core.list();
+    core.shells.set(first, { incarnation: 2 });
+    await core.list();
+    core.log.length = 0;
+    await act(async () => selectSessionTerminalTab(sid, first));
+    await flush();
+    await core.answer();
+    assert.deepEqual(core.log, [], 'the restarted shell runs on');
+    assert.equal(core.shells.get(first).incarnation, 2);
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('two tabs opened at once both get their terminal and their command when another device holds the first number', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const { requestTerminalCommand } = await import('./terminal-command-request.ts');
+  const sid = 'two-at-once';
+  const first = sessionTerminalId(sid);
+  const core = fakeSharedCore([first, `${first}:2`]);
+  const dock = await mountSessionTerminal(sid);
+  const one = `${first}:3`;
+  const two = `${first}:4`;
+  try {
+    await core.answer();
+    for (const command of ['one', 'two']) {
+      await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+      requestTerminalCommand(sid, command);
+      await flush();
+    }
+    while (core.waiting.length) await core.answer();
+    assert.deepEqual(
+      getSessionTerminalTabs(sid).tabs.map((tab) => tab.id),
+      [first, one, two]
+    );
+    assert.equal(getSessionTerminalTabs(sid).activeId, two);
+    assert.equal(xtermState.terminals.at(-1).focusCalls, 1, 'the tab on screen keeps the focus it was opened with');
+    await act(async () => selectSessionTerminalTab(sid, one));
+    await flush();
+    await core.answer();
+    assert.deepEqual(core.log, [`start ${one}`, `start ${two}`, `type two\r into ${two}`, `type one\r into ${one}`]);
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('the terminal another device opened under the number of a tab closed too early is shown and closed as its own', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const sid = 'closed-early';
+  const first = sessionTerminalId(sid);
+  const theirs = `${first}:2`;
+  const core = fakeSharedCore([first]);
+  await core.list();
+  const dock = await mountSessionTerminal(sid);
+  try {
+    await core.answer();
+    await act(async () => openSessionTerminalTab(sid, '', 'C:/proj'));
+    await flush();
+    await dock.pick(theirs, 'Close tab');
+    while (core.waiting.length) await core.answer();
+    assert.deepEqual(core.log, [`start ${theirs}`, `end ${theirs}`]);
+
+    core.shells.set(theirs, { opener: 'the other device' });
+    await core.list();
+    core.log.length = 0;
+    await act(async () => selectSessionTerminalTab(sid, theirs));
+    await flush();
+    await core.answer();
+    assert.deepEqual(core.log, [], 'no other terminal is started for it');
+    await dock.pick(theirs, 'Close tab');
+    assert.deepEqual(core.log, [`end ${theirs}`]);
+  } finally {
+    await dock.unmount();
+  }
+});
+
+test('warming up a tab the core has not answered attaches to no terminal of its number', async () => {
+  const { sessionTerminalId } = await import('./session-terminal-tabs.ts');
+  const sid = 'warm-unanswered';
+  const theirs = `${sessionTerminalId(sid)}:2`;
+  const { desktop } = fakeSharedCore([theirs]);
+  desktop.replays.set(theirs, 'their screen');
+  const opened = openSessionTerminalTab(sid, '', 'C:/proj');
+  const dock = await mountSessionTerminal(sid, { attachOnly: true });
+  try {
+    assert.equal(await prewarmTerminal(theirs), false);
+    assert.equal(desktop.attachedTabs.size, 0);
+    assert.equal(getSessionTerminalTabs(sid).tabs.at(-1).opener, opened.opener, 'it still opens a terminal of its own');
+  } finally {
+    await dock.unmount();
   }
 });
 

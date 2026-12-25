@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -116,6 +117,10 @@ impl Calls {
         Running(self.clone())
     }
 
+    fn none(&self) -> bool {
+        *self.0.borrow() == 0
+    }
+
     async fn ended(&self) {
         let _ = self.0.subscribe().wait_for(|running| *running == 0).await;
     }
@@ -194,9 +199,9 @@ pub enum CallError {
     Rpc(#[from] RpcError),
     #[error("{}", .0.text)]
     Reported(ReportedError),
-    /// The result could not be checked against its output schema: the lane that checks it is full.
-    #[error("{0}; retry after running work completes")]
-    Overloaded(String),
+    /// The server ran the tool and answered, and nothing can check the answer against its output schema.
+    #[error("the tool ran, but its result could not be checked: {0}")]
+    Unchecked(String),
     /// A call its connection failed, after the reconnect that followed (`executeMcpTool`, mcp/client.mjs:536-594): the
     /// reconnect failed too, the call was not replayed because it may have reached the server, or its one replay failed.
     /// `outcome_unknown`: the call may have run.
@@ -205,6 +210,12 @@ pub enum CallError {
     /// The call sat without progress past the server's call timeout (`runMcpRequest`'s `timeoutMessage`).
     #[error("{0}")]
     TimedOut(String),
+}
+
+/// A place in the order of the servers' connects and of the requests for them: later than every one taken before.
+pub(crate) fn connect_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    ORDER.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 pub struct McpServer {
@@ -222,8 +233,10 @@ pub struct McpServer {
     gmail: std::sync::OnceLock<Arc<crate::gmail_app_password::GmailMcp>>,
     accounts: std::sync::OnceLock<Arc<crate::connector_transport::AccountGroup>>,
     generation: AtomicU64,
-    connecting: tokio::sync::Semaphore,
+    connecting: Arc<tokio::sync::Semaphore>,
     opening: Mutex<Option<Arc<RpcClient>>>,
+    /// Wakes a [`Self::stand_aside`] when `opening` is set.
+    opened: tokio::sync::Notify,
     shutdown: CancellationToken,
     stopped: CancellationToken,
     /// Ownership barriers inherited by a same-name replacement, including any skipped generations.
@@ -232,6 +245,8 @@ pub struct McpServer {
     attempts: Mutex<Attempts>,
     /// The latest hub-scheduled start, written only under `attempts`: it ends with the attempt that answers it.
     scheduled: ArcSwapOption<CancellationToken>,
+    /// Whether the latest scheduled start is one a turn waits for, written with it.
+    start_awaited: AtomicBool,
     #[cfg(feature = "test-support")]
     holds: Mutex<Vec<(ConnectStep, Arc<ConnectHold>)>>,
     /// The folder of the server's scope now, which a server that follows its scope advertises as its root
@@ -241,6 +256,14 @@ pub struct McpServer {
     /// with `liveness.alive === false`, with the tools, capabilities and instructions it had): a call finds no connection
     /// to send on, and reconnects. Cleared when a connect settles.
     died: ArcSwapOption<Ready>,
+    /// The last connection the server had, from the connect that is to replace it on: its tools stay offered, and a call of one
+    /// waits for that connect, or reconnects once it failed. Cleared when a connect succeeds, a sign-in is missing or the server
+    /// closes.
+    lost: ArcSwapOption<Ready>,
+    /// The [`connect_order`] of its last connect.
+    tried: AtomicU64,
+    /// How many connects failed: a caller waiting to reconnect shares a failure that came while it waited.
+    failures: AtomicU64,
     /// One failure-driven reconnect at a time (`reconnects.run(registryKey, …)`).
     reconnecting: tokio::sync::Semaphore,
     /// The service advert the last connect of an `autoDetect` server dialled: the one a refused connect distrusts.
@@ -623,7 +646,7 @@ mod catalog_tests {
 /// - `McpServer::schedule_start` (the hub's `apply_retrying`) decides under the lock: the last start is alive only
 ///   while the attempt answering it has published nothing, or before its connect began or joined one, so it is
 ///   answered by a connect that began after the state the hub read; an ended start is replaced by one that asks.
-/// - Waiters on a start or an attempt (`AccountGroup::initialize`, `McpGlue::account_connect_settled`,
+/// - Waiters on a start or an attempt (`AccountGroup::initialize`, `McpGlue::connect_ended`,
 ///   `McpHub::pending_starts` for `ScopeRuntime::follow_pending`, `join_attempt`) are released by a cancel made after the
 ///   publish, so the state they read is the outcome or a later one.
 /// - A ready connection leaves the state only in a claim (`McpServer::attempt`) that retires it, decided in the same
@@ -808,17 +831,22 @@ impl McpServer {
             gmail: std::sync::OnceLock::new(),
             accounts: std::sync::OnceLock::new(),
             generation: AtomicU64::new(0),
-            connecting: tokio::sync::Semaphore::new(1),
+            connecting: Arc::new(tokio::sync::Semaphore::new(1)),
             opening: Mutex::new(None),
+            opened: tokio::sync::Notify::new(),
             shutdown: CancellationToken::new(),
             stopped: CancellationToken::new(),
             predecessors: std::sync::OnceLock::new(),
             attempts: Mutex::new(Attempts::default()),
             scheduled: ArcSwapOption::empty(),
+            start_awaited: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             holds: Mutex::new(Vec::new()),
             scope_root: Arc::default(),
             died: ArcSwapOption::empty(),
+            lost: ArcSwapOption::empty(),
+            tried: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
             reconnecting: tokio::sync::Semaphore::new(1),
             advert: Mutex::new(None),
             restarted: ArcSwapOption::empty(),
@@ -879,27 +907,39 @@ impl McpServer {
         self.state.subscribe()
     }
 
-    /// The tool catalog while the server is ready, and while the connection that listed it has ended by itself and is
-    /// not yet replaced: `getMcpTools` and `resolveMcpToolTarget` (mcp/client.mjs:232-238, 1622-1633) list a dead
-    /// server's tools, and a call of one reconnects it ([`Self::call_tool`]).
+    /// The tool catalog while the server is ready, and while the connection that listed it is gone and not yet replaced:
+    /// `getMcpTools` and `resolveMcpToolTarget` (mcp/client.mjs:232-238, 1622-1633) list a dead server's tools, and a call
+    /// of one reconnects it ([`Self::call_tool`]), whether or not a reconnect failed before.
     pub fn catalog(&self) -> Option<Arc<ToolCatalog>> {
         self.connection().map(|connection| Arc::clone(&connection.catalog))
     }
 
-    /// The connection the server is ready on, or the one that ended by itself and is not yet replaced, whose tools,
-    /// capabilities and instructions Node keeps on the registered entry (`getMcpServerStatus`,
-    /// `getMcpServerInstructionsMap`, mcp/client.mjs:307-320, 384-391); none once the server is closed.
+    /// The connection the server is ready on, or the last one it had and has not replaced, whose tools, capabilities and
+    /// instructions Node keeps on the registered entry (`getMcpServerStatus`, `getMcpServerInstructionsMap`,
+    /// mcp/client.mjs:307-320, 384-391); none once the server is closed or needs a sign-in.
     pub fn connection(&self) -> Option<Arc<Ready>> {
-        match &*self.state() {
-            ServerState::Ready(ready) => Some(Arc::clone(ready)),
-            ServerState::Closed => None,
-            _ => self.died.load_full(),
+        loop {
+            let state = self.state();
+            let last = match &*state {
+                ServerState::Ready(ready) => return Some(Arc::clone(ready)),
+                ServerState::Closed => return None,
+                _ => self.died.load_full().or_else(|| self.lost.load_full()),
+            };
+            // A connect that ended between the reads published its connection and let the last one go.
+            if last.is_some() || Arc::ptr_eq(&state, &self.state()) {
+                return last;
+            }
         }
     }
 
     /// Whether the connection the server was ready on ended by itself and no connect has settled since.
     pub fn is_dead(&self) -> bool {
         self.died.load().is_some()
+    }
+
+    /// Whether a connect began after the request made at `asked` ([`connect_order`]): what became of it answers that request.
+    pub(crate) fn tried_since(&self, asked: u64) -> bool {
+        self.tried.load(Ordering::Acquire) > asked
     }
 
     /// Publishes `state` if `generation` is still the server's. The caller holds the attempt lock, under which every
@@ -936,15 +976,30 @@ impl McpServer {
 
     /// A start for the hub to run through [`Self::connect_answering`]; `None` while the last one is not answered (its
     /// connect begins, or joins an attempt, after this call). Decided under the attempt lock, so a start whose outcome
-    /// a caller read is ended here, and the start returned then asks the server.
-    pub(crate) fn schedule_start(&self) -> Option<CancellationToken> {
+    /// a caller read is ended here, and the start returned then asks the server. `awaited`: see [`Self::awaited_start`].
+    pub(crate) fn schedule_start(&self, awaited: bool) -> Option<CancellationToken> {
         let _attempts = self.attempts();
         if self.scheduled.load().as_ref().is_some_and(|start| !start.is_cancelled()) {
             return None;
         }
         let start = CancellationToken::new();
         self.scheduled.store(Some(Arc::new(start.clone())));
+        self.start_awaited.store(awaited, Ordering::Relaxed);
         Some(start)
+    }
+
+    /// [`Self::scheduled_start`], unless it is one the beginning of a turn asked for in passing.
+    pub(crate) fn awaited_start(&self) -> Option<CancellationToken> {
+        let _attempts = self.attempts();
+        if self.start_awaited.load(Ordering::Relaxed) { self.scheduled_start() } else { None }
+    }
+
+    /// Whether a limit ends every connect of the server. A connector's ends with those of its accounts.
+    pub(crate) fn start_is_bounded(&self) -> bool {
+        match self.accounts.get() {
+            Some(group) => group.servers.iter().all(|account| account.start_is_bounded()),
+            None => self.config.startup_timeout.is_some(),
+        }
     }
 
     /// Connects, handshakes and lists tools. Concurrent callers share one attempt; a server found ready answers the call.
@@ -998,7 +1053,10 @@ impl McpServer {
                 attempts.answers.extend(start);
                 if let Some(ready) = ready {
                     attempts.retiring = Some(Arc::clone(ready));
+                    // Before it leaves the state: its tools stay offered, and a call of one waits for this connect.
+                    self.lost.store(Some(Arc::clone(ready)));
                 }
+                self.tried.store(connect_order(), Ordering::Release);
                 Claim::Begun(ended, self.restart_locked())
             }
         };
@@ -1019,6 +1077,7 @@ impl McpServer {
             }
         }
         let retiring = self.attempts().retiring.take();
+        let last = retiring.clone().or_else(|| self.died.load_full()).or_else(|| self.lost.load_full());
         let _swapped = retiring.and_then(|ready| self.retire(ready));
         if self.runs_a_process() {
             // Includes the close started by a previous attempt dropped while waiting here.
@@ -1046,6 +1105,7 @@ impl McpServer {
             if let Some(cause) = &self.config.blocked {
                 let cause = self.scrub(cause);
                 crate::config::daemon_line(&format!("[mcp-server] name={} connect failed (blocked by config): {cause}", self.name()));
+                self.lost.store(None);
                 self.died.store(None);
                 self.end_attempt(generation, ServerState::Failed { cause: cause.clone() }, || false).await;
                 #[cfg(feature = "test-support")]
@@ -1072,10 +1132,13 @@ impl McpServer {
                 client.close().await;
                 continue;
             }
-            // The connect settled: whatever connection died before it is replaced or given up, and its tools with it (a
-            // failed replacement is unregistered, `replaceServerConnection`). Until here a call still finds the dead one
-            // and waits for this connect with the others (`died`).
-            self.died.store(None);
+            // The connect failed: the connection the server had before it is kept as the last one, so an open conversation
+            // keeps the tools and the next call asks the server again. One that only waits for a sign-in offers nothing.
+            // Until here a call still finds the dead one and waits for this connect with the others (`died`).
+            if let Err(error) = &outcome {
+                self.lost.store(last.clone().filter(|_| !matches!(error, ConnectError::SignInAbsent { .. })));
+                self.died.store(None);
+            }
             match outcome {
                 Ok(ready) => {
                     opened.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1113,6 +1176,7 @@ impl McpServer {
                         }
                         _ => crate::config::daemon_line(&format!("[mcp-server] name={} connect failed: {cause}", self.name())),
                     }
+                    self.failures.fetch_add(1, Ordering::AcqRel);
                     self.end_attempt(generation, ServerState::Failed { cause: cause.clone() }, || false).await;
                     #[cfg(feature = "test-support")]
                     self.hold(ConnectStep::AfterOutcome).await;
@@ -1133,7 +1197,13 @@ impl McpServer {
         if again() {
             return Settled::Again;
         }
+        let ready = matches!(outcome, ServerState::Ready(_));
         let published = self.publish_locked(generation, outcome);
+        if published && ready {
+            // The connection it replaces: only now, as its tools are offered until those of the new one are.
+            self.died.store(None);
+            self.lost.store(None);
+        }
         #[cfg(feature = "test-support")]
         self.hold_blocking(ConnectStep::InOutcome);
         attempts.end();
@@ -1213,7 +1283,7 @@ impl McpServer {
         // not trust it again (`runBoundedHandshake`).
         let code = match error {
             ConnectError::Transport(error) => error.os_code(),
-            ConnectError::Rpc(RpcError::Transport(_, code)) => *code,
+            ConnectError::Rpc(RpcError::Transport(_, code) | RpcError::NotSent(_, code)) => *code,
             _ => None,
         };
         if let Some(advert) = self.advert.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -1312,6 +1382,7 @@ impl McpServer {
         let (transport, incoming) = self.open_transport().await?;
         let client = RpcClient::start(transport, incoming);
         *opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
+        self.opened.notify_waiters();
         // `createMcpClient` (mcp/client.mjs:1569): a server with a root (its scope's, or a fixed one) is told the client
         // has roots, and that they change when they follow the scope; its `roots/list` is answered with the root now.
         let (follow, fixed) = (self.config.roots_follow_scope, self.config.project_root.clone());
@@ -1471,6 +1542,64 @@ impl McpServer {
         self.attempt(None, Retire::Any).await
     }
 
+    /// Whether a reconnect would cut a call: a server this process runs, with calls running on it.
+    pub(crate) fn busy(&self) -> bool {
+        self.runs_a_process() && matches!(&*self.state(), ServerState::Ready(ready) if !ready.calls.none())
+    }
+
+    /// [`Self::reconnect`] of a server that is ready; one that is not is the asking operation's to connect. `cut`: although it
+    /// is [`busy`](Self::busy), as the user asked for it.
+    pub(crate) async fn restart(self: &Arc<Self>, cut: bool) {
+        if let ServerState::Ready(ready) = &*self.state()
+            && (cut || !self.busy())
+        {
+            self.ask_accounts();
+            let _ = self.attempt(None, Retire::Connection(Some(&ready.client))).await;
+        }
+    }
+
+    /// Asks the accounts of a connector that are down to connect again. Before the connector's own connect: that one waits for
+    /// what is asked of them, and else answers from how their last connect ended, however long ago.
+    fn ask_accounts(&self) {
+        let down = self.account_servers().into_iter().filter(|account| matches!(&*account.state(), ServerState::Failed { .. }));
+        crate::hub::McpHub::start_connects(down.map(|account| (Arc::clone(&account), account.is_dead())).collect(), true);
+    }
+
+    /// Ends the server's process and keeps the connect gate: a connect asked for meanwhile waits until the answer is dropped.
+    /// The tools stay offered, as those of a server whose connection ended by itself.
+    pub(crate) async fn stand_aside(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.wait_for_predecessors().await;
+        let mut gate = std::pin::pin!(Arc::clone(&self.connecting).acquire_owned());
+        // A server still starting may never finish: the connection it opens is closed, which ends its attempt.
+        let gate = loop {
+            let opened = self.opened.notified();
+            let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(client) = opening {
+                client.close().await;
+            }
+            tokio::select! {
+                biased;
+                gate = &mut gate => break gate.expect("the connect gate is never closed"),
+                () = opened => {}
+            }
+        };
+        let live = {
+            let attempts = self.attempts();
+            // A reconnect that waits for the gate has taken the connection out of the state and still closes it itself.
+            attempts.retiring.clone().or_else(|| match &*self.state() {
+                ServerState::Ready(ready) => Some(Arc::clone(ready)),
+                _ => None,
+            })
+        };
+        if let Some(ready) = live {
+            drop(self.retire(ready));
+        }
+        self.wait_retired().await;
+        // The connection's watcher publishes its end.
+        let _ = self.subscribe().wait_for(|state| !matches!(&**state, ServerState::Ready(_))).await;
+        gate
+    }
+
     /// The transport the server is dialled over.
     fn transport(&self) -> &TransportConfig {
         #[cfg(feature = "test-support")]
@@ -1480,7 +1609,7 @@ impl McpServer {
         transport
     }
 
-    fn runs_a_process(&self) -> bool {
+    pub(crate) fn runs_a_process(&self) -> bool {
         self.accounts.get().is_none() && matches!(self.transport(), TransportConfig::Stdio { .. })
     }
 
@@ -1518,8 +1647,9 @@ impl McpServer {
         if let Some(ready) = retiring {
             drop(self.retire(ready));
         }
-        // A closed server lists nothing: the connection that ended by itself goes too.
+        // A closed server lists nothing: the connection it lost goes too.
         self.died.store(None);
+        self.lost.store(None);
         let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(client) = opening {
             client.close().await;
@@ -1615,7 +1745,7 @@ impl McpServer {
             tokio::select! {
                 connected = connecting => connected.map_err(|error| CallError::Recovery { message: error.to_string(), outcome_unknown: false })?
                     .map_err(|error| CallError::Recovery { message: error.to_string(), outcome_unknown: false })?,
-                () = cancel.cancelled() => return Err(RpcError::Cancelled.into()),
+                () = cancel.cancelled() => return Err(AdmissionError::Cancelled.into()),
             }
         }
         self.call_raw_through(&self.gate, owner, tool, arguments, cancel, None, &CallDelivery { progress: forward, unlisted: true, ..Default::default() }).await
@@ -1723,7 +1853,7 @@ impl McpServer {
                 let tail = ready.client.transport().stderr_tail();
                 return self.recover_call(gate, Some(Arc::clone(&ready.client)), None, tail, owner, tool, arguments, cancel, deadline, delivery).await;
             }
-            Err(_) if self.is_dead() && !self.shutdown.is_cancelled() => {
+            Err(_) if self.connection().is_some() && !self.shutdown.is_cancelled() => {
                 return self.recover_call(gate, None, None, String::new(), owner, tool, arguments, cancel, deadline, delivery).await;
             }
             Err(not_ready) => return Err(not_ready),
@@ -1736,30 +1866,34 @@ impl McpServer {
         let tail = match &first {
             CallError::Rpc(RpcError::Closed(tail)) => Some(tail.clone()),
             CallError::Rpc(RpcError::Transport(..)) => Some(String::new()),
+            CallError::Rpc(RpcError::NotSent(..)) => Some(ready.client.transport().stderr_tail()),
             _ => None,
         };
         let Some(tail) = tail.filter(|_| !cancel.is_cancelled()) else {
             return Err(first);
         };
+        let may_have_acted = !matches!(first, CallError::Rpc(RpcError::NotSent(..)));
         if self.restarted.load().as_ref().is_some_and(|ended| Arc::ptr_eq(ended, &ready.client)) {
             let message = format!(
                 "Tool call failed: MCP server \"{}\" was restarted by an explicit reconnect while this call was running; the call was cut and was not replayed",
                 self.name()
             );
-            return Err(self.recovery_error(&message, true));
+            return Err(self.recovery_error(&message, may_have_acted));
         }
-        self.recover_call(gate, Some(Arc::clone(&ready.client)), Some(first.to_string()), tail, owner, tool, arguments, cancel, deadline, delivery).await
+        let sent = Some((first.to_string(), may_have_acted));
+        self.recover_call(gate, Some(Arc::clone(&ready.client)), sent, tail, owner, tool, arguments, cancel, deadline, delivery).await
     }
 
     /// The reconnect after a call's connection failed, and what follows it. `sent`: the failure of a call that was
-    /// handed to the connection (it may have reached the server, so it is never replayed); `None`: the call found no
-    /// connection and is replayed once on the new one. `tail`: what the dead server wrote to stderr.
+    /// handed to the connection, and whether the server may have acted on it (either way it is never replayed);
+    /// `None`: the call found no connection and is replayed once on the new one. `tail`: what the dead server wrote
+    /// to stderr.
     #[allow(clippy::too_many_arguments)]
     async fn recover_call(
         self: &Arc<Self>,
         gate: &Arc<AdmissionGate>,
         failed: Option<Arc<RpcClient>>,
-        sent: Option<String>,
+        sent: Option<(String, bool)>,
         tail: String,
         owner: &str,
         tool: &str,
@@ -1769,7 +1903,8 @@ impl McpServer {
         delivery: &CallDelivery,
     ) -> Result<Value, CallError> {
         let undelivered = sent.is_none();
-        let first = sent.unwrap_or_else(|| "Not connected".to_owned());
+        let (first, may_have_acted) = sent.unwrap_or_else(|| ("Not connected".to_owned(), false));
+        let stopped = || if may_have_acted { CallError::Rpc(RpcError::Cancelled) } else { AdmissionError::Cancelled.into() };
         crate::config::mcp_log("[mcp-client] Tool call failed, attempting shared reconnect...");
         // The reconnect is shared: this caller's cancel only stops it from waiting; the reconnect keeps running for
         // its other waiters.
@@ -1779,37 +1914,37 @@ impl McpServer {
         };
         let reconnected = tokio::select! {
             joined = reconnect => joined.unwrap_or_else(|error| Err(error.to_string())),
-            () = cancel.cancelled() => return Err(RpcError::Cancelled.into()),
+            () = cancel.cancelled() => return Err(stopped()),
         };
         if let Err(reason) = reconnected {
             let message = append_stderr_tail(&format!("Tool call failed: {first}; reconnect also failed: {reason}"), &tail);
-            return Err(self.recovery_error(&message, !undelivered));
+            return Err(self.recovery_error(&message, may_have_acted));
         }
         if !undelivered {
-            let message = append_stderr_tail(
-                &format!(
-                    "Tool call failed: {first}; MCP server \"{}\" was reconnected for the next call, but this call was not replayed because the request may already have reached the server",
-                    self.name()
-                ),
-                &tail,
-            );
-            return Err(self.recovery_error(&message, true));
+            let why = if may_have_acted {
+                "this call was not replayed because the request may already have reached the server"
+            } else {
+                "this call was not carried out: it never reached the server or the server refused it"
+            };
+            let message =
+                append_stderr_tail(&format!("Tool call failed: {first}; MCP server \"{}\" was reconnected for the next call, but {why}", self.name()), &tail);
+            return Err(self.recovery_error(&message, may_have_acted));
         }
         // A reconnect that outlived the caller's cancel must not dispatch the replay.
         if cancel.is_cancelled() {
-            return Err(RpcError::Cancelled.into());
+            return Err(stopped());
         }
         let ready = self.ready()?;
         let request = self.request_of(&ready, tool, delivery)?;
         match self.settle(gate, &ready, owner, request, arguments, cancel, deadline, delivery).await {
             Err(retry @ (CallError::Rpc(_) | CallError::TimedOut(_))) if !matches!(retry, CallError::Rpc(RpcError::Cancelled)) && !cancel.is_cancelled() => {
                 // The SDK's text of a JSON-RPC error (`McpError`); a timed-out replay is wrapped too (`retryMsg`).
-                let (text, answered) = match &retry {
+                let (text, settled) = match &retry {
                     CallError::Rpc(RpcError::Server { code, message, .. }) => (format!("MCP error {code}: {message}"), true),
-                    other => (other.to_string(), false),
+                    other => (other.to_string(), matches!(other, CallError::Rpc(RpcError::NotSent(..)))),
                 };
                 let message = format!("Tool call failed: {first}; retry after reconnect also failed: {text}");
-                Err(self.recovery_error(&message, !answered))
+                Err(self.recovery_error(&message, !settled))
             }
             other => other,
         }
@@ -1834,19 +1969,34 @@ impl McpServer {
     /// [`Self::reconnect_after`] that answers hub-scheduled `start`: a start is asked for once its server's failure was
     /// read, so it connects again rather than sharing a peer's failure.
     pub(crate) async fn reconnect_after_answering(self: &Arc<Self>, failed: Option<Arc<RpcClient>>, start: Option<CancellationToken>) -> Result<(), String> {
+        let failures = self.failures.load(Ordering::Acquire);
         let _one = self.reconnecting.acquire().await.expect("the private reconnect admission gate is never closed");
         let disconnected = || format!("MCP server \"{}\" was disconnected", self.name());
         // Whether a peer's replacement answers this caller is decided in the claim, by the failed connection's identity.
         match &*self.state() {
             ServerState::Closed => return Err(disconnected()),
-            // A peer's reconnect of the same connection already failed: this caller shares that failure.
-            ServerState::Failed { cause } if !self.is_dead() && start.is_none() => return Err(cause.clone()),
+            // A peer's reconnect failed since this caller asked, or was of the connection this caller's call failed on:
+            // the caller shares that failure. A later call asks the server again.
+            ServerState::Failed { cause }
+                if !self.is_dead() && start.is_none() && (self.failures.load(Ordering::Acquire) != failures || self.lost_on(failed.as_ref())) =>
+            {
+                return Err(cause.clone());
+            }
             _ => {}
         }
         if self.shutdown.is_cancelled() {
             return Err(disconnected());
         }
+        // The hub asks the accounts itself, before the start it schedules for their connector.
+        if start.is_none() {
+            self.ask_accounts();
+        }
         self.attempt(start, Retire::Connection(failed.as_ref())).await.map_err(|error| error.to_string())
+    }
+
+    /// Whether `failed` is the last connection the server had, whose replacement failed.
+    fn lost_on(&self, failed: Option<&Arc<RpcClient>>) -> bool {
+        failed.is_some_and(|failed| self.lost.load().as_ref().is_some_and(|last| Arc::ptr_eq(&last.client, failed)))
     }
 
     /// Calls a tool the server answers without listing it (a read-only helper the approval
@@ -1938,6 +2088,9 @@ impl McpServer {
         }
         let _running = ready.calls.begin();
         let permit = gate.acquire(owner, cancel, self.config.wait_timeout).await?;
+        if ready.client.is_closed() {
+            return Err(RpcError::NotSent(RpcError::Closed(String::new()).to_string(), None).into());
+        }
         let from_deadline = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let max_total = match (self.config.max_total_timeout, from_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1955,6 +2108,7 @@ impl McpServer {
             (error @ (RpcError::IdleTimeout | RpcError::TotalTimeout), Some(limit)) if !(caller_bound && matches!(error, RpcError::TotalTimeout)) => {
                 self.timed_out(request, limit)
             }
+            (RpcError::NotSent(..), _) if cancel.is_cancelled() => AdmissionError::Cancelled.into(),
             (error, _) => CallError::Rpc(error),
         });
         match request {
@@ -2000,15 +2154,14 @@ impl McpServer {
         }
         let outputs = Arc::clone(&ready.outputs);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let job = {
-            let (tool, stop) = (tool.to_owned(), Arc::clone(&stop));
-            self.io
-                .cpu
-                .submit(cancel, move |_lane| {
-                    let checked = outputs.check(&tool, &result, &stop);
-                    (checked, result)
-                })
-                .map_err(|full| CallError::Overloaded(full.to_string()))?
+        let (called, stopped) = (tool.to_owned(), Arc::clone(&stop));
+        let job = async {
+            // A full lane is waited for: the tool has run, and a call refused here would be made again.
+            let check = self.io.cpu.submit_wait(cancel, move |_lane| {
+                let checked = outputs.check(&called, &result, &stopped);
+                (checked, result)
+            });
+            check.await.map_err(|refused| refused.to_string())?.await.map_err(|dropped| dropped.to_string())
         };
         tokio::pin!(job);
         let settled = tokio::select! {
@@ -2024,8 +2177,8 @@ impl McpServer {
         };
         match settled {
             Ok((checked, result)) => checked.map(|()| result).map_err(CallError::from),
-            // Dropped before it ran: its call was cancelled, or the lane can take no job.
-            Err(dropped) if !cancel.is_cancelled() && !self.shutdown.is_cancelled() => Err(CallError::Overloaded(dropped.to_string())),
+            // Never checked: its call was cancelled, or the lane can run no job.
+            Err(why) if !cancel.is_cancelled() && !self.shutdown.is_cancelled() => Err(CallError::Unchecked(why)),
             Err(_) => Err(RpcError::Cancelled.into()),
         }
     }

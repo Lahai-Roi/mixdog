@@ -4509,9 +4509,13 @@ has_op_id!(ProjectFsBackupWriteParams);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "codegen", ts(optional_fields))]
 pub struct ProjectFsBackupDeleteParams {
     pub op_id: OpId,
     pub source_path: String,
+    /// Another device's draft the read offered, by its `updatedAt`: that one is deleted, not the caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
 }
 
 has_op_id!(ProjectFsBackupDeleteParams);
@@ -4705,8 +4709,14 @@ pub struct TransferEndReadParams {
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DownloadSource {
-    /// A file of the conversation's project, by its path in the project. The project is the host catalog's, never the caller's.
-    File { rel: String },
+    /// A file by its path in `root`, the registered project or managed worktree the phone shows it in; without `root`, in the
+    /// conversation's project as the host catalog has it.
+    File {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        root: Option<String>,
+        rel: String,
+    },
     /// A file the conversation names, by its absolute path or its path in the conversation's folder.
     SessionFile { path: String },
     /// A media asset of the host's media store, by its id; the conversation must still be in the catalog.

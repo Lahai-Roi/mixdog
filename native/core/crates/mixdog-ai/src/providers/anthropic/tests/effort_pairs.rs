@@ -256,7 +256,7 @@ fn the_prefix_trace_reports_no_changed_block_across_an_effort_change() {
         let codec = route(flavor);
         let mut changes = Vec::new();
         for request in conversation(MODEL, projected) {
-            prefix_trace::record(Some(session), codec.encode_plain(&request).expect("the request encodes").prefix);
+            prefix_trace::record(Some(session), codec.encode_plain(&request).expect("the request encodes").prefix.expect("prefix"));
             changes.extend(prefix_trace::changes(session).map(Value::Object));
         }
         changes

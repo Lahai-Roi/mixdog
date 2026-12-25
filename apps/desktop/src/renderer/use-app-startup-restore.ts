@@ -1,6 +1,7 @@
 import { type Dispatch, type MutableRefObject, type SetStateAction, useEffect, useRef, useState } from 'react';
 
 import type { DesktopSessionSummary } from '../shared/contract';
+import { isDeletedSession } from './app-session-catalog';
 import { displaySessionTitle, sessionDisplayTitle } from './session-display-title';
 import { t } from './i18n';
 import { markBootStage } from './boot-metrics';
@@ -8,7 +9,7 @@ import type { Snapshot } from './desktop-types';
 import type { NavigationSelection, WorkspaceSelection } from './navigation';
 import { startupRestorePlan } from './renderer-logic.mjs';
 import type { SessionDockOpen } from './boot-session-read';
-import { warmSessionContextStatus } from './session-rail-info';
+import { warmSessionContextStatus } from './session-context-prefetch';
 import { resolvedStoredProjectPath } from './use-draft-pane-preferences';
 
 export function startupRestoreCatalogPending({
@@ -48,6 +49,7 @@ export function useAppStartupRestore({
   snapshotReady,
   sessions,
   sessionCatalogReady,
+  sessionListFailed = false,
   selectionRef,
   viewedSessionRef,
   unreadViewedSessionRef,
@@ -77,6 +79,8 @@ export function useAppStartupRestore({
   sessions: DesktopSessionSummary[];
   /** The host has answered the first session listing. */
   sessionCatalogReady: boolean;
+  /** The last listing read failed: what the held rows leave out is not known to be gone. */
+  sessionListFailed?: boolean;
   selectionRef: MutableRefObject<NavigationSelection>;
   viewedSessionRef: MutableRefObject<string>;
   unreadViewedSessionRef: MutableRefObject<string>;
@@ -164,11 +168,14 @@ export function useAppStartupRestore({
     )
       return;
     const storedSessionKnown = Boolean(storedSessionId && sessions.some((session) => session.id === storedSessionId));
-    if (startupRestoreSessionPending({ sessionCatalogReady, storedSessionId, storedSessionKnown })) return;
+    // Only a whole list can say the stored conversation is gone. Without one it is opened as it is: it shows, or its own notice does.
+    const unlisted = sessionListFailed && !isDeletedSession(storedSessionId);
+    const listAnswered = sessionCatalogReady || sessionListFailed;
+    if (startupRestoreSessionPending({ sessionCatalogReady: listAnswered, storedSessionId, storedSessionKnown })) return;
     restoredStartupNavigation.current = true;
     const plan = startupRestorePlan({
       storedSessionId,
-      storedSessionKnown,
+      storedSessionKnown: storedSessionKnown || unlisted,
       engineSessionId: String(snapshot.sessionId || ''),
     });
     if (plan.clearStored) {
@@ -231,6 +238,7 @@ export function useAppStartupRestore({
     restoredFromStorage,
     selectionRef,
     sessionCatalogReady,
+    sessionListFailed,
     sessions,
     setNewTaskDeferred,
     setSelection,

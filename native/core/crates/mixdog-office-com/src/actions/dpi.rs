@@ -20,6 +20,7 @@ use zip::write::SimpleFileOptions;
 use super::Actions;
 use super::file_error;
 use crate::office::get_full_path;
+use crate::ps::fingerprint::bytes_sha256;
 
 /// An entry name decoded by its language-encoding flag (bit 11, which a valid Unicode Path field sets): UTF-8 with it,
 /// CP437 without, as zip 2 read it. zip 9 reads any valid UTF-8 as UTF-8, so two distinct CP437 names could become one.
@@ -126,7 +127,9 @@ pub fn repair_excel_page_setup_dpi<P: WriteProof>(actions: &Actions<'_, P>, path
     // The exclusive handle has no way to shorten the file, so it is let go before the repaired package replaces the content.
     drop(stream);
     if changed > 0 {
-        mixdog_fsio::write(actions.proof, &full, repaired).map_err(|error| file_error("Write", 1, &full, &error))?;
+        actions
+            .replace_file(&full, &bytes_sha256(&bytes), |beside| mixdog_fsio::write(actions.proof, beside, repaired))
+            .map_err(|error| file_error("Write", 1, &full, &error))?;
     }
     Ok(changed)
 }

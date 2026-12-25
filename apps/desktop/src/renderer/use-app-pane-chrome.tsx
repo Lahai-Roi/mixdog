@@ -1,4 +1,4 @@
-import type { Dispatch, MutableRefObject, ReactNode, SetStateAction } from 'react';
+import { useMemo, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react';
 
 import type { DesktopSessionSummary } from '../shared/contract';
 import { displaySessionTitle, sessionDisplayTitle } from './session-display-title';
@@ -13,7 +13,7 @@ import { agentHomeTitle } from './agent-contacts-model';
 import { openAgentProfile } from './agent-panel-tab';
 import { isDeletedBotSession } from './agent-chat-mode';
 import { useSidebarReferences } from './sidebar-reference-cache';
-import { useStudioBoardTitle } from './studio-boards';
+import { useStudioBoardTitle } from './studio-board-title';
 
 type PaneWorkspace = ReturnType<typeof usePaneWorkspace>;
 
@@ -76,10 +76,26 @@ export function useAppPaneChrome({
   const { values: homeAgents } = useSidebarReferences(window.mixdogDesktop, HOME_TITLE_REFERENCE_KEYS, homeTabOpen);
   const studioTitle = useStudioBoardTitle();
   const single = useSessionTabMode() === 'single';
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, (typeof sessions)[number]>();
+    for (const session of sessions) {
+      const id = session.id;
+      if (!map.has(id)) map.set(id, session);
+    }
+    return map;
+  }, [sessions]);
+  const tabsByKey = useMemo(() => {
+    const map = new Map<string, (typeof tabs)[number]>();
+    for (const tab of tabs) {
+      const key = tab.key;
+      if (!map.has(key)) map.set(key, tab);
+    }
+    return map;
+  }, [tabs]);
   const selectionTitle = (selection: WorkspaceSelection): string => {
     switch (selection.kind) {
       case 'session': {
-        const row = sessions.find((session) => session.id === selection.id);
+        const row = sessionsById.get(selection.id);
         return row
           ? sessionDisplayTitle(row, t('Untitled session'))
           : displaySessionTitle(selection.title || '') || t('Session');
@@ -113,7 +129,7 @@ export function useAppPaneChrome({
     if (selection.kind === 'studio') return studioTitle;
     const draftTitle = selection.kind === 'new' ? draftTitleFor?.(selection) : '';
     if (draftTitle) return draftTitle;
-    const registered = tabs.find((tab) => tab.key === key);
+    const registered = tabsByKey.get(key);
     // A registered session title may be a stored one (startup restore, a
     // persisted tab): an attachment placeholder reads as its kind.
     const title = registered?.title && selection.kind === 'session' ? displaySessionTitle(registered.title) : '';

@@ -2,10 +2,12 @@
 //! the session lists them, the file a split or an extraction writes beside the document, and the quarter turns of a
 //! page. The writing half itself (pages, attachments, bookmarks, the save) is `mixdog_pdf::write`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mixdog_fsio::WriteProof;
+use mixdog_js::device_paths::is_windows_device_path;
 use mixdog_js::{js_to_lowercase, nodepath, to_number, value_to_string};
 use mixdog_office_base::values::truthy;
 use mixdog_office_base::write_note::WriteNote;
@@ -13,6 +15,7 @@ use mixdog_pdf::codec_glue::CodecFilters;
 use mixdog_pdf::write::{LoadOptions, PdfDocument, WriteError};
 use mixdog_pdf::{Guard, Ref};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::document::AnalysisError;
 
@@ -210,9 +213,60 @@ mod tests {
     fn a_target_is_resolved_beside_the_document_and_never_is_the_document() {
         let resolved = resolve_beside(Path::new("work/a.pdf"), "out/b.pdf");
         assert!(resolved.ends_with(Path::new("work").join("out").join("b.pdf")));
-        let error =
-            write_sibling(&mixdog_fsio::Unlaned, &mixdog_office_base::write_note::NoWriteNote, Path::new("work/a.pdf"), "A.PDF", b"x").expect_err("same file");
+        let error = write_sibling(
+            &mixdog_fsio::Unlaned,
+            &mixdog_office_base::write_note::NoWriteNote,
+            &mut MadeFiles::default(),
+            Path::new("work/a.pdf"),
+            "A.PDF",
+            b"x",
+        )
+        .expect_err("same file");
         assert_eq!(error.message, "output must differ from the document being edited");
+    }
+
+    #[test]
+    fn taking_files_back_leaves_one_somebody_replaced_and_names_it() {
+        let folder = tempfile::tempdir().expect("folder");
+        let proof = &mixdog_fsio::Unlaned;
+        let [ours, replaced, gone] = ["ours.txt", "replaced.txt", "gone.txt"].map(|name| folder.path().join(name));
+        let mut made = MadeFiles::default();
+        for file in [&ours, &replaced, &gone] {
+            made.create(proof, file, b"made").expect("made");
+        }
+        assert!(made.create(proof, &ours, b"again").is_err());
+        mixdog_testkit::write(&replaced, b"mine");
+        std::fs::remove_file(&gone).expect("removed");
+        let left = made.take_back(proof);
+        assert!(left.contains("replaced.txt (changed since)") && !left.contains("ours.txt") && !left.contains("gone.txt"), "{left}");
+        assert!(!ours.exists());
+        assert_eq!(mixdog_testkit::read(&replaced), b"mine");
+        assert_eq!(made.take_back(proof), "");
+    }
+
+    #[test]
+    fn a_name_out_of_the_document_becomes_a_plain_file_name() {
+        for (name, plain) in [
+            ("report.txt", Some("report.txt")),
+            ("보고서 1.xlsx", Some("보고서 1.xlsx")),
+            ("../../up.txt", Some("up.txt")),
+            ("..\\..\\up.txt", Some("up.txt")),
+            ("C:\\Windows\\win.ini", Some("win.ini")),
+            ("/etc/passwd", Some("passwd")),
+            ("C:evil.txt", Some("C_evil.txt")),
+            ("a.txt:hidden", Some("a.txt_hidden")),
+            ("trailing.txt. . ", Some("trailing.txt")),
+            ("line\nbreak\u{202e}txt", Some("line_break_txt")),
+            ("..", None),
+            ("folder/", None),
+            ("", None),
+        ] {
+            assert_eq!(safe_file_name(name).as_deref(), plain, "{name:?}");
+        }
+        #[cfg(windows)]
+        for (name, plain) in [("NUL", "_NUL"), ("con.txt", "_con.txt"), ("Lpt1 .log", "_Lpt1 .log")] {
+            assert_eq!(safe_file_name(name).as_deref(), Some(plain));
+        }
     }
 }
 
@@ -222,10 +276,92 @@ pub(crate) fn resolve_beside(path: &Path, target: &str) -> PathBuf {
     let directory = if directory.is_empty() { ".".to_owned() } else { directory };
     PathBuf::from(nodepath::resolve_host(&[&directory, target]))
 }
-/// `writeSibling(path, target, bytes)`: the file `target` names (beside the document when it is relative), which must
-/// not be the document itself. Its folder is made, the write is reported to the call's note before it happens, and the
-/// absolute path comes back.
-pub fn write_sibling<P: WriteProof>(proof: &P, note: &dyn WriteNote, path: &Path, target: &str, bytes: &[u8]) -> Result<PathBuf, AnalysisError> {
+
+/// The name a file out of the document is given on disk: the last component of `name`, which the document's author chose,
+/// without what a file system reads as something other than a plain name. `None` when nothing of it is left.
+pub(crate) fn safe_file_name(name: &str) -> Option<String> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let plain: String = last
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let plain = plain.trim_start().trim_end_matches(['.', ' ']);
+    if plain.is_empty() {
+        return None;
+    }
+    // Windows before 11 opens the device for `nul.txt` too.
+    let stem = plain.split('.').next().unwrap_or(plain);
+    Some(if is_windows_device_path(stem) { format!("_{plain}") } else { plain.to_owned() })
+}
+
+/// Creates the file `output` with `bytes`. A file that is there already is never written over: it is the user's, or the
+/// result of an earlier operation. A write that fails leaves no file.
+pub(crate) fn write_new<P: WriteProof>(proof: &P, output: &Path, bytes: &[u8]) -> Result<(), AnalysisError> {
+    let mut file = mixdog_fsio::File::create_new(proof, output).map_err(|error| {
+        AnalysisError::plain(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("output already exists and is not written over: {}; pass another output", output.display())
+        } else {
+            error.to_string()
+        })
+    })?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = mixdog_fsio::remove_file(proof, output);
+        return Err(AnalysisError::plain(error.to_string()));
+    }
+    Ok(())
+}
+
+/// The files one call made, each with the digest of what it wrote there.
+#[derive(Debug, Default)]
+pub struct MadeFiles(Vec<(PathBuf, [u8; 32])>);
+
+impl MadeFiles {
+    /// Creates the file `output` with `bytes`; a file that is there already is an error.
+    pub fn create<P: WriteProof>(&mut self, proof: &P, output: &Path, bytes: &[u8]) -> Result<(), AnalysisError> {
+        write_new(proof, output, bytes)?;
+        self.add(output, bytes);
+        Ok(())
+    }
+
+    fn add(&mut self, output: &Path, bytes: &[u8]) {
+        self.0.push((output.to_owned(), Sha256::digest(bytes).into()));
+    }
+
+    /// Removes the files again after a failure, so the same call can be made once more. A file that holds something else by
+    /// now is somebody else's and stays. What stays is named in a sentence for the end of the failure's message.
+    pub fn take_back<P: WriteProof>(&mut self, proof: &P) -> String {
+        let mut left = Vec::new();
+        for (file, digest) in self.0.drain(..) {
+            let outcome = match mixdog_fsio::read(proof, &file) {
+                Ok(bytes) if <[u8; 32]>::from(Sha256::digest(&bytes)) == digest => mixdog_fsio::remove_file(proof, &file).map_err(|error| error.to_string()),
+                Ok(_) => Err("changed since".to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(reason) = outcome {
+                left.push(format!("{} ({reason})", file.display()));
+            }
+        }
+        if left.is_empty() { String::new() } else { format!(" Files written before the failure are still there: {}.", left.join(", ")) }
+    }
+}
+
+/// `writeSibling(path, target, bytes)`: the new file `target` names (beside the document when it is relative). Its folder
+/// is made, the write is reported to the call's note before it happens, and the absolute path comes back.
+pub fn write_sibling<P: WriteProof>(
+    proof: &P,
+    note: &dyn WriteNote,
+    made: &mut MadeFiles,
+    path: &Path,
+    target: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, AnalysisError> {
     let output = resolve_beside(path, target);
     let document = nodepath::resolve_host(&[&path.to_string_lossy()]);
     if js_to_lowercase(&output.to_string_lossy()) == js_to_lowercase(&document) {
@@ -236,6 +372,6 @@ pub fn write_sibling<P: WriteProof>(proof: &P, note: &dyn WriteNote, path: &Path
         mixdog_fsio::create_dir_all(proof, folder).map_err(io)?;
     }
     note.note_write(&output);
-    mixdog_fsio::write(proof, &output, bytes).map_err(io)?;
+    made.create(proof, &output, bytes)?;
     Ok(output)
 }

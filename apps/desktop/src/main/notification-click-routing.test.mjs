@@ -49,7 +49,7 @@ function harness({ windows }) {
     }
   );
   const handlers = new Map();
-  registerNotificationHost(
+  const closeAll = registerNotificationHost(
     {
       handleNotification: (method, handler) => handlers.set(method, handler),
       handleRequest: (method, handler) => handlers.set(method, handler),
@@ -70,12 +70,19 @@ function harness({ windows }) {
   /** The core tells a toast for each of `rows`. */
   const finish = (rows) => {
     for (const row of rows)
-      handlers.get('host/notification/show')({ title: 'T', body: 'finished the work', threadId: row.id });
+      handlers.get('host/notification/show')({
+        title: 'T',
+        body: 'finished the work',
+        threadId: row.id,
+        ...(row.server ? { connectionId: row.server } : {}),
+      });
   };
   return {
     notifications,
     activation,
     finish,
+    closeAll,
+    closeServer: (connectionId) => handlers.get('host/notification/close')({ connectionId }),
     setWindow: (next) => {
       current = next;
     },
@@ -196,6 +203,26 @@ test('a notification stays referenced until it is clicked, closed or failed', ()
   closed.emit('close');
   failed.emit('failed');
   assert.deepEqual([...live], [open]);
+});
+
+test('a Windows toast whose banner timed out still opens its session, and leaves with its server or the app', () => {
+  const { window, state } = fakeWindow('hidden');
+  const h = harness({ windows: { initial: window } });
+  h.finish([{ id: 'plain' }, { id: 'remote', server: 'server-1' }, { id: 'dismissed' }]);
+  const closed = h.notifications.map((notification, index) => {
+    notification.close = () => closed[index]++;
+    return 0;
+  });
+  h.notifications[0].emit('close', { reason: 'timedOut' });
+  h.notifications[1].emit('close', { reason: 'timedOut' });
+  h.notifications[2].emit('close', { reason: 'userCanceled' });
+  h.closeServer('server-1');
+  assert.deepEqual(closed, [0, 1, 0], "the server's toast is taken out of the notification center");
+  h.closeAll();
+  assert.equal(closed[0], 1, 'the app still holds it: a click reaches it');
+  assert.equal(closed[2], 0, 'one the user dismissed is let go');
+  h.notifications[0].emit('click');
+  assert.deepEqual(sent(state), [[DESKTOP_IPC.notificationOpenSession, 'plain']]);
 });
 
 test('a session named before the renderer subscribes is held for its first listener only', () => {

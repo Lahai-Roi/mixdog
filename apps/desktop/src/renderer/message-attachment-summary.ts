@@ -5,6 +5,11 @@ const FILE_TOKEN = /\[(?:PDF|File) #\d+[^\]\r\n]*\]/g;
 const PASTED_TOKEN = /\[Pasted text #\d+(?: \+(\d+) lines)?\]/g;
 const ANY_TOKEN = new RegExp(`${IMAGE_TOKEN.source}|${FILE_TOKEN.source}|${PASTED_TOKEN.source}`, 'g');
 
+/** The attachment tokens of a message's text, in its order. */
+export function attachmentTokens(text: string): string[] {
+  return text.match(ANY_TOKEN) ?? [];
+}
+
 /** A user message's attachment tokens as one short line ("Images 1 · Files 1 ·
  *  Pasted 48 lines"), '' when it carries none. */
 export function attachmentSummary(text: string): string {

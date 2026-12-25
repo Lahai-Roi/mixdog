@@ -73,7 +73,7 @@ fn mixdog_preset_stored_golden_rules_hash() {
 fn the_freedog_overlay_replaces_the_shipped_shared_and_lead_rules() {
     let data = tempfile::tempdir().unwrap();
     let plugin = plugin_root();
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG);
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new(harness::FREEDOG));
     assert!(!overlay.revision().is_empty());
     let shared = build_shared_tool_content(&overlay, &plugin, None, &[], None, false, false);
     let upstream = build_shared_tool_content(&LiveFiles, &plugin, None, &[], None, false, false);
@@ -104,7 +104,7 @@ fn a_pinned_preset_keeps_its_mandatory_blocks_from_global_overrides_and_switches
             ("harness.json", r#"{"disabledBlocks":["role/lead","role/lead-identity","shared/10-boundaries","shared/00-core"]}"#),
         ],
     );
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG);
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new(harness::FREEDOG));
     let [base, common, identity] = rule_texts_with(&overlay, &plugin, Some(data.path()));
     assert_eq!(identity, "You are Mixdog, a coding agent.");
     assert!(common.starts_with("# Lead\n\n") && !common.contains("Mine."), "{common}");
@@ -138,7 +138,7 @@ fn a_user_presets_own_blocks_win_over_global_files_of_the_same_name() {
             ("rules/lead/LEAD.md", "# Lead\n\n- Global lead."),
         ],
     );
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "own");
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("own"));
     assert!(!overlay.revision().is_empty(), "the preset resolves");
     let [base, common, identity] = rule_texts_with(&overlay, &plugin, Some(data.path()));
     for own in ["Preset plan.", "Preset own rule.", "Preset route."] {
@@ -153,7 +153,7 @@ fn a_user_presets_own_blocks_win_over_global_files_of_the_same_name() {
         data.path(),
         &[("harness/presets/own/preset.json", r#"{"schemaVersion":1,"id":"own","label":"Own","base":"mixdog","rules":{"disabled":["shared/user-both"]}}"#)],
     );
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "own");
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("own"));
     let [base, _, _] = rule_texts_with(&overlay, &plugin, Some(data.path()));
     assert!(base.contains("Global own rule.") && !base.contains("Preset own rule."), "{base}");
 }
@@ -167,7 +167,7 @@ fn a_mixdog_based_preset_keeps_the_shipped_lead_and_reads_legacy_disabled_ids() 
     let shipped_lead = std::fs::read_to_string(plugin.join("rules/lead/LEAD.md")).unwrap();
     let preset = r#"{"schemaVersion":1,"id":"mine","label":"Mine","base":"mixdog","appliesTo":{"roles":["lead"],"models":["*"]},"rules":{"disabled":["shared/25-plan"]}}"#;
     write(data.path(), &[("harness/presets/mine/preset.json", preset), ("harness/presets/mine/rules/lead/LEAD.md", &shipped_lead)]);
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "mine");
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("mine"));
     assert!(!overlay.revision().is_empty(), "the preset resolves");
     let [base, common, identity] = rule_texts(&overlay, &plugin);
     let [upstream_base, upstream_common, upstream_identity] = rule_texts(&LiveFiles, &plugin);
@@ -188,7 +188,7 @@ fn the_identity_is_composed_once_when_both_the_lead_and_the_identity_block_carry
             ("harness/presets/both/rules/lead/LEAD.md", "# Lead\n\n- You are Mixdog, a coding agent.\n- Be brief.\n"),
         ],
     );
-    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), "both");
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("both"));
     let [_, common, identity] = rule_texts(&overlay, &plugin);
     assert_eq!((common.as_str(), identity.as_str()), ("# Lead\n\n- Be brief.", "You are Mixdog, a coding agent."));
 }
@@ -200,9 +200,117 @@ fn an_unusable_pin_composes_the_shipped_rules() {
     let plugin = plugin_root();
     write(data.path(), &[("harness/presets/broken/preset.json", "{ not json")]);
     for preset in ["broken", "nope", "../rules", "mixdog"] {
-        let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), preset);
+        let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new(preset));
         assert_eq!(rule_texts(&overlay, &plugin), rule_texts(&LiveFiles, &plugin), "{preset}");
     }
+}
+
+/// The preset document of `preset-1` and the block its fixtures tell apart.
+const PRESET_ONE: &str = r#"{"schemaVersion":1,"id":"preset-1","label":"One","base":"freedog"}"#;
+const MINE: &str = "presets/preset-1/rules/shared/90-mine.md";
+
+/// Puts `preset-1` with `body` in place.
+fn put_live(data: &Path, body: &str) {
+    write(&data.join("harness"), &[("presets/preset-1/preset.json", PRESET_ONE), (MINE, body)]);
+}
+
+/// Moves `preset-1` whole into the archive folder `name`, its `meta.json` written unless `listed` is false.
+fn archive_live(data: &Path, name: &str, listed: bool) {
+    let folder = data.join("harness/archive").join(name);
+    std::fs::create_dir_all(folder.join("presets")).unwrap();
+    std::fs::rename(data.join("harness/presets/preset-1"), folder.join("presets/preset-1")).unwrap();
+    if listed {
+        write(&folder, &[("meta.json", r#"{"kind":"reset-harness","entries":[{"path":"presets/preset-1","action":"moved"}]}"#)]);
+    }
+}
+
+/// The pin of a conversation created at `day` of 2026-01 and composed last as `revision`.
+fn created(day: u32, revision: &str) -> PresetPin {
+    let at = chrono::DateTime::parse_from_rfc3339(&format!("2026-01-{day:02}T00:00:00Z")).unwrap().timestamp_millis();
+    PresetPin { preset: "preset-1".to_owned(), revision: Some(revision.to_owned()), created_at: Some(at) }
+}
+
+/// A conversation composes the preset that was in place when it was created: the one archived first after that, whatever has
+/// the id now; with none archived since, the one in place, whose edits reach it. A single file kept in the archive is no
+/// preset, and a new conversation is never pinned to an archived one.
+#[test]
+fn a_pin_composes_the_preset_its_conversation_was_created_on() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let mine = |pin: &PresetPin| {
+        let overlay = OverlayFiles::new(&LiveFiles, &plugin, data.path(), pin);
+        let base = &rule_texts(&overlay, &plugin)[0];
+        ["First words.", "Second words.", "Third words.", "Edited words."].into_iter().find(|words| base.contains(words)).unwrap_or_default()
+    };
+    let revision = || OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("preset-1")).revision().to_owned();
+    put_live(data.path(), "- First words.");
+    let first = revision();
+    archive_live(data.path(), "20260110T000000000Z-a", true);
+    assert_eq!(mine(&created(5, &first)), "First words.");
+    write(data.path(), &[("harness/active.json", r#"{"presetId":"preset-1"}"#)]);
+    assert!(harness_pin(&LiveFiles, &plugin, data.path(), harness::LEAD_ROLE, "claude-opus-5-5").is_none(), "a new conversation does not start on it");
+
+    put_live(data.path(), "- Second words.");
+    let second = revision();
+    archive_live(data.path(), "20260120T000000000Z-b", true);
+    put_live(data.path(), "- Third words.");
+    let third = revision();
+    assert_eq!(mine(&created(5, &first)), "First words.", "another preset has the id now");
+    assert_eq!(mine(&created(5, "an earlier edit")), "First words.", "archived after an edit the conversation had not composed yet");
+    assert_eq!(mine(&created(15, &second)), "Second words.");
+    assert_eq!(mine(&PresetPin { created_at: None, ..created(1, &first) }), "First words.", "by its content when the time is not known");
+
+    write(
+        data.path(),
+        &[
+            ("harness/archive/20260128T000000000Z-c/presets/preset-1/preset.json", PRESET_ONE),
+            (
+                "harness/archive/20260128T000000000Z-c/meta.json",
+                r#"{"kind":"save-harness","entries":[{"path":"presets/preset-1/preset.json","action":"copied"}]}"#,
+            ),
+        ],
+    );
+    put_live(data.path(), "- Edited words.");
+    assert_eq!(mine(&created(25, &third)), "Edited words.", "an edit reaches the preset's own conversations");
+}
+
+/// A preset that can be read nowhere is lost, never answered by another state of its id: an archive whose operation stopped
+/// before its list was written, a broken archived preset with no last good copy, and an archive that cannot be listed.
+#[test]
+fn a_pin_to_a_preset_that_cannot_be_read_is_lost() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let lost = |pin: &PresetPin| harness_lost(&LiveFiles, &plugin, data.path(), pin);
+    put_live(data.path(), "- First words.");
+    let pin = created(5, "composed");
+    assert!(!lost(&pin), "in place");
+    archive_live(data.path(), "20260110T000000000Z-a", false);
+    assert!(lost(&pin), "no list of what was archived");
+    let folder = data.path().join("harness/archive/20260110T000000000Z-a");
+    write(&folder, &[("meta.json", r#"{"entries":[{"path":"presets/preset-1","action":"moved"}]}"#)]);
+    assert!(!lost(&pin));
+    write(&folder, &[("presets/preset-1/preset.json", "{ not json")]);
+    put_live(data.path(), "- Second words.");
+    assert!(lost(&pin), "broken, whatever has the id now");
+    write(&folder, &[("lkg/preset-1/preset.json", PRESET_ONE)]);
+    assert!(!lost(&pin), "its last good copy stands in");
+
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), &[("harness/archive", "not a folder")]);
+    assert!(harness_lost(&LiveFiles, &plugin, other.path(), &pin));
+}
+
+/// The models a conversation's own preset names decide, not the ones of a later preset of the same id.
+#[test]
+fn a_pin_is_weighed_by_the_models_of_its_own_preset() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    put_live(data.path(), "- First words.");
+    archive_live(data.path(), "20260110T000000000Z-a", true);
+    let narrow = r#"{"schemaVersion":1,"id":"preset-1","label":"Two","base":"freedog","appliesTo":{"roles":["lead"],"models":["none-such"]}}"#;
+    write(data.path(), &[("harness/presets/preset-1/preset.json", narrow)]);
+    assert!(harness_applies(&LiveFiles, &plugin, data.path(), &created(5, "seed"), "claude-opus-5-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), &created(15, "seed"), "claude-opus-5-5"));
 }
 
 /// The overlay asks its read step and its assembly the same questions: composed from the disk and from the snapshot of
@@ -232,12 +340,12 @@ async fn an_overlay_composed_from_its_reads_is_the_one_read_from_the_disk() {
                 let input = SessionPromptInput { session_id: "s1", provider: "anthropic", model: "claude-sonnet-4-5", ..Default::default() };
                 let reads = FileReads::new(lane);
                 {
-                    let overlay = OverlayFiles::new(&reads, &plugin, &data, preset);
+                    let overlay = OverlayFiles::new(&reads, &plugin, &data, &PresetPin::new(preset));
                     read_session_prompt_files(&input, &PromptPaths { plugin_root: &plugin, data_dir: &data, files: &overlay });
                 }
                 let snapshot = reads.snapshot();
-                let from_disk = OverlayFiles::new(&LiveFiles, &plugin, &data, preset);
-                let from_snapshot = OverlayFiles::new(&snapshot, &plugin, &data, preset);
+                let from_disk = OverlayFiles::new(&LiveFiles, &plugin, &data, &PresetPin::new(preset));
+                let from_snapshot = OverlayFiles::new(&snapshot, &plugin, &data, &PresetPin::new(preset));
                 let disk = (rule_texts(&from_disk, &plugin), from_disk.revision().to_owned());
                 let read = (rule_texts(&from_snapshot, &plugin), from_snapshot.revision().to_owned());
                 results.push((preset, disk, read, snapshot.gap().map(str::to_owned)));
@@ -266,7 +374,7 @@ fn the_active_preset_pins_only_the_models_it_applies_to() {
     write(data.path(), &[("harness/active.json", r#"{"presetId":"freedog"}"#)]);
     assert_eq!(pin("claude-opus-5-5").as_deref(), Some("freedog"));
     let (_, knobs, revision) = harness_pin(&LiveFiles, &plugin, data.path(), harness::LEAD_ROLE, "claude-opus-5-5").expect("pinned");
-    assert_eq!(revision, OverlayFiles::new(&LiveFiles, &plugin, data.path(), harness::FREEDOG).revision(), "the revision of the same preset");
+    assert_eq!(revision, OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new(harness::FREEDOG)).revision(), "the revision of the same preset");
     assert_eq!((knobs.delivery_shell_chars, knobs.idle_auto_clear, knobs.repeat_fail_limit), (Some(24_000), None, Some(3)));
     assert!(knobs.neutral_wording(), "the shipped freedog pin carries the Freedog wording");
     assert_eq!(pin("anthropic-oauth/claude-opus-5-5").as_deref(), Some("freedog"));
@@ -328,7 +436,54 @@ fn a_roles_pin_follows_its_override_and_the_presets_roles() {
 fn a_pinned_preset_applies_only_to_the_models_it_names() {
     let data = tempfile::tempdir().unwrap();
     let plugin = plugin_root();
-    assert!(harness_applies(&LiveFiles, &plugin, data.path(), harness::FREEDOG, "anthropic-oauth/claude-opus-5-5"));
-    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), harness::FREEDOG, "claude-sonnet-4-5"));
-    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), "gone", "claude-opus-5-5"));
+    assert!(harness_applies(&LiveFiles, &plugin, data.path(), &PresetPin::new(harness::FREEDOG), "anthropic-oauth/claude-opus-5-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), &PresetPin::new(harness::FREEDOG), "claude-sonnet-4-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), &PresetPin::new("gone"), "claude-opus-5-5"));
+}
+
+/// A malformed live preset without a last good copy is lost rather than replaced by shipped rules, a plain file under
+/// `harness/archive` does not break archive scanning, and an import archive carrying `presets-moved.json` keeps the old
+/// preset even when `meta.json` is absent.
+#[test]
+fn a_broken_live_preset_is_lost_and_a_plain_archive_file_is_skipped() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    put_live(data.path(), "- First words.");
+    let pin = created(5, "composed");
+    write(data.path(), &[("harness/archive/README.txt", "note")]);
+    assert!(!harness_lost(&LiveFiles, &plugin, data.path(), &pin), "plain file in archive root is skipped");
+    write(data.path(), &[("harness/presets/preset-1/preset.json", "{ not json")]);
+    assert!(harness_lost(&LiveFiles, &plugin, data.path(), &pin), "invalid live preset without lkg is lost");
+
+    let imported = tempfile::tempdir().unwrap();
+    put_live(imported.path(), "- First words.");
+    let folder = imported.path().join("harness/archive/20260110T000000000Z-imp");
+    std::fs::create_dir_all(folder.join("files/harness/presets")).unwrap();
+    std::fs::rename(imported.path().join("harness/presets/preset-1"), folder.join("files/harness/presets/preset-1")).unwrap();
+    write(&folder, &[("presets-moved.json", r#"["preset-1"]"#)]);
+    put_live(imported.path(), "- Second words.");
+    let overlay = OverlayFiles::new(&LiveFiles, &plugin, imported.path(), &pin);
+    assert!(rule_texts(&overlay, &plugin)[0].contains("First words."), "presets-moved.json keeps the archived preset");
+}
+
+/// A conversation pinned before an import of a preset with identical rule text but different `appliesTo` stays bound to the
+/// archived preset both when its creation time is known and when only its content revision is known.
+#[test]
+fn an_import_with_equal_rule_text_and_other_models_does_not_claim_old_pins() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = plugin_root();
+    let opus_only = r#"{"schemaVersion":1,"id":"preset-1","label":"First","base":"mixdog","appliesTo":{"roles":["lead"],"models":["claude-opus-5-5"]}}"#;
+    let astra_only = r#"{"schemaVersion":1,"id":"preset-1","label":"Second","base":"mixdog","appliesTo":{"roles":["lead"],"models":["gpt-6.3-astra"]}}"#;
+    write(data.path(), &[("harness/presets/preset-1/preset.json", opus_only), ("harness/presets/preset-1/rules/shared/00-core.md", "- Same text.\n")]);
+    let first_rev = OverlayFiles::new(&LiveFiles, &plugin, data.path(), &PresetPin::new("preset-1")).revision().to_owned();
+    archive_live(data.path(), "20260110T000000000Z-a", true);
+    write(data.path(), &[("harness/presets/preset-1/preset.json", astra_only), ("harness/presets/preset-1/rules/shared/00-core.md", "- Same text.\n")]);
+
+    let by_time = created(5, &first_rev);
+    assert!(harness_applies(&LiveFiles, &plugin, data.path(), &by_time, "claude-opus-5-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), &by_time, "gpt-6.3-astra"));
+
+    let by_rev = PresetPin { created_at: None, ..by_time };
+    assert!(harness_applies(&LiveFiles, &plugin, data.path(), &by_rev, "claude-opus-5-5"));
+    assert!(!harness_applies(&LiveFiles, &plugin, data.path(), &by_rev, "gpt-6.3-astra"));
 }

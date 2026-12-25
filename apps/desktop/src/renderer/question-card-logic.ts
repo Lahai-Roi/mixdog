@@ -1,4 +1,5 @@
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
+import { attachmentTokens } from './message-attachment-summary';
 
 /** Pure state rules of the ask_user question card. */
 export type QuestionOption = { label: string; description: string };
@@ -84,11 +85,6 @@ const ASK_USER_REPLY_MAX_CHARS = 4000;
 
 type Submit<R> = (content: DesktopPromptContent, options?: DesktopSubmitOptions) => Promise<R>;
 
-/** Plain text (no attachments, not a slash command, within the cap) is an answer. */
-function isPlainAnswer(text: string, attached: boolean): boolean {
-  return Boolean(text) && text.length <= ASK_USER_REPLY_MAX_CHARS && !text.startsWith('/') && !attached;
-}
-
 /** The answer a queued follow-up stands for while a question waits, or null
  *  when it carries attachments or is a slash command. */
 export function queuedPlainAnswer(entry: unknown): string | null {
@@ -97,7 +93,7 @@ export function queuedPlainAnswer(entry: unknown): string | null {
     Array.isArray(value) ? value.some(Boolean) : Boolean(value && Object.values(value as object).some(Boolean));
   if (filled(record.images) || filled(record.pastedImages) || filled(record.pastedTexts)) return null;
   const text = String(record.text ?? '').trim();
-  return isPlainAnswer(text, false) ? text : null;
+  return text && text.length <= ASK_USER_REPLY_MAX_CHARS && !text.startsWith('/') ? text : null;
 }
 
 /** "Steer now" on a queued follow-up while a question waits: the follow-up
@@ -117,33 +113,78 @@ export async function steerQueuedAsAnswer(
   }
 }
 
-/** A message sent while a question waits. Plain text (no attachments, not a
- *  slash command) is the answer itself and is not sent again as a prompt;
- *  anything else dismisses the question, then goes out as a new request.
- *  `tooLong`: the refusal thrown for plain text over the cap instead (a
- *  handed-off session's question, whose message would reach another agent);
- *  the composer keeps the draft and shows its message. */
+/** The words of a message (its attachments' tokens stay in their place), and the message of its attachments alone; none
+ *  when it carries none. */
+function wordsAndAttachments(
+  content: DesktopPromptContent,
+  options?: DesktopSubmitOptions
+): { words: string; attachments: { content: DesktopPromptContent; options?: DesktopSubmitOptions } | null } {
+  const pasted = Object.values(options?.pastedImages ?? {});
+  const parts = typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content;
+  const metadata = new Set(pasted.map((image) => image.metadataText).filter(Boolean));
+  const words = parts
+    .flatMap((part) => (part.type === 'text' && !metadata.has(part.text) ? [part.text] : []))
+    .join('\n')
+    .trim();
+  const attached =
+    pasted.length > 0 ||
+    Object.keys(options?.pastedTexts ?? {}).length > 0 ||
+    parts.some((part) => part.type !== 'text');
+  if (!attached) return { words, attachments: null };
+  const tokens = attachmentTokens(words).join('\n');
+  const { displayText: _words, ...rest } = options ?? {};
+  return {
+    words,
+    attachments: {
+      content:
+        typeof content === 'string'
+          ? tokens
+          : [
+              ...(tokens ? [{ type: 'text' as const, text: tokens }] : []),
+              ...parts.filter((part) => part.type !== 'text' || metadata.has(part.text)),
+            ],
+      options: tokens ? { ...rest, displayText: tokens } : rest,
+    },
+  };
+}
+
+/** A message sent while a question waits is its answer, together with the card's picks, and is not sent again as a
+ *  prompt. What an answer cannot hold follows it as a message: the attachments, or a text over the cap (whole). With
+ *  nothing picked, such a text is no answer: it is refused (thrown: the composer keeps the draft and shows why), and
+ *  attachments alone close the question. An answer that was refused sends nothing. */
 export function questionAwareSubmit<R>(
   submit: Submit<R>,
   answerQuestion: (reply: string) => Promise<unknown>,
   dismissQuestion: () => Promise<unknown>,
-  { tooLong }: { tooLong?: (max: number) => Error } = {}
+  picked: () => boolean,
+  tooLong: (max: number) => string
 ): Submit<R | boolean> {
   return async (content, options) => {
-    const text = typeof content === 'string' ? content.trim() : '';
-    const attached =
-      Object.keys(options?.pastedImages ?? {}).length > 0 || Object.keys(options?.pastedTexts ?? {}).length > 0;
-    if (tooLong && !attached && !text.startsWith('/') && text.length > ASK_USER_REPLY_MAX_CHARS) {
-      throw tooLong(ASK_USER_REPLY_MAX_CHARS);
+    const { words, attachments } = wordsAndAttachments(content, options);
+    const reply = words.length <= ASK_USER_REPLY_MAX_CHARS ? words : '';
+    if (!reply && !picked()) {
+      if (words) throw new Error(tooLong(ASK_USER_REPLY_MAX_CHARS));
+      await dismissQuestion();
+      return submit(content, options);
     }
-    // A reply over the decision's 4000-character cap goes out whole as a
-    // message instead of being cut short as an answer.
-    if (isPlainAnswer(text, attached)) {
-      return (await answerQuestion(text)) === true;
-    }
-    await dismissQuestion();
-    return submit(content, options);
+    if ((await answerQuestion(reply)) !== true) return false;
+    if (!reply) return submit(content, options);
+    return attachments ? submit(attachments.content, attachments.options) : true;
   };
+}
+
+/** The answer a message sent to a handed-off session's question stands for. That session gets an answer's text and
+ *  nothing else, and a message would reach this chat's agent: anything more is refused (thrown: the composer keeps the
+ *  draft and shows why). */
+export function relayedAnswer(
+  content: DesktopPromptContent,
+  options: DesktopSubmitOptions | undefined,
+  refusal: { tooLong: (max: number) => string; notText: () => string }
+): string {
+  const { words, attachments } = wordsAndAttachments(content, options);
+  if (attachments || words.startsWith('/')) throw new Error(refusal.notText());
+  if (words.length > ASK_USER_REPLY_MAX_CHARS) throw new Error(refusal.tooLong(ASK_USER_REPLY_MAX_CHARS));
+  return words;
 }
 
 /** The questions of a `kind: 'question'` approval, or null when malformed. */

@@ -22,7 +22,7 @@ import type { CommandSurface as CommandSurfaceName } from './slash-commands';
 import type { SettingsSection as SettingsViewSection } from './settings/SettingsView';
 import { useBottomPanelState } from './BottomPanel';
 import { desktopFeatureEnabled } from './desktop-feature-config';
-import { DEFAULT_PROBLEMS_PANEL_FILTER, type ProblemsPanelFilter } from './WorkbenchProblems';
+import { DEFAULT_PROBLEMS_PANEL_FILTER, type ProblemsPanelFilter } from './problems-filter';
 import {
   createExtensionsPane,
   createProjectsPane,
@@ -106,29 +106,37 @@ function useSidebarPanelRegistry() {
   };
 }
 
-/** Bottom panel band (≤940px = the width where it becomes an overlay sheet):
- *  hide on shrink, restore the stored wide state on expand. Returns the ref
- *  holding whether the previous render was in the sheet band. */
-function useBottomPanelBandRestore(bottomPanel: ReturnType<typeof useBottomPanelState>, bottomSheetBand: boolean) {
-  const wasBottomSheetBand = useRef(bottomSheetBand);
-  const desktopBottomPanelOpen = useRef(bottomPanel.open);
-  useEffect(() => {
-    // Narrow-band opens are transient, exactly like the drawer's.
-    if (bottomSheetBand || wasBottomSheetBand.current) return;
-    desktopBottomPanelOpen.current = bottomPanel.open;
-  }, [bottomPanel.open, bottomSheetBand]);
-  useEffect(() => {
-    if (wasBottomSheetBand.current === bottomSheetBand) return;
-    wasBottomSheetBand.current = bottomSheetBand;
-    if (bottomSheetBand) {
-      if (bottomPanel.open) bottomPanel.setOpen(false, 'instant');
-      return;
+/** The bottom panel is as the user last left it. The shell closes an open one when the window narrows into the band
+ *  where it is an overlay sheet (≤940px) and when a foldable folds, and opens it again when that is over, unless
+ *  the user opened it himself in between. A phone launch closes it for good. */
+function useBottomPanelReturn(
+  { open, setOpen, setOpenFor }: ReturnType<typeof useBottomPanelState>,
+  paneId: string,
+  band: boolean,
+  phone: boolean
+) {
+  const before = useRef<{ band: boolean; phone: boolean } | null>(null);
+  const closed = useRef<{ by: 'band' | 'phone'; paneId: string } | null>(null);
+  useLayoutEffect(() => {
+    const was = before.current;
+    before.current = { band, phone };
+    if (open) {
+      if (closed.current?.paneId === paneId) closed.current = null;
+      if (phone && !was?.phone) {
+        if (was) closed.current = { by: 'phone', paneId };
+        setOpen(false, 'instant');
+      } else if (was && band && !was.band) {
+        closed.current = { by: 'band', paneId };
+        setOpen(false, 'instant');
+      }
     }
-    if (desktopBottomPanelOpen.current !== bottomPanel.open) {
-      bottomPanel.setOpen(desktopBottomPanelOpen.current, 'instant');
+    const owed = closed.current;
+    if (!owed || !was) return;
+    if (owed.by === 'phone' ? was.phone && !phone : was.band && !band) {
+      closed.current = null;
+      setOpenFor(owed.paneId, true, 'instant');
     }
-  }, [bottomSheetBand, bottomPanel]);
-  return wasBottomSheetBand;
+  }, [open, paneId, band, phone, setOpen, setOpenFor]);
 }
 
 /** Which rail destination (Schedules, Webhooks, Projects) the session-panel
@@ -376,7 +384,7 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
       applySidebarOpen(desktopSidebarOpen.current, 'instant');
     }
   }, [responsiveSidePanels, phoneSurface, applySidebarOpen, bootedNarrow, preferredSidePanelMode]);
-  const wasBottomSheetBand = useBottomPanelBandRestore(bottomPanel, bottomSheetBand);
+  useBottomPanelReturn(bottomPanel, activeBottomPanelPaneId, bottomSheetBand, phoneSurface);
   const {
     mountedSidebarPanels,
     mountSidebarPanel,
@@ -438,7 +446,6 @@ export function useAppShellPanels(activeBottomPanelPaneId: string) {
     toggleBottomPanel,
     toggleSidebar,
     trackSidebarPanelModule,
-    wasBottomSheetBand,
     webhooksOpen,
     wideTouchRemote,
   };

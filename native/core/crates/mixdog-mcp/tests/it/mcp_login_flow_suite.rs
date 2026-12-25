@@ -18,6 +18,7 @@ use mixdog_mcp::oauth::account::AccountMode;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 const AUTH_URL: &str = "https://auth.example/authorize?state=s";
 
@@ -25,6 +26,8 @@ struct Scripted {
     session: LiveLoginSession,
     stored: bool,
     started: Notify,
+    /// The last step, held in the middle when a test gives it: told when it began, and it ends with what it is sent.
+    last_step: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<bool>)>>,
 }
 
 #[async_trait]
@@ -33,8 +36,18 @@ impl LoginBackend for Scripted {
         self.started.notify_one();
         if self.stored { Ok(Started::Connected) } else { Ok(Started::Browser(Box::new(self.session.clone()))) }
     }
-    async fn settle(&self, _: &str, _: AccountMode, _: bool, _: Option<String>) -> (bool, Option<mixdog_mcp::mcp_error_codes::McpFailure>) {
-        (true, None)
+    async fn settle(
+        &self,
+        _: &str,
+        _: AccountMode,
+        _: bool,
+        _: Option<String>,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> (bool, Option<mixdog_mcp::mcp_error_codes::McpFailure>) {
+        let held = self.last_step.lock().unwrap().take();
+        let Some((began, connected)) = held else { return (true, None) };
+        began.send(()).unwrap();
+        (connected.await.unwrap(), None)
     }
     fn open_browser(&self, _: &str) {}
     async fn completed(&self, _: &str) {}
@@ -47,7 +60,7 @@ struct Run {
 }
 
 fn run(stored: bool) -> Run {
-    let backend = Arc::new(Scripted { session: LiveLoginSession::new(LoginState::Starting), stored, started: Notify::new() });
+    let backend = Arc::new(Scripted { session: LiveLoginSession::new(LoginState::Starting), stored, started: Notify::new(), last_step: Default::default() });
     let scoped = Arc::new(MockScopedFeeds::new(MockLimits::default()));
     let logins = Arc::new(McpLogins::new(backend.clone(), Arc::new(LoginFeeds::new(scoped.clone()))));
     Run { backend, logins, scoped }
@@ -123,6 +136,25 @@ async fn a_cancelled_sign_in_is_cancelled_and_can_no_longer_be_completed() {
     assert_eq!(err.message, "MCP OAuth sign-in is no longer pending");
     assert_eq!(err.code, Some(mixdog_mcp::mcp_error_codes::McpErrorCode::LoginNotPending));
     assert!(!run.logins.is_pending("remote"));
+}
+
+/// The sign-in is stored and the server is connecting with it when the cancel comes: one that connects is complete, whatever
+/// was asked meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_the_last_step_is_answered_by_what_the_step_came_to() {
+    for (connects, state) in [(true, "complete"), (false, "cancelled")] {
+        let run = run(false);
+        let (flow_id, _, tap) = pending(&run).await;
+        let ((began_tx, began), (connected, connected_rx)) = (oneshot::channel(), oneshot::channel());
+        *run.backend.last_step.lock().unwrap() = Some((began_tx, connected_rx));
+        run.backend.session.emit(LoginState::Done { account: None });
+        began.await.unwrap();
+        let mut cancel = std::pin::pin!(run.logins.cancel(&flow_id));
+        assert!(futures::poll!(cancel.as_mut()).is_pending(), "the cancel waits for the step that runs");
+        connected.send(connects).unwrap();
+        assert_eq!(cancel.await.unwrap()["state"], state);
+        assert_eq!(until_state(&tap, state).await["flowId"], flow_id.as_str());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

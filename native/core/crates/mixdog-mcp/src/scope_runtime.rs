@@ -32,6 +32,7 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use mixdog_rt::CancellationToken;
 use mixdog_rt::SerialChain;
 use mixdog_rt::TaskClass;
@@ -45,12 +46,15 @@ use crate::hub::close_retired;
 use crate::hub::normalize_scope;
 use crate::server::McpServer;
 use crate::server::ServerState;
+use crate::server::connect_order;
 
 /// One connection operation (`connectConfiguredMcp`'s `reset`, `only`/`enabled`, `reconcile`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Reset,
     Only(String, bool),
+    /// `Only(name, true)` of a server the user asked to restart: also one with calls running, which the restart cuts.
+    Restart(String),
     Reconcile,
 }
 
@@ -101,6 +105,7 @@ fn data_folders(op: &Op, folders: &[(String, PathBuf)]) -> Vec<PathBuf> {
         .filter(|(name, _)| match op {
             Op::Reset | Op::Reconcile => true,
             Op::Only(only, enabled) => *enabled && name == only,
+            Op::Restart(only) => name == only,
         })
         .map(|(_, folder)| folder.clone())
         .collect()
@@ -219,6 +224,15 @@ struct Table {
 
 /// The owner of the runtime scope: the daemon itself, which never releases it.
 const RUNTIME_OWNER: &str = "runtime";
+
+/// When an operation was asked for.
+#[derive(Clone, Copy)]
+struct Requested {
+    /// Its scope's generation then: a newer one voids it.
+    generation: u64,
+    /// The [`connect_order`] of its request.
+    asked: u64,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -436,7 +450,7 @@ impl ScopeRuntime {
     /// ([`FirstConnect`]), as Node keeps the runtime and records the failed connect.
     async fn first_connect(&self, cell: &Arc<Cell>, generation: u64) {
         let mut settling = FirstConnect { cell, returned: false };
-        self.run_cell(cell, &Op::Reset, generation).await;
+        self.run_cell(cell, &Op::Reset, Requested { generation, asked: connect_order() }).await;
         settling.returned = true;
     }
 
@@ -515,7 +529,7 @@ impl ScopeRuntime {
         let _pending = PendingConnect::begin(&cell);
         Self::ready(&cell).await;
         let Some(generation) = self.requested(&cell, &op) else { return };
-        self.run_cell(&cell, &op, generation).await;
+        self.run_cell(&cell, &op, Requested { generation, asked: connect_order() }).await;
     }
 
     /// `onCwdChanged` (`boot/infrastructure.mjs:299`): the session of `scope` now works in `cwd`.
@@ -533,20 +547,48 @@ impl ScopeRuntime {
     /// (the caller's runtime and Node's fan-out to the process's other runtimes alike). The tasks,
     /// for whoever waits. No scope open: nothing connects.
     pub fn fan_out(self: &Arc<Self>, op: &Op) -> Vec<JoinHandle<()>> {
+        self.fan_out_asked(op, connect_order())
+    }
+
+    /// [`fan_out`](Self::fan_out) of one operation of a request made at `asked` ([`connect_order`]), which may take several: a
+    /// server that does not come up is started once for it.
+    pub(crate) fn fan_out_asked(self: &Arc<Self>, op: &Op, asked: u64) -> Vec<JoinHandle<()>> {
         let cells: Vec<Arc<Cell>> = lock(&self.table).cells.values().cloned().collect();
         cells
             .into_iter()
             .filter_map(|cell| {
                 let pending = PendingConnect::begin(&cell);
-                let generation = self.requested(&cell, op)?;
+                let requested = Requested { generation: self.requested(&cell, op)?, asked };
                 let (runtime, op) = (Arc::clone(self), op.clone());
                 Some(mixdog_rt::spawn("mcp.scope.fan-out", TaskClass::Work, async move {
                     let _pending = pending;
                     Self::ready(&cell).await;
-                    runtime.run_cell(&cell, &op, generation).await;
+                    runtime.run_cell(&cell, &op, requested).await;
                 }))
             })
             .collect()
+    }
+
+    /// A turn begins in `scope`: its servers that never connected are asked once more ([`McpHub::retry_unconnected`]), and
+    /// the turn does not wait for them: one that comes up joins as a server that was slow to connect does.
+    pub fn turn_begins(&self, scope: &str) {
+        if let Some(cell) = self.cell(scope).filter(|cell| *cell.pending.borrow() == 0) {
+            self.hub.retry_unconnected(&cell.scope);
+        }
+    }
+
+    /// The part of an explicit reconnect (of server `only`, or of every one) that no scope's own operation does: a server
+    /// several scopes hold is restarted once for all of them. `cut`: see [`McpServer::restart`]. A reconnect of every server
+    /// that cuts no call is this and a reconcile, so it restarts what one scope holds as well.
+    pub async fn restart(&self, only: Option<&str>, cut: bool) {
+        let alone = only.is_none() && !cut;
+        let held = self.hub.held().into_iter().filter(|(server, scopes)| only.is_none_or(|name| server.name() == name) && (alone || *scopes > 1));
+        let servers: Vec<_> = held.flat_map(|(server, _)| server.account_servers().into_iter().chain([server])).collect();
+        futures::future::join_all(servers.into_iter().map(|server| {
+            let bounded = server.start_is_bounded();
+            Self::connecting(bounded, async move { server.restart(cut).await })
+        }))
+        .await;
     }
 
     /// Whether an operation requested at `generation` still stands.
@@ -554,13 +596,13 @@ impl ScopeRuntime {
         !self.hub.is_released(scope) && self.hub.generation(scope) == generation
     }
 
-    async fn run_cell(&self, cell: &Cell, op: &Op, generation: u64) {
+    async fn run_cell(&self, cell: &Cell, op: &Op, requested: Requested) {
         let _turn = cell.turns.acquire().await;
-        if !self.stands(&cell.scope, generation) {
+        if !self.stands(&cell.scope, requested.generation) {
             return;
         }
         let only = match op {
-            Op::Only(name, _) => Some(name.as_str()),
+            Op::Only(name, _) | Op::Restart(name) => Some(name.as_str()),
             _ => None,
         };
         #[cfg(feature = "test-support")]
@@ -578,40 +620,42 @@ impl ScopeRuntime {
             let failed = self.configs.make_data_folders(folders).await;
             block_failed(&mut resolved.configs, &resolved.data_folders, &failed);
         }
-        self.connect(&cell.scope, generation, op, resolved).await;
+        self.connect(&cell.scope, requested, op, resolved).await;
         #[cfg(feature = "test-support")]
         if let Some(watch) = &watch {
             watch.connected(&cell.scope, op);
         }
         // An operation that was applied (not voided) puts the scope as its configuration asks.
-        if self.stands(&cell.scope, generation) {
+        if self.stands(&cell.scope, requested.generation) {
             *lock(&cell.failure) = None;
         }
     }
 
     /// `op` on the servers of `scope`; every change goes through [`McpHub::apply_at_tracked`], so a release
     /// or a newer full connect during the awaits above and below voids the rest.
-    async fn connect(&self, scope: &str, generation: u64, op: &Op, resolved: Resolved) {
+    async fn connect(&self, scope: &str, requested: Requested, op: &Op, resolved: Resolved) {
         let Resolved { mut configs, targets, .. } = resolved;
+        let Requested { generation, asked } = requested;
         match op {
             Op::Reset => {
-                let Some(work) = self.hub.apply_at_tracked(scope, generation, Vec::new(), &|_| true) else { return };
+                let Some(work) = self.hub.apply_at_tracked(scope, generation, Vec::new(), &|_| true, asked) else { return };
                 Self::closed(work.closing).await;
                 let names: Vec<String> = configs.iter().filter(|c| c.enabled).map(|c| c.name.clone()).collect();
-                if let Some(replacement) = self.hub.apply_after_at(scope, generation, configs, &|_| true, &work.previous) {
+                if let Some(replacement) = self.hub.apply_after_at(scope, generation, configs, &|_| true, asked, &work.previous) {
                     tokio::join!(Self::closed(replacement.closing), Self::settled(self.awaited(scope, &names)));
                 }
             }
             Op::Reconcile => {
-                let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|_| true) else { return };
+                let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|_| true, asked) else { return };
                 tokio::join!(Self::closed(work.closing), Self::started(work.starting));
             }
-            Op::Only(_, enabled) => {
-                if !*enabled {
+            Op::Only(..) | Op::Restart(_) => {
+                let cut = matches!(op, Op::Restart(_));
+                if matches!(op, Op::Only(_, false)) {
                     // Turning off one account changes its connector's private connections;
                     // the connector remains live while its configuration has enabled accounts.
                     configs.retain(|c| !targets.contains(&c.name) || (!c.accounts.is_empty() && c.enabled));
-                    if let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|_| false) {
+                    if let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|_| false, asked) {
                         tokio::join!(Self::closed(work.closing), Self::settled(self.awaited(scope, &targets)));
                     }
                     return;
@@ -623,7 +667,7 @@ impl ScopeRuntime {
                     .filter(|s| configs.iter().any(|c| c.name == s.name() && c == s.config()) && !matches!(&*s.state(), ServerState::Failed { .. }))
                     .collect();
                 // The toggle connects its own servers only (`reconnectSingleMcpServer`).
-                let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|name| targets.iter().any(|t| t == name)) else { return };
+                let Some(work) = self.hub.apply_at_tracked(scope, generation, configs, &|name| targets.iter().any(|t| t == name), asked) else { return };
                 let waits = self.awaited(scope, &targets);
                 // A connection keeps the sign-in it was opened as. After a sign-out or another account's sign-in, every
                 // server of the scope that holds a connection of the old one, ready or still opening, lets it go: an
@@ -637,17 +681,34 @@ impl ScopeRuntime {
                     .filter(|server| server.sign_in_replaced() && !kept.iter().any(|kept| Arc::ptr_eq(kept, server)))
                     .collect();
                 for server in replaced {
-                    server.leave_replaced_sign_in().await;
+                    Self::connecting(server.start_is_bounded(), async move { server.leave_replaced_sign_in().await }).await;
                 }
                 // A connection another scope shares is not restarted: `reconnectSingleMcpServer` gives up only this
                 // scope's use of it and adopts it again (`_closeServer`, `connectServer`, mcp/client.mjs:1367-1374, 1425-1426).
+                // One whose calls the user did not ask to cut stays as well.
                 for server in kept {
-                    if self.hub.server_in(scope, server.name()).is_some_and(|now| Arc::ptr_eq(&now, &server)) && !self.hub.held_elsewhere(scope, &server) {
-                        let _ = server.reconnect().await;
+                    if self.hub.server_in(scope, server.name()).is_some_and(|now| Arc::ptr_eq(&now, &server))
+                        && !self.hub.held_elsewhere(scope, &server)
+                        && (cut || !server.busy())
+                    {
+                        let bounded = server.start_is_bounded();
+                        Self::connecting(bounded, async move { drop(server.reconnect().await) }).await;
                     }
                 }
                 tokio::join!(Self::closed(work.closing), Self::settled(waits));
             }
+        }
+    }
+
+    /// Waits for `connect`, unless no limit ends it: that one goes on by itself once it began, as a wait for it would keep the
+    /// scope's later operations, the one that switches the server off included.
+    async fn connecting(bounded: bool, connect: impl Future<Output = ()> + Send + 'static) {
+        if bounded {
+            return connect.await;
+        }
+        let mut connect = Box::pin(connect);
+        if connect.as_mut().now_or_never().is_none() {
+            drop(mixdog_rt::spawn("mcp.scope.connect", TaskClass::Work, connect));
         }
     }
 
@@ -666,29 +727,29 @@ impl ScopeRuntime {
     }
 
     /// The servers of `names` of `scope` an operation waits for ([`Self::settled`]), read as its apply left them: each
-    /// with whether its connection had ended by itself, which only a shared one the apply connects again in place has.
-    fn awaited(&self, scope: &str, names: &[String]) -> Vec<(Arc<McpServer>, bool)> {
+    /// with the start the apply scheduled for it. Until that start begins, a server connected again in place still shows
+    /// the failure it is started for.
+    fn awaited(&self, scope: &str, names: &[String]) -> Vec<(Arc<McpServer>, Option<CancellationToken>)> {
         names
             .iter()
             .filter_map(|name| self.hub.server_in(scope, name))
             .map(|server| {
-                let in_place = server.is_dead();
-                (server, in_place)
+                let start = server.scheduled_start();
+                (server, start)
             })
             .collect()
     }
 
-    /// Waits until every one of `servers` ([`Self::awaited`]) stopped starting; one the apply connects again in place,
-    /// until that connect settled. One that went ready and died after it was read is connected again by nothing, and
-    /// ends its wait once failed.
-    async fn settled(servers: Vec<(Arc<McpServer>, bool)>) {
-        for (server, in_place) in servers {
-            let mut rx = server.subscribe();
-            let done = rx.wait_for(|s| match &**s {
-                ServerState::Starting => false,
-                ServerState::Failed { .. } => !(in_place && server.is_dead()),
-                _ => true,
-            });
+    /// Waits until every one of `servers` ([`Self::awaited`]) stopped starting. One that went ready and died after it was
+    /// read is connected again by nothing, and ends its wait once failed.
+    async fn settled(servers: Vec<(Arc<McpServer>, Option<CancellationToken>)>) {
+        for (server, start) in servers {
+            let done = async {
+                if let Some(start) = start {
+                    start.cancelled().await;
+                }
+                let _ = server.subscribe().wait_for(|state| !matches!(**state, ServerState::Starting)).await;
+            };
             if let Some(budget) = server.config().startup_timeout {
                 let _ = mixdog_rt::time::timeout(budget + Duration::from_secs(5), done).await;
             }

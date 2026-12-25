@@ -43,6 +43,8 @@ const tab = (selection) => ({
  *  closing tab is read from (none focused by default); every session the
  *  actions open is recorded in `opened`, and the tab keys of every render in
  *  `renders`. */
+const setSessionListFailed = () => {};
+
 async function fixture(t, { cached = [], listed, tabs, leaves = [], focusedLeafId = '' }) {
   window.localStorage.clear();
   purgedPreviews.length = 0;
@@ -97,6 +99,7 @@ async function fixture(t, { cached = [], listed, tabs, leaves = [], focusedLeafI
       setTabs,
       refreshSessions: catalog.refreshSessions,
       setSessionCatalogReady,
+      setSessionListFailed,
       closePaneTab,
     });
     useAppSessionActions({
@@ -558,6 +561,7 @@ test('the catalog first renders as ready with the host list, also when a push al
           setTabs() {},
           refreshSessions: catalog.refreshSessions,
           setSessionCatalogReady: setReady,
+          setSessionListFailed,
           closePaneTab() {},
         });
         if (ready) resolve(catalog.sessions.map(({ id }) => id));

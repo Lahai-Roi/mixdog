@@ -84,6 +84,12 @@ pub(crate) enum Ctl {
         submissions: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Vec<super::stop::StopWait>>,
     },
+    /// A cancelled agent task is about to stop `turn`: the prompts a person typed behind it are held as a user Stop holds them
+    /// ([`HELD_BY_STOP`]), and wait for that person. Answers their durable-only waiters, none when `turn` runs no more.
+    HoldTyped {
+        turn: TurnId,
+        reply: tokio::sync::oneshot::Sender<Vec<super::stop::StopWait>>,
+    },
     /// `turn/steer`: the queued prompt is prioritized (front of the queue, priority `now`, a drain kicked), and the
     /// entries pushed into the active run's steer queue are taken.
     Prioritize {
@@ -127,15 +133,15 @@ pub(crate) enum Ctl {
     Shutdown(tokio::sync::oneshot::Sender<futures::future::BoxFuture<'static, ()>>),
     /// `thread/delete`'s close (`closeSession(id, reason)`): the thread takes no more work, its
     /// pending approvals are resolved, a running turn is aborted with `reason`; `closed`
-    /// answers once the turn ended. With `idle`, a running turn or queued input refuses
-    /// instead (`busy`, `queued`) and nothing changes. Then the header change `mark` carries is
+    /// answers once the turn ended. What `spare` names refuses instead (a running turn `busy`, queued
+    /// input `queued`, a favorite `favorite`) and nothing changes. Then the header change `mark` carries is
     /// appended (the delete mark `{deleted: true}`, or an idle close's tombstone), `marked`
     /// answering at its ack, and the actor stops; a dropped `mark` stops it unmarked. A `guard` is rechecked here, on the actor, before anything is closed
     /// (`changed` refuses): Node hands `treeChanged` to the delete and asks it again inside
     /// the destructive step.
     Delete {
         abort: mixdog_agent::cancel::Abort,
-        idle: bool,
+        spare: Spare,
         guard: Option<DeleteGuard>,
         closed: tokio::sync::oneshot::Sender<Result<(), &'static str>>,
         mark: tokio::sync::oneshot::Receiver<serde_json::Map<String, serde_json::Value>>,
@@ -188,6 +194,16 @@ pub(crate) enum BusyStop {
     Idle,
     /// Something is under way that has no owner to cancel (the named stage).
     Unstoppable(&'static str),
+}
+
+/// The sessions a delete's close leaves as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spare {
+    Nothing,
+    /// One at work: a turn that has not settled, or queued input.
+    Work,
+    /// One at work, or a favorite.
+    WorkAndFavorites,
 }
 
 /// What a retention delete re-asks under the thread's own admission: the thread must still be
@@ -482,6 +498,8 @@ pub(crate) struct ControlCell {
     pub queue_holds_work: std::sync::atomic::AtomicBool,
     /// True while a pending undo operation locks this thread against new mutations and deletes.
     pub undo_blocking: std::sync::atomic::AtomicBool,
+    /// The thread's log is damaged and not repaired yet: a person's next message repairs it first (`SessionHandle::repair`).
+    pub repairable: std::sync::atomic::AtomicBool,
     /// Node's `state.busy` (a turn runs or starts) and `state.commandBusy` (a compaction runs), as
     /// the actor last stepped: what the desktop host counts as the session working.
     pub ui_busy: std::sync::atomic::AtomicBool,

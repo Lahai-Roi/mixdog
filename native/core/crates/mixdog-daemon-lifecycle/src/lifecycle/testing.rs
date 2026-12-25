@@ -41,6 +41,7 @@ pub struct Recorder {
     /// Runs inside the stop step, after publishing the simulated manager result.
     pub after_managed_drain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub managed_drain: super::ManagedDrain,
+    pub terminal_programs: Mutex<Option<Vec<String>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -110,6 +111,9 @@ impl CorePort for Recorder {
         if let Some(hook) = lock(&self.on_cut).as_mut() {
             hook();
         }
+    }
+    fn terminal_programs(&self) -> Option<Vec<String>> {
+        lock(&self.terminal_programs).clone()
     }
     fn release_decision(&self, pid: u32) {
         self.note(format!("release_decision:{pid}"));

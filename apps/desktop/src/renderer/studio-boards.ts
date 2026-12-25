@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { t } from './i18n';
 import { sectionStoreFor } from './section-store';
+import { registerStudioBoardsTitle } from './studio-board-title';
 import { callCapability, type StudioApi } from './studio-support';
 
 // Studio boards: user-named collections of results, kept by the runtime's
@@ -209,3 +210,11 @@ export function onStudioAssetsMoved(listener: (ids: readonly string[], boardId: 
   movedListeners.add(listener);
   return () => movedListeners.delete(listener);
 }
+
+registerStudioBoardsTitle({
+  subscribe,
+  snapshot,
+  refresh: () => {
+    void refreshStudioBoards(window.mixdogDesktop, { join: true }).catch(() => {});
+  },
+});

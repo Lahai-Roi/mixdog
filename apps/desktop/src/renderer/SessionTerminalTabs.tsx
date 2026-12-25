@@ -14,12 +14,14 @@ import {
   closeSessionTerminalTab,
   getSessionTerminalTabs,
   followSessionTerminalRoot,
+  holdShownSessionTerminal,
   openSessionTerminalTab,
   renameSessionTerminalTab,
   selectSessionTerminalTab,
   subscribeSessionTerminalTabs,
   takePendingTerminalInput,
   type SessionTerminalTab,
+  terminalReplaced,
   terminalRootLabel,
 } from './session-terminal-tabs';
 import { requestTerminalFocus } from './terminal-command-request';
@@ -325,6 +327,7 @@ export function SessionTerminalTabs({
     () => (engaged && state.activeId ? holdTerminalFocus(state.activeId) : undefined),
     [engaged, state.activeId]
   );
+  useEffect(() => (active ? holdShownSessionTerminal(sessionId) : undefined), [active, sessionId]);
   const strip = useRef<HTMLDivElement | null>(null);
   const followedRoot = useRef<string | null>(null);
   const hasTabs = state.tabs.length > 0;
@@ -413,7 +416,8 @@ export function SessionTerminalTabs({
           onSelect: () => {
             takePendingTerminalInput(id);
             selectSessionTerminalTab(sessionId, id);
-            setRestartingId(id);
+            // Nothing of this tab's is left to restart: its pane goes on with the other device's terminal.
+            if (!terminalReplaced(id)) setRestartingId(id);
             requestTerminalFocus(sessionId, id);
           },
         },

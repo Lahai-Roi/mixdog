@@ -245,6 +245,7 @@ impl RecoveryRig {
             windows,
             powershell,
             warm_standby: false,
+            task_id: |_, call| format!("task-{call}"),
             now_ms: Arc::new(|| 1_700_000_000_000),
         });
         let tool = ShellTool::new(runtime);
@@ -1231,6 +1232,50 @@ async fn acceptance_5_edit_shell_edit_and_outliving_child() {
     }
 }
 
+/// Undo takes back everything the turn's record holds, the user's own saves among it: the card and the rewind preview
+/// say which files the file tools do not account for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_card_and_the_rewind_preview_tell_tool_edits_from_other_changes() {
+    let rig = RecoveryRig::new_seeded_git("change-origin", &[("tool.txt", b"t0\n"), ("other.txt", b"o0\n"), ("both.txt", b"b0\n")]);
+    let token = rig.begin("s1", "cp-origin").await;
+    rig.wait_start_capture_done("s1").await;
+    let edit = |rel: &str, before: &[u8], after: &[u8]| {
+        rig.write_bytes(rel, after);
+        CallChange {
+            path: plain(&rig.ws.join(rel)),
+            new_path: None,
+            before: ReviewContent::bytes(before.to_vec()),
+            after: ReviewContent::bytes(after.to_vec()),
+        }
+    };
+    let edits = vec![edit("tool.txt", b"t0\n", b"t1\n"), edit("both.txt", b"b0\n", b"b1\n")];
+    rig.review.record_call("c1", "s1", &rig.ws_text, edits).await;
+    rig.write_bytes("both.txt", b"b1 saved by hand\n");
+    rig.write_bytes("other.txt", b"o1 saved by hand\n");
+    rig.review.note_change(None);
+    rig.seal("s1", &token).await;
+
+    let listed = rig.changes("s1", "cp-origin").await;
+    let card: BTreeMap<&str, (bool, bool)> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), (f["outsideTools"] == json!(true), f["mixedWithToolEdit"] == json!(true))))
+        .collect();
+    let expected = BTreeMap::from([("both.txt", (false, true)), ("other.txt", (true, false)), ("tool.txt", (false, false))]);
+    assert_eq!(card, expected, "{listed:?}");
+
+    let checkpoints = vec![UndoToPointCheckpoint { checkpoint_id: "cp-origin".into(), owner_session_id: Some("s1".into()) }];
+    let preview = rig
+        .review
+        .preview_undo_to_point(UndoToPointPreviewRequest { session_id: "s1".into(), worktree_root: Some(rig.ws_text.clone()), checkpoints })
+        .await
+        .expect("preview");
+    let rewind: BTreeMap<&str, (bool, bool)> =
+        preview.checkpoints[0].files.iter().map(|f| (f.path.as_str(), (f.outside_tools, f.mixed_with_tool_edit))).collect();
+    assert_eq!(rewind, expected, "{preview:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acceptance_5_whole_subtree_deletion_and_multi_turn_undo() {
     // 5d. Whole-subtree deletion + undo + reapply.
@@ -1361,12 +1406,10 @@ async fn acceptance_5_whole_subtree_deletion_and_multi_turn_undo() {
 fn removal_reconciliation_requires_a_missing_parent_not_a_failed_walk() {
     let dir = tempfile::tempdir().unwrap();
     let root = super::recovery_fs::capture_root(&plain(&dir.path().canonicalize().unwrap()), "tracked").unwrap();
-    let removed = || {
-        super::recovery_fs::reconcile_intent_path_on_disk(&root, "parent/created.txt", Some(("before", 6, 0)), None, None, None, None, false, 1024)
-    };
-    assert!(removed());
+    let removed = || super::recovery_fs::reconcile_intent_path_on_disk(&root, "parent/created.txt", Some(("before", 6, 0)), None, None, None, None, 1024);
+    assert_eq!(removed(), super::recovery_fs::IntentPathOnDisk::Landed);
     std::fs::write(dir.path().join("parent"), b"not a directory").unwrap();
-    assert!(!removed());
+    assert_eq!(removed(), super::recovery_fs::IntentPathOnDisk::Unsettled);
 }
 
 /// A restarted review over a data folder where a card undo of `s1` left its intent journal behind.
@@ -1471,6 +1514,400 @@ mod acceptance_5_crash_at_each_publication_boundary_and_second_undo_idempotent {
     async fn after_record_update_before_intent_cleanup() {
         crash_then_retry(5, RecoveryCrashPoint::AfterRecordUpdateBeforeIntentCleanup).await;
     }
+}
+
+/// A sealed turn of shell changes (`a.txt` modified, `b.txt` deleted) whose undo stopped with `a.txt` moved aside, the
+/// app restarted since.
+#[cfg(windows)]
+async fn undo_interrupted_with_a_file_moved_aside(cp: &str) -> (RecoveryRig, PathBuf) {
+    let rig = RecoveryRig::new_seeded_git("recovery-crash-ab", &[("a.txt", b"a-orig\n"), ("b.txt", b"b-orig\n")]);
+    let token = rig.begin("s1", cp).await;
+    rig.wait_start_capture_done("s1").await;
+    rig.write_bytes("a.txt", b"a-shell\n");
+    std::fs::remove_file(rig.ws.join("b.txt")).unwrap();
+    rig.review.note_change(Some(&[rig.ws_text.clone()]));
+    rig.seal("s1", &token).await;
+    interrupt_the_undo_of(rig, cp).await
+}
+
+#[cfg(windows)]
+async fn interrupt_the_undo_of(mut rig: RecoveryRig, cp: &str) -> (RecoveryRig, PathBuf) {
+    rig.review.set_recovery_test_hooks(Some(Arc::new(RecoveryTestHooks {
+        crash_at: std::sync::Mutex::new(Some(RecoveryCrashPoint::BetweenDisplaceAndPlace)),
+        ..Default::default()
+    })));
+    let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+    assert!(rig.review.revert_turn_changes("s1", cp, None, rev).await.is_err());
+    assert!(rig.read_bytes("a.txt").is_none(), "the undo stopped with a.txt moved aside");
+    rig.restart().await;
+    let journal = super::recovery::recovery_intent_path(rig.review.store().root(), "s1", cp);
+    assert!(journal.is_file());
+    (rig, journal)
+}
+
+fn moved_aside(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".mixdog-rec-")).collect()
+}
+
+/// The one file an interrupted undo moved out of its place.
+#[cfg(windows)]
+fn displaced(dir: &Path) -> String {
+    let aside: Vec<String> = moved_aside(dir).into_iter().filter(|n| n.ends_with("-disp.tmp")).collect();
+    let [aside] = aside.as_slice() else { panic!("{aside:?}") };
+    aside.clone()
+}
+
+/// Keeps another program's hand on `path`: others may read it, not rename, replace or delete it (FILE_SHARE_READ).
+#[cfg(windows)]
+fn held_open(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap()
+}
+
+/// The folder is away at the next start (an unplugged drive): the interrupted undo is not forgotten, and the file it moved
+/// aside is back once the folder is, whether a card or a turn in that folder asks first. A turn does not count it as changed.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_undo_waits_for_its_folder_to_return() {
+    for first in ["card", "turn", "turn after a restart"] {
+        let cp = "cp-away";
+        let (mut rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+        let away = rig.ws.with_file_name("ws-away");
+        std::fs::rename(&rig.ws, &away).unwrap();
+
+        let _ = rig.changes("s1", cp).await;
+        assert!(journal.is_file(), "a folder that is away keeps its journal");
+        rig.restart().await;
+        let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+        let refused = parse_undo_result(&rig.review.revert_turn_changes("s1", cp, None, rev).await.unwrap());
+        assert_eq!(refused.status, TurnUndoSummaryStatus::Unchanged, "{refused:?}");
+        assert!(journal.is_file(), "an undo asked for meanwhile keeps the journal");
+
+        std::fs::rename(&away, &rig.ws).unwrap();
+        if first == "turn after a restart" {
+            rig.restart().await;
+        }
+        let turn = if first == "card" { None } else { Some(rig.begin("s2", "cp-other").await) };
+        if turn.is_none() {
+            let _ = rig.changes("s1", cp).await;
+        }
+        assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()), "{first}");
+        assert!(moved_aside(&rig.ws).is_empty(), "{first}: {:?}", moved_aside(&rig.ws));
+        assert!(!journal.exists(), "{first}");
+
+        if let Some(token) = turn {
+            rig.seal("s2", &token).await;
+            assert_eq!(rig.changes("s2", "cp-other").await["status"], json!("none"), "{first}");
+        } else {
+            let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+            let undone = parse_undo_result(&rig.review.revert_turn_changes("s1", cp, None, rev).await.unwrap());
+            assert_eq!(undone.status, TurnUndoSummaryStatus::Complete, "{undone:?}");
+            assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-orig\n".as_slice()));
+        }
+    }
+}
+
+/// A file moved aside that another program holds stays in the journal: an undo names it and restores the rest, and it is
+/// back once it is free.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_moved_aside_and_held_is_named_until_it_can_be_put_back() {
+    let cp = "cp-held";
+    let (rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+    let aside = displaced(&rig.ws);
+    let held = held_open(&rig.ws.join(&aside));
+
+    let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+    let partial = parse_undo_result(&rig.review.revert_turn_changes("s1", cp, None, rev).await.unwrap());
+    let a = find_outcome(&partial, "a.txt");
+    assert_eq!(a.status, TurnUndoPathStatus::LeftUntouchedConflict, "{a:?}");
+    assert!(a.detail.as_deref().is_some_and(|d| d.contains(aside.as_str())), "{a:?}");
+    assert_eq!(find_outcome(&partial, "b.txt").status, TurnUndoPathStatus::RestoredInPlace);
+    assert_eq!(rig.read_bytes("b.txt").as_deref(), Some(b"b-orig\n".as_slice()));
+    assert!(journal.is_file(), "the finished undo of b.txt keeps the row of a.txt");
+
+    drop(held);
+    let _ = rig.changes("s1", cp).await;
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()));
+    assert!(moved_aside(&rig.ws).is_empty(), "{:?}", moved_aside(&rig.ws));
+    assert!(!journal.exists());
+}
+
+/// While a turn runs in the folder a file moved aside stays aside: put back, it would be the turn's change, and undoing the
+/// turn would remove it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_moved_aside_is_not_put_back_during_a_turn_in_its_folder() {
+    let cp = "cp-turn";
+    let (rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+    let held = held_open(&rig.ws.join(displaced(&rig.ws)));
+    let token = rig.begin("s2", "cp-other").await;
+    rig.wait_start_capture_done("s2").await;
+    drop(held);
+
+    let _ = rig.changes("s1", cp).await;
+    assert_eq!(rig.read_bytes("a.txt"), None);
+    assert!(journal.is_file());
+    rig.seal("s2", &token).await;
+    assert_eq!(rig.changes("s2", "cp-other").await["status"], json!("none"));
+
+    let _ = rig.changes("s1", cp).await;
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()));
+    assert!(!journal.exists());
+}
+
+/// A rewind leaves a file an interrupted undo holds alone: missing from its place, it was not deleted by the user.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewind_does_not_take_a_file_moved_aside_for_a_deleted_one() {
+    let cp = "cp-rewind";
+    let (rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+    let aside = displaced(&rig.ws);
+    let held = held_open(&rig.ws.join(&aside));
+
+    let checkpoints = vec![UndoToPointCheckpoint { checkpoint_id: cp.into(), owner_session_id: None }];
+    let request = UndoToPointPreviewRequest { session_id: "s1".into(), worktree_root: None, checkpoints: checkpoints.clone() };
+    let preview = rig.review.preview_undo_to_point(request).await.unwrap();
+    let file = |path: &str| preview.checkpoints[0].files.iter().find(|f| f.path == path).unwrap();
+    assert_eq!(file("a.txt").state, UndoPreviewFileState::NotRevertable, "{preview:?}");
+    assert!(file("a.txt").detail.as_deref().is_some_and(|d| d.contains(aside.as_str())), "{preview:?}");
+    assert_eq!(file("b.txt").state, UndoPreviewFileState::Revertable, "{preview:?}");
+
+    let request = UndoToPointPrepareRequest {
+        operation_id: "op-held".into(),
+        session_id: "s1".into(),
+        checkpoints,
+        worktree_root: None,
+        force_all_modified: true,
+        force_paths: Vec::new(),
+    };
+    let prepared = rig.review.prepare_undo_to_point(request).await.unwrap();
+    assert_eq!(prepared.excluded.iter().map(|r| r.path.as_deref()).collect::<Vec<_>>(), [Some("a.txt")]);
+    rig.review.install_undo_to_point("s1", "op-held").await.unwrap();
+    rig.review.reclaim_undo_to_point("s1", "op-held", UndoReclaimTarget::Committed).await.unwrap();
+    assert_eq!(rig.read_bytes("a.txt"), None);
+    assert_eq!(rig.read_bytes("b.txt").as_deref(), Some(b"b-orig\n".as_slice()));
+
+    drop(held);
+    let _ = rig.changes("s1", cp).await;
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()));
+    assert!(!journal.exists());
+}
+
+/// The undo of another conversation's turn leaves the place of a file moved aside empty too.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_undo_of_another_turn_does_not_fill_the_place_of_a_file_moved_aside() {
+    let rig = RecoveryRig::new_seeded_git("recovery-crash-ab", &[("a.txt", b"a-orig\n"), ("b.txt", b"b-orig\n")]);
+    for (session, cp, text) in [("s2", "cp-earlier", "a-earlier\n"), ("s1", "cp-later", "a-shell\n")] {
+        let token = rig.begin(session, cp).await;
+        rig.wait_start_capture_done(session).await;
+        rig.write_bytes("a.txt", text.as_bytes());
+        rig.review.note_change(Some(&[rig.ws_text.clone()]));
+        rig.seal(session, &token).await;
+    }
+    let (rig, journal) = interrupt_the_undo_of(rig, "cp-later").await;
+    let aside = displaced(&rig.ws);
+    let held = held_open(&rig.ws.join(&aside));
+
+    let rev = rig.changes("s2", "cp-earlier").await["revision"].as_f64().unwrap();
+    let undone = parse_undo_result(&rig.review.revert_turn_changes("s2", "cp-earlier", None, rev).await.unwrap());
+    let a = find_outcome(&undone, "a.txt");
+    assert_eq!(a.status, TurnUndoPathStatus::LeftUntouchedConflict, "{a:?}");
+    assert!(a.detail.as_deref().is_some_and(|d| d.contains(aside.as_str())), "{a:?}");
+    assert_eq!(rig.read_bytes("a.txt"), None);
+    drop(held);
+    assert!(journal.is_file());
+}
+
+/// The undo of a turn of `s1` stopped with `a.txt` moved aside and held by another program. Once that lets go, `ask` for an
+/// earlier turn of `session` puts the file back; nobody asks for the interrupted one again.
+#[cfg(windows)]
+async fn a_file_moved_aside_is_put_back_by(session: &str, ask: &str) {
+    let rig = RecoveryRig::new_seeded_git("recovery-crash-ab", &[("a.txt", b"a-orig\n"), ("b.txt", b"b-orig\n")]);
+    let cp = "cp-earlier";
+    for (session, cp, text) in [(session, cp, "a-earlier\n"), ("s1", "cp-later", "a-shell\n")] {
+        let token = rig.begin(session, cp).await;
+        rig.wait_start_capture_done(session).await;
+        rig.write_bytes("a.txt", text.as_bytes());
+        rig.review.note_change(Some(&[rig.ws_text.clone()]));
+        rig.seal(session, &token).await;
+    }
+    let (rig, journal) = interrupt_the_undo_of(rig, "cp-later").await;
+    let held = held_open(&rig.ws.join(displaced(&rig.ws)));
+    let unreadable = (ask == "undo after an unread journal").then(|| open_unreadable(&journal));
+    let rev = rig.changes(session, cp).await["revision"].as_f64().unwrap();
+    assert_eq!(rig.read_bytes("a.txt"), None, "{session} {ask}: still held");
+    if ask == "undo after the other session is deleted" {
+        rig.review.purge_session_checkpoints("s1").await.unwrap();
+    }
+    drop((held, unreadable));
+
+    match ask {
+        "read" => drop(rig.changes(session, cp).await),
+        "composer undo" => drop(rig.review.revert_turn_review(&rig.ws_text, session, cp).await),
+        "reapply" => drop(rig.review.reapply_turn_changes(session, cp, None, rev).await),
+        "rewind" => {
+            let checkpoints = vec![UndoToPointCheckpoint { checkpoint_id: cp.into(), owner_session_id: None }];
+            drop(rig.review.preview_undo_to_point(UndoToPointPreviewRequest { session_id: session.into(), worktree_root: None, checkpoints }).await);
+        }
+        _ => drop(rig.review.revert_turn_changes(session, cp, None, rev).await),
+    }
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()), "{session} {ask}");
+    assert!(moved_aside(&rig.ws).is_empty(), "{session} {ask}: {:?}", moved_aside(&rig.ws));
+    assert!(!journal.exists(), "{session} {ask}");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_checkpoint_of_the_session_puts_a_file_moved_aside_back_once_it_is_free() {
+    for ask in ["undo", "reapply"] {
+        a_file_moved_aside_is_put_back_by("s1", ask).await;
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_session_puts_a_file_moved_aside_back_once_it_is_free() {
+    for ask in ["read", "undo", "composer undo", "rewind", "undo after an unread journal", "undo after the other session is deleted"] {
+        a_file_moved_aside_is_put_back_by("s2", ask).await;
+    }
+}
+
+/// A journal that cannot be read when the app starts may name any file, so nothing is undone until it is read; then it
+/// names the one it holds.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_unread_at_the_start_holds_every_file_until_it_is_read() {
+    let rig = RecoveryRig::new_seeded_git("recovery-crash-ab", &[("a.txt", b"a-orig\n"), ("b.txt", b"b-orig\n")]);
+    for (session, cp, text) in [("s2", "cp-earlier", "a-earlier\n"), ("s1", "cp-later", "a-shell\n")] {
+        let token = rig.begin(session, cp).await;
+        rig.wait_start_capture_done(session).await;
+        rig.write_bytes("a.txt", text.as_bytes());
+        rig.review.note_change(Some(&[rig.ws_text.clone()]));
+        rig.seal(session, &token).await;
+    }
+    let (rig, journal) = interrupt_the_undo_of(rig, "cp-later").await;
+    let aside = displaced(&rig.ws);
+    let held = held_open(&rig.ws.join(&aside));
+    let unreadable = open_unreadable(&journal);
+
+    let undo_of_the_other = async || {
+        let rev = rig.changes("s2", "cp-earlier").await["revision"].as_f64().unwrap();
+        let undone = parse_undo_result(&rig.review.revert_turn_changes("s2", "cp-earlier", None, rev).await.unwrap());
+        let a = find_outcome(&undone, "a.txt");
+        assert_eq!(a.status, TurnUndoPathStatus::LeftUntouchedConflict, "{a:?}");
+        assert_eq!(rig.read_bytes("a.txt"), None);
+        a.detail.clone().unwrap()
+    };
+    let detail = undo_of_the_other().await;
+    assert!(detail.contains("cannot be read"), "{detail}");
+    drop(unreadable);
+    let detail = undo_of_the_other().await;
+    assert!(detail.contains(aside.as_str()), "{detail}");
+
+    drop(held);
+    let _ = rig.changes("s1", "cp-later").await;
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-shell\n".as_slice()));
+    assert!(!journal.exists());
+}
+
+/// A row that cannot settle says how to end it, and holds nothing in another folder that took the place of its own.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_made_again_beside_the_one_moved_aside_is_held_until_that_one_is_gone() {
+    let cp = "cp-again";
+    let (rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+    let aside = displaced(&rig.ws);
+    rig.write_bytes("a.txt", b"made again\n");
+    let _ = rig.changes("s1", cp).await;
+    assert!(journal.is_file());
+    let places = [plain(&rig.ws.join("a.txt")), plain(&rig.ws.join("b.txt"))];
+    let held = async || rig.review.inner.held_by_unsettled_runs(&places).await;
+    let found = held().await;
+    let [Some(detail), None] = found.as_slice() else { panic!("{found:?}") };
+    assert!(detail.contains(&format!("move or delete {aside}")), "{detail}");
+
+    let away = rig.ws.with_file_name("ws-away");
+    std::fs::rename(&rig.ws, &away).unwrap();
+    std::fs::create_dir(&rig.ws).unwrap();
+    assert_eq!(held().await, [None, None], "another folder is there");
+    std::fs::remove_dir(&rig.ws).unwrap();
+    std::fs::rename(&away, &rig.ws).unwrap();
+    assert!(held().await[0].is_some(), "its own is back");
+
+    std::fs::remove_file(rig.ws.join(&aside)).unwrap();
+    let _ = rig.changes("s1", cp).await;
+    assert!(!journal.exists());
+    assert_eq!(held().await, [None, None]);
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"made again\n".as_slice()));
+}
+
+/// Others may replace the file, not read it (FILE_SHARE_WRITE | FILE_SHARE_DELETE).
+#[cfg(windows)]
+fn open_unreadable(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(2 | 4).open(path).unwrap()
+}
+
+/// A journal that cannot be read now is not taken for none: an undo would write its own over the only record of the file
+/// moved aside.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_does_not_write_over_a_journal_it_cannot_read() {
+    let cp = "cp-unread";
+    let (rig, journal) = undo_interrupted_with_a_file_moved_aside(cp).await;
+    let written = std::fs::read(&journal).unwrap();
+    let unreadable = open_unreadable(&journal);
+
+    let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+    assert!(rig.review.revert_turn_changes("s1", cp, None, rev).await.is_err());
+    assert_eq!(rig.read_bytes("a.txt"), None);
+    drop(unreadable);
+    assert_eq!(std::fs::read(&journal).unwrap(), written);
+
+    let undone = parse_undo_result(&rig.review.revert_turn_changes("s1", cp, None, rev).await.unwrap());
+    assert_eq!(undone.status, TurnUndoSummaryStatus::Complete, "{undone:?}");
+    assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"a-orig\n".as_slice()));
+    assert!(moved_aside(&rig.ws).is_empty(), "{:?}", moved_aside(&rig.ws));
+}
+
+/// A run whose finished rows cannot be recorded stays in its journal, each row with the direction it had: the journal of an
+/// undo may later take rows of a reapply.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_that_cannot_be_recorded_keep_their_direction() {
+    let cp = "cp-record";
+    let mut rig = RecoveryRig::new_seeded_git("recovery-crash-ab", &[("a.txt", b"a-orig\n"), ("b.txt", b"b-orig\n")]);
+    let token = rig.begin("s1", cp).await;
+    rig.wait_start_capture_done("s1").await;
+    rig.write_bytes("a.txt", b"a-shell\n");
+    std::fs::remove_file(rig.ws.join("b.txt")).unwrap();
+    rig.review.note_change(Some(&[rig.ws_text.clone()]));
+    rig.seal("s1", &token).await;
+    rig.review.set_recovery_test_hooks(Some(Arc::new(RecoveryTestHooks {
+        crash_at: std::sync::Mutex::new(Some(RecoveryCrashPoint::AfterCompletionBeforeRecordUpdate)),
+        ..Default::default()
+    })));
+    let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+    assert!(rig.review.revert_turn_changes("s1", cp, None, rev).await.is_err());
+    rig.restart().await;
+
+    let changes = std::fs::read_dir(rig.review.store().root().join("changes")).unwrap().flatten().map(|e| e.path());
+    let records: Vec<PathBuf> = changes.filter(|p| p.extension().is_some_and(|e| e == "jsonl")).collect();
+    let [records] = records.as_slice() else { panic!("{records:?}") };
+    let held = held_open(records);
+    let _ = rig.changes("s1", cp).await;
+    let rows: Vec<(String, Option<String>)> =
+        rig.review.inner.unsettled_runs().values().flat_map(|run| &run.paths).map(|row| (row.rel_path.clone(), row.direction.clone())).collect();
+    assert_eq!(rows, [("a.txt".to_owned(), Some("undo".to_owned())), ("b.txt".to_owned(), Some("undo".to_owned()))]);
+
+    drop(held);
+    let rev = rig.changes("s1", cp).await["revision"].as_f64().unwrap();
+    assert!(rig.review.inner.unsettled_runs().is_empty());
+    let undone = parse_undo_result(&rig.review.revert_turn_changes("s1", cp, None, rev).await.unwrap());
+    assert_eq!(find_outcome(&undone, "a.txt").status, TurnUndoPathStatus::AlreadyInTargetState, "{undone:?}");
+    assert_eq!(rig.read_bytes("b.txt").as_deref(), Some(b"b-orig\n".as_slice()));
 }
 
 async fn crash_then_retry(idx: usize, point: RecoveryCrashPoint) {
@@ -1633,7 +2070,7 @@ async fn regression_crash_write_during_restart_never_credits_recreated_or_clobbe
     }
 
     // Case B: crash at BetweenDisplaceAndPlace on `a.txt`; user writes new file during restart ->
-    // reconciliation preserves user's file and removes leftover displacement temp file.
+    // reconciliation preserves user's file, and keeps and names the displaced one until it is gone.
     {
         let mut rig = RecoveryRig::new_git();
         rig.write_bytes("a.txt", b"a-orig\n");
@@ -1658,13 +2095,18 @@ async fn regression_crash_write_during_restart_never_credits_recreated_or_clobbe
 
         let _ = rig.changes("s1", "cp-rec-disp").await;
         assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"user-wrote-during-restart\n".as_slice()));
-        let temps: Vec<String> = std::fs::read_dir(&rig.ws)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".mixdog-rec-"))
-            .collect();
-        assert!(temps.is_empty(), "verified temp siblings must be cleaned after restart: {temps:?}");
+        let temps = moved_aside(&rig.ws);
+        let [aside] = temps.as_slice() else { panic!("only the displaced file stays: {temps:?}") };
+        assert_eq!(rig.read_bytes(aside).as_deref(), Some(b"a-shell\n".as_slice()));
+        let rev = rig.changes("s1", "cp-rec-disp").await["revision"].as_f64().unwrap();
+        let undone = parse_undo_result(&rig.review.revert_turn_changes("s1", "cp-rec-disp", None, rev).await.unwrap());
+        let a = find_outcome(&undone, "a.txt");
+        assert!(a.detail.as_deref().is_some_and(|d| d.contains(aside.as_str())), "{a:?}");
+
+        std::fs::remove_file(rig.ws.join(aside)).unwrap();
+        let _ = rig.changes("s1", "cp-rec-disp").await;
+        assert!(!super::recovery::recovery_intent_path(rig.review.store().root(), "s1", "cp-rec-disp").exists());
+        assert_eq!(rig.read_bytes("a.txt").as_deref(), Some(b"user-wrote-during-restart\n".as_slice()));
     }
 }
 

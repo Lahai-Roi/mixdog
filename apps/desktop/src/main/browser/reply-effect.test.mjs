@@ -139,7 +139,7 @@ test('an already-true postcondition is a warning with an inconclusive outcome, a
   });
   assert.equal(result.outcome, 'inconclusive');
   assert.match(result.text, /already true before this action, so it proves nothing/);
-  const recovery = f.reply.refRecoveryFor(f.guest);
+  const recovery = f.reply.refRecoveryFor(f.guest, { action: 'click' });
   recovery.resolvedTargets.push('button "Save" -> p1-s2-e1');
   assert.match(
     f.reply.decorateRecovery({ text: 'body' }, recovery).text,

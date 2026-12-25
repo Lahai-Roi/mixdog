@@ -12,6 +12,7 @@ use mixdog_core_api::{CoreRequest, DomainService, Reply};
 use serde_json::{Value, json};
 
 use crate::memory::service::{MemoryModule, MemoryService, SessionData, SessionSource};
+use crate::memory::tool::MemoryCallers;
 
 #[derive(Default)]
 struct FakeMemory {
@@ -59,6 +60,19 @@ impl SessionSource for Sessions {
     }
 }
 
+/// `worker` works for `sess_1`; every other session is its own.
+struct Callers;
+
+#[async_trait]
+impl MemoryCallers for Callers {
+    async fn memory_caller(&self, _: &mixdog_protocol::ThreadId) -> Value {
+        unreachable!("the routes take the caller they are given")
+    }
+    async fn runtime_owner(&self, thread: &mixdog_protocol::ThreadId) -> String {
+        if thread.as_str() == "worker" { "sess_1".to_owned() } else { thread.as_str().to_owned() }
+    }
+}
+
 fn request(params: Value) -> CoreRequest {
     CoreRequest { method: Method("memory/recall"), params, op: None, ctx: CallContext::internal("test") }
 }
@@ -76,7 +90,7 @@ async fn ask(service: &MemoryService, params: Value) -> String {
 async fn a_recall_that_reaches_the_memory_runtime_marks_its_session() {
     let memory = Arc::new(FakeMemory::default());
     let session = SessionData { id: "sess_1".into(), messages: vec![json!({ "role": "user", "content": "the lighthouse is green" })] };
-    let service = MemoryService::new(memory.clone(), Arc::new(Sessions { session: Some(session), cwd: None, title: String::new() }));
+    let service = MemoryService::new(memory.clone(), Arc::new(Sessions { session: Some(session), cwd: None, title: String::new() }), Arc::new(Callers));
     ask(&service, json!({ "threadId": "sess_1", "query": "lighthouse" })).await;
     assert!(memory.noted.lock().expect("noted").is_empty(), "answered from the session's own rows");
     ask(&service, json!({ "threadId": "sess_1", "query": "harbor" })).await;
@@ -84,8 +98,25 @@ async fn a_recall_that_reaches_the_memory_runtime_marks_its_session() {
     assert_eq!(*memory.noted.lock().expect("noted"), ["sess_1"]);
 }
 
+/// A delegated worker's calls run in its owner's runtime: the owner is marked, and the worker's conversation is never stored under
+/// the worker's own id, where the delete of the owner's conversation would not find it.
+#[tokio::test]
+async fn a_workers_recall_and_control_belong_to_its_owner_and_store_nothing_of_the_worker() {
+    let memory = Arc::new(FakeMemory::default());
+    let worker = SessionData { id: "worker".into(), ..live_session() };
+    let service = service_with(&memory, Some(worker), "");
+    ask(&service, json!({ "threadId": "worker", "query": "harbor" })).await;
+    let seen = calls(&memory);
+    assert!(seen.iter().all(|call| call[0] == "recall"), "nothing is ingested: {seen:?}");
+    let control = json!({ "threadId": "worker", "args": { "action": "status" } });
+    let request = CoreRequest { method: Method("memory/memoryControl"), params: control, op: None, ctx: CallContext::internal("test") };
+    assert!(service.call(request).await.is_ok());
+    assert_eq!(*memory.noted.lock().expect("noted"), ["sess_1", "sess_1"]);
+}
+
 fn service_with(memory: &Arc<FakeMemory>, session: Option<SessionData>, title: &str) -> MemoryService {
-    MemoryService::new(memory.clone(), Arc::new(Sessions { session, cwd: Some("/work/current".into()), title: title.to_owned() }))
+    let sessions = Arc::new(Sessions { session, cwd: Some("/work/current".into()), title: title.to_owned() });
+    MemoryService::new(memory.clone(), sessions, Arc::new(Callers))
 }
 
 fn live_session() -> SessionData {
@@ -239,7 +270,8 @@ impl MemoryModule for NeverReady {
 
 /// The code and text of the refusal a call to a memory runtime that is not ready gets.
 async fn refusal(not_ready: fn() -> crate::memory::error::MemoryError) -> (Option<String>, Option<String>) {
-    let service = MemoryService::new(Arc::new(NeverReady(not_ready)), Arc::new(Sessions { session: None, cwd: None, title: String::new() }));
+    let sessions = Arc::new(Sessions { session: None, cwd: None, title: String::new() });
+    let service = MemoryService::new(Arc::new(NeverReady(not_ready)), sessions, Arc::new(Callers));
     match service.call(request(json!({ "query": "harbor" }))).await {
         Err(mixdog_core_api::CoreError::DomainError { code, message, .. }) => (code.map(|code| code.to_string()), message.map(|text| text.to_string())),
         other => panic!("a runtime that is not ready refuses with a domain error: {:?}", other.err()),

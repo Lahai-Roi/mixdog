@@ -10,11 +10,11 @@ use std::sync::atomic::AtomicU64;
 use serde_json::Value;
 
 use crate::memory::core::access::{MemoryCaller, Pool, valid_agent_id};
-use crate::memory::core::list::{self, ListOptions, ProjectScopeOf};
+use crate::memory::core::list::{self, LeftOut, ListOptions, ProjectScopeOf};
 use mixdog_rt::DurabilityIo;
 
-use crate::memory::core::store::{self, Edit, Require};
-use crate::memory::core::{index, snapshot};
+use crate::memory::core::store::{self, Edit, Require, WriteStop};
+use crate::memory::core::{context, index, snapshot};
 use crate::memory::error::{MemoryError, Result};
 use crate::memory::pg::db::Db;
 use crate::memory::project::resolve_project_scope;
@@ -63,8 +63,8 @@ fn parse_op(value: Option<&Value>) -> Option<Op> {
     })
 }
 
-pub(crate) fn is_delete(args: &Value) -> bool {
-    parse_op(args.get("op")) == Some(Op::Delete)
+pub(crate) fn is_write(args: &Value) -> bool {
+    matches!(parse_op(args.get("op")), Some(Op::Add | Op::Edit | Op::Delete))
 }
 
 /// An explicit `project_id` wins ("common" is COMMON); otherwise the pool is
@@ -119,15 +119,40 @@ async fn edit_target(args: &Value, project: Option<&str>, ctx: &CoreContext<'_>)
     }
 }
 
-async fn describe(ctx: &CoreContext<'_>, entry: &store::CoreEntry) -> Result<String> {
-    let identity = index::public_identity(ctx.db, entry.project_id.as_deref(), entry.agent_id.as_deref(), entry.id).await?;
-    let body = list::format_entry_body(&entry.element, &entry.summary);
-    Ok(format!("({identity}): {body}"))
+/// What follows a saved change is told beside it, never instead of it: the caller of a change that failed after its commit would make it again.
+fn after_save(step: &'static str, error: &MemoryError) {
+    tracing::warn!(step, error = %error.message(), "core memory: a step after a saved change failed");
 }
 
-async fn refresh_snapshot(ctx: &CoreContext<'_>) -> Result<()> {
-    snapshot::refresh(ctx.lane, ctx.db, ctx.data_dir, ctx.snapshot_revision).await?;
-    Ok(())
+/// Republishes the injection snapshot; the note for the reply when that failed.
+async fn refresh_snapshot(ctx: &CoreContext<'_>) -> Option<String> {
+    let error = snapshot::refresh(ctx.lane, ctx.db, ctx.data_dir, ctx.snapshot_revision).await.err()?;
+    after_save("snapshot", &error);
+    Some("Saved. New conversations start with the previous version until the next memory change or restart.".to_owned())
+}
+
+/// What of its scope's standing memory a conversation does not carry, told with the change that was saved.
+async fn over_limit(ctx: &CoreContext<'_>, entry: &store::CoreEntry) -> Option<String> {
+    let standing = snapshot::read(ctx.lane, ctx.data_dir).await?;
+    context::left_out_text(&standing, entry.project_id.as_deref(), entry.agent_id.as_deref().unwrap_or_default())
+}
+
+/// The reply of a saved add or edit.
+async fn saved(ctx: &CoreContext<'_>, verb: &str, entry: &store::CoreEntry) -> ToolReply {
+    let note = match refresh_snapshot(ctx).await {
+        None => over_limit(ctx, entry).await,
+        unpublished => unpublished,
+    };
+    let identity = match index::public_identity(ctx.db, entry.project_id.as_deref(), entry.agent_id.as_deref(), entry.id).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            after_save("index", &error);
+            "call op=list for its id".to_owned()
+        }
+    };
+    let body = list::format_entry_body(&entry.element, &entry.summary);
+    let lines: Vec<String> = std::iter::once(format!("core {verb} ({identity}): {body}")).chain(note).collect();
+    ToolReply::ok(lines.join("\n"))
 }
 
 /// The host's memory-control operation (the rooms' and agents' `list`/`delete`): it holds the stack's handle privately and runs each whole action as
@@ -172,25 +197,19 @@ pub(crate) async fn run_cancellable(
     ctx: &CoreContext<'_>,
     args: &Value,
     cancel: Option<&tokio_util::sync::CancellationToken>,
-    settlement: Option<&store::DeleteSettlement>,
+    settlement: Option<&store::WriteSettlement>,
 ) -> ToolReply {
     let Some(op) = parse_op(args.get("op")) else {
         return ToolReply::error("core requires op: add | edit | delete | list");
     };
-    match execute(ctx, args, op, cancel, settlement).await {
+    match execute(ctx, args, op, WriteStop { cancel, settlement }).await {
         Ok(reply) => reply,
         Err(error) => ToolReply::error(format!("core {} failed: {}", op.name(), error.message())),
     }
 }
 
-async fn execute(
-    ctx: &CoreContext<'_>,
-    args: &Value,
-    op: Op,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-    settlement: Option<&store::DeleteSettlement>,
-) -> Result<ToolReply> {
-    store::check_write_start(cancel)?;
+async fn execute(ctx: &CoreContext<'_>, args: &Value, op: Op, stop: WriteStop<'_>) -> Result<ToolReply> {
+    store::check_write_start(stop.cancel)?;
     let caller = MemoryCaller::from_value(args.get("memory_caller"));
     let agent_id = agent_of(args, &caller)?;
     let project_id = if agent_id.is_some() { None } else { project_of(args, ctx).await? };
@@ -208,9 +227,9 @@ async fn execute(
     }
     match op {
         Op::List => run_list(ctx, args, project, agent, &caller).await,
-        Op::Add => run_add(ctx, args, &write_args, project, agent, &caller, cancel).await,
-        Op::Edit => run_edit(ctx, args, &write_args, project, agent, &caller, cancel).await,
-        Op::Delete => run_delete(ctx, args, project, agent, &caller, cancel, settlement).await,
+        Op::Add => run_add(ctx, args, &write_args, project, agent, &caller, stop).await,
+        Op::Edit => run_edit(ctx, args, &write_args, project, agent, &caller, stop).await,
+        Op::Delete => run_delete(ctx, args, project, agent, &caller, stop).await,
     }
 }
 
@@ -252,14 +271,13 @@ async fn run_add(
     project: Option<&str>,
     agent: Option<&str>,
     caller: &MemoryCaller,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    stop: WriteStop<'_>,
 ) -> Result<ToolReply> {
     if agent.is_none() && args.get("project_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()) {
         check_destination(ctx, args, project).await?;
     }
-    let entry = store::add_cancellable(ctx.db, write_args, project, agent, caller, cancel).await?;
-    refresh_snapshot(ctx).await?;
-    Ok(ToolReply::ok(format!("core added {}", describe(ctx, &entry).await?)))
+    let entry = store::add_cancellable(ctx.db, write_args, project, agent, caller, stop).await?;
+    Ok(saved(ctx, "added", &entry).await)
 }
 
 async fn run_edit(
@@ -269,7 +287,7 @@ async fn run_edit(
     project: Option<&str>,
     agent: Option<&str>,
     caller: &MemoryCaller,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    stop: WriteStop<'_>,
 ) -> Result<ToolReply> {
     if agent.is_some() && (args.get("target_project_id").is_some() || args.get("target_cwd").is_some_and(truthy)) {
         return Err(MemoryError::rejected("agent memory has no project scope"));
@@ -280,11 +298,10 @@ async fn run_edit(
         ctx.db,
         record,
         Edit { input: write_args, expected_project_id: project, expected_agent_id: agent, target_project_id: target.as_deref(), caller },
-        cancel,
+        stop,
     )
     .await?;
-    refresh_snapshot(ctx).await?;
-    Ok(ToolReply::ok(format!("core edited {}", describe(ctx, &entry).await?)))
+    Ok(saved(ctx, "edited", &entry).await)
 }
 
 const DELETE_REMAINING_PREVIEW_CAP: usize = 20;
@@ -295,24 +312,33 @@ async fn run_delete(
     project: Option<&str>,
     agent: Option<&str>,
     caller: &MemoryCaller,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-    settlement: Option<&store::DeleteSettlement>,
+    stop: WriteStop<'_>,
 ) -> Result<ToolReply> {
     let id = args.get("id").unwrap_or(&Value::Null);
     let record = index::resolve(ctx.db, project, agent, id, args.get("index_revision").unwrap_or(&Value::Null)).await?;
-    let removed = store::delete_cancellable(ctx.db, record, project, agent, caller, cancel, settlement).await?;
-    refresh_snapshot(ctx).await?;
-    let directory = index::sync(ctx.db).await?;
-    let pool = Pool { project_id: project, agent_id: agent };
-    let pool_label = pool.label();
-    let state = directory.get(&index::scope_key(project, agent));
-    let mut lines = vec![format!("core deleted ({pool_label} id={}): {}", value_to_string(id), removed.element)];
-    let Some(state) = state else { return Ok(ToolReply::ok(lines.join("\n"))) };
-    if state.record_ids.is_empty() {
-        lines.push(format!("{pool_label} index_revision={}: empty", state.revision));
-        return Ok(ToolReply::ok(lines.join("\n")));
+    let removed = store::delete_cancellable(ctx.db, record, project, agent, caller, stop).await?;
+    let note = refresh_snapshot(ctx).await;
+    let label = Pool { project_id: project, agent_id: agent }.label();
+    let mut lines = vec![format!("core deleted ({label} id={}): {}", value_to_string(id), removed.element)];
+    match remaining(ctx, project, agent, &label).await {
+        Ok(rest) => lines.extend(rest),
+        Err(error) => {
+            after_save("index", &error);
+            lines.push("Call op=list before the next edit or delete.".to_owned());
+        }
     }
-    lines.push(format!("{pool_label} index_revision={}:", state.revision));
+    lines.extend(note);
+    Ok(ToolReply::ok(lines.join("\n")))
+}
+
+/// The pool a delete left: its revision and its first entries, which the next edit or delete names.
+async fn remaining(ctx: &CoreContext<'_>, project: Option<&str>, agent: Option<&str>, pool_label: &str) -> Result<Vec<String>> {
+    let directory = index::sync(ctx.db).await?;
+    let Some(state) = directory.get(&index::scope_key(project, agent)) else { return Ok(Vec::new()) };
+    if state.record_ids.is_empty() {
+        return Ok(vec![format!("{pool_label} index_revision={}: empty", state.revision)]);
+    }
+    let mut lines = vec![format!("{pool_label} index_revision={}:", state.revision)];
     let preview_ids: Vec<i64> = state.record_ids.iter().copied().take(DELETE_REMAINING_PREVIEW_CAP).collect();
     let rows = ctx.db.query("SELECT id, element, summary FROM core_entries WHERE id = ANY($1::bigint[])", &[&preview_ids]).await?;
     let by_id: std::collections::HashMap<i64, (String, String)> =
@@ -326,30 +352,47 @@ async fn run_delete(
     if extra > 0 {
         lines.push(format!("… (+{extra} more; call op=list)"));
     }
-    Ok(ToolReply::ok(lines.join("\n")))
+    Ok(lines)
 }
 
 async fn run_list(ctx: &CoreContext<'_>, args: &Value, project: Option<&str>, agent: Option<&str>, caller: &MemoryCaller) -> Result<ToolReply> {
     caller.assert_read(agent)?;
+    // What conversations carry is the published snapshot, not the rows listed here.
+    let standing = snapshot::read(ctx.lane, ctx.data_dir).await;
+    let left_out = |project: Option<&str>| -> Vec<LeftOut> {
+        let missing = standing.iter().flat_map(|standing| context::left_out(standing, project, agent.unwrap_or_default()));
+        missing.map(|entry| LeftOut { id: entry.id, project_id: entry.project_id.clone(), agent_id: entry.agent_id.clone() }).collect()
+    };
     let mut project_scopes = None;
     if let Some(paths) = args.get("project_paths").and_then(Value::as_array) {
         let mut scopes = Vec::with_capacity(paths.len());
         for path in paths.iter().filter_map(Value::as_str) {
-            scopes.push(ProjectScopeOf { path: path.to_owned(), project_id: resolve_project_scope(ctx.lane, Some(path), None).await? });
+            let project_id = resolve_project_scope(ctx.lane, Some(path), None).await?;
+            scopes.push(ProjectScopeOf { path: path.to_owned(), left_out: left_out(project_id.as_deref()), project_id });
         }
         project_scopes = Some(scopes);
     }
     let page = list::list(ctx.db, ListOptions { scope: project, agent_id: agent, args, project_scopes }).await?;
-    let text = if args.get("format").and_then(Value::as_str) == Some("json") { page_json(&page) } else { list::format(&page) };
+    let scope = project.filter(|project| *project != "*");
+    let missing = left_out(scope);
+    let text = if args.get("format").and_then(Value::as_str) == Some("json") {
+        page_json(&page, &missing)
+    } else {
+        let told = standing.as_ref().and_then(|standing| context::left_out_text(standing, scope, agent.unwrap_or_default()));
+        std::iter::once(list::format(&page)).chain(told).collect::<Vec<_>>().join("\n")
+    };
     let mut reply = ToolReply::ok(text).with_field("entries", &page.entries).with_field("nextOffset", &page.next_offset);
     if let Some(scopes) = &page.project_scopes {
         reply = reply.with_field("projectScopes", scopes);
     }
+    if !missing.is_empty() {
+        reply = reply.with_field("leftOut", &missing);
+    }
     Ok(reply)
 }
 
-/// `JSON.stringify(page)`: entries, nextOffset, then projectScopes when asked.
-fn page_json(page: &list::Page) -> String {
+/// `JSON.stringify(page)`: entries, nextOffset, then projectScopes when asked, then what conversations of the scope leave out.
+fn page_json(page: &list::Page, left_out: &[LeftOut]) -> String {
     let mut out = format!(
         "{{\"entries\":{},\"nextOffset\":{}",
         serde_json::to_string(&page.entries).unwrap_or_default(),
@@ -357,6 +400,9 @@ fn page_json(page: &list::Page) -> String {
     );
     if let Some(scopes) = &page.project_scopes {
         out.push_str(&format!(",\"projectScopes\":{}", serde_json::to_string(scopes).unwrap_or_default()));
+    }
+    if !left_out.is_empty() {
+        out.push_str(&format!(",\"leftOut\":{}", serde_json::to_string(left_out).unwrap_or_default()));
     }
     out.push('}');
     out

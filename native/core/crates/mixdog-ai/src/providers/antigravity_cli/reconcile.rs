@@ -2,6 +2,9 @@
 //! for the native Antigravity CLI ACP provider.
 
 use std::collections::HashMap;
+use std::io::Write;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mixdog_core_api::domain::provider::BinarySource;
 use mixdog_core_api::domain::provider::Content;
@@ -19,6 +22,31 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::Digest as _;
 use sha2::Sha256;
+
+use super::acp_wire::strip_effort_suffix;
+
+#[cfg(test)]
+static SYSTEM_TOOLS_HASHES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static MESSAGE_DIGEST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn test_hash_counts() -> (usize, usize) {
+    (SYSTEM_TOOLS_HASHES.load(Ordering::SeqCst), MESSAGE_DIGEST_CALLS.load(Ordering::SeqCst))
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Largest UTF-8 text payload sent inline inside an MCP tool reply before switching to split delivery.
 pub const MAX_INLINE_TOOL_RESULT_BYTES: usize = 8 * 1024;
@@ -75,6 +103,24 @@ impl SessionSignature {
         let (system_hash, tools_hash) = hash_system_and_tools(&system, &request.tools);
         Self { model: request.model.clone(), effort: request.options.effort.clone(), system_hash, tools_hash }
     }
+
+    /// Whether `request` says all a loaded conversation needs to leave this configuration: one that names no model, or no
+    /// effort on the model whose effort was set, would go on under the one it was saved with.
+    fn replaced_by(&self, request: &ModelRequest) -> bool {
+        let effort = request.options.effort.as_deref();
+        if self.model == request.model && self.effort.as_deref() == effort {
+            return true;
+        }
+        let model = request.model.trim();
+        if self.model != request.model && (model.is_empty() || model.eq_ignore_ascii_case("default")) {
+            return false;
+        }
+        let (saved, saved_level) = strip_effort_suffix(&self.model).map_or((self.model.as_str(), None), |(base, level)| (base, Some(level)));
+        effort.is_some()
+            || strip_effort_suffix(model).is_some()
+            || self.effort.as_deref().or(saved_level).is_none()
+            || (saved != model && !saved.eq_ignore_ascii_case("default"))
+    }
 }
 
 /// Tracks the exact prefix of non-system messages already held by a live ACP conversation.
@@ -95,12 +141,43 @@ impl Ledger {
         Self { conversation_id: conversation_id.into(), signature: SessionSignature::from_request(request), message_digests: non_system_digests(history) }
     }
 
+    /// Builds a ledger reusing precomputed `(system_hash, tools_hash)` and any already-hashed
+    /// prefix of `request`'s non-system history messages.
+    pub(super) fn from_request_with_precomputed(
+        conversation_id: impl Into<String>,
+        request: &ModelRequest,
+        system_hash: &str,
+        tools_hash: &str,
+        mut prefix_digests: Vec<String>,
+    ) -> Self {
+        let history = match request.messages.split_last() {
+            Some((last, rest)) if last.source == Some(MessageSource::TailReminder) => rest,
+            _ => &request.messages,
+        };
+        let non_system: Vec<&Message> = history.iter().filter(|m| m.role != Role::System).collect();
+        let reused = prefix_digests.len().min(non_system.len());
+        prefix_digests.truncate(reused);
+        prefix_digests.reserve(non_system.len().saturating_sub(reused));
+        for message in &non_system[reused..] {
+            prefix_digests.push(message_digest(message));
+        }
+        Self {
+            conversation_id: conversation_id.into(),
+            signature: SessionSignature {
+                model: request.model.clone(),
+                effort: request.options.effort.clone(),
+                system_hash: system_hash.to_owned(),
+                tools_hash: tools_hash.to_owned(),
+            },
+            message_digests: prefix_digests,
+        }
+    }
+
     pub(super) fn restore_prompt(&self, request: &ModelRequest, system_hash: &str, tools_hash: &str) -> Option<Vec<AcpContentBlock>> {
         let held = self.message_digests.len();
         if held == 0
             || self.conversation_id.is_empty()
-            || self.signature.model != request.model
-            || self.signature.effort != request.options.effort
+            || !self.signature.replaced_by(request)
             || self.signature.system_hash != system_hash
             || self.signature.tools_hash != tools_hash
         {
@@ -150,6 +227,8 @@ pub enum ToolResultDelivery {
 
 /// Computes deterministic SHA-256 hex digests for the system prompt and tool definitions.
 pub fn hash_system_and_tools(system: &str, tools: &[ToolDefinition]) -> (String, String) {
+    #[cfg(test)]
+    SYSTEM_TOOLS_HASHES.fetch_add(1, Ordering::SeqCst);
     let system_hash = sha256_hex(system.as_bytes());
     let mut tools_hasher = Sha256::new();
     for tool in tools {
@@ -157,8 +236,7 @@ pub fn hash_system_and_tools(system: &str, tools: &[ToolDefinition]) -> (String,
         tools_hasher.update(b"\x1f");
         tools_hasher.update(tool.description.as_bytes());
         tools_hasher.update(b"\x1f");
-        let schema = canonical_json_string(&tool.input_schema);
-        tools_hasher.update(schema.as_bytes());
+        write_canonical_json_to_writer(&tool.input_schema, &mut Sha256Writer(&mut tools_hasher));
         tools_hasher.update(b"\x1e");
     }
     let tools_hash = hex_encode(&tools_hasher.finalize());
@@ -185,6 +263,8 @@ pub fn extract_system_prompt(messages: &[Message]) -> String {
 /// Includes role, text/image/file/document content, tool calls (id/name/canonical arguments),
 /// `tool_call_id`, and `is_error`. Excludes timestamps, usage, replay envelopes, and presentation metadata.
 pub fn message_digest(message: &Message) -> String {
+    #[cfg(test)]
+    MESSAGE_DIGEST_CALLS.fetch_add(1, Ordering::SeqCst);
     let mut hasher = Sha256::new();
     hash_message_into(message, &mut hasher);
     hex_encode(&hasher.finalize())
@@ -205,39 +285,63 @@ pub fn non_system_digests(messages: &[Message]) -> Vec<String> {
     messages.iter().filter(|m| m.role != Role::System).map(message_digest).collect()
 }
 
-fn matches_prefix(ledger: &Ledger, messages: &[&Message]) -> bool {
+fn match_prefix_digests(ledger: &Ledger, messages: &[&Message]) -> Option<Vec<String>> {
     let len = ledger.message_digests.len();
-    ledger.message_digests.iter().enumerate().all(|(i, expected)| {
+    let mut digests = Vec::with_capacity(len);
+    for (i, expected) in ledger.message_digests.iter().enumerate() {
         let message = messages[i];
-        if message_digest(message) == *expected {
-            return true;
+        let digest = message_digest(message);
+        if digest == *expected {
+            digests.push(digest);
+            continue;
         }
         // Only the just-issued batch has not yet passed through transcript storage.
         if i + 1 != len || message.role != Role::Assistant || message.tool_calls.is_empty() {
-            return false;
+            return None;
         }
         let mut projected = message.clone();
         for call in &mut projected.tool_calls {
             call.id = mixdog_protocol::tool_call_ids::provider_id(&call.id).into_owned();
             call.arguments = mixdog_protocol::stored_args::for_history(&call.arguments);
         }
-        message_digest(&projected) == *expected
-    })
+        if message_digest(&projected) != *expected {
+            return None;
+        }
+        digests.push(digest);
+    }
+    Some(digests)
+}
+
+fn matches_prefix(ledger: &Ledger, messages: &[&Message]) -> bool {
+    match_prefix_digests(ledger, messages).is_some()
 }
 
 /// Decides whether `request` can resume the live session tracked by `ledger` or must start fresh.
 pub fn plan_turn(ledger: Option<&Ledger>, request: &ModelRequest) -> TurnPlan {
     let system_prompt = extract_system_prompt(&request.messages);
     let (system_hash, tools_hash) = hash_system_and_tools(&system_prompt, &request.tools);
+    plan_turn_with_hashes(ledger, request, &system_prompt, &system_hash, &tools_hash).0
+}
 
+/// [`plan_turn`] reusing already-computed `(system_prompt, system_hash, tools_hash)` and returning
+/// the matched prefix's per-message digests so the caller does not rehash them when saving the ledger.
+pub(super) fn plan_turn_with_hashes(
+    ledger: Option<&Ledger>,
+    request: &ModelRequest,
+    system_prompt: &str,
+    system_hash: &str,
+    tools_hash: &str,
+) -> (TurnPlan, Vec<String>) {
     let non_system: Vec<&Message> = request.messages.iter().filter(|m| m.role != Role::System).collect();
 
+    let mut matched_digests = Vec::new();
     if let Some(ledger) = ledger
         && ledger.signature.system_hash == system_hash
         && ledger.signature.tools_hash == tools_hash
         && non_system.len() > ledger.message_digests.len()
-        && matches_prefix(ledger, &non_system)
+        && let Some(digests) = match_prefix_digests(ledger, &non_system)
     {
+        matched_digests = digests;
         let tail = &non_system[ledger.message_digests.len()..];
         let same_config = ledger.signature.model == request.model && ledger.signature.effort == request.options.effort;
         let can_resume = tail.iter().all(|m| matches!(m.role, Role::User | Role::Developer) || (m.role == Role::Tool && same_config));
@@ -274,11 +378,11 @@ pub fn plan_turn(ledger: Option<&Ledger>, request: &ModelRequest) -> TurnPlan {
                     Role::System | Role::Assistant => {}
                 }
             }
-            return TurnPlan::Resume(delta);
+            return (TurnPlan::Resume(delta), matched_digests);
         }
     }
 
-    TurnPlan::Fresh { system_prompt, replay_blocks: build_replay_checkpoint(&request.messages) }
+    (TurnPlan::Fresh { system_prompt: system_prompt.to_owned(), replay_blocks: build_replay_checkpoint(&request.messages) }, matched_digests)
 }
 
 /// Builds ACP prompt blocks for a fresh session from `messages`, preserving all historical
@@ -625,46 +729,42 @@ fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn canonical_json_string(value: &Value) -> String {
-    let mut out = String::new();
-    write_canonical_json(value, &mut out);
-    out
-}
-
-fn write_canonical_json(value: &Value, out: &mut String) {
+fn write_canonical_json_to_writer<W: Write>(value: &Value, out: &mut W) {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            if let Ok(encoded) = serde_json::to_string(value) {
-                out.push_str(&encoded);
-            }
+            let _ = serde_json::to_writer(out, value);
         }
         Value::Array(items) => {
-            out.push('[');
+            let _ = out.write_all(b"[");
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    let _ = out.write_all(b",");
                 }
-                write_canonical_json(item, out);
+                write_canonical_json_to_writer(item, out);
             }
-            out.push(']');
+            let _ = out.write_all(b"]");
         }
         Value::Object(map) => {
             let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            out.push('{');
+            let _ = out.write_all(b"{");
             for (idx, (key, val)) in entries.into_iter().enumerate() {
                 if idx > 0 {
-                    out.push(',');
+                    let _ = out.write_all(b",");
                 }
-                if let Ok(encoded_key) = serde_json::to_string(key) {
-                    out.push_str(&encoded_key);
-                }
-                out.push(':');
-                write_canonical_json(val, out);
+                let _ = serde_json::to_writer(&mut *out, key);
+                let _ = out.write_all(b":");
+                write_canonical_json_to_writer(val, out);
             }
-            out.push('}');
+            let _ = out.write_all(b"}");
         }
     }
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    let mut buf = Vec::new();
+    write_canonical_json_to_writer(value, &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 fn quote_attr(value: &str) -> String {
@@ -1269,5 +1369,36 @@ mod tests {
             pos(AcpContentBlock::text("Reply in Korean")),
         ];
         assert!(order.windows(2).all(|w| w[0] < w[1]), "expected strictly increasing replay positions, got {order:?}");
+    }
+
+    #[test]
+    fn precomputed_plan_and_ledger_hash_system_tools_once_and_each_message_once_with_identical_digests() {
+        let tools = vec![
+            tool_def("read", json!({ "type": "object", "properties": { "z": { "type": "string" }, "a": { "type": "integer" } } })),
+            tool_def("edit", json!({ "type": "object", "properties": { "path": { "type": "string" } } })),
+        ];
+        let mut messages = vec![msg(Role::System, "You are helpful.")];
+        for i in 0..8 {
+            messages.push(msg(Role::User, &format!("user turn {i}")));
+            messages.push(msg(Role::Assistant, &format!("assistant reply {i}")));
+        }
+        let prev_req = request("claude-sonnet-5-5", Some("high"), messages.clone(), tools.clone());
+        let ledger = Ledger::from_request("conv-t4", &prev_req);
+
+        messages.push(msg(Role::User, "new follow-up"));
+        let next_req = request("claude-sonnet-5-5", Some("high"), messages, tools);
+        let expected_ledger = Ledger::from_request("conv-t4", &next_req);
+
+        let (s0, m0) = test_hash_counts();
+        let system_prompt = extract_system_prompt(&next_req.messages);
+        let (system_hash, tools_hash) = hash_system_and_tools(&system_prompt, &next_req.tools);
+        let (plan, prefix_digests) = plan_turn_with_hashes(Some(&ledger), &next_req, &system_prompt, &system_hash, &tools_hash);
+        assert!(matches!(plan, TurnPlan::Resume(_)));
+        let rebuilt = Ledger::from_request_with_precomputed("conv-t4", &next_req, &system_hash, &tools_hash, prefix_digests);
+        let (s1, m1) = test_hash_counts();
+
+        assert_eq!(rebuilt, expected_ledger, "precomputed ledger must match Ledger::from_request identically");
+        assert_eq!(s1 - s0, 1, "system and tools must be hashed once per round, not 3x");
+        assert_eq!(m1 - m0, 17, "16 prefix messages + 1 new message must each be hashed once (17, not 33)");
     }
 }

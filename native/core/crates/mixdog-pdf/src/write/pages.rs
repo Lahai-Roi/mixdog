@@ -6,7 +6,8 @@
 //! * A page is the reference of a `Type /Page` dictionary. [`PdfDocument::insert_page`] puts it into the tree at an
 //!   index (every `Count` on the way up grows by one, the page's `Parent` becomes the node it landed in);
 //!   [`PdfDocument::remove_page`] takes the leaf out (every `Count` shrinks, a page-tree node left without kids is
-//!   pruned). A removed page stays in the object store, as it does in pdf-lib.
+//!   pruned). A removed page stays in the object store, as it does in pdf-lib, until
+//!   [`PdfDocument::discard_pages`] deletes it with what only it used.
 //! * pdf-lib keeps the list of the pages cached and `removePage` does not clear it, so the Node batch has to
 //!   invalidate it by hand after each removal. [`PdfDocument::pages`] reads the tree every time: a removal is seen
 //!   at once and there is nothing to invalidate.
@@ -354,7 +355,7 @@ impl PdfDocument {
 
     /// `keepPagesInOrder` of `pdf-batch-structure.mjs`: the document keeps its own pages, in the order asked for (a
     /// page named twice is copied), so its form, attachments, outline and metadata stay with it. Pages not named
-    /// leave the tree; the widgets and fields that sat on them leave the form; the copies' fields join it.
+    /// leave the tree and the file; the widgets and fields that sat on them leave the form; the copies' fields join it.
     pub fn keep_pages_in_order(&mut self, indexes: &[usize]) -> Result<(), WriteError> {
         let originals = self.pages();
         for index in indexes {
@@ -375,8 +376,9 @@ impl PdfDocument {
         let mut copies = Vec::with_capacity(repeated.len());
         if !repeated.is_empty() {
             let source = self.clone();
+            let present: Vec<Ref> = kept.iter().map(|index| originals[*index]).collect();
             for index in &repeated {
-                copies.extend(self.copy_pages(&source, &[*index])?);
+                copies.extend(self.copy_pages_beside(&source, &[*index], &present)?);
             }
         }
         let mut copy_iter = copies.iter();
@@ -407,12 +409,15 @@ impl PdfDocument {
         if !copies.is_empty() {
             self.register_copied_fields(&copies)?;
         }
-        self.drop_fields_off_the_pages()
+        let removed: Vec<Ref> = originals.iter().enumerate().filter(|(index, _)| !kept.contains(index)).map(|(_, page)| *page).collect();
+        self.drop_fields_off_the_pages(&removed)?;
+        self.discard_pages(&removed)
     }
 
     /// `copyToNewDocument`: a document of its own for the pages named, its widgets joining the new file's form.
     pub fn copy_to_new_document(&self, indexes: &[usize]) -> Result<PdfDocument, WriteError> {
         let mut next = PdfDocument::create();
+        next.guard = self.guard.clone();
         let copied = next.copy_pages(self, indexes)?;
         for page in &copied {
             next.append_page(*page)?;
@@ -420,6 +425,7 @@ impl PdfDocument {
         if self.has_acro_form() {
             next.register_copied_fields(&copied)?;
         }
+        next.drop_unpainted_xobjects(&copied)?;
         Ok(next)
     }
 }

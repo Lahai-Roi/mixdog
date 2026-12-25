@@ -419,6 +419,80 @@ mod tools {
         assert!(out.ends_with("한국어 문서"), "{out}");
     }
     #[tokio::test]
+    async fn a_korean_page_is_read_by_whatever_names_its_charset_or_by_nothing() {
+        let server = MockServer::start().await;
+        let korean = |text: &str| encoding_rs::EUC_KR.encode(text).0.into_owned();
+        let words = "<main><p>한국어 문서, 뷁 쀍</p></main>";
+        let meta = |tag: &str| format!("<html><head>{tag}</head><body>{words}</body></html>");
+        let cases = [
+            ("/header-cp949", korean(words), "text/html; charset=CP949"),
+            ("/header-ms949", korean(words), "text/html; charset=\"ms949\""),
+            ("/meta", korean(&meta("<meta charset=\"euc-kr\">")), "text/html"),
+            ("/meta-cp949", korean(&meta("<META charset=cp949>")), "text/html"),
+            ("/http-equiv", korean(&meta("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=ks_c_5601-1987\">")), "text/html"),
+            ("/xml", korean(&format!("<?xml version=\"1.0\" encoding=\"euc-kr\"?>{}", meta(""))), "application/xhtml+xml"),
+            ("/undeclared", korean(&meta("")), "text/html"),
+            ("/utf8", meta("").into_bytes(), "text/html"),
+            ("/utf8-said-to-be-euc-kr", meta("<meta charset=\"euc-kr\">").into_bytes(), "text/html"),
+            ("/utf8-with-a-mark", [b"\xef\xbb\xbf".as_slice(), words.as_bytes()].concat(), "text/html"),
+        ];
+        let web = service(|_| {});
+        for (route, bytes, content_type) in cases {
+            Mock::given(path(route)).respond_with(ResponseTemplate::new(200).set_body_raw(bytes, content_type)).mount(&server).await;
+            let out = text(&call(&web, "web_fetch", json!({"url": format!("{}{route}", server.uri())})).await);
+            assert!(out.ends_with("한국어 문서, 뷁 쀍"), "{route}: {out}");
+        }
+    }
+    #[tokio::test]
+    async fn an_undeclared_korean_page_with_hanja_reads_as_korean() {
+        let server = MockServer::start().await;
+        let korean = |text: &str| encoding_rs::EUC_KR.encode(text).0.into_owned();
+        let web = service(|_| {});
+        for (route, words) in [
+            ("/gloss", "한국(韓國)"),
+            ("/title", "한국(韓國) 경제(經濟) 동향(動向)"),
+            ("/fullwidth", "대한민국（大韓民國）"),
+            ("/ratio", "대한민국 정부는 오늘 서울에서 새로운 經濟 정책을 발표하고 국민들과 함께 논의했습니다"),
+        ] {
+            let bytes = korean(&format!("<html><body><main><p>{words}</p></main></body></html>"));
+            Mock::given(path(route)).respond_with(ResponseTemplate::new(200).set_body_raw(bytes, "text/html")).mount(&server).await;
+            let out = text(&call(&web, "web_fetch", json!({"url": format!("{}{route}", server.uri())})).await);
+            assert!(out.contains(words), "{route}: {out}");
+        }
+        // Undeclared Chinese GBK pages must not be misread as Korean mojibake.
+        for sample in ["中文网页测试内容，这是一段普通的简体中文新闻报道。", "首页 国际 国内 财经 科技 体育 娱乐"] {
+            let (bytes, _, _) = encoding_rs::GBK.encode(sample);
+            let (decoded, _) = encoding_rs::EUC_KR.decode_without_bom_handling(&bytes);
+            assert!(!super::super::http::reads_as_korean(&decoded), "{sample}: {decoded}");
+        }
+    }
+    #[tokio::test]
+    async fn a_utf8_page_with_a_broken_byte_stays_utf8_whatever_it_says() {
+        let server = MockServer::start().await;
+        for (route, tag) in [("/silent", ""), ("/wrong", "<meta charset=\"euc-kr\">")] {
+            let mut bytes = format!("<html><head>{tag}</head><body><main><p>한국어로 쓴 긴 문서입니다").into_bytes();
+            bytes.extend_from_slice(b"\xff</p></main></body></html>");
+            Mock::given(path(route)).respond_with(ResponseTemplate::new(200).set_body_raw(bytes, "text/html")).mount(&server).await;
+            let web = service(|_| {});
+            let out = text(&call(&web, "web_fetch", json!({"url": format!("{}{route}", server.uri())})).await);
+            assert!(out.contains("한국어로 쓴 긴 문서입니다"), "{route}: {out}");
+        }
+    }
+    #[tokio::test]
+    async fn a_retry_after_no_clock_can_hold_fails_the_fetch_and_frees_the_host() {
+        let server = MockServer::start().await;
+        page(&server, "/fine", "<main>still here</main>").await;
+        let web = service(|_| {});
+        for wait in ["inf", "NaN", "-1", "1e20", "1e308", "86400", "Fri, 31 Dec 9999 23:59:59 GMT", "+275760-09-13T00:00:00.000Z"] {
+            let _ = super::super::http::parse_retry_after(wait);
+        }
+        Mock::given(path("/huge")).respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1e20")).mount(&server).await;
+        let refused = text(&call(&web, "web_fetch", json!({"url": format!("{}/huge", server.uri())})).await);
+        assert!(refused.contains("HTTP 429"), "{refused}");
+        let other = text(&call(&web, "web_fetch", json!({"url": format!("{}/fine", server.uri())})).await);
+        assert!(other.ends_with("still here"), "a caller of the same host waits no longer than its own fetch can: {other}");
+    }
+    #[tokio::test]
     async fn meta_refresh_is_followed() {
         let server = MockServer::start().await;
         page(&server, "/stub", "<head><meta http-equiv=\"refresh\" content=\"0; url=/real\"></head><body>stub</body>").await;

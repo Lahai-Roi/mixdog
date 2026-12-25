@@ -15,6 +15,7 @@ use crate::com::Error;
 use crate::com::Value as Com;
 use crate::host::Emitter;
 use crate::identity::Ownership;
+use crate::office::assert_no_password;
 use crate::office::get_full_path;
 use crate::office::long_of;
 use crate::office::save_document;
@@ -138,6 +139,7 @@ pub fn replace_presentation_from_source<P: WriteProof>(
     }
     let source_path = get_full_path(&convert::to_ps_string(&payload::property(request, "source")))?;
     let checkpoint = get_full_path(&convert::to_ps_string(&payload::property(request, "checkpoint")))?;
+    assert_no_password(actions.proof, "pptx", &source_path)?;
     let message = match replace(actions, out, state, &source_path, request) {
         Ok(answer) => return Ok(answer),
         Err(message) => message,

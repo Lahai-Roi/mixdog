@@ -1,7 +1,7 @@
 // The session panel: a band at a pane's right edge beside the conversation,
 // never over it. How wide it may be there, what the conversation gives up for
 // it, and the slot its body is drawn into.
-import { createContext, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import { paneSideRoom, SESSION_RAIL_WIDTH_KEY } from './pane-side-dock-model';
 
 export const SESSION_RAIL_MIN_WIDTH = 300;
@@ -151,12 +151,8 @@ export function sessionRailHost(
   return onScreen && shown ? slot.element : null;
 }
 
-/** A conversation's part in its pane's hand-over (pane-surface-model.ts): the
- *  one switched to, laid out unseen until it can be shown (`incoming`), or the
- *  one the pane still shows meanwhile (`outgoing`). */
-export type PaneHandOver = 'incoming' | 'outgoing' | null;
-
-export const PaneHandOverContext = createContext<PaneHandOver>(null);
+import { PaneHandOverContext, type PaneHandOver } from './surface-activity';
+export { PaneHandOverContext, type PaneHandOver };
 
 /** One conversation's part in its pane's panel: `host`, the element it draws
  *  the panel into, or null; `taken`, its composer leaves the panel its island

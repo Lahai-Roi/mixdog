@@ -11,7 +11,7 @@ async function mountTitle(t) {
     jsdom: { url: 'about:blank' },
   });
   const state = { renamed: null, hook: null };
-  const sessions = [{ id: 's1', title: 'Original Title', prompt: 'Hello' }];
+  let sessions = [{ id: 's1', title: 'Original Title', prompt: 'Hello' }];
   const tabs = [{ key: 'session:s1', title: 'Original Title', selection: { kind: 'session', id: 's1' } }];
   function TestHarness() {
     state.hook = useAppSessionTitle({
@@ -31,9 +31,12 @@ async function mountTitle(t) {
     });
     restore();
   });
-  await act(async () => {
-    root.render(React.createElement(TestHarness));
-  });
+  const render = () => act(async () => root.render(React.createElement(TestHarness)));
+  state.retitle = (title) => {
+    sessions = [{ ...sessions[0], title }];
+    return render();
+  };
+  await render();
   return state;
 }
 
@@ -58,6 +61,14 @@ test('useAppSessionTitle opens the editor on the visible title and renames on co
   assert.deepEqual(state.renamed, { id: 's1', title: 'New Title' });
 });
 
+test('an untouched header title renames nothing when the title changed under the open field', async (t) => {
+  const state = await mountTitle(t);
+  await act(async () => state.hook.openHeaderTitleEditor());
+  await state.retitle('Title the model chose');
+  await act(async () => state.hook.commitHeaderTitleEditor(true));
+  assert.equal(state.hook.headerTitleEditingSessionId, '');
+  assert.equal(state.renamed, null);
+});
 test('a session keeps reading working through the idle hand-off from its agent to the Lead continuation', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { dom, restore } = installTestDom(null, {

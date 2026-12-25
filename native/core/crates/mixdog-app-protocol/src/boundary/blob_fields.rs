@@ -39,6 +39,8 @@ mod tests {
         // A page's library (ECharts, Mermaid) and a snapshot of every session are each over one frame.
         assert_eq!(fields("projectFs/localPage/virtual"), ["/files/*/dataBase64"]);
         assert_eq!(fields("host/state/set"), ["/value"]);
+        // A settings backup, whose text the core parses itself.
+        assert_eq!(fields("instructions/saveInstructionFile"), ["/input/bundle"]);
     }
 
     #[test]

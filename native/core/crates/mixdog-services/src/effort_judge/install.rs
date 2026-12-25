@@ -5,7 +5,7 @@
 //! records the installed release; a newer bundled manifest makes the install
 //! stale and the next install downloads only what changed.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mixdog_rt::CpuBulk;
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::effort_judge::model::{ModelConfig, available_on};
 use crate::lane::on_lane;
-use crate::model_install::{InstallError, ProgressSink, Spec, download_to_file, fsio, sha256_file, write_file_atomic};
+use crate::model_install::{InstallError, ProgressSink, Spec, download_to_file, fsio, partial_path, remove_abandoned_partials, sha256_file, write_file_atomic};
 
 const STAMP: &str = "install.json";
 /// Derived from `tokenizer.json` by older installs; stale once it is replaced.
@@ -134,12 +134,6 @@ async fn remove_forced(lane: CpuBulk, path: &Path) -> Result<(), InstallError> {
         .map_err(|failure| InstallError::io(failure.error))
 }
 
-fn partial_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".{}.part", std::process::id()));
-    target.with_file_name(name)
-}
-
 /// Downloads what is missing or different, then stamps the release.
 pub async fn install_model(
     dir: &Path,
@@ -152,6 +146,7 @@ pub async fn install_model(
     let mut replaced = false;
     for (name, file) in manifest.files() {
         let target = dir.join(name);
+        remove_abandoned_partials(lane, &target).await?;
         let expected = file.sha256.to_lowercase();
         if fsio::exists(lane, &target).await.map_err(InstallError::io)? && sha256_file(lane, &target).await? == expected {
             continue;

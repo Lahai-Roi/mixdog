@@ -48,6 +48,8 @@ export function useAppSessionLifecycle(shell: AppWorkspaceShell, nav: AppNavigat
     stageNewTaskProject,
     sessions,
     sessionCatalogReady,
+    sessionListFailed,
+    setSessionListFailed,
     refreshSessions,
     clearNewTaskPreferences,
     invoke,
@@ -109,6 +111,7 @@ export function useAppSessionLifecycle(shell: AppWorkspaceShell, nav: AppNavigat
     setTabs,
     refreshSessions,
     setSessionCatalogReady,
+    setSessionListFailed,
     closePaneTab: paneWorkspace.closeTabByKey,
   });
   useAppStartupRestore({
@@ -127,6 +130,7 @@ export function useAppSessionLifecycle(shell: AppWorkspaceShell, nav: AppNavigat
     snapshotReady: snapshotHydrated,
     sessions,
     sessionCatalogReady,
+    sessionListFailed,
     selectionRef,
     viewedSessionRef,
     unreadViewedSessionRef,

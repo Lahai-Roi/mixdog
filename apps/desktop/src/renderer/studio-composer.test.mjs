@@ -494,6 +494,59 @@ test('holding Enter and pressing again while startMediaJob is pending queue only
   });
 });
 
+test('a start whose answer was lost is asked for again under its own id, and the run after it is a new one', async () => {
+  const sent = [];
+  const answers = [
+    new Error('connection lost'),
+    { id: 'job-1', status: 'running' },
+    { id: 'job-2', status: 'running' },
+  ];
+  const api = {
+    invokeCapability: async ({ capability, args }) => {
+      if (capability !== 'startMediaJob') return { value: undefined };
+      sent.push(args[0]);
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return { value: answer };
+    },
+  };
+  // The job's own news already put its tile on the board.
+  let jobs = [{ id: 'job-1', status: 'running' }];
+  const setJobs = (updater) => {
+    jobs = typeof updater === 'function' ? updater(jobs) : updater;
+  };
+  // Each render makes the actions anew.
+  const actionsFor = (prompt) =>
+    createStudioGenerationActions({
+      activeModel: 'imagen',
+      api,
+      attachments: EMPTY_STUDIO_ATTACHMENTS,
+      boardId: '',
+      captureVideoPoster: async () => ({ url: '', duration: 0 }),
+      controls: {},
+      kind: 'image',
+      lane: { id: 'gemini', label: 'Gemini', authenticated: true, kinds: ['image'], image: null, video: null },
+      options: DEFAULT_STUDIO_OPTIONS,
+      prompt,
+      setAttachments: () => {},
+      setError: () => {},
+      setJobs,
+      setOptions: () => {},
+      showNotice: () => {},
+    });
+  assert.equal(await actionsFor('A brass compass').generate(), false);
+  assert.equal(await actionsFor('A brass compass').generate(), true);
+  assert.ok(sent[0].requestId);
+  assert.equal(sent[1].requestId, sent[0].requestId, 'the same request asks for the start it lost');
+  assert.deepEqual(
+    jobs.map((job) => job.id),
+    ['job-1'],
+    'its tile is not doubled'
+  );
+  assert.equal(await actionsFor('A brass compass').generate(), true);
+  assert.notEqual(sent[2].requestId, sent[0].requestId, 'once answered, the next press is another run');
+});
+
 test('a blocked Generate says why on the card edge, and Enter shows the reason it was waiting on', async (t) => {
   let runs = 0;
   const view = mountStudioComposer(t, {

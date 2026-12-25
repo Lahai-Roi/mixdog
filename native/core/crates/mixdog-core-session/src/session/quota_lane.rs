@@ -34,6 +34,8 @@ use mixdog_core_ports::ports::domain_sessions::QuotaResumeSessions;
 /// The notice of a quota-failed turn nothing can replay.
 pub const UNRESUMABLE: &str = "This turn cannot be resumed automatically. Send a new message to continue.";
 pub const UNRESUMABLE_CODE: &str = "quota-turn-unresumable";
+/// The notice of a resume that ended because its provider's sign-in is gone or refused; its `provider` names whose.
+pub const SIGN_IN_CODE: &str = "quota-resume-sign-in";
 
 /// The daemon-wide quota-resume queue as a session uses it.
 #[derive(Clone)]

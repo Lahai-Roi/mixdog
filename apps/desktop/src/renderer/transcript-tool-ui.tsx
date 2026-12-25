@@ -64,15 +64,29 @@ import {
   pointerMenuPoint,
   type ScmContextMenuState,
 } from './ScmContextMenu';
-import { ToolComputerReadinessCard } from './transcript-computer-card';
+import { desktopToolComputerReadinessNotice, desktopToolComputerWindowSuccessAt } from './transcript-tool-core';
+import { deferredModule, useDeferredModule, lazyComponent } from './deferred-module';
+const computerReadinessModule = deferredModule(() => import('./transcript-computer-card'));
+
+function LazyToolComputerReadinessCard({ items, taskKey }: { items: readonly TranscriptItem[]; taskKey: string }) {
+  const needed = desktopToolComputerReadinessNotice(items) !== null || desktopToolComputerWindowSuccessAt(items) > 0;
+  const mod = useDeferredModule(computerReadinessModule, { retry: true, load: needed });
+  if (!needed || !mod) return null;
+  const Card = mod.ToolComputerReadinessCard;
+  return <Card items={items} taskKey={taskKey} />;
+}
 import { usePersistedThumbnail } from './persisted-thumbnail';
-import { rememberVisualizeTabTitles, visualizeCallTabTitle } from './visualize-card-model';
+import {
+  rememberVisualizeTabTitles,
+  useVisualizeCardBridgeVersion,
+  visualizeCallTabTitle,
+} from './visualize-card-bridge';
 import { useToolOutcomeUnknown } from './connection-link-store';
 import { MxIcon } from './MxIcon';
 import { formatElapsed } from './text-format';
 import { useClock } from './use-clock';
 import { CodeDiff } from './transcript-diff';
-import { TurnChangesContext, useToolTurn } from './TurnChangesCard';
+import { TurnChangesContext, useToolTurn } from './turn-changes-context';
 import { requestSessionDiffTurn } from './session-diff-focus';
 import { CopyControl, TextShimmer } from './transcript-primitives';
 import { StreamingMarkdownFallbackContext } from './StreamingMarkdownBody';
@@ -86,7 +100,15 @@ import {
 } from './transcript-tool-preview';
 import { FullToolOutputButton, useFullToolOutput } from './tool-full-output';
 import { useToolOutputPrefetch } from './tool-output-prefetch';
-import { TranscriptArtifacts } from './transcript-artifacts-ui';
+import { transcriptArtifacts } from './transcript-artifacts';
+const LazyTranscriptArtifacts = lazyComponent(() =>
+  import('./transcript-artifacts-ui').then((module) => module.TranscriptArtifacts)
+);
+function TranscriptArtifacts({ items }: { items: readonly TranscriptItem[] }) {
+  const hasArtifacts = useMemo(() => transcriptArtifacts(items).length > 0, [items]);
+  if (!hasArtifacts) return null;
+  return <LazyTranscriptArtifacts items={items} />;
+}
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
 import { HeightSeat, type HeightSeatProps } from './transcript-height-motion';
 import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page-request';
@@ -472,8 +494,10 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
   const disclosureKey = toolActivityDisclosureKey(items, disclosureScope, viewKey);
   const calls = useMemo(() => flattenedToolActivityItems(items), [items]);
   const lastCall = calls.at(-1);
+  const visualizeCardVersion = useVisualizeCardBridgeVersion();
   // Before the rows render: they name a visualize tab by the title it opened with.
-  useMemo(() => rememberVisualizeTabTitles(disclosureScope, items), [disclosureScope, items]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the version is what brings the card model in
+  useMemo(() => rememberVisualizeTabTitles(disclosureScope, items), [disclosureScope, items, visualizeCardVersion]);
   const [open, toggleOpen] = useRememberedDisclosure(
     disclosureKey,
     calls.some((item) => toolActivityCallExpands(item, mode))
@@ -569,7 +593,7 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
           browserPage && <ToolBrowserPageCard page={browserPage} sessionId={disclosureScope} />
         )}
         <SavedSignInLines items={items} />
-        <ToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
+        <LazyToolComputerReadinessCard items={items} taskKey={`${disclosureScope}|${turnKey}`} />
         <TranscriptArtifacts items={items} />
       </HeightSeat>
     </article>
@@ -1378,7 +1402,9 @@ function ToolActivityItemRow({
   const fullOutput = useFullToolOutput(scope, shownItem, open);
   const item = fullOutput.item;
   const outcomeUnknown = useToolOutcomeUnknown()(item.id);
-  const visualizeTabTitle = visualizeCallTabTitle(scope, item);
+  const visualizeCardVersion = useVisualizeCardBridgeVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the version is what brings the card model in
+  const visualizeTabTitle = useMemo(() => visualizeCallTabTitle(scope, item), [scope, item, visualizeCardVersion]);
   const presentation = useMemo(() => {
     const base = desktopToolActivityItemPresentation(item, undefined, { visualizeTabTitle });
     return outcomeUnknown && base.pending ? outcomeUnknownPresentation(base) : base;

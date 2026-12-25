@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 
 // Page windows without Electron: each window owns one page, records which
@@ -126,6 +127,7 @@ registerHooks({
 
 const { createBrowserGuestLifecycle, offscreenWindowOptions } = await import('./guest-lifecycle.ts');
 const { createBrowserGuestCdp } = await import('./cdp.ts');
+const { createBrowserDownloadLedger } = await import('./downloads.ts');
 const { createBrowserNativeViews } = await import('./native-view.ts');
 const { createLeases } = await import('../host/browser-engine/lease.ts');
 const { waitUntil } = await import('../../shared/core-src/runtime/shared/wait-until.test-support.mjs');
@@ -276,6 +278,7 @@ test('popups become numbered background pages of the opener session', async () =
   assert.equal(h.sessions.currentGuest('s1'), opener);
 
   // A person's own gesture brings the popup forward as their selected tab.
+  h.state.agentActs(opener);
   h.state.for(opener).actor = 'person';
   h.state.for(opener).personDialogAnswerAt = Date.now();
   const decision = opener.openHandler({ url: 'https://example.com/b', disposition: 'foreground-tab' });
@@ -284,6 +287,7 @@ test('popups become numbered background pages of the opener session', async () =
   assert.ok(h.sessions.backgroundPages('s1').has('popup-2'));
   assert.deepEqual(h.popups.at(-1), [opener.id, second.webContents.id, true]);
   assert.equal(h.sessions.currentGuest('s1'), second.webContents);
+  assert.equal(h.state.peek(second.webContents)?.agentAction, undefined, "a file it downloads is the person's");
 
   // A closed popup leaves the registry with its window.
   first.destroy();
@@ -710,12 +714,14 @@ test('agent-opened popups inherit drive and agent actor before attachOpenedPage;
   h.cdpCalls.length = 0;
 
   h.state.for(opener).actor = 'agent';
+  const action = h.state.agentActs(opener);
   assert.equal(
     opener.openHandler({ url: 'https://accounts.google.com/o/oauth2', disposition: 'new-window' }).action,
     'allow'
   );
   const agentPopup = openPopup(opener, 'https://accounts.google.com/o/oauth2');
   assert.equal(h.state.peek(agentPopup.webContents)?.actor, 'agent');
+  assert.equal(h.state.peek(agentPopup.webContents)?.agentAction, action, 'its download is that of the same action');
   assert.deepEqual(h.cdpCalls, [
     ['inheritDrive', opener.id, agentPopup.webContents.id],
     ['attachOpenedPage', agentPopup.webContents.id],
@@ -723,6 +729,7 @@ test('agent-opened popups inherit drive and agent actor before attachOpenedPage;
 
   h.cdpCalls.length = 0;
   h.state.for(opener).actor = 'person';
+  h.state.personActed(opener);
   h.state.for(opener).personDialogAnswerAt = Date.now();
   assert.equal(
     opener.openHandler({ url: 'https://accounts.google.com/signin', disposition: 'new-window' }).action,
@@ -730,7 +737,42 @@ test('agent-opened popups inherit drive and agent actor before attachOpenedPage;
   );
   const personPopup = openPopup(opener, 'https://accounts.google.com/signin');
   assert.equal(h.state.peek(personPopup.webContents)?.actor, undefined);
+  assert.equal(h.state.peek(personPopup.webContents)?.agentAction, undefined);
   assert.deepEqual(h.cdpCalls, [['attachOpenedPage', personPopup.webContents.id]]);
+});
+
+test('a download of a popup an earlier action opened is not the one a later action of its opener started', async () => {
+  const h = harness();
+  const opener = await h.lifecycle.ensureGuest('s1');
+  const ledger = createBrowserDownloadLedger({
+    downloadsDirectory: () => tmpdir(),
+    sessionIdForGuest: (guest) => h.sessions.sessionIdForGuest(guest),
+    defaultSessionId: 's1',
+    agentAction: (guest) => h.state.peek(guest)?.agentAction,
+  });
+  const acts = () => ledger.agentActs(opener, h.state.agentActs(opener));
+  /** Whether the file the page now downloads is that of the last action. */
+  const downloads = (page) => {
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => 'export.csv',
+      getURL: () => 'https://app.test/export',
+      getMimeType: () => 'text/csv',
+      getTotalBytes: () => 10,
+      getReceivedBytes: () => 0,
+      setSavePath() {},
+    });
+    ledger.onWillDownload({}, item, page);
+    return ledger.downloadsForSession('s1')[0].fromLastAction;
+  };
+  h.state.for(opener).actor = 'agent';
+  acts();
+  const url = 'https://app.test/report';
+  opener.openHandler({ url, disposition: 'new-window' });
+  const popup = openPopup(opener, url).webContents;
+  assert.equal(downloads(popup), true, 'the action that opened it is the last one');
+  acts();
+  assert.equal(downloads(popup), false);
+  assert.equal(downloads(opener), true);
 });
 
 test('native PC input on an agent-held page reaches the page untouched, drops the lease and removes WebAuthn suppression; a failed removal does not block the agent afterwards', async () => {

@@ -172,6 +172,8 @@ impl SessionActor {
                     Ok(self.schedule_compact_for_turn_end())
                 } else {
                     self.compact_start(req.op.clone(), tx, params.options, requested);
+                    // From here on the actor itself queues what a compaction holds back.
+                    req.ctx.underway.cancel();
                     return Ok(());
                 }
             }

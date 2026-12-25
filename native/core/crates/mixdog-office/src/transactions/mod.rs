@@ -23,7 +23,8 @@ use mixdog_fsio::WriteProof;
 use mixdog_js::{json_stringify, value_to_string};
 use mixdog_office_base::envelope::{CONFLICT_MESSAGE, OfficeConflictError};
 use mixdog_office_base::ids::office_transaction_id;
-use mixdog_office_base::values::truthy;
+use mixdog_office_base::values::{sha256, truthy};
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_office_design::library::{Environment, iso_string};
 use mixdog_ooxml::fingerprint::document_fingerprint;
@@ -32,6 +33,7 @@ use serde_json::{Map, Value, json};
 
 use self::documents::{diff, document_snapshot_fingerprint, operation_change_kind, operation_document_paths};
 use crate::session::registry::{Registry, lock};
+use crate::session::working_copy::{holds_own_file, note_own_write};
 use crate::session::{SessionHandle, SessionState, Transaction, TransactionPhase};
 use crate::snapshot::{ComHost, SnapshotContext, snapshot};
 
@@ -560,6 +562,7 @@ pub async fn rollback_transaction<P: WriteProof, H: ComHost>(cx: &TransactionCon
     update_transaction(handle, |held| *held = transaction.clone());
     persist_office_transaction(cx, handle, None)?;
     let facts = Facts::of(handle);
+    let own_file = holds_own_file(cx.lane(), handle);
     // A recovered rollback restores the document outside any session verb.
     cx.note.note_write(Path::new(&facts.target));
     if facts.microsoft_office {
@@ -568,8 +571,15 @@ pub async fn rollback_transaction<P: WriteProof, H: ComHost>(cx: &TransactionCon
         if !answer.get("ok").is_some_and(truthy) {
             return Err(TransactionError::Failed(host_error(&answer, "Microsoft Office rollback failed".to_owned())));
         }
+        if own_file {
+            note_own_write(cx.lane(), handle);
+        }
     } else {
-        mixdog_fsio::copy(cx.lane(), &transaction.checkpoint, &facts.target).map_err(|error| error.to_string())?;
+        let before = mixdog_fsio::read(cx.lane(), &transaction.checkpoint).map_err(|error| error.to_string())?;
+        replace_file(cx.lane(), Path::new(&facts.target), &before).map_err(|error| error.to_string())?;
+        if own_file {
+            lock(handle).written = Some(sha256(&before));
+        }
     }
     // The checkpoint restored the document behind the snapshot version.
     lock(handle).caches.snapshot = None;

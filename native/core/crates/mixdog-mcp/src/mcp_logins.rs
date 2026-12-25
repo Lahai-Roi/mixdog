@@ -54,8 +54,16 @@ pub trait LoginBackend: Send + Sync {
     /// `beside` runs any mode as a sign-in beside the stored one.
     async fn start(&self, name: &str, mode: AccountMode, beside: bool) -> Result<Started, McpFailure>;
     /// Tokens are stored: connects the server with them. `(connected, error)` is the outcome;
-    /// a switch that cannot connect is rolled back here.
-    async fn settle(&self, name: &str, mode: AccountMode, beside: bool, account: Option<String>) -> (bool, Option<McpFailure>);
+    /// a switch that cannot connect is rolled back here. `stop` is cancelled with the login: it ends the wait for a connect
+    /// that nothing else ends, and no other.
+    async fn settle(
+        &self,
+        name: &str,
+        mode: AccountMode,
+        beside: bool,
+        account: Option<String>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> (bool, Option<McpFailure>);
     /// `openInBrowser(url)`.
     fn open_browser(&self, url: &str);
     /// The flow reports complete; the other runtimes reconnect (`onComplete`).
@@ -101,7 +109,8 @@ struct Flow {
     /// under the view's lock, so no read answers a status the feed does not hold yet.
     feeds: Arc<LoginFeeds>,
     session: Mutex<Option<Arc<dyn LoginSession>>>,
-    /// Cancelled with the flow: ends the backend's start, which has no session to cancel yet.
+    /// Cancelled with the flow: ends the backend's start, which has no session to cancel yet, and what of its last step no
+    /// limit ends.
     stop: tokio_util::sync::CancellationToken,
     cancelled: AtomicBool,
     timed_out: AtomicBool,
@@ -498,14 +507,13 @@ impl Driver {
                 LoginState::Starting | LoginState::DeviceCode { .. } => {}
                 LoginState::Done { account } => {
                     flow.set_step("tools");
-                    let (connected, error) = self.backend.settle(&flow.name, self.mode, self.beside, account).await;
-                    if flow.timed_out.load(Ordering::SeqCst) || flow.cancelled.load(Ordering::SeqCst) {
-                        return self.end(State::Failed, error);
-                    }
+                    let (connected, error) = self.backend.settle(&flow.name, self.mode, self.beside, account, &flow.stop).await;
+                    // Connected with the new sign-in: a cancel or the deadline that came during this step was too late, and to
+                    // report it would leave the user signed in without a word.
                     if connected {
                         self.complete().await;
                     } else {
-                        flow.settle(State::Failed, error);
+                        self.end(State::Failed, error);
                     }
                     return;
                 }

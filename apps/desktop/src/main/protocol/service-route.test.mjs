@@ -422,7 +422,7 @@ test('a visible set older than or equal to the newest one sent changes nothing; 
 });
 
 const failure = (reason) =>
-  reason === 'threadNotFound'
+  reason === 'threadNotFound' || reason === 'storeDamaged'
     ? Object.assign(new Error('gone'), { detail: { kind: 'rpc', code: -32600, data: { reason } } })
     : reason === 'connectionLost'
       ? Object.assign(new Error('lost'), { detail: { kind: 'connectionLost' } })
@@ -468,7 +468,10 @@ function modeled(answer = () => 'ok', { defer = false, report } = {}) {
       // The core applies a request when it answers it; an answer never crosses a connection or a closed client.
       const apply = (outcome) => {
         if (opened.closed || opened.connection !== connection) throw failure('connectionLost');
-        if (outcome !== 'ok') throw failure(outcome === 'unavailable' ? 'threadNotFound' : 'internal');
+        if (outcome !== 'ok')
+          throw failure(
+            outcome === 'unavailable' ? 'threadNotFound' : outcome === 'storeDamaged' ? 'storeDamaged' : 'internal'
+          );
         if (method === 'thread/unsubscribe') opened.core.delete(threadId);
         else opened.core.add(threadId);
         // The library's resume follows the thread; its restore only re-attaches the feed.
@@ -649,6 +652,17 @@ test('a session the core does not have is retried at the slowest rate and does n
   m.fire();
   await settled();
   assertConverged(m, ['a', 'b', 'c'], 'followed once the core has it');
+});
+
+test('a session whose log is damaged (storeDamaged) is retried at the slowest rate and does not stop the others', async () => {
+  const m = modeled((_method, threadId) => (threadId === 'a' ? 'storeDamaged' : 'ok'));
+  assert.equal(await m.show(['a', 'b', 'c'], 1), true);
+  await settled();
+  assertConverged(m, ['b', 'c']);
+  assert.deepEqual(
+    [...m.timers].map((timer) => timer.ms),
+    [FOLLOW_RETRY_MAX_MS]
+  );
 });
 
 test('a failing thread is retried with a doubling delay up to the cap, without end', async () => {

@@ -62,7 +62,7 @@ test('checkbox recovery is allowed before input but a rerender after clicking ne
       const context = {
         guest,
         command: { action: 'fill', ref: 'p1-s1-e1', checked: true },
-        refRecovery: reply.refRecoveryFor(guest),
+        refRecovery: reply.refRecoveryFor(guest, { action: 'fill', ref: 'p1-s1-e1' }),
         services: { state, reply, refActions },
         actionSnapshot: async () => ({ text: 'observed' }),
       };
@@ -108,7 +108,7 @@ test('form and ref-scroll failures after dispatch cannot enter the recovery loop
         action === 'fields'
           ? { action: 'fill', fields: [{ ref: 'p1-s1-e1', text: 'new' }] }
           : { action, ref: 'p1-s1-e1', text, values: ['new'], dy: 100 },
-      refRecovery: reply.refRecoveryFor(guest),
+      refRecovery: reply.refRecoveryFor(guest, { action: 'fill', ref: 'p1-s1-e1' }),
       services: {
         state,
         reply,

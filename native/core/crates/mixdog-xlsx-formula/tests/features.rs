@@ -8,6 +8,9 @@ use mixdog_js::time::{Tz, local_fields, with_local_zone};
 use mixdog_xlsx_formula::coerce::{js_strict_equals, parse_string, to_js_number, to_js_utf16};
 use mixdog_xlsx_formula::{Context, ErrorValue, Failure, Value, evaluate_formula, library};
 
+#[path = "features/excel_rules.rs"]
+mod excel_rules;
+
 /// A sheet with the numbers 1..=5 in A1:A5 and the word `north` in B1.
 struct Sheet;
 

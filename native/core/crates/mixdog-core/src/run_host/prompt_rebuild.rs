@@ -12,11 +12,12 @@ use mixdog_core_api::domain::harness_knobs::HarnessKnobs;
 use mixdog_core_api::domain::tool::ToolIo;
 use mixdog_core_base::support::on_lane;
 use mixdog_core_config::harness;
-use mixdog_core_prompt::prompt::source_files::LiveFiles;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_prompt::prompt::compose::ProfileSkip;
 use mixdog_core_prompt::prompt::notice::OwnedSections;
 use mixdog_core_prompt::prompt::real_sources::RealSources;
 use mixdog_core_prompt::prompt::real_sources::SourceWants;
+use mixdog_core_prompt::prompt::source_files::LiveFiles;
 use mixdog_core_session::session::UserCwd;
 use mixdog_core_session::session::thread_switches::WorkflowTarget;
 use mixdog_mcp::skill_catalog::SkillCatalog;
@@ -29,6 +30,7 @@ use serde_json::Value;
 
 use super::harness_overlay::OverlayFiles;
 use super::harness_overlay::harness_applies;
+use super::harness_overlay::harness_lost;
 use super::harness_overlay::harness_pin;
 use super::prewarm::ComposeJob;
 use super::prewarm::PromptFacts;
@@ -87,10 +89,15 @@ pub trait PromptRebuild: Send + Sync + 'static {
         None
     }
 
-    /// Whether the pinned preset `preset` applies to this route's model: a thread's first turn may start on another route
-    /// than the one its pin was decided on.
-    async fn harness_applies(&self, _preset: &str, _provider: &str, _model: &str) -> bool {
+    /// Whether the preset of `pin` applies to this route's model: a thread's first turn may start on another route than the
+    /// one its pin was decided on.
+    async fn harness_applies(&self, _pin: &PresetPin, _provider: &str, _model: &str) -> bool {
         true
+    }
+
+    /// Whether the preset of `pin` can no longer be read, so that a composition would leave its rules out.
+    async fn harness_lost(&self, _pin: &PresetPin) -> bool {
+        false
     }
 }
 
@@ -149,7 +156,7 @@ struct Owned {
     skill_manifest: String,
     isolated_worktree_root: Option<String>,
     /// The harness preset the header pins, `None` for none or `mixdog`.
-    harness: Option<String>,
+    harness: Option<PresetPin>,
 }
 
 impl Owned {
@@ -270,7 +277,7 @@ impl ComposedPrompt {
             ["name", "id"].iter().find_map(|key| request.target.summary.get(*key).and_then(Value::as_str).filter(|name| !name.is_empty())).map(str::to_owned);
         let isolated_worktree_root =
             header.get("isolatedWorktreeRoot").and_then(Value::as_str).map(str::trim).filter(|root| !root.is_empty()).map(str::to_owned);
-        let harness = header.get(harness::HEADER_PRESET).and_then(Value::as_str).filter(|id| *id != harness::MIXDOG).map(str::to_owned);
+        let harness = PresetPin::of(header).filter(|pin| pin.preset != harness::MIXDOG);
         let owned = Arc::new(Owned {
             session_id: text("id"),
             system_prompt: identity.get("systemPrompt").and_then(Value::as_str).unwrap_or_default().to_owned(),
@@ -308,10 +315,10 @@ impl PromptRebuild for ComposedPrompt {
         let (owned, workflow_name) = self.prepare_owned(request).await?;
         let reads = {
             let owned = owned.clone();
-            Arc::new(move |paths: PromptPaths<'_>| match owned.harness.as_deref() {
+            Arc::new(move |paths: PromptPaths<'_>| match &owned.harness {
                 None => read_session_prompt_files(&owned.input(), &paths),
-                Some(preset) => {
-                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, preset);
+                Some(pin) => {
+                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, pin);
                     read_session_prompt_files(&owned.input(), &PromptPaths { plugin_root: paths.plugin_root, data_dir: paths.data_dir, files: &overlay });
                 }
             })
@@ -321,10 +328,10 @@ impl PromptRebuild for ComposedPrompt {
         let wants = SourceWants { profile_revision: stamp.clone(), ..session_prompt_wants(&owned.input()) };
         let assemble = Arc::new(move |paths: PromptPaths<'_>, sources: &RealSources<'_>| {
             let profile_revision = stamp.as_ref().map(|(agent, mixy)| sources.agent_profile_revision(agent, *mixy)).unwrap_or_default();
-            let mut prompt = match owned.harness.as_deref() {
+            let mut prompt = match &owned.harness {
                 None => compose_session_prompt(&owned.input(), &paths, sources),
-                Some(preset) => {
-                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, preset);
+                Some(pin) => {
+                    let overlay = OverlayFiles::new(paths.files, paths.plugin_root, paths.data_dir, pin);
                     let overlaid = PromptPaths { plugin_root: paths.plugin_root, data_dir: paths.data_dir, files: &overlay };
                     let mut prompt = compose_session_prompt(&owned.input(), &overlaid, sources);
                     prompt.harness_revision = overlay.revision().to_owned();
@@ -360,11 +367,16 @@ impl PromptRebuild for ComposedPrompt {
         on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_pin(&LiveFiles, &facts.plugin_root, &facts.data_dir, &role, &model)).await.ok().flatten()
     }
 
-    async fn harness_applies(&self, preset: &str, _provider: &str, model: &str) -> bool {
-        let (facts, preset, model) = (self.facts.clone(), preset.to_owned(), model.to_owned());
-        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_applies(&LiveFiles, &facts.plugin_root, &facts.data_dir, &preset, &model))
+    async fn harness_applies(&self, pin: &PresetPin, _provider: &str, model: &str) -> bool {
+        let (facts, pin, model) = (self.facts.clone(), pin.clone(), model.to_owned());
+        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_applies(&LiveFiles, &facts.plugin_root, &facts.data_dir, &pin, &model))
             .await
             .unwrap_or(false)
+    }
+
+    async fn harness_lost(&self, pin: &PresetPin) -> bool {
+        let (facts, pin) = (self.facts.clone(), pin.clone());
+        on_lane(self.io.interactive, &turn_cancel(), move |_lane| harness_lost(&LiveFiles, &facts.plugin_root, &facts.data_dir, &pin)).await.unwrap_or(false)
     }
 }
 
@@ -657,9 +669,13 @@ pub(crate) mod tests {
         assert_eq!(revision.len(), 24);
         assert_eq!(composer.harness_pin("anthropic", "claude-sonnet-4-5", harness::LEAD_ROLE).await, None);
         assert_eq!(composer.harness_pin("anthropic-oauth", "claude-opus-5-5", "worker").await, None, "a default preset stays Lead-only");
-        assert!(composer.harness_applies("freedog", "anthropic-oauth", "claude-opus-5-5").await);
-        assert!(!composer.harness_applies("freedog", "anthropic", "claude-sonnet-4-5").await);
-        assert!(!composer.harness_applies("gone", "anthropic-oauth", "claude-opus-5-5").await, "a preset that cannot be used applies to no route");
+        let applies = |preset: &str, provider: &'static str, model: &'static str| {
+            let (composer, pin) = (&composer, PresetPin::new(preset));
+            async move { composer.harness_applies(&pin, provider, model).await }
+        };
+        assert!(applies("freedog", "anthropic-oauth", "claude-opus-5-5").await);
+        assert!(!applies("freedog", "anthropic", "claude-sonnet-4-5").await);
+        assert!(!applies("gone", "anthropic-oauth", "claude-opus-5-5").await, "a preset that cannot be used applies to no route");
     }
 
     /// A delegated worker's header in `cwd` pinned to `preset`, as `seed_agent` leaves it.

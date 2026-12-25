@@ -215,10 +215,31 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', NULL, 0, 0, 0, 0, 0, 0, 0,
     ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
     ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)";
 
+const INSERT_WITH_REV_SQL: &str = "
+INSERT INTO sessions (id, dirty, deleted, base_session, log_id, id_key, status, damage, newest_file_no,
+    projected_file_no, projected_offset, projected_ordinal, history_rev, row_count, visible_count,
+    activity, created_at, updated_at, closed, archived_at, cwd, visibility, owner_session_id,
+    parent_session_id, agent, source_type, classification, archived, title_kind, title_fold, preview_fold,
+    cwd_fold, project_fold, id_fold, model_fold, source_fold, summary, title, worker, worker_tag,
+    worker_owner, worker_host_pid, agent_tag, agent_owner, user_name, listed, worker_rev)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', NULL, 0, 0, 0, 0, 0, 0, 0,
+    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
+    ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)";
+
 /// The stored row's marks and, per [`ROW_COLUMNS`] column, whether the value bound at its place differs from it.
 static CHANGED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let differs: Vec<String> = ROW_COLUMNS.iter().enumerate().map(|(at, column)| format!("{column} IS NOT ?{}", at + 2)).collect();
     format!("SELECT dirty, deleted, {} FROM sessions WHERE id = ?1", differs.join(", "))
+});
+
+/// Extended [`CHANGED_SQL`] returning prior row metadata alongside column diffs for single-pass `worker_rev` and hot caching.
+static CHANGED_EXT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let differs: Vec<String> = ROW_COLUMNS.iter().enumerate().map(|(at, column)| format!("{column} IS NOT ?{}", at + 2)).collect();
+    format!(
+        "SELECT dirty, deleted, worker IS NOT NULL, visibility IS 'agent-only', worker_rev, log_id, status, newest_file_no,
+         EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id), {} FROM sessions WHERE id = ?1",
+        differs.join(", ")
+    )
 });
 
 /// `sessions.listed` of each session the index can answer for, in order ([`SqliteStore::listed`]).
@@ -296,46 +317,149 @@ pub(super) fn upsert_edge(
     watch: bool,
     archive: Option<&ArchiveSnapshot>,
 ) -> rusqlite::Result<(usize, Option<RowEdge>)> {
-    write_offload_refs(tx, head)?;
+    upsert_edge_with_cursor(tx, head, dirty, labels, watch, archive, None)
+}
+
+pub(super) fn upsert_edge_with_cursor(
+    tx: &Transaction<'_>,
+    head: &CatalogHead,
+    dirty: DirtyMark,
+    labels: &PlaceholderLabels,
+    watch: bool,
+    archive: Option<&ArchiveSnapshot>,
+    cursor: Option<super::apply::CursorPatch>,
+) -> rusqlite::Result<(usize, Option<RowEdge>)> {
+    upsert_edge_hot(tx, head, dirty, labels, watch, archive, cursor, None).map(|(w, e, _)| (w, e))
+}
+
+pub(super) fn upsert_edge_hot(
+    tx: &Transaction<'_>,
+    head: &CatalogHead,
+    dirty: DirtyMark,
+    labels: &PlaceholderLabels,
+    watch: bool,
+    archive: Option<&ArchiveSnapshot>,
+    cursor: Option<super::apply::CursorPatch>,
+    mut hot: Option<&mut super::hot::WriterHotState>,
+) -> rusqlite::Result<(usize, Option<RowEdge>, Option<super::catalog_view::RawSessionRow>)> {
+    write_offload_refs_hot(tx, head, hot.as_deref_mut())?;
     // A fork whose inherited state is still being computed keeps its row until it is done.
-    if crate::message_index::has_pending_view(tx, &head.session)? {
+    let pending_view = if let Some(h) = hot.as_deref_mut() {
+        if !h.ensure_has_pending_views(tx)? { false } else { crate::message_index::has_pending_view(tx, &head.session)? }
+    } else {
+        crate::message_index::has_pending_view(tx, &head.session)?
+    };
+    if pending_view {
+        if let Some(patch) = cursor {
+            patch.flush(tx, &head.session)?;
+            if tx.changes() > 0
+                && let Some(h) = hot.as_deref_mut()
+            {
+                h.cursor_flushed(&head.session, &patch);
+            }
+        }
         acp_sessions::write_acp_session(tx, &head.session, &head.header)?;
-        write_auto_delete_checkpoints(tx, &head.session, &head.log_id, &head.header)?;
-        return Ok((0, None));
+        write_auto_delete_checkpoints_hot(tx, &head.session, &head.log_id, &head.header, hot.as_deref_mut())?;
+        if let Some(h) = hot {
+            h.clear_acp(Some(&head.session));
+        }
+        return Ok((0, None, None));
     }
     let with_incoming = crate::agent_mode::wants_incoming_tail(&head.session);
-    let stats = crate::message_index::read_stats(tx, &head.session, with_incoming)?.into_stats(&head.session);
+    let stats_rows =
+        if let Some(cached) = hot.as_deref().and_then(|h| h.session(&head.session)).and_then(|s| s.stats.as_ref()).filter(|(inc, _)| *inc == with_incoming) {
+            cached.1.clone()
+        } else {
+            let fetched = crate::message_index::read_stats(tx, &head.session, with_incoming)?;
+            if let Some(h) = hot.as_deref_mut() {
+                h.session_mut(&head.session).stats = Some((with_incoming, fetched.clone()));
+            }
+            fetched
+        };
+    let stats = stats_rows.into_stats(&head.session);
     let mut row = crate::summary::catalog_row(head, &stats, now_ms());
     resolve_archive(&mut row, archive);
-    let before = if watch { stored_row(tx, &row.id)? } else { None };
-    write_row(tx, &row, dirty, labels)?;
+    let before = if watch {
+        if let Some(cached) = hot.as_deref().and_then(|h| h.session(&row.id)).and_then(|s| s.row.as_ref()) {
+            Some(StoredRow {
+                summary: cached.row.summary.clone(),
+                archived: cached.row.archived,
+                deleted: cached.deleted,
+                user_name: cached.row.user_name.clone(),
+            })
+        } else {
+            stored_row(tx, &row.id)?
+        }
+    } else {
+        None
+    };
+    let (summary_or_insert_touched, raw_row) = write_row_hot(tx, &row, dirty, labels, cursor, hot.as_deref_mut())?;
     // Must follow `write_row`: `acp_sessions_invalidate_*` triggers clear the sidecar row on `sessions` header
     // upserts so older builds that do not write `acp_sessions` invalidate stale rows automatically.
-    acp_sessions::write_acp_session(tx, &head.session, &head.header)?;
-    write_auto_delete_checkpoints(tx, &head.session, &head.log_id, &head.header)?;
-    let children = crate::archived_agent::children(&head.header);
-    let held: Vec<String> = tx
-        .prepare_cached("SELECT child FROM archived_agents WHERE session = ?1")?
-        .query_map([&head.session], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for gone in held.iter().filter(|child| !children.contains(child)) {
-        tx.prepare_cached("DELETE FROM archived_agents WHERE session = ?1 AND child = ?2")?.execute([&head.session, gone])?;
+    let acp_val = acp_sessions::header_acp_session(&head.header).map(|(a, s)| (Some(a.to_owned()), Some(s.to_owned()))).unwrap_or((None, None));
+    let skip_acp = !summary_or_insert_touched && hot.as_deref().and_then(|h| h.session(&head.session)).and_then(|s| s.acp.as_ref()) == Some(&acp_val);
+    if !skip_acp {
+        acp_sessions::write_acp_session(tx, &head.session, &head.header)?;
+        if let Some(h) = hot.as_deref_mut() {
+            h.session_mut(&head.session).acp = Some(acp_val);
+        }
     }
-    for child in children.iter().filter(|child| !held.contains(child)) {
-        tx.prepare_cached("INSERT INTO archived_agents (session, child) VALUES (?1, ?2)")?.execute([&head.session, child])?;
+    write_auto_delete_checkpoints_hot(tx, &head.session, &head.log_id, &head.header, hot.as_deref_mut())?;
+    let children = crate::archived_agent::children(&head.header);
+    let skip_archived_agents = match hot.as_deref_mut() {
+        Some(h) if children.is_empty() => !h.ensure_archived_agents(tx)?.contains(&head.session),
+        _ => false,
+    };
+    if !skip_archived_agents {
+        let held: Vec<String> = tx
+            .prepare_cached("SELECT child FROM archived_agents WHERE session = ?1")?
+            .query_map([&head.session], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for gone in held.iter().filter(|child| !children.contains(child)) {
+            tx.prepare_cached("DELETE FROM archived_agents WHERE session = ?1 AND child = ?2")?.execute([&head.session, gone])?;
+        }
+        for child in children.iter().filter(|child| !held.contains(child)) {
+            tx.prepare_cached("INSERT INTO archived_agents (session, child) VALUES (?1, ?2)")?.execute([&head.session, child])?;
+        }
+        if let Some(h) = hot.as_deref_mut() {
+            let set = h.ensure_archived_agents(tx)?;
+            if children.is_empty() {
+                set.remove(&head.session);
+            } else {
+                set.insert(head.session.clone());
+            }
+        }
     }
     let after = StoredRow { summary: row.summary.clone(), archived: row.archived, deleted: row.deleted, user_name: row.user_name.clone() };
     let edge = (watch && before.as_ref() != Some(&after)).then(|| RowEdge { id: row.id.clone(), before, after });
-    Ok((row.summary.len(), edge))
+    Ok((row.summary.len(), edge, raw_row))
 }
 
-pub(super) fn add_offload_ref(tx: &Transaction<'_>, session: &str, source: &str) -> rusqlite::Result<()> {
-    tx.prepare_cached("INSERT OR IGNORE INTO offload_refs (source, session) VALUES (?1, ?2)")?
-        .execute(params![crate::offload_sources::segment_key(source), session])?;
+fn write_auto_delete_checkpoints_hot<H: crate::schema::shared_header::HeaderFields + ?Sized>(
+    tx: &Transaction<'_>,
+    session: &str,
+    log_id: &str,
+    header: &H,
+    hot: Option<&mut super::hot::WriterHotState>,
+) -> rusqlite::Result<()> {
+    if crate::summary::is_deleted(header) {
+        write_auto_delete_checkpoints(tx, session, log_id, header)?;
+        if let Some(h) = hot {
+            h.ensure_auto_delete_cp(tx)?.insert(session.to_owned());
+        }
+    } else {
+        let needs_delete = match hot {
+            Some(h) => h.ensure_auto_delete_cp(tx)?.remove(session),
+            None => true,
+        };
+        if needs_delete {
+            tx.prepare_cached("DELETE FROM auto_delete_checkpoints WHERE session = ?1")?.execute([session])?;
+        }
+    }
     Ok(())
 }
 
-pub(super) fn write_offload_refs(tx: &Transaction<'_>, head: &CatalogHead) -> rusqlite::Result<()> {
+fn write_offload_refs_hot(tx: &Transaction<'_>, head: &CatalogHead, mut hot: Option<&mut super::hot::WriterHotState>) -> rusqlite::Result<()> {
     use crate::offload_sources as sets;
     match sets::mark(&head.header) {
         Some((source, boot)) => {
@@ -344,9 +468,18 @@ pub(super) fn write_offload_refs(tx: &Transaction<'_>, head: &CatalogHead) -> ru
                  boot = excluded.boot WHERE source IS NOT excluded.source OR boot IS NOT excluded.boot",
             )?
             .execute(params![head.session, source, boot])?;
+            if let Some(h) = hot.as_deref_mut() {
+                h.ensure_offload_marks(tx)?.insert(head.session.clone());
+            }
         }
         None => {
-            tx.prepare_cached("DELETE FROM offload_marks WHERE session = ?1")?.execute([&head.session])?;
+            let needs_delete = match hot.as_deref_mut() {
+                Some(h) => h.ensure_offload_marks(tx)?.remove(&head.session),
+                None => true,
+            };
+            if needs_delete {
+                tx.prepare_cached("DELETE FROM offload_marks WHERE session = ?1")?.execute([&head.session])?;
+            }
         }
     }
     let holds_set = sets::holds_set(&head.header);
@@ -370,9 +503,24 @@ pub(super) fn write_offload_refs(tx: &Transaction<'_>, head: &CatalogHead) -> ru
              rules = excluded.rules WHERE ordinal IS NOT NULL OR rules IS NOT excluded.rules",
         )?
         .execute(params![head.session, sets::RULES])?;
+        if let Some(h) = hot {
+            h.ensure_offload_known_null(tx)?.insert(head.session.clone());
+        }
     } else {
-        tx.prepare_cached("DELETE FROM offload_known WHERE session = ?1 AND ordinal IS NULL")?.execute([&head.session])?;
+        let needs_delete = match hot {
+            Some(h) => h.ensure_offload_known_null(tx)?.remove(&head.session),
+            None => true,
+        };
+        if needs_delete {
+            tx.prepare_cached("DELETE FROM offload_known WHERE session = ?1 AND ordinal IS NULL")?.execute([&head.session])?;
+        }
     }
+    Ok(())
+}
+
+pub(super) fn add_offload_ref(tx: &Transaction<'_>, session: &str, source: &str) -> rusqlite::Result<()> {
+    tx.prepare_cached("INSERT OR IGNORE INTO offload_refs (source, session) VALUES (?1, ?2)")?
+        .execute(params![crate::offload_sources::segment_key(source), session])?;
     Ok(())
 }
 
@@ -400,6 +548,30 @@ pub(super) fn record_offload_scan(tx: &Transaction<'_>, session: &str, ordinal: 
 /// Inserts the row, or sets only the columns whose value changed (`dirty` kept under [`DirtyMark::Keep`], `deleted` never
 /// cleared): an unchanged row is not written, and an index over columns that kept their values is not rewritten.
 pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark, labels: &PlaceholderLabels) -> rusqlite::Result<()> {
+    write_row_with_cursor(tx, row, dirty, labels, None)
+}
+
+pub(super) fn write_row_with_cursor(
+    tx: &Transaction<'_>,
+    row: &CatalogRow,
+    dirty: DirtyMark,
+    labels: &PlaceholderLabels,
+    cursor: Option<super::apply::CursorPatch>,
+) -> rusqlite::Result<()> {
+    write_row_hot(tx, row, dirty, labels, cursor, None).map(drop)
+}
+
+/// Writes `row` (and optional `cursor`), returning `(summary_or_insert_touched, direct_raw_row)`.
+/// With `hot`, avoids `CHANGED_SQL` SELECTs on repeated writes and writes `worker_rev` in a single
+/// `UPDATE sessions` so `worker_rev_update` does not rewrite overflow pages a second time.
+fn write_row_hot(
+    tx: &Transaction<'_>,
+    row: &CatalogRow,
+    dirty: DirtyMark,
+    labels: &PlaceholderLabels,
+    cursor: Option<super::apply::CursorPatch>,
+    mut hot: Option<&mut super::hot::WriterHotState>,
+) -> rusqlite::Result<(bool, Option<super::catalog_view::RawSessionRow>)> {
     use rusqlite::ToSql;
     let folds = Folds::of(row, labels);
     let title_kind = folds.title_kind.map(TitleKind::as_str);
@@ -440,6 +612,169 @@ pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark
         &row.user_name,
         &row.listed,
     ];
+    let set_dirty = dirty != DirtyMark::Clear;
+
+    if let Some(h) = hot.as_deref_mut() {
+        let prior = if let Some(cached) = h.session(&row.id).and_then(|s| s.row.as_ref()) {
+            let differs = cached.diff_columns(row, &folds);
+            Some((
+                cached.dirty,
+                cached.deleted,
+                cached.row.worker.is_some(),
+                cached.row.visibility.as_deref() == Some("agent-only"),
+                cached.worker_rev,
+                cached.log_id.clone(),
+                cached.status.clone(),
+                cached.newest_file_no,
+                cached.withheld,
+                differs,
+            ))
+        } else {
+            let bound = std::iter::once(&row.id as &dyn ToSql).chain(values);
+            tx.prepare_cached(&CHANGED_EXT_SQL)?
+                .query_row(rusqlite::params_from_iter(bound), |r| {
+                    let mut differs = [false; ROW_COLUMNS.len()];
+                    for (at, slot) in differs.iter_mut().enumerate() {
+                        *slot = r.get::<_, bool>(at + 9)?;
+                    }
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, i64>(4)? as u64,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, u32>(7)?,
+                        r.get::<_, bool>(8)?,
+                        differs,
+                    ))
+                })
+                .optional()?
+        };
+
+        let Some((was_dirty, was_deleted, old_has_worker, old_agent_only, old_worker_rev, old_log_id, old_status, old_newest_file_no, old_withheld, differs)) =
+            prior
+        else {
+            let needs_rev = row.worker.is_some() || row.visibility.as_deref() == Some("agent-only");
+            let new_rev = if needs_rev {
+                let _ = h.ensure_worker_meta(tx)?;
+                h.bump_worker_revision(tx)?
+            } else {
+                0
+            };
+            let rev_i64 = new_rev as i64;
+            let key = session_id_key(&row.id);
+            let head: [&dyn ToSql; 6] = [&row.id, &set_dirty, &row.deleted, &row.base_session, &row.log_id, &key];
+            tx.prepare_cached(INSERT_WITH_REV_SQL)?
+                .execute(rusqlite::params_from_iter(head.into_iter().chain(values).chain(std::iter::once(&rev_i64 as &dyn ToSql))))?;
+            let (newest_file_no, inserted_cursor) = if let Some(patch) = cursor {
+                patch.flush(tx, &row.id)?;
+                (
+                    patch.max_file_no.max(0) as u32,
+                    FramePos { ordinal: patch.ordinal_next as u64, file_no: patch.file_no as u32, offset: patch.offset_end as u64 },
+                )
+            } else {
+                (0, FramePos { ordinal: 0, file_no: 0, offset: 0 })
+            };
+            let withheld = withheld::is_withheld_in(tx, &row.id)?;
+            let cached = super::hot::CachedRow {
+                dirty: set_dirty,
+                deleted: row.deleted,
+                status: "ok".to_owned(),
+                log_id: row.log_id.clone(),
+                newest_file_no,
+                worker_rev: new_rev,
+                withheld,
+                row: row.clone(),
+                folds,
+            };
+            let raw = cached.to_raw(false);
+            let slot = h.session_mut(&row.id);
+            slot.row = Some(cached);
+            slot.cursor = Some(inserted_cursor);
+            return Ok((true, Some(raw)));
+        };
+
+        let mut changed: Vec<(&str, &dyn ToSql)> = Vec::new();
+        let new_dirty = if dirty != DirtyMark::Keep { set_dirty } else { was_dirty };
+        if dirty != DirtyMark::Keep && set_dirty != was_dirty {
+            changed.push(("dirty", &set_dirty));
+        }
+        let del_changed = row.deleted && !was_deleted;
+        if del_changed {
+            changed.push(("deleted", &row.deleted));
+        }
+        changed.extend(ROW_COLUMNS.iter().copied().zip(values).zip(differs).filter(|(_, d)| *d).map(|(column, _)| column));
+        let summary_changed = differs[21];
+        let new_has_worker = row.worker.is_some();
+        let new_agent_only = row.visibility.as_deref() == Some("agent-only");
+        // Exact match with `worker_rev_update` trigger predicate (`log_id` is never updated by `write_row`).
+        let needs_worker_rev = ((new_has_worker || old_has_worker) && (differs[23] || del_changed || differs[1]))
+            || ((new_agent_only || old_agent_only) && (differs[6] || differs[21] || differs[0] || del_changed));
+        let mut new_worker_rev = old_worker_rev;
+        let rev_i64;
+        if needs_worker_rev {
+            let _ = h.ensure_worker_meta(tx)?;
+            let bumped = h.bump_worker_revision(tx)?;
+            if bumped != old_worker_rev {
+                new_worker_rev = bumped;
+                rev_i64 = bumped as i64;
+                changed.push(("worker_rev", &rev_i64));
+            } else {
+                // Defensive: trigger will bump if a manual row already held `bumped`.
+                let bumped2 = h.bump_worker_revision(tx)?;
+                new_worker_rev = bumped2;
+                rev_i64 = bumped2 as i64;
+                changed.push(("worker_rev", &rev_i64));
+            }
+        }
+        let wrote_db = cursor.is_some() || !changed.is_empty();
+        let newest_file_no = if let Some(patch) = &cursor {
+            let mut set: Vec<String> = changed.iter().enumerate().map(|(at, (column, _))| format!("{column} = ?{}", at + 2)).collect();
+            let base = changed.len() + 2;
+            set.push(format!("projected_file_no = ?{base}"));
+            set.push(format!("projected_offset = ?{}", base + 1));
+            set.push(format!("projected_ordinal = ?{}", base + 2));
+            set.push(format!("newest_file_no = max(newest_file_no, ?{})", base + 3));
+            set.push(format!("history_rev = ?{}", base + 4));
+            set.push(format!("row_count = ?{}", base + 5));
+            set.push(format!("visible_count = ?{}", base + 6));
+            let cursor_vals: [&dyn ToSql; 7] =
+                [&patch.file_no, &patch.offset_end, &patch.ordinal_next, &patch.max_file_no, &patch.history_rev, &patch.rows, &patch.visible_rows];
+            let args = std::iter::once(&row.id as &dyn ToSql).chain(changed.into_iter().map(|(_, value)| value)).chain(cursor_vals);
+            tx.prepare_cached(&format!("UPDATE sessions SET {} WHERE id = ?1", set.join(", ")))?.execute(rusqlite::params_from_iter(args))?;
+            old_newest_file_no.max(patch.max_file_no.max(0) as u32)
+        } else {
+            if !changed.is_empty() {
+                let set: Vec<String> = changed.iter().enumerate().map(|(at, (column, _))| format!("{column} = ?{}", at + 2)).collect();
+                let args = std::iter::once(&row.id as &dyn ToSql).chain(changed.into_iter().map(|(_, value)| value));
+                tx.prepare_cached(&format!("UPDATE sessions SET {} WHERE id = ?1", set.join(", ")))?.execute(rusqlite::params_from_iter(args))?;
+            }
+            old_newest_file_no
+        };
+        let mut stored_row = row.clone();
+        stored_row.deleted = was_deleted || row.deleted;
+        let cached = super::hot::CachedRow {
+            dirty: new_dirty,
+            deleted: stored_row.deleted,
+            status: old_status,
+            log_id: old_log_id,
+            newest_file_no,
+            worker_rev: new_worker_rev,
+            withheld: old_withheld,
+            row: stored_row,
+            folds,
+        };
+        let raw = wrote_db.then(|| cached.to_raw(false));
+        let slot = h.session_mut(&row.id);
+        slot.row = Some(cached);
+        if let Some(patch) = &cursor {
+            slot.cursor = Some(FramePos { ordinal: patch.ordinal_next as u64, file_no: patch.file_no as u32, offset: patch.offset_end as u64 });
+        }
+        return Ok((summary_changed, raw));
+    }
+
     let bound = std::iter::once(&row.id as &dyn ToSql).chain(values);
     let stored = tx
         .prepare_cached(&CHANGED_SQL)?
@@ -448,12 +783,14 @@ pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark
             Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?, differs))
         })
         .optional()?;
-    let set_dirty = dirty != DirtyMark::Clear;
     let Some((was_dirty, was_deleted, differs)) = stored else {
         let key = session_id_key(&row.id);
         let head: [&dyn ToSql; 6] = [&row.id, &set_dirty, &row.deleted, &row.base_session, &row.log_id, &key];
         tx.prepare_cached(INSERT_SQL)?.execute(rusqlite::params_from_iter(head.into_iter().chain(values)))?;
-        return Ok(());
+        if let Some(patch) = cursor {
+            patch.flush(tx, &row.id)?;
+        }
+        return Ok((true, None));
     };
     let mut changed: Vec<(&str, &dyn ToSql)> = Vec::new();
     if dirty != DirtyMark::Keep && set_dirty != was_dirty {
@@ -463,11 +800,28 @@ pub(super) fn write_row(tx: &Transaction<'_>, row: &CatalogRow, dirty: DirtyMark
         changed.push(("deleted", &row.deleted));
     }
     changed.extend(ROW_COLUMNS.iter().copied().zip(values).zip(&differs).filter(|(_, differs)| **differs).map(|(column, _)| column));
+    let summary_changed = differs[21];
+    if let Some(patch) = &cursor {
+        let mut set: Vec<String> = changed.iter().enumerate().map(|(at, (column, _))| format!("{column} = ?{}", at + 2)).collect();
+        let base = changed.len() + 2;
+        set.push(format!("projected_file_no = ?{base}"));
+        set.push(format!("projected_offset = ?{}", base + 1));
+        set.push(format!("projected_ordinal = ?{}", base + 2));
+        set.push(format!("newest_file_no = max(newest_file_no, ?{})", base + 3));
+        set.push(format!("history_rev = ?{}", base + 4));
+        set.push(format!("row_count = ?{}", base + 5));
+        set.push(format!("visible_count = ?{}", base + 6));
+        let cursor_vals: [&dyn ToSql; 7] =
+            [&patch.file_no, &patch.offset_end, &patch.ordinal_next, &patch.max_file_no, &patch.history_rev, &patch.rows, &patch.visible_rows];
+        let args = std::iter::once(&row.id as &dyn ToSql).chain(changed.into_iter().map(|(_, value)| value)).chain(cursor_vals);
+        tx.prepare_cached(&format!("UPDATE sessions SET {} WHERE id = ?1", set.join(", ")))?.execute(rusqlite::params_from_iter(args))?;
+        return Ok((summary_changed, None));
+    }
     if changed.is_empty() {
-        return Ok(());
+        return Ok((false, None));
     }
     let set: Vec<String> = changed.iter().enumerate().map(|(at, (column, _))| format!("{column} = ?{}", at + 2)).collect();
     let args = std::iter::once(&row.id as &dyn ToSql).chain(changed.into_iter().map(|(_, value)| value));
     tx.prepare_cached(&format!("UPDATE sessions SET {} WHERE id = ?1", set.join(", ")))?.execute(rusqlite::params_from_iter(args))?;
-    Ok(())
+    Ok((summary_changed, None))
 }

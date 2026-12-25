@@ -138,9 +138,13 @@ impl WorkspaceService {
                 // Once the host has rendered a file, authorization takes cleanup ownership even on refusal.
                 return value(json!(t.authorize_source(&owner, &session, mark, file)?));
             }
-            crate::transfer::DownloadRequest::Project(rel) => {
-                let root = project
-                    .ok_or_else(|| WsError::new(Reason::Download("file-download:outside-project"), "The file is outside the conversation's project."))?;
+            crate::transfer::DownloadRequest::Project { root, rel } => {
+                let root = match root {
+                    // Admitted as every file call of the device is: a registered Project or a managed worktree of one.
+                    Some(root) => self.scope(&root).await.ok().map(|(project, worktree)| worktree.unwrap_or(project)),
+                    None => project,
+                }
+                .ok_or_else(|| WsError::new(Reason::Download("file-download:outside-project"), "The file is outside the conversation's project."))?;
                 run_fallible(self.lanes.interactive, &cancel, move || {
                     not_secret(crate::transfer::open_project_download(&root, &rel, &|point| t.point(point))?, folders.as_deref())
                 })

@@ -2,9 +2,36 @@ import type { WebFrameMain } from 'electron';
 
 import type { DesktopRemoteBrowserFocusedField } from '../../shared/contract-browser';
 
-/** In one document or shadow tree: '' when no field has the focus, `<id>:`,
- *  `<id>:password` or `<id>:secret` (a one-time code) for a text field, or the
- *  element itself when it is a frame, or may hold the focus in a closed shadow root.
+/** The `autocomplete` words of a card's number, date and security code. */
+export const CARD_FIELD = '/^cc-(?:number|csc|exp|exp-month|exp-year)$/';
+
+/** The words a page puts on a field: its names and its labels. */
+export const FIELD_WORDS = `(field) => {
+  const named = (field.getAttribute('aria-labelledby') ?? '').split(/\\s+/)
+    .map((id) => id && field.getRootNode().getElementById?.(id));
+  const labels = [...(field.labels ?? []), ...named].map((label) => label?.textContent ?? '');
+  return [field.name, field.id, field.placeholder, field.getAttribute('aria-label') ?? '', ...labels].join(' ');
+}`;
+const CARD_WORDS =
+  '/cvv|cvc|csc|(?:card|(?<![a-z])cc)[-_\\s]?(?:num|no(?![a-z])|exp(?!e))|credit[-_\\s]?card|security[-_\\s]?code|보안\\s?코드|카드\\s?(?:번호|비밀번호)|유효\\s?기간|주민(?:등록)?\\s?번호/i';
+const CODE_WORDS =
+  '/otp|2fa|mfa|(?:verification|auth)[-_\\s]?code|one[-_\\s]?time|인증\\s?(?:번호|코드)|일회용|확인[-_\\s]?코드/i';
+
+/** Of an input: 'password' while it hides its text or the page calls it one, 'secret' for a one-time code, 'card' for a card's or a person's number, else ''.
+ *  No card's number has under 12 digits: a field that takes fewer is one of its boxes, and its text goes on like a code's. */
+const SECRET_OF = `(field) => {
+  if (field.type === 'password') return 'password';
+  const kinds = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/);
+  if (kinds.includes('current-password') || kinds.includes('new-password')) return 'password';
+  const words = /^(?:text|tel|number)$/.test(field.type) ? (${FIELD_WORDS})(field) : '';
+  if (kinds.includes('one-time-code') || ${CODE_WORDS}.test(words)) return 'secret';
+  const number = kinds.includes('cc-number') || /(?:card|(?<![a-z])cc)[-_\\s]?(?:num|no(?![a-z]))|카드\\s?번호/i.test(words);
+  if (number && field.maxLength > 0 && field.maxLength < 12) return 'secret';
+  return kinds.some((kind) => ${CARD_FIELD}.test(kind)) || ${CARD_WORDS}.test(words) ? 'card' : '';
+}`;
+
+/** In one document or shadow tree: '' when no field has the focus, `<id>:` and what it holds (SECRET_OF) for a text
+ *  field, or the element itself when it is a frame, or may hold the focus in a closed shadow root.
  *  An editable element is a text field too; such an element is asked itself (READ_INSIDE) once it holds neither. The field's value is never read. */
 const READ_FOCUS = `(root, idOf) => {
   let field = root.activeElement;
@@ -18,8 +45,7 @@ const READ_FOCUS = `(root, idOf) => {
       /^(iframe|frame|object|embed|article|aside|blockquote|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(name);
     return opaque && !field.shadowRoot ? field : editor;
   }
-  const code = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/).includes('one-time-code');
-  return idOf(field) + ':' + (field.type === 'password' ? 'password' : code ? 'secret' : '');
+  return idOf(field) + ':' + (name === 'input' ? (${SECRET_OF})(field) : '');
 }`;
 /** A number that stays with the element, kept in the host's own script world. */
 const NUMBER_OF = `(field) => {
@@ -75,9 +101,16 @@ export interface FocusMemory {
   mainFrame: string;
   /** The number each field goes by outside the host. */
   ids: Map<string, string>;
+  /** What each field was told to hold: the page may take the words off again or show the text, and what was typed stays secret. */
+  marked: Map<string, string>;
 }
 
-export const createFocusMemory = (): FocusMemory => ({ contexts: new Map(), mainFrame: '', ids: new Map() });
+export const createFocusMemory = (): FocusMemory => ({
+  contexts: new Map(),
+  mainFrame: '',
+  ids: new Map(),
+  marked: new Map(),
+});
 
 interface DescribedNode {
   frameId?: string;
@@ -86,9 +119,9 @@ interface DescribedNode {
 
 let lastField = 0;
 
-/** The answers that name a one-time code's field. Kept beside them: a viewer is told `secret` and no more. */
+/** The answers that name a field of a one-time code, or a box of a card's number. Kept beside them: a viewer is told `secret` and no more. */
 const codeFields = new WeakSet<DesktopRemoteBrowserFocusedField>();
-/** Whether `field`, as a read answered it, takes a one-time code; any other secret one counts as a password. */
+/** Whether the text for `field`, as a read answered it, may go on into the next box; any other secret one counts as a password. */
 export const takesCode = (field: DesktopRemoteBrowserFocusedField): boolean => codeFields.has(field);
 
 /** A field as a viewer is told of it: `key` names the frame and the page's own words, so it stays here. */
@@ -103,45 +136,79 @@ function fieldOf(memory: FocusMemory, frame: string, answer: unknown): DesktopRe
     id = String(lastField);
     memory.ids.set(key, id);
   }
-  const code = text.endsWith(':secret');
-  const field = { id, secret: code || text.endsWith(':password') };
-  if (code) codeFields.add(field);
+  const told = text.slice(end + 1);
+  if (told && !(told === 'password' && memory.marked.has(key))) memory.marked.set(key, told);
+  const holds = told || memory.marked.get(key);
+  const field = { id, secret: holds !== undefined };
+  if (holds === 'secret') codeFields.add(field);
   return field;
 }
 
 const GONE = 'the frame is gone';
 
-function unlessGone<T>(call: Promise<T>, gone: () => boolean): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const watch = setInterval(() => {
-      if (!gone()) return;
-      clearInterval(watch);
-      reject(new Error(GONE));
+interface GoneWatcher {
+  watch<T>(call: Promise<T>, gone: () => boolean): Promise<T>;
+  dispose(): void;
+}
+
+/** Shares a single GONE_POLL_MS interval across every OOPIF/frame call in one focus read. */
+function createGoneWatcher(): GoneWatcher {
+  const checks = new Set<() => void>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const ensureTimer = (): void => {
+    if (timer) return;
+    timer = setInterval(() => {
+      for (const check of [...checks]) check();
     }, GONE_POLL_MS);
-    call.then(resolve, reject).finally(() => clearInterval(watch));
-  });
+    timer.unref?.();
+  };
+  return {
+    watch<T>(call: Promise<T>, gone: () => boolean): Promise<T> {
+      if (gone()) {
+        call.catch(() => undefined);
+        return Promise.reject(new Error(GONE));
+      }
+      return new Promise((resolve, reject) => {
+        const check = (): void => {
+          if (!gone()) return;
+          checks.delete(check);
+          reject(new Error(GONE));
+        };
+        checks.add(check);
+        ensureTimer();
+        call.then(resolve, reject).finally(() => checks.delete(check));
+      });
+    },
+    dispose(): void {
+      checks.clear();
+      if (timer) clearInterval(timer);
+      timer = null;
+    },
+  };
 }
 
 /** The focus inside a process no session is attached to (a frame nested in an out-of-process one). */
 async function readUnattached(
   page: FocusReaderPage,
-  memory: FocusMemory
+  memory: FocusMemory,
+  watcher: GoneWatcher
 ): Promise<DesktopRemoteBrowserFocusedField | null> {
   const frame = page.focusedFrame();
   if (!frame) return null;
   // An element (a closed shadow root in it, a frame) cannot be read any further from here.
   const script = `((answer) => typeof answer === 'string' ? answer : null)((${READ_FOCUS})(document, ${PLACE_OF}))`;
-  const answer = await unlessGone(frame.executeJavaScript(script), () => frame.isDestroyed()).catch(() => null);
+  const answer = await watcher.watch(frame.executeJavaScript(script), () => frame.isDestroyed()).catch(() => null);
   return typeof answer === 'string' ? fieldOf(memory, String(frame.frameTreeNodeId), answer) : null;
 }
 
 async function readOnce(page: FocusReaderPage, memory: FocusMemory): Promise<DesktopRemoteBrowserFocusedField | null> {
+  const watcher = createGoneWatcher();
   const send = <T>(method: string, params: Record<string, unknown>, sessionId?: string): Promise<T> => {
     if (sessionId === undefined) return page.port.sendCommand(method, params) as Promise<T>;
     const ended = () => !page.sessions()?.has(sessionId);
     // Chromium may still read a freed child session: one that ended gets no command (cdp-execution.ts `dispatch`).
     if (ended()) return Promise.reject(new Error(GONE));
-    return unlessGone(page.port.sendCommand(method, params, sessionId) as Promise<T>, ended);
+    return watcher.watch(page.port.sendCommand(method, params, sessionId) as Promise<T>, ended);
   };
   const answerOf = async (call: Promise<{ result?: Remote; exceptionDetails?: unknown }>): Promise<Remote> => {
     const { result, exceptionDetails } = await call;
@@ -174,14 +241,10 @@ async function readOnce(page: FocusReaderPage, memory: FocusMemory): Promise<Des
         contextId = await contextOf(frameId, sessionId);
       } catch (error) {
         if (frameId === memory.mainFrame) throw error;
-        return await readUnattached(page, memory);
+        return await readUnattached(page, memory, watcher);
       }
       let answer = await answerOf(
-        send(
-          'Runtime.evaluate',
-          { expression: READ_DOCUMENT, contextId, objectGroup: OBJECT_GROUP },
-          sessionId
-        )
+        send('Runtime.evaluate', { expression: READ_DOCUMENT, contextId, objectGroup: OBJECT_GROUP }, sessionId)
       );
       let inner = '';
       while (answer.objectId && !inner) {
@@ -217,6 +280,7 @@ async function readOnce(page: FocusReaderPage, memory: FocusMemory): Promise<Des
     for (const session of held) {
       void send('Runtime.releaseObjectGroup', { objectGroup: OBJECT_GROUP }, session).catch(() => undefined);
     }
+    watcher.dispose();
   }
 }
 

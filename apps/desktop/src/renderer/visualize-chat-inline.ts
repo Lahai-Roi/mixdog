@@ -1,13 +1,20 @@
+import { useSyncExternalStore } from 'react';
 import type { VisualizeInlineContent } from '../shared/visualize';
 import { inlineContentIsPage } from '../shared/visualize-inline-page';
+import { isRemoteHostRenderer } from './remote-ui-projection';
 import { type VisualizeCardCall, visualizeCardNewest } from './visualize-card-model';
-import { INLINE_FRAME_SANDBOX } from './visualize-inline';
 
 /** Live inline previews one transcript keeps open: opening one more collapses its oldest. */
 export const MAX_CHAT_INLINE_PREVIEWS = 2;
 
 /** Script-free render under `default-src 'none'`: same origin only so the app can measure its height. */
-export const CHAT_STATIC_FRAME_SANDBOX = INLINE_FRAME_SANDBOX;
+export const CHAT_STATIC_FRAME_SANDBOX = 'allow-same-origin';
+
+/** A remote client loads scripted pages through the relay's /preview-frame;
+ *  the desktop window's CSP refuses their inline scripts. */
+export function chatInlineScripted(): boolean {
+  return isRemoteHostRenderer();
+}
 
 /** A scripted page runs on an opaque origin: never with `allow-same-origin`. */
 export const CHAT_SCRIPTED_FRAME_SANDBOX = 'allow-scripts';
@@ -76,6 +83,14 @@ export function releaseChatInlinePreviews(sessionId: string): void {
 export function subscribeChatInline(listener: () => void): () => void {
   listeners.add(listener);
   return () => void listeners.delete(listener);
+}
+
+export function useChatInlineExpanded(sessionId: string): readonly string[] {
+  return useSyncExternalStore(
+    subscribeChatInline,
+    () => chatInlineExpanded(sessionId),
+    () => chatInlineExpanded(sessionId)
+  );
 }
 
 /** Test seam. */

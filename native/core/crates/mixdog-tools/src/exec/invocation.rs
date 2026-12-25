@@ -11,6 +11,8 @@ use mixdog_js::JsRegex;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::benign::PIPED_SEARCH_NOTE;
+use super::benign::piped_search_statuses;
 use super::benign::split_pipeline_segments;
 use super::benign::split_segments;
 use super::benign::strip_probe_wrappers;
@@ -178,7 +180,8 @@ pub fn skill_launcher_dir(rt: &SkillRuntime, data_dir: &str) -> String {
 
 // ---- filter-swallow rescue (shell-analysis.mjs buildPowerShellFilterTeePlan) ----
 
-const PURE_FILTER_HEADS: [&str; 9] = ["select-string", "sls", "select-object", "select", "where-object", "where", "foreach-object", "%", "findstr"];
+const PURE_FILTER_HEADS: [&str; 12] =
+    ["select-string", "sls", "select-object", "select", "where-object", "where", "foreach-object", "%", "findstr", "grep", "egrep", "fgrep"];
 
 fn tee_stage_head(tokens: &[String]) -> String {
     let lower = tokens.first().map_or(String::new(), |t| t.to_lowercase());
@@ -240,18 +243,34 @@ pub struct TeePlan {
 /// backticks / `$(…)` / here-strings, ≥ 2 stages, stage 0 not a filter, the rest all pure
 /// filters, no file redirects); any ambiguity returns `None` and the command runs untouched.
 /// `token` is 8 hex characters; the spill file is `<tmp_dir><sep>mixdog-tee-<token>.log`.
+///
+/// The rewrite ends as the command would: with the exit of a producer that is a program, failed when the producer is a cmdlet
+/// that failed (its `$?`, which the tee's own success hides) and else as its filters end. A search among them that found nothing
+/// says so ([`PIPED_SEARCH_NOTE`]).
 pub fn build_powershell_filter_tee_plan(command: &str, token: &str, tmp_dir: &str, sep: char) -> Option<TeePlan> {
     let (head, stages) = recognise_filter_pipeline(command)?;
     let tee_path = format!("{tmp_dir}{sep}mixdog-tee-{token}.log");
     if tee_path.contains('\'') {
         return None;
     }
-    let exit_ref = format!("$__mixdogProducerExit{token}");
-    let producer = format!("& {{ $global:LASTEXITCODE = 0; {}; {exit_ref}.Value = $global:LASTEXITCODE }}", stages[0]);
-    let rewritten = format!(
-        "{head}{exit_ref} = [ref]0; {producer} | Tee-Object -FilePath '{tee_path}' | {}; if ({exit_ref}.Value -ne 0) {{ $global:LASTEXITCODE = {exit_ref}.Value; return }}",
-        stages[1..].join(" | ")
-    );
+    let [exit, ok, filters_ok] = ["ProducerExit", "ProducerOk", "FiltersOk"].map(|name| format!("$__mixdog{name}{token}"));
+    let (producer, filters) = (&stages[0], stages[1..].join(" | "));
+    // A program the block of a filter runs ends while the producer still runs, and leaves its exit where the producer's is read.
+    let failed = if filters.contains('{') { format!("{exit}.Value -and -not {ok}.Value") } else { format!("{exit}.Value") };
+    let rewritten = [
+        format!("{head}{exit} = [ref]$null"),
+        format!("{ok} = [ref]$true"),
+        format!(
+            "& {{ $global:LASTEXITCODE = $null; {producer}; {ok}.Value = $?; {exit}.Value = $global:LASTEXITCODE }} | Tee-Object -FilePath '{tee_path}' | {filters}"
+        ),
+        format!("{filters_ok} = $?"),
+        format!("if ({failed}) {{ $global:LASTEXITCODE = {exit}.Value; return }}"),
+        format!("if ($null -eq {exit}.Value -and -not {ok}.Value) {{ $global:LASTEXITCODE = $null; $__mixdogOk = $false; return }}"),
+        format!(
+            "if (-not {filters_ok}) {{ if ($global:LASTEXITCODE -eq 1) {{ [Console]::Error.WriteLine('{PIPED_SEARCH_NOTE}') }}; $__mixdogOk = $false; return }}"
+        ),
+    ]
+    .join("; ");
     Some(TeePlan { command: rewritten, tee_path })
 }
 
@@ -392,6 +411,16 @@ pub fn wrap_with_snapshot(snapshot: &str, command: &str) -> String {
 /// `-f` process matcher built from the command text cannot match the wrapper running it.
 pub const EVAL_SCRIPT: &str = "eval \"${MIXDOG_SHELL_SCRIPT?mixdog: shell script was not delivered to the child}\"";
 
+/// `command` for bash or `zsh`, which keep the status of every command of a pipeline: a search at its end that found nothing
+/// though every command before it succeeded says so ([`PIPED_SEARCH_NOTE`]). The command's own exit stays.
+pub fn tell_piped_search(command: &str, zsh: bool) -> String {
+    let Some(statuses) = piped_search_statuses(command) else { return command.to_owned() };
+    let every = if zsh { "pipestatus" } else { "PIPESTATUS" };
+    format!(
+        "{command}\n__mixdog_code=$? __mixdog_every=\"${{{every}[*]}}\"; case \"$__mixdog_every\" in {statuses}) echo '{PIPED_SEARCH_NOTE}' >&2;; esac; (exit \"$__mixdog_code\")"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,14 +502,20 @@ mod tests {
     #[test]
     fn a_pipeline_into_a_filter_keeps_the_producers_exit_status_and_a_copy_of_its_output() {
         let tee = |command: &str| build_powershell_filter_tee_plan(command, "0a1b2c3d", "TMPDIR", '\\').map(|p| p.command.replace("0a1b2c3d", "TOKEN"));
-        let wrapped = |producer: &str, filters: &str| {
+        let wrapped_as = |producer: &str, filters: &str, failed: &str| {
             format!(
-                "$__mixdogProducerExitTOKEN = [ref]0; & {{ $global:LASTEXITCODE = 0; {producer}; $__mixdogProducerExitTOKEN.Value = $global:LASTEXITCODE }} | Tee-Object -FilePath 'TMPDIR\\mixdog-tee-TOKEN.log' | {filters}; if ($__mixdogProducerExitTOKEN.Value -ne 0) {{ $global:LASTEXITCODE = $__mixdogProducerExitTOKEN.Value; return }}"
+                "$__mixdogProducerExitTOKEN = [ref]$null; $__mixdogProducerOkTOKEN = [ref]$true; & {{ $global:LASTEXITCODE = $null; {producer}; $__mixdogProducerOkTOKEN.Value = $?; $__mixdogProducerExitTOKEN.Value = $global:LASTEXITCODE }} | Tee-Object -FilePath 'TMPDIR\\mixdog-tee-TOKEN.log' | {filters}; $__mixdogFiltersOkTOKEN = $?; if ({failed}) {{ $global:LASTEXITCODE = $__mixdogProducerExitTOKEN.Value; return }}; if ($null -eq $__mixdogProducerExitTOKEN.Value -and -not $__mixdogProducerOkTOKEN.Value) {{ $global:LASTEXITCODE = $null; $__mixdogOk = $false; return }}; if (-not $__mixdogFiltersOkTOKEN) {{ if ($global:LASTEXITCODE -eq 1) {{ [Console]::Error.WriteLine('[note: nothing matched; every command before the search succeeded]') }}; $__mixdogOk = $false; return }}"
             )
         };
+        let wrapped = |producer: &str, filters: &str| wrapped_as(producer, filters, "$__mixdogProducerExitTOKEN.Value");
         assert_eq!(tee("npm test 2>&1 | Select-String FAIL"), Some(wrapped("npm test 2>&1", "Select-String FAIL")));
         assert_eq!(tee("npm test 2>&1 | findstr FAIL"), Some(wrapped("npm test 2>&1", "findstr FAIL")));
-        assert_eq!(tee("npm test 2>&1 | % { $_ }"), Some(wrapped("npm test 2>&1", "% { $_ }")));
+        assert_eq!(tee("npm test 2>&1 | grep -i FAIL"), Some(wrapped("npm test 2>&1", "grep -i FAIL")));
+        // A program the filter's block runs leaves its exit while the producer still runs.
+        assert_eq!(
+            tee("npm test 2>&1 | % { $_ }"),
+            Some(wrapped_as("npm test 2>&1", "% { $_ }", "$__mixdogProducerExitTOKEN.Value -and -not $__mixdogProducerOkTOKEN.Value"))
+        );
         assert_eq!(tee("Get-Process | Select-String x"), Some(wrapped("Get-Process", "Select-String x")));
         // Text before the pipeline, joined by `;`, stays in front of the wrapper.
         assert_eq!(tee("cd x; npm test 2>&1 | sls FAIL | select -First 1"), Some(format!("cd x; {}", wrapped("npm test 2>&1", "sls FAIL | select -First 1"))));
@@ -498,7 +533,7 @@ mod tests {
             "npm test\n| sls y",
             "(npm test | sls x) -join \",\"",
             "try { npm test | sls x } catch {}",
-            "x 2>&1 | grep y",
+            "x 2>&1 | sort y",
             "npm test 2>&1 | sls x ; ",
             "",
         ] {

@@ -8,14 +8,17 @@
 //! lock is never held while a session's lock is taken.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use mixdog_fsio::WriteProof;
+use mixdog_office_base::working_copy::is_working_copy;
 use mixdog_office_design::library::{Context, Environment};
 
 use super::Session;
 use super::design::persist_session_binding;
+use super::mode::Selected;
 
 /// A session shared between the registry and the action running on it.
 pub type SessionHandle = Arc<Mutex<Session>>;
@@ -43,6 +46,8 @@ pub fn document_session_key(env: &Environment, path: &str) -> String {
 struct Tables {
     sessions: IndexMap<String, SessionHandle>,
     documents: IndexMap<String, String>,
+    /// The fingerprints of what the engine last put beside documents, by the path's key.
+    own_files: HashMap<String, String>,
 }
 
 /// The open sessions of the engine. Clones share the same tables.
@@ -93,6 +98,23 @@ impl Registry {
         tables.documents.get(&key).and_then(|id| tables.sessions.get(id)).cloned()
     }
 
+    /// The live session on a working copy of the document `source`, whatever number the copy carries, of the mode the caller asks
+    /// for, if any; of several, the one whose copy was made last.
+    pub fn working_copy_of(&self, env: &Environment, source: &str, wanted: Option<Selected>) -> Option<SessionHandle> {
+        let key = document_session_key(env, source);
+        let held: Vec<SessionHandle> = {
+            let tables = self.tables();
+            tables.documents.values().rev().filter_map(|id| tables.sessions.get(id)).cloned().collect()
+        };
+        held.into_iter().find(|handle| {
+            let session = lock(handle);
+            session.has_working_copy()
+                && is_working_copy(Path::new(&session.target))
+                && document_session_key(env, &session.source) == key
+                && wanted.is_none_or(|wanted| wanted.is_of(&session))
+        })
+    }
+
     /// `releaseOfficeSession(session)`: dropped from both tables. The document index releases the path only when this
     /// session still owns it, so a newer session keeps its claim.
     pub fn release(&self, env: &Environment, handle: &SessionHandle) {
@@ -125,6 +147,15 @@ impl Registry {
             tables.documents.insert(new_key, id);
         }
         lock(handle).target = target;
+    }
+
+    /// The fingerprint of what the engine last put at `path`, a file kept beside a document.
+    pub fn own_file(&self, env: &Environment, path: &str) -> Option<String> {
+        self.tables().own_files.get(&document_session_key(env, path)).cloned()
+    }
+
+    pub fn note_own_file(&self, env: &Environment, path: &str, written: String) {
+        self.tables().own_files.insert(document_session_key(env, path), written);
     }
 
     /// `sessions.delete(id)`: the session leaves the map and the document index is left as it is (discarding a recovered
@@ -298,6 +329,30 @@ mod tests {
         registry.retarget(&env, &one, "d.docx".to_owned());
         assert!(Arc::ptr_eq(&registry.for_document(&env, "c.docx").expect("newer keeps"), &newer));
         assert!(Arc::ptr_eq(&registry.for_document(&env, "d.docx").expect("moved"), &one));
+    }
+
+    #[test]
+    fn a_working_copy_is_found_by_its_document_whatever_its_number() {
+        let (registry, env) = (Registry::new(), environment(true));
+        let (reading, first, second, named) =
+            (session("office_1", "a.docx"), session("office_2", "a.docx"), session("office_3", "a.docx"), session("office_4", "a.docx"));
+        for (handle, target) in [(&first, "a.mixdog-edit.docx"), (&second, "a.mixdog-edit-2.docx"), (&named, "final.docx")] {
+            lock(handle).target = target.to_owned();
+        }
+        registry.index(&env, &reading);
+        registry.index(&env, &named);
+        assert!(registry.working_copy_of(&env, "a.docx", None).is_none(), "neither the document itself nor an output the caller named");
+        registry.index(&env, &first);
+        registry.index(&env, &second);
+        assert!(Arc::ptr_eq(&registry.working_copy_of(&env, "A.docx", None).expect("the later copy"), &second));
+        lock(&second).backend = Backend::MicrosoftOfficeCom;
+        assert!(Arc::ptr_eq(
+            &registry.working_copy_of(&env, "a.docx", Some(Selected { mode: Mode::Portable, backend: Backend::MixdogOoxml })).expect("on that backend"),
+            &first
+        ));
+        registry.release(&env, &second);
+        assert!(Arc::ptr_eq(&registry.working_copy_of(&env, "a.docx", None).expect("the other copy"), &first));
+        assert!(registry.working_copy_of(&env, "b.docx", None).is_none());
     }
 
     #[test]

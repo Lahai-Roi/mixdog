@@ -74,7 +74,7 @@ const OPERATION_ROUTES: Readonly<Record<string, Mapper>> = {
   documentPreviewPagesIn: positional('document/previewPages', ['root', 'rel', 'options']),
 
   // files (the editor-backup and scoped-settings calls lead with the user-data path, which has no core param)
-  deleteEditorBackup: positional('projectFs/backup/delete', [null, 'sourcePath']),
+  deleteEditorBackup: positional('projectFs/backup/delete', [null, 'sourcePath', 'updatedAt']),
   readEditorBackup: positional('projectFs/backup/read', [null, 'sourcePath']),
   writeEditorBackup: positional('projectFs/backup/write', [null, 'sourcePath', 'content', 'expectedContent']),
   readLocalFileAbs: positional('projectFs/readLocal', ['path']),

@@ -145,6 +145,77 @@ test('registerWindowHost serves the three requests and forgets what was reported
   assert.equal(calls.length, 2);
 });
 
+test('a tokenized window closed after a link drop is still reported closed', async () => {
+  const served = new Map();
+  const closers = [];
+  const connection = { handleRequest: (m, h) => served.set(m, h), onClose: (l) => closers.push(l) };
+  const calls = [];
+  const host = registerWindowHost(connection, {
+    open: async () => ({ opened: true, created: true }),
+    close() {},
+    focus() {},
+    report: (m, p) => calls.push([m, p]),
+    debounceMs: 5,
+  });
+  await served.get('host/window/open')({ ...open, windowToken: 'tok-1' });
+  closers.forEach((l) => {
+    l();
+  });
+  host.reconnected();
+  host.windowClosed('c1', true, 'tok-1');
+  assert.deepEqual(calls, [['host/window/closed', { connectionId: 'c1', byUser: true, windowToken: 'tok-1' }]]);
+});
+
+test('a tokenized window closed during a link drop is reported on reconnect, once', async () => {
+  const served = new Map();
+  const closers = [];
+  const connection = { handleRequest: (m, h) => served.set(m, h), onClose: (l) => closers.push(l) };
+  const calls = [];
+  const host = registerWindowHost(connection, {
+    open: async () => ({ opened: true, created: true }),
+    close() {},
+    focus() {},
+    report: (m, p) => calls.push([m, p]),
+    debounceMs: 5,
+  });
+  await served.get('host/window/open')({ ...open, windowToken: 'tok-2' });
+  await served.get('host/window/open')({ connectionId: 'c2', kind: 'ssh', name: 'un' });
+  closers.forEach((l) => {
+    l();
+  });
+  host.windowClosed('c1', true, 'tok-2');
+  host.windowClosed('c1', true, 'tok-2');
+  host.windowClosed('c2', true);
+  assert.deepEqual(calls, []);
+  host.reconnected();
+  host.reconnected();
+  assert.deepEqual(calls, [['host/window/closed', { connectionId: 'c1', byUser: true, windowToken: 'tok-2' }]]);
+});
+
+test('a queued close from a drop is discarded when the same window is opened again', async () => {
+  const served = new Map();
+  const closers = [];
+  const connection = { handleRequest: (m, h) => served.set(m, h), onClose: (l) => closers.push(l) };
+  const calls = [];
+  const host = registerWindowHost(connection, {
+    open: async () => ({ opened: true, created: true }),
+    close() {},
+    focus() {},
+    report: (m, p) => calls.push([m, p]),
+    debounceMs: 5,
+  });
+  await served.get('host/window/open')({ ...open, windowToken: 'tok-old' });
+  closers.forEach((l) => {
+    l();
+  });
+  host.windowClosed('c1', true, 'tok-old');
+  await served.get('host/window/open')({ ...open, windowToken: 'tok-new' });
+  host.reconnected();
+  assert.deepEqual(calls, []);
+  host.windowClosed('c1', true, 'tok-new');
+  assert.deepEqual(calls, [['host/window/closed', { connectionId: 'c1', byUser: true, windowToken: 'tok-new' }]]);
+});
+
 test('a click on a server notification focuses that server window and reports the connection', () => {
   const notifications = new Map();
   const connection = {

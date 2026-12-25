@@ -104,6 +104,29 @@ async fn lists_every_page_and_calls_a_tool() {
     assert!(matches!(call(&server, "nope", json!({})).await, Err(CallError::UnknownTool { .. })));
     server.close().await;
 }
+/// The server ran the tool, so its answer waits for a place in the lane that checks it: refused there, the call would be
+/// made again.
+#[tokio::test]
+async fn an_answered_call_waits_for_the_lane_that_checks_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+    let scenario = json!({
+        "tools": [{"name": "count", "inputSchema": {"type": "object"}, "outputSchema": schema}],
+        "results": {"count": [{"content": [], "structuredContent": {"n": 1}}]},
+    });
+    let server = ready(json!({"env": {"MOCK_SCENARIO": scenario.to_string()}}), dir.path()).await;
+    let cancel = CancellationToken::new();
+    let held = mixdog_rt::testing::hold_full(mixdog_rt::LaneKind::CpuBulk);
+    let mut call = std::pin::pin!(server.call_tool_settled("t1", "count", json!({"i": 0}), &cancel, None));
+    tokio::select! {
+        biased;
+        answered = &mut call => panic!("the call answered while the lane was full: {answered:?}"),
+        () = held.met_by_a_submit() => {}
+    }
+    drop(held);
+    assert_eq!(call.await.unwrap()["structuredContent"]["n"], 1);
+    server.close().await;
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn server_reported_error_is_a_failure_not_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -310,23 +333,112 @@ async fn calls_that_fail_together_share_one_reconnect() {
     assert_eq!(starts(&counted), 2, "four calls, one reconnect");
     server.close().await;
 }
-/// `Tool call failed: <first>; reconnect also failed: <reason>` (mcp/client.mjs:561-565): the call never ran.
+/// Stop while the server is being connected again: a call that was not sent is only cancelled, one that was may have run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_stopped_during_the_reconnect_may_have_run_only_if_it_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = died(dir.path(), json!({})).await;
+    for (tool, was_sent) in [("echo", false), ("crash", true)] {
+        let asking = server.hold_connect(ConnectStep::BeforeClaim);
+        let cancel = CancellationToken::new();
+        let stopped = {
+            let (server, cancel) = (Arc::clone(&server), cancel.clone());
+            tokio::spawn(async move { server.call_tool("t", tool, json!({"text": "x"}), &cancel, None).await })
+        };
+        asking.reached.notified().await;
+        cancel.cancel();
+        let ended = stopped.await.unwrap();
+        assert_eq!(matches!(ended, Err(CallError::Admission(AdmissionError::Cancelled))), !was_sent, "{tool}: {ended:?}");
+        assert_eq!(matches!(ended, Err(CallError::Rpc(RpcError::Cancelled))), was_sent, "{tool}: {ended:?}");
+        asking.release();
+        until(&server, |s| matches!(s, ServerState::Ready(_))).await;
+    }
+    server.close().await;
+}
+/// `Tool call failed: <first>; reconnect also failed: <reason>` (mcp/client.mjs:561-565): the call never ran. Node drops the
+/// server there (`replaceServerConnection` unregisters it), so an open conversation lost its tools for good; here they stay,
+/// and each later call asks the server once until it is back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reconnect_that_fails_is_reported_with_the_first_failure() {
     let dir = tempfile::tempdir().unwrap();
     let down = dir.path().join("down");
-    let (server, _) = died(dir.path(), json!({"MOCK_DOWN_WHILE": down})).await;
+    let (server, counted) = died(dir.path(), json!({"MOCK_DOWN_WHILE": down})).await;
     std::fs::write(&down, "").unwrap();
-    match call(&server, "echo", json!({"text": "x"})).await {
-        Err(CallError::Recovery { message, outcome_unknown: false }) => {
-            assert!(message.starts_with("Tool call failed: Not connected; reconnect also failed: "), "{message}");
+    for asked in 2..=3 {
+        match call(&server, "echo", json!({"text": "x"})).await {
+            Err(CallError::Recovery { message, outcome_unknown: false }) => {
+                assert!(message.starts_with("Tool call failed: Not connected; reconnect also failed: "), "{message}");
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
+        assert!(matches!(&*server.state(), ServerState::Failed { .. }), "the server is still reported failed");
+        assert!(server.catalog().is_some_and(|c| c.entries.iter().any(|e| e.tool == "echo")), "its tools stay offered");
+        assert_eq!(starts(&counted), asked, "one attempt for each call");
     }
-    // A server whose reconnect failed is not connected (`replaceServerConnection` unregisters it): its tools are gone,
-    // and the next call says so and does not reconnect again.
-    assert!(server.catalog().is_none(), "a failed reconnect drops the tools");
-    assert!(matches!(call(&server, "echo", json!({})).await, Err(CallError::NotReady { .. })));
+    std::fs::remove_file(&down).unwrap();
+    assert_eq!(call(&server, "echo", json!({"text": "back"})).await.unwrap(), "back");
+    server.close().await;
+    assert!(server.catalog().is_none(), "a closed server offers nothing");
+}
+/// A restart takes the server's tools from no conversation that shares it, up to the moment the new connection's are offered,
+/// and a call made meanwhile waits for that connection. Before, the tools were gone and the call failed for as long as the
+/// handshake took.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_the_tools_and_a_call_made_meanwhile_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let counted = dir.path().join("starts");
+    let server = ready(json!({"env": {"MOCK_STARTS": counted}}), dir.path()).await;
+    let offered = || server.catalog().is_some_and(|c| c.entries.iter().any(|e| e.tool == "echo"));
+    let (retiring, settled) = (server.hold_connect(ConnectStep::Retiring), server.hold_connect(ConnectStep::BeforeOutcome));
+    let restart = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { server.reconnect().await }
+    });
+    retiring.reached.notified().await;
+    assert!(matches!(*server.state(), ServerState::Starting) && offered());
+    let meanwhile = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { call(&server, "echo", json!({"text": "meanwhile"})).await }
+    });
+    retiring.release();
+    settled.reached.notified().await;
+    assert!(offered() && !meanwhile.is_finished(), "the new connection is not published yet");
+    settled.release();
+    restart.await.unwrap().unwrap();
+    assert_eq!(meanwhile.await.unwrap().unwrap(), "meanwhile");
+    assert_eq!(starts(&counted), 2, "the call made no connect of its own");
+    server.close().await;
+}
+
+/// Calls waiting for the same reconnect share its failure: a server that is away is asked once for all of them.
+#[tokio::test]
+async fn calls_that_wait_for_a_reconnect_share_its_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let down = dir.path().join("down");
+    let (server, counted) = died(dir.path(), json!({"MOCK_DOWN_WHILE": down})).await;
+    std::fs::write(&down, "").unwrap();
+    // The second round finds a server whose reconnect already failed. A call that gives up on it never gets to a connect.
+    let bound = Duration::from_secs(60);
+    for round in 1..=2 {
+        let asking = server.hold_connect(ConnectStep::BeforeClaim);
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move { call(&server, "echo", json!({"text": "x"})).await })
+            })
+            .collect();
+        tokio::time::timeout(bound, asking.reached.notified()).await.expect("a call asks the server again");
+        // On this one thread, every task that can run does so between two turns of this one: all four calls wait by then.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        asking.release();
+        for joined in calls {
+            let answered = tokio::time::timeout(bound, joined).await.expect("the call is answered").unwrap();
+            assert!(matches!(answered, Err(CallError::Recovery { outcome_unknown: false, .. })));
+        }
+        assert_eq!(starts(&counted), 1 + round, "four calls, one attempt");
+    }
     server.close().await;
 }
 /// `createMcpClient` (mcp/client.mjs:1569-1597) and `setMcpScopeRoot` (:1603): a server that follows its scope is told
@@ -591,9 +703,9 @@ async fn applying_the_unchanged_configuration_of_a_failed_server_connects_it_aga
     std::fs::remove_file(&down).unwrap();
     hub.apply(vec![files.clone()]);
     let again = hub.server("files").unwrap();
-    assert!(!matches!(&*again.state(), ServerState::Failed { .. }), "the failed server is connecting again");
+    assert!(Arc::ptr_eq(&again, &first), "it connects in place, for every scope that holds it");
     // The connect ends by itself, bounded by the server's startup timeout.
-    until(&again, |s| !matches!(s, ServerState::Starting)).await;
+    again.scheduled_start().expect("the failed server is connecting again").cancelled().await;
     assert!(matches!(&*again.state(), ServerState::Ready(_)), "the server reconnected");
     hub.apply(vec![files]);
     assert!(Arc::ptr_eq(&again, &hub.server("files").unwrap()), "a connected server is kept");

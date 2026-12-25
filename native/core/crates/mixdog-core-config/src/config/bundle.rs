@@ -9,9 +9,11 @@
 //! A section object mirrors the config document (`{ "agent": { "default": … } }`); its `files` member belongs to the
 //! instructions domain, which owns the files a section also carries.
 //!
-//! An export names the value in force of every scalar key (the stored one, else the code default), and an import changes
-//! only the keys the bundle names: a key it lacks is never reset. A route entry laid over a local one keeps the local
-//! members outside the allowlist while its provider is unchanged. The writes of every selected section are one
+//! An export names the value in force of every scalar key (the stored one, else the code default), and `null` for a key
+//! that is unset and has no default to name ([`clearable`]). An import changes only the keys the bundle names, and unsets a
+//! `null` one: a key it lacks (a file of an older version names no unset key) is never reset. A route
+//! entry laid over a local one keeps the local members outside the allowlist while its provider is
+//! unchanged. The writes of every selected section are one
 //! [`Config::apply_bundle`] update, which refuses to write over an entry that changed since it was planned.
 
 use std::collections::BTreeSet;
@@ -205,6 +207,11 @@ const ENTRIES: &[Entry] = &[
     entry("general", "agent.compaction.summaryModel", Shape::Text(MAX_NAME_CHARS), Relay::Desk),
     entry("general", "agent.compaction.timeoutMs", Shape::Int(1, 3_600_000), Relay::Desk),
     entry("general", "agent.compaction.memoryTimeoutMs", Shape::Int(0, 1 << 40), Relay::Desk),
+    // Unset is a state of its own: the lead writes ahead, delegated agents do not.
+    entry("general", "agent.compaction.precompute", Shape::Bool, Relay::Desk),
+    entry("general", "agent.compaction.idlePrecompute", Shape::Bool, Relay::Desk),
+    entry("general", "agent.promptCacheWarming", Shape::Bool, Relay::Desk),
+    entry("general", "agent.instructionFiles", Shape::OneOf(&crate::tool_modules::INSTRUCTION_FILES_MODES), Relay::Desk),
     entry("general", "agent.recap.enabled", Shape::Bool, Relay::Open),
     entry("general", "agent.lineEdit.enabled", Shape::Bool, Relay::Desk),
     entry("general", "agent.heartbeat", Shape::Bool, Relay::Open),
@@ -494,11 +501,18 @@ fn effective(doc: &Doc, entry: &Entry) -> Option<Value> {
         "outputStyle" => json!("simple"),
         "agent.autoClear.minContextPercent" => json!(10),
         "agent.recap.enabled" | "agent.reactions" | "agent.aiSessionTitles" => json!(true),
-        "agent.heartbeat" => json!(false),
+        "agent.heartbeat" | "agent.promptCacheWarming" | "agent.compaction.idlePrecompute" => json!(false),
+        "agent.instructionFiles" => json!(crate::tool_modules::value::normalize_instruction_files(None)),
         "agent.heartbeatIntervalMinutes" => json!(60),
         path => schema::lookup(registry(), path)?.default.clone()?,
     };
     Some(default)
+}
+
+/// Whether an unset entry has no value to name, so that a bundle carries it as `null`. A map or list is laid over the
+/// local one and is never cleared.
+fn clearable(entry: &Entry) -> bool {
+    !matches!(entry.shape, Shape::Map(_) | Shape::List(..)) && effective(&Doc::new(), entry).is_none()
 }
 
 /// The config sections of `doc` for an export: each of [`CONFIG_SECTIONS`], holding what the allowlist projects.
@@ -522,6 +536,11 @@ pub fn export_sections(doc: &Doc) -> Map<String, Value> {
         }
         if !complete && get_in(general, &["agent", "compaction", "summaryMode"]).and_then(Value::as_str) == Some("custom") {
             remove_in(general, &["agent", "compaction", "summaryMode"]);
+        }
+    }
+    for entry in ENTRIES.iter().filter(|entry| clearable(entry) && get_in(doc, &parts_of(entry.path)).is_none_or(Value::is_null)) {
+        if let Some(Value::Object(section)) = sections.get_mut(entry.section) {
+            set_in(section, &parts_of(entry.path), Value::Null);
         }
     }
     sections
@@ -559,7 +578,7 @@ pub struct Change {
 struct Write {
     /// The index of the entry in [`ENTRIES`].
     entry: usize,
-    /// What the bundle carries for the entry.
+    /// What the bundle carries for the entry; `null` unsets it.
     incoming: Value,
     /// The entry's effective value when planned; the update refuses to write over any other.
     before: Option<Value>,
@@ -586,9 +605,9 @@ impl SectionPlan {
     }
 
     /// Whether applying the plan writes a key whose setter also refreshes what the tool modules publish (the recap switch,
-    /// the auto reasoning base), which the caller must do after the write.
+    /// the auto reasoning base, the instruction files), which the caller must do after the write.
     pub fn touches_published(&self) -> bool {
-        self.writes.iter().any(|write| matches!(ENTRIES[write.entry].path, "agent.recap.enabled" | "agent.autoEffortBase"))
+        self.writes.iter().any(|write| matches!(ENTRIES[write.entry].path, "agent.recap.enabled" | "agent.autoEffortBase" | "agent.instructionFiles"))
     }
 
     fn of(status: Status, reason: Option<String>) -> Self {
@@ -634,17 +653,23 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
     let mut plan = SectionPlan::of(Status::Same, None);
     for entry in entries {
         // A key the bundle lacks stays as it is here.
-        let Some(value) = get_in(section, &parts_of(entry.path)).filter(|value| !value.is_null()) else { continue };
-        let incoming = match walk(entry.shape, value, true, entry.path) {
-            Ok(Some(clean)) => clean,
-            Ok(None) => continue,
-            Err(reason) => return invalid(reason),
-        };
+        let Some(value) = get_in(section, &parts_of(entry.path)).filter(|value| !value.is_null() || clearable(entry)) else { continue };
         let before = effective(doc, entry);
-        let Some(after) = after_value(doc, entry, &incoming) else {
-            return invalid(format!("{}: too many entries", entry.path));
+        let (incoming, after) = if value.is_null() {
+            let left = cleared(entry, get_in(doc, &parts_of(entry.path)));
+            (Value::Null, left.and_then(|left| walk(entry.shape, &left, false, entry.path).ok().flatten()))
+        } else {
+            let incoming = match walk(entry.shape, value, true, entry.path) {
+                Ok(Some(clean)) => clean,
+                Ok(None) => continue,
+                Err(reason) => return invalid(reason),
+            };
+            let Some(after) = after_value(doc, entry, &incoming) else {
+                return invalid(format!("{}: too many entries", entry.path));
+            };
+            (incoming, Some(after))
         };
-        if before.as_ref() == Some(&after) {
+        if before == after {
             continue;
         }
         if relay && !relay_allows(entry) {
@@ -652,7 +677,7 @@ pub fn plan_section(id: &str, doc: &Doc, incoming: Option<&Value>, relay: bool, 
             plan.warnings.push(format!("{}: {DESKTOP_ONLY}, not applied from this device", entry.path));
             continue;
         }
-        diff(entry.path, before.as_ref(), Some(&after), &mut plan.changes);
+        diff(entry.path, before.as_ref(), after.as_ref(), &mut plan.changes);
         let index = ENTRIES.iter().position(|known| known.path == entry.path).unwrap_or_default();
         plan.writes.push(Write { entry: index, incoming, before });
     }
@@ -680,8 +705,9 @@ fn check_summary_route(doc: &Doc, section: &Doc) -> Result<(), String> {
     if incoming_route.as_ref().is_some_and(|route| !complete(route)) {
         return Err("agent.compaction.summaryRoute: provider and model are required".into());
     }
-    let mode = present(section, "agent.compaction.summaryMode").or_else(|| present(doc, "agent.compaction.summaryMode"));
-    let route = incoming_route.or_else(|| present(doc, "agent.compaction.summaryRoute"));
+    let held = |path: &str| if get_in(section, &parts_of(path)).is_some_and(Value::is_null) { None } else { present(doc, path) };
+    let mode = present(section, "agent.compaction.summaryMode").or_else(|| held("agent.compaction.summaryMode"));
+    let route = incoming_route.or_else(|| held("agent.compaction.summaryRoute"));
     if mode.as_ref().and_then(Value::as_str) == Some("custom") && !route.as_ref().is_some_and(complete) {
         return Err("agent.compaction.summaryMode: custom needs a summaryRoute with a provider and a model".into());
     }
@@ -747,6 +773,18 @@ fn overlay(shape: Shape, existing: Option<&Value>, incoming: &Value, top: bool) 
     }
 }
 
+/// What stays of `existing` once a bundle's `null` unsets the entry: the members outside an object's shape, except beside a
+/// provider, whose pins and extras mean nothing without it. `None` when nothing does.
+fn cleared(entry: &Entry, existing: Option<&Value>) -> Option<Value> {
+    let Shape::Obj(fields) = entry.shape else { return None };
+    if fields.iter().any(|(name, _)| *name == "provider") {
+        return None;
+    }
+    let mut kept = existing?.as_object()?.clone();
+    kept.retain(|name, _| !fields.iter().any(|(field, _)| field == name));
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
 fn merge_profile(existing: Option<&Value>, incoming: &Value) -> Value {
     let mut merged = normalize_profile(existing);
     if let Some(fields) = incoming.as_object() {
@@ -791,6 +829,13 @@ fn apply_write(shared: &Shared, doc: &mut Doc, write: &Write) -> Result<(), Conf
     let entry = &ENTRIES[write.entry];
     let parts = parts_of(entry.path);
     let value = &write.incoming;
+    if value.is_null() {
+        match cleared(entry, get_in(doc, &parts)) {
+            Some(left) => set_in(doc, &parts, left),
+            None => remove_in(doc, &parts),
+        };
+        return Ok(());
+    }
     if matches!(entry.shape, Shape::Profile) {
         let merged = merge_profile(get_in(doc, &parts), value);
         set_in(doc, &parts, merged);

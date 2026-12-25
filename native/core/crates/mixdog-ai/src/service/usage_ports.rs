@@ -146,10 +146,6 @@ impl GrokClient for GrokVersionHeaders {
     }
 }
 
-fn failure(error: ProviderError) -> UsageError {
-    UsageError { status: error.status, message: error.into_message() }
-}
-
 #[derive(Clone)]
 enum Held {
     OpenAi(Arc<OpenAiOAuth>),
@@ -223,7 +219,7 @@ async fn read_cursor(
 struct MuseFailure {
     identity: String,
     until: f64,
-    error: Option<UsageError>,
+    error: UsageError,
 }
 
 #[derive(Default)]
@@ -312,9 +308,12 @@ const COMMAND_CODE_SIGNED_OUT: &str = "Command Code credentials not found — si
 /// `ensureAuth()` of the Muse Code provider: no file, an unreadable one, or a pair with a blank token.
 const MUSE_SIGNED_OUT: &str = "Muse Code credentials not found — sign in first in Providers";
 
+/// A Muse Code read that failed, with no earlier reading to stand in.
+const MUSE_UNREAD: &str = "Muse Code usage could not be read";
+
 /// `reauthError(detail, status)` of `muse-code-oauth.mjs`.
 fn muse_reauth(detail: &str, status: u16) -> UsageError {
-    UsageError { status: Some(status), message: format!("Muse Code: {detail} — sign in again in Providers") }
+    UsageError { reauth: true, ..UsageError::with_status(format!("Muse Code: {detail} — sign in again in Providers"), status) }
 }
 
 /// `ensureAuth()` of the OpenCode Go provider: no file, an unreadable one, or a pair with a blank token.
@@ -323,15 +322,17 @@ const OPENCODE_SIGNED_OUT: &str = "OpenCode Go OAuth credentials not found — s
 /// `openCodeGoReauthError(detail, status)`.
 fn opencode_reauth(detail: &str, status: u16) -> UsageError {
     let shown = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
-    UsageError { status: Some(status), message: format!("OpenCode Go OAuth sign-in expired{shown} — sign in again in Providers") }
+    UsageError { reauth: true, ..UsageError::with_status(format!("OpenCode Go OAuth sign-in expired{shown} — sign in again in Providers"), status) }
 }
 
 fn opencode_failure(error: RefreshError) -> UsageError {
     match error {
         RefreshError::Reauth(detail, status) => opencode_reauth(&detail, status),
-        RefreshError::Failed(message, status) => UsageError { status, message: format!("OpenCode Go OAuth: {message}") },
-        RefreshError::Lasting(message) => UsageError { status: None, message: format!("OpenCode Go OAuth: {message}") },
-        RefreshError::Unreached(error) => UsageError { status: error.status, message: format!("OpenCode Go OAuth: token refresh: {}", error.message) },
+        RefreshError::Failed(message, status) => UsageError { status, ..UsageError::new(format!("OpenCode Go OAuth: {message}")) },
+        RefreshError::Lasting(message) => UsageError::new(format!("OpenCode Go OAuth: {message}")),
+        RefreshError::Unreached(error) => {
+            UsageError { status: error.status, ..UsageError::new(format!("OpenCode Go OAuth: token refresh: {}", error.message)) }
+        }
     }
 }
 
@@ -359,9 +360,12 @@ impl ProviderUsageSource {
         let Some(Held::Antigravity(auth)) = self.held(usage_antigravity::PROVIDER_ID, account_id)? else { unreachable!("the provider is held") };
         // `ensureAccessToken` throws a plain `Error` (no status) when nothing is signed in. The turn path's auth types
         // that same failure as a 401 re-auth, so the usage read tells it apart by asking for the sign-in first.
-        auth.current().await.map_err(|error| UsageError::new(format!("Antigravity OAuth: {}", error.message)))?;
-        let (authorization, tokens) =
-            auth.authorized().await.map_err(|error| UsageError { status: error.status, message: format!("Antigravity OAuth: {}", error.message) })?;
+        let failed = |error: ProviderError| {
+            let message = format!("Antigravity OAuth: {}", error.message);
+            UsageError { message, ..error.into() }
+        };
+        auth.current().await.map_err(|error| UsageError { status: None, ..failed(error) })?;
+        let (authorization, tokens) = auth.authorized().await.map_err(failed)?;
         *sent = Some(UsageAuth::plain(tokens.to_json()));
         let bearer = authorization.headers.into_iter().find(|(name, _)| name == "authorization").map(|(_, value)| value).unwrap_or_default();
         let headers = vec![
@@ -374,10 +378,10 @@ impl ProviderUsageSource {
         let reply = RoutedUsageHttp::new(self.http.clone()).post_json(usage_antigravity::QUOTA_URL, &headers, &body, timeout).await?;
         if !(200..300).contains(&reply.status) {
             let detail = slice_utf16(&scrub_oauth_secrets(&reply.body, &[]), 300);
-            return Err(UsageError::new(format!("Antigravity OAuth quota request failed ({}): {detail}", reply.status)));
+            return Err(UsageError::with_status(format!("Antigravity OAuth quota request failed ({}): {detail}", reply.status), reply.status));
         }
         let summary: Value = serde_json::from_str(&reply.body)
-            .map_err(|error| UsageError::new(mixdog_js::v8_json_parse_error(&reply.body).unwrap_or_else(|| error.to_string())))?;
+            .map_err(|error| UsageError::unparsable(mixdog_js::v8_json_parse_error(&reply.body).unwrap_or_else(|| error.to_string())))?;
         Ok(Some(usage_antigravity::snapshot(&summary)))
     }
 
@@ -457,22 +461,21 @@ impl ProviderUsageSource {
                 state.last_good = None;
             }
             if let Some(failure) = state.failure.as_ref().filter(|f| now < f.until) {
-                return match &failure.error {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(state.last_good.as_ref().map(|(_, snapshot)| snapshot.clone())),
+                return match &state.last_good {
+                    Some((_, snapshot)) => Ok(Some(snapshot.clone())),
+                    None => Err(UsageError { replayed: true, ..failure.error.clone() }),
                 };
             }
         }
         // `fail`: the cooldown with ± 25 % jitter; a rejected credential must not keep showing stale quota.
-        let fail = |error: Option<UsageError>| {
+        let fail = |error: &UsageError| {
             let cooldown = usage_muse_code::FAILURE_BACKOFF_MS as f64 * (1.0 + ((self.jitter)() * 0.5 - 0.25));
             let mut states = self.muse_states();
             let state = states.entry(account_id.to_owned()).or_default();
             state.failure = Some(MuseFailure { identity: identity.clone(), until: now + cooldown, error: error.clone() });
-            if error.is_some() {
+            if error.reauth {
                 state.last_good = None;
             }
-            error
         };
         let last_good = || self.muse_states().get(account_id).and_then(|state| state.last_good.as_ref().map(|(_, snapshot)| snapshot.clone()));
         let headers = vec![
@@ -483,22 +486,27 @@ impl ProviderUsageSource {
         ];
         let timeout = Duration::from_millis(usage_muse_code::REQUEST_TIMEOUT_MS);
         let reply = RoutedUsageHttp::new(self.http.clone()).post_json(usage_muse_code::KEY_URL, &headers, &json!({}), timeout).await;
+        let answered = reply.as_ref().ok().map(|reply| reply.status);
         let payload = match reply {
             Ok(reply) if (200..300).contains(&reply.status) => serde_json::from_str::<Value>(&reply.body).ok().filter(usage_muse_code::payload_is_valid),
             Ok(reply) if matches!(reply.status, 401 | 403) => {
                 let error = muse_reauth(&format!("account session rejected ({})", reply.status), reply.status);
-                fail(Some(error.clone()));
+                fail(&error);
                 return Err(error);
             }
             _ => None,
         };
         let Some(payload) = payload else {
-            fail(None);
-            return Ok(last_good());
+            let error = match answered {
+                Some(200..300) => UsageError::unparsable(MUSE_UNREAD),
+                status => UsageError { status, ..UsageError::new(MUSE_UNREAD) },
+            };
+            fail(&error);
+            return last_good().map(Some).ok_or(error);
         };
         if payload.get("is_subs_active") == Some(&Value::Bool(false)) {
             let error = muse_reauth("Muse Code subscription is inactive", 403);
-            fail(Some(error.clone()));
+            fail(&error);
             return Err(error);
         }
         if let Some(state) = self.muse_states().get_mut(account_id) {
@@ -516,7 +524,7 @@ impl ProviderUsageSource {
         let file = self.file(usage_opencode_go::PROVIDER_ID, account_id)?;
         match file.load::<OpenCodeGoCredentials>().await {
             Probe::Present(stored) if !js_trim(&stored.access_token).is_empty() && !js_trim(&stored.refresh_token).is_empty() => {}
-            _ => return Err(UsageError { status: Some(401), message: OPENCODE_SIGNED_OUT.into() }),
+            _ => return Err(UsageError::with_status(OPENCODE_SIGNED_OUT.into(), 401)),
         }
         let Some(Held::OpenCode(auth)) = self.held(usage_opencode_go::PROVIDER_ID, account_id)? else { unreachable!("the provider is held") };
         auth.ensure_fresh(false).await.map_err(opencode_failure)
@@ -541,10 +549,10 @@ impl ProviderUsageSource {
             } else {
                 format!("OpenCode Go usage fetch failed ({})", reply.status)
             };
-            return Err(UsageError { status: Some(reply.status), message });
+            return Err(UsageError::with_status(message, reply.status));
         }
         let body: Value = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
-        usage_opencode_go::snapshot_from_status(&body).ok_or_else(|| UsageError::new("OpenCode Go subscription meters were not found"))
+        usage_opencode_go::snapshot_from_status(&body).ok_or_else(|| UsageError::unparsable("OpenCode Go subscription meters were not found"))
     }
 
     /// `getUsageSnapshot()` of opencode-go-oauth: the status read, behind one refresh when the token is
@@ -610,9 +618,9 @@ impl ProviderUsageSource {
             } else {
                 format!("Command Code billing credits request failed ({}){detail}", reply.status)
             };
-            return Err(UsageError { status: Some(reply.status), message });
+            return Err(UsageError::with_status(message, reply.status));
         }
-        let body: Value = serde_json::from_str(&reply.body).map_err(|_| UsageError::new("Command Code billing credits response was not valid JSON"))?;
+        let body: Value = serde_json::from_str(&reply.body).map_err(|_| UsageError::unparsable("Command Code billing credits response was not valid JSON"))?;
         Ok(usage_command_code::snapshot(&body, js_trim(&stored.user_id), now_ms()))
     }
 }
@@ -628,8 +636,8 @@ impl UsageSource for ProviderUsageSource {
             Held::OpenAi(oauth) => {
                 // The login refreshed is the one the refused credential was handed out on, which it carries.
                 let attempt = match rejected.and_then(UsageAuth::attempt::<crate::providers::openai::adapter::Attempt>) {
-                    Some(rejected) => oauth.after_rejection(rejected).await.map_err(failure)?.unwrap_or_else(|| rejected.clone()),
-                    None => oauth.current().await.map_err(failure)?,
+                    Some(rejected) => oauth.after_rejection(rejected).await.map_err(UsageError::from)?.unwrap_or_else(|| rejected.clone()),
+                    None => oauth.current().await.map_err(UsageError::from)?,
                 };
                 let mut doc = json!({ "access_token": attempt.bearer });
                 if let Some(id) = &attempt.account_id {
@@ -645,7 +653,7 @@ impl UsageSource for ProviderUsageSource {
                     Some(rejected) => session.after_rejection(rejected).await,
                     None => session.attempt().await,
                 }
-                .map_err(failure)?;
+                .map_err(UsageError::from)?;
                 // The account the login names, beside its token, as its stored document names it.
                 let doc = json!({ "accessToken": attempt.access_token, "identity": attempt.owner() });
                 Ok(Some(UsageAuth::sent_on(doc, attempt)))
@@ -665,7 +673,7 @@ impl UsageSource for ProviderUsageSource {
                     Some(rejected) => credential.after_rejection(rejected).await.map(|next| next.attempt),
                     None => credential.attempt().await,
                 }
-                .map_err(failure)?;
+                .map_err(UsageError::from)?;
                 let token = attempt.header.as_ref().and_then(|(_, value)| value.strip_prefix("Bearer ").map(str::to_owned));
                 let Some(token) = token else { return Ok(None) };
                 // The document the attempt's own login is stored as, never the credential's latest login.

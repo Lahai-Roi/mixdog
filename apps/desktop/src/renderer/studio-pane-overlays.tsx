@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import type { ScreenNotice } from './ErrorNotice';
 import { StudioAreaEditor } from './studio-area-editor';
 import { StudioDetailViewer } from './studio-media-components';
 import type { StudioActionState } from './studio-pane-asset-routes';
@@ -18,6 +19,7 @@ export function StudioPaneOverlays({
   editEngine,
   editEngines,
   editImage,
+  error,
   focused,
   localTransport,
   makeVideo,
@@ -60,7 +62,8 @@ export function StudioPaneOverlays({
   editCreditLimit: number | null;
   editEngine: StudioEditEngine | null;
   editEngines: readonly StudioEditEngine[];
-  editImage: (asset: MediaAsset, edit: Omit<StudioEdit, 'assetId'>) => Promise<void>;
+  editImage: (asset: MediaAsset, edit: Omit<StudioEdit, 'assetId'>) => Promise<boolean>;
+  error: ScreenNotice;
   focused: boolean;
   localTransport: boolean;
   makeVideo: (asset: MediaAsset) => Promise<void>;
@@ -160,8 +163,9 @@ export function StudioPaneOverlays({
           pending={!paintingUrl && !paintingPreview.failed}
           engine={editEngine}
           creditLimit={editCreditLimit}
+          error={error}
           onCancel={() => setPainting(null)}
-          onSubmit={(edit) => void editImage(painting, edit)}
+          onSubmit={(edit) => editImage(painting, edit)}
         />
       )}
     </>

@@ -47,17 +47,22 @@ function openIndicatorWindow(bounds: Rect, handlers: IndicatorWindowHandlers): I
   });
   let revision = 0;
   let tooltip = '';
-  const publish = (): void => {
+  const publish = (): Promise<void> => {
     const view = { title: '', tooltip, accent: REMOTE_ACCENT, generation: 0, renderRevision: ++revision };
     const script = `window.mixdogComputerOverlay?.(${JSON.stringify(view).replaceAll('<', '\\u003c')})`;
-    void next.webContents.executeJavaScript(script).catch(() => {});
+    return next.webContents.executeJavaScript(script).then(
+      () => undefined,
+      () => undefined
+    );
   };
   const ready = (async () => {
     await next.loadURL(`data:text/html;base64,${Buffer.from(overlayHtml(locale, 'remote')).toString('base64')}`);
     await next.webContents.executeJavaScript(overlayScript(locale, 'remote'));
     if (next.isDestroyed()) return;
-    publish();
+    await publish();
+    if (next.isDestroyed()) return;
     next.showInactive();
+    handlers.shown();
   })().catch(() => retire());
   return {
     setBounds(rect) {
@@ -66,7 +71,7 @@ function openIndicatorWindow(bounds: Rect, handlers: IndicatorWindowHandlers): I
     setTooltip(value) {
       tooltip = value;
       void ready.then(() => {
-        if (!next.isDestroyed()) publish();
+        if (!next.isDestroyed()) void publish();
       });
     },
     destroy: retire,

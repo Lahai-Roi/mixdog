@@ -5,26 +5,9 @@ import { getEditorLanguageSnapshot, subscribeEditorLanguageStore, type EditorPro
 import { t } from './i18n';
 import { RowOverflowMenu } from './RowOverflowMenu';
 import { emptyStateHost } from './empty-state-host';
+import { DEFAULT_PROBLEMS_PANEL_FILTER, type ProblemsPanelFilter } from './problems-filter';
 
-export interface ProblemsPanelFilter {
-  query: string;
-  showErrors: boolean;
-  showWarnings: boolean;
-  showInfos: boolean;
-  activeFileOnly: boolean;
-  sort: 'severity' | 'position';
-  view: 'tree' | 'table';
-}
-
-export const DEFAULT_PROBLEMS_PANEL_FILTER: ProblemsPanelFilter = Object.freeze({
-  query: '',
-  showErrors: true,
-  showWarnings: true,
-  showInfos: true,
-  activeFileOnly: false,
-  sort: 'severity',
-  view: 'tree',
-});
+export { DEFAULT_PROBLEMS_PANEL_FILTER, type ProblemsPanelFilter };
 
 function normalizedPath(value: string): string {
   return value.replace(/\\/g, '/').toLocaleLowerCase();

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { primeEditorFileLoad } from '../editor-file-loader';
-import { getEditorCommandCapabilities, subscribeEditorLanguageStore } from '../editor-language-store';
+import { getEditorCommandCapabilities, subscribeEditorLanguageStore } from '../editor-language-bridge';
 import { paneActiveSelection } from '../pane-layout';
 import type { usePaneWorkspace } from '../pane-workspace-state';
 import type { EditorSaveHandle } from '../use-pane-tab-close';
@@ -31,9 +30,11 @@ export function useAppEditorState({
       const key = `${selection.project}\u0000${selection.rel}\u0000${selection.accessToken || ''}`;
       if (primed.has(key)) return;
       primed.add(key);
-      void primeEditorFileLoad(window.mixdogDesktop, selection.project, selection.rel, selection.accessToken)?.catch(
-        () => {}
-      );
+      void import('../editor-file-loader')
+        .then(({ primeEditorFileLoad }) =>
+          primeEditorFileLoad(window.mixdogDesktop, selection.project, selection.rel, selection.accessToken)
+        )
+        .catch(() => {});
     };
     prime(startupFocusedPaneSelection);
     for (const leaf of paneWorkspace.leaves) prime(paneActiveSelection(leaf));

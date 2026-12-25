@@ -87,7 +87,7 @@ pub fn call_arguments(arguments: &serde_json::Value) -> serde_json::Value {
 
 /// The reference-files message rewritten as a manifest of its paths: the
 /// bodies are not re-injected after a compaction.
-fn reference_files_manifest(m: &AgentMessage) -> Option<AgentMessage> {
+pub(super) fn reference_files_manifest(m: &AgentMessage) -> Option<AgentMessage> {
     let Content::Text(text) = &m.message.content else {
         return None;
     };

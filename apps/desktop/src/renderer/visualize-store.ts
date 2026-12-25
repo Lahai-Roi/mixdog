@@ -13,6 +13,11 @@ import { browserPageRequestsAvailable, requestBrowserPage } from './browser-page
 import { uiFormatLocale } from './i18n';
 import { registerIdleReclaim } from './idle-reclaim';
 import { linkOpenTarget } from './link-open-target';
+import {
+  registerVisualizeStore,
+  VISUALIZE_PANEL_MEMORY_KEY,
+  VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH,
+} from './visualize-store-bridge';
 import { isMobileRemoteSurface } from './mobile-surface';
 import type { ThumbnailPicture } from './persisted-thumbnail';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
@@ -21,11 +26,21 @@ import { useSurfaceActive } from './surface-activity';
 import { timeFormatOptions } from './time-format-preference';
 import { livePanes, releaseVisualizeSessionCards, sameTarget } from './visualize-card-model';
 import { releaseChatInlinePreviews } from './visualize-chat-inline';
-import { pruneVisualizeProposals, releaseVisualizeProposals } from './visualize-feedback-gate';
 import { pruneVisualizeInlineBodies } from './visualize-inline-body';
 import { dropVisualizeTweakDefs, pruneVisualizeTweaks, releaseVisualizeTweaks } from './visualize-tweaks-store';
 import { pruneVisualizePages } from './visualize-page-memory';
+import { preloadTranscriptVisualizeCards } from './trailing-turn-key';
 import { emitVisualizeZoomInput } from './visualize-zoom';
+
+type ProposalCleanup = {
+  prune(sessionId: string, tabs: readonly Pick<VisualizeTabView, 'id' | 'panes'>[]): void;
+  release(sessionId: string): void;
+};
+let proposalCleanup: ProposalCleanup | null = null;
+
+export function registerVisualizeProposalCleanup(cleanup: ProposalCleanup): void {
+  proposalCleanup = cleanup;
+}
 
 type Listener = () => void;
 type RevealListener = (sessionId: string) => void;
@@ -116,7 +131,7 @@ function hostSupportsStartupHydrate(): boolean {
   return typeof api?.onVisualizeChanged === 'function' && typeof api?.visualizeState === 'function';
 }
 
-const PANEL_MEMORY_KEY = 'mixdog.visualize.panels.v1';
+const PANEL_MEMORY_KEY = VISUALIZE_PANEL_MEMORY_KEY;
 
 /** Sessions whose visualize panel is on screen right now (VisualizePane). */
 const onScreen = new Set<string>();
@@ -234,7 +249,7 @@ function pruneSessionPaneState(sessionId: string, state: VisualizeSessionState |
   const tabs = state?.tabs ?? [];
   pruneVisualizeInlineBodies(sessionId, tabs);
   pruneVisualizeTweaks(sessionId, tabs);
-  pruneVisualizeProposals(sessionId, tabs);
+  proposalCleanup?.prune(sessionId, tabs);
   pruneVisualizePages(sessionId, tabs);
 }
 
@@ -454,7 +469,7 @@ function trimEvictedSessions(maxEntries: number): boolean {
       // Its pages and set values stay: a place or a choice of the user's cannot be made again (visualize-page-memory.ts).
       pruneVisualizeInlineBodies(sessionId, []);
       dropVisualizeTweakDefs((id) => id === sessionId);
-      pruneVisualizeProposals(sessionId, []);
+      proposalCleanup?.prune(sessionId, []);
     }
     excess -= 1;
     trimmed = true;
@@ -713,7 +728,7 @@ export function releaseVisualizeSession(sessionId: string): void {
     emit();
   }
   releaseVisualizeTweaks(sessionId);
-  releaseVisualizeProposals(sessionId);
+  proposalCleanup?.release(sessionId);
   pruneVisualizePages(sessionId, []);
   releaseVisualizeSessionCards(sessionId);
   releaseChatInlinePreviews(sessionId);
@@ -867,6 +882,7 @@ export function applyVisualizeEvent(event: DesktopVisualizeEvent): void {
     emitVisualizeZoomInput(event.zoom, event.point);
     return;
   }
+  if (event?.state?.tabs?.length) preloadTranscriptVisualizeCards();
   const sessionId = String(event?.sessionId || '');
   if (!sessionId) return;
   if (event.openUrl) {
@@ -1302,8 +1318,7 @@ function connect(): void {
     endBootTouch();
     emit();
   }
-  // Remote clients only (the desktop never fires these): re-read after a
-  // reconnect or a state gap.
+  // Re-read after a reconnect (a remote client's, or this window's to its core) or a state gap.
   const resync = () => {
     void api
       .visualizeState?.()
@@ -1433,25 +1448,7 @@ export function useVisualizeStatePending(sessionId: string): boolean {
 export function useVisualizeState(sessionId: string): VisualizeSessionState {
   const surfaceActive = useSurfaceActive();
   const subscribeSession = useCallback(
-    (listener: Listener) => {
-      const unsubscribe = subscribe(listener);
-      if (!sessionId || !surfaceActive) return unsubscribe;
-      const prevReaders = sessionReaders.get(sessionId) ?? 0;
-      sessionReaders.set(sessionId, prevReaders + 1);
-      touchRecentReader(sessionId);
-      const evicted = touchSession(sessionId);
-      if (evicted) {
-        if (evicted.goneOnly && evicted.failed && evicted.retries > REHYDRATE_MAX_RETRIES && prevReaders === 0) {
-          evicted.failed = false;
-          evicted.retries = 0;
-        }
-        if (!evicted.failed) rehydrateEvicted();
-      }
-      return () => {
-        unsubscribe();
-        if (!countDown(sessionReaders, sessionId)) touchRecentReader(sessionId);
-      };
-    },
+    (listener: Listener) => subscribeSessionReaders(sessionId, surfaceActive, listener),
     [sessionId, surfaceActive]
   );
   return useSyncExternalStore(
@@ -1542,8 +1539,7 @@ export function markVisualizePanelHidden(sessionId: string): void {
   if (panelMemory().open.delete(sessionId)) savePanelMemory();
 }
 
-/** Below this body width, 2-3 panes stack instead of sharing the width. */
-export const VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH = 2 * 360;
+export { VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH };
 
 export function visualizePanesStacked(bodyWidth: number, paneCount: number): boolean {
   return paneCount > 1 && bodyWidth > 0 && bodyWidth < VISUALIZE_SIDE_BY_SIDE_MIN_WIDTH;
@@ -1941,3 +1937,42 @@ export function restoreVisualizeVersion(
       ?.then(() => undefined) ?? Promise.resolve()
   );
 }
+
+function subscribeSessionReaders(sessionId: string, surfaceActive: boolean, listener: Listener): () => void {
+  const unsubscribe = subscribe(listener);
+  if (!sessionId || !surfaceActive) return unsubscribe;
+  const prevReaders = sessionReaders.get(sessionId) ?? 0;
+  sessionReaders.set(sessionId, prevReaders + 1);
+  touchRecentReader(sessionId);
+  const evicted = touchSession(sessionId);
+  if (evicted) {
+    if (evicted.goneOnly && evicted.failed && evicted.retries > REHYDRATE_MAX_RETRIES && prevReaders === 0) {
+      evicted.failed = false;
+      evicted.retries = 0;
+    }
+    if (!evicted.failed) rehydrateEvicted();
+  }
+  return () => {
+    unsubscribe();
+    if (!countDown(sessionReaders, sessionId)) touchRecentReader(sessionId);
+  };
+}
+
+registerVisualizeStore({
+  applyVisualizeEvent,
+  hydrateVisualizeStates,
+  resyncVisualizeStates,
+  onVisualizeEmptied,
+  onVisualizeRevealRequested,
+  allowVisualizeReveal,
+  suppressVisualizeReveal,
+  releaseVisualizeSession,
+  subscribe,
+  subscribeSession: subscribeSessionReaders,
+  hasAvailableVisuals,
+  visualizeStateFor,
+  visualizeUpdatedTabs,
+  visualizePanelOnScreen,
+  revealVisualizeTab,
+  closeVisualizeTab,
+});

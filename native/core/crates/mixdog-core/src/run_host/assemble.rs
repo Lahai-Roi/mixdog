@@ -2154,7 +2154,6 @@ impl HostRunParts {
         let provider_id = text(header, "provider");
         let cwd = cwd_of(header)?;
         let base_settings = seams.run_settings(thread, header);
-        let (overlay_dir, overlay_thread) = (seams.data_dir(), thread.as_str().to_owned());
         let provider_state_fut = input.port.provider_state();
         let tools_fut = self.run_tools(thread, header, &input.surface);
         let judged_fut = async {
@@ -2163,14 +2162,7 @@ impl HostRunParts {
                 None => None,
             }
         };
-        let overlay_fut = async {
-            mixdog_core_base::support::on_lane_wait(s.io.interactive, input.cancel, move |_| {
-                mixdog_core_session::session::image_overlay_store::load(&overlay_dir, &overlay_thread)
-            })
-            .await
-            .map_err(|error| format!("{error:?}"))
-            .and_then(|res| res.map_err(|error| format!("{error:?}")))
-        };
+        let overlay_fut = directory.image_choices(thread, input.cancel);
         let fallbacks_fut = async {
             if let Some(route) = &route {
                 let _ = route.refresh_has_fallbacks().await;

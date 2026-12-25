@@ -10,6 +10,8 @@ use mixdog_core_api::domain::tool::ToolContext;
 use mixdog_core_api::domain::tool::ToolError;
 use mixdog_core_api::domain::tool::ToolErrorCode;
 use mixdog_core_api::domain::tool::ToolOutcome;
+use mixdog_core_api::domain::tool::ToolOutput;
+use mixdog_core_api::domain::tool::ToolPart;
 use mixdog_core_api::domain::tool::ToolSpec;
 use mixdog_js::value_to_string;
 use mixdog_protocol::JsonValue;
@@ -36,11 +38,11 @@ pub(crate) fn tool_error(server: &McpServer, error: CallError) -> ToolError {
         CallError::NotReady { .. } => ToolError::new(ToolErrorCode::Unavailable { capability, reason: message.clone() }, message),
         CallError::UnknownTool { tool, .. } => ToolError::new(ToolErrorCode::NotFound { target: tool }, message),
         CallError::Admission(AdmissionError::Cancelled) => ToolError::new(ToolErrorCode::Cancelled, "cancelled"),
-        CallError::Admission(_) | CallError::Overloaded(_) | CallError::Recovery { outcome_unknown: false, .. } => {
+        CallError::Admission(_) | CallError::Recovery { outcome_unknown: false, .. } | CallError::Rpc(RpcError::NotSent(..)) => {
             ToolError::new(ToolErrorCode::Unavailable { capability, reason: message.clone() }, message)
         }
-        // The call was handed to a connection that then failed: it may have run.
-        CallError::Recovery { .. } => {
+        // The call was handed to a connection that then failed, so it may have run; or it ran and its result cannot be shown.
+        CallError::Recovery { .. } | CallError::Unchecked(_) => {
             let mut e = ToolError::new(ToolErrorCode::OutcomeUnknown, message);
             e.outcome_unknown = true;
             e
@@ -139,13 +141,25 @@ impl Tool for McpTool {
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
         let owner = ctx.thread_id.to_string();
+        let kind = self.outbound_kind(&args);
         // Until the error below is scrubbed: an answer may echo the token the call was sent with after it rotated.
         let _secrets = self.server.hold_secrets();
         let called = self
             .server
             .call_tool_bound_in(self.scope.as_deref(), &owner, &self.entry.tool, args, &ctx.cancel, ctx.deadline, ctx.options.connector_account.as_ref())
             .await;
-        let output = called.map_err(|error| tool_error(&self.server, error))?;
+        let output = match called.map_err(|error| tool_error(&self.server, error)) {
+            Ok(output) => output,
+            Err(error) => {
+                // A resources or prompts request changes nothing.
+                let read_only = if self.entry.feature.is_some() { Some(true) } else { self.entry.annotations.read_only_hint };
+                let told = error.outcome_unknown.then(|| outbound::may_have_acted(kind, read_only, &self.entry.tool, &error.message_for_model)).flatten();
+                return match told {
+                    Some(text) => Ok(ToolOutput { parts: vec![ToolPart::Text(text)], outcome_unknown: true, explicit_success: true, ..ToolOutput::default() }),
+                    None => Err(error),
+                };
+            }
+        };
         // The links of a mail the core's own Gmail connector read, for the session that read it: Browser Use may open them.
         crate::mail_reads::record(self.server.config(), &self.entry.tool, ctx.thread_id.as_str(), &output, mixdog_tools::desktop::mail_links::now_ms());
         Ok(output)
@@ -280,5 +294,8 @@ mod tests {
         let server = McpServer::new(config, io(), Spiller::new(std::env::temp_dir(), io().durability), OutputPolicy::default(), None);
         let error = tool_error(&server, CallError::Rpc(RpcError::Server { code: -32603, message: "server exploded".into(), data: None }));
         assert_eq!(error.message_for_model, expected);
+
+        let ran = tool_error(&server, CallError::Unchecked("lane cpu-bulk wedged".into()));
+        assert!(ran.outcome_unknown && matches!(ran.code, ToolErrorCode::OutcomeUnknown), "a call the server answered is not one to make again: {ran:?}");
     }
 }

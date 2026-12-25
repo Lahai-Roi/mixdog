@@ -30,6 +30,7 @@ use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
 use mixdog_rt::InteractiveIo;
 use mixdog_store::encode::Encoded;
+use mixdog_store::log::Damage;
 use mixdog_store::schema::record::ApprovalRecord;
 use mixdog_store::schema::record::Header;
 use mixdog_store::schema::record::ItemRecord;
@@ -127,6 +128,13 @@ pub struct HeadRead(pub Box<dyn Any + Send>);
 
 /// Store-private result of open job J2 (window rows, open sets, checkpoint-state blob).
 pub struct WindowRead(pub Box<dyn Any + Send>);
+
+/// The runs a stored session left unfinished, and the folder that keeps what concerns their recovery outside the session's own,
+/// which holds its log and its drafts alone (a core refuses to open one with any other file in it).
+pub struct Unfinished {
+    pub dir: std::path::PathBuf,
+    pub runs: Vec<String>,
+}
 
 /// Today's `ingestSessionTurn` (`session-search-ingest.mjs:121`): the session-search copy of a
 /// completed turn's transcript, after its terminal record is durable.
@@ -319,6 +327,12 @@ pub struct OpenedLog {
     /// The newest visible, non-superseded rows before the checkpoint, oldest first, bounded
     /// by the UI window (≤ 200 rows, ≤ 2 MiB bodies).
     pub window: Vec<(u64, ItemRecord)>,
+    /// Of a log damaged from some record on, which is read up to there: the notice that says so, shown behind `window`.
+    pub unread: Option<(u64, ItemRecord)>,
+    /// The log takes no write before its repair: such a log, or one whose state lost a body it needs.
+    pub damaged: bool,
+    /// Where the damage lies that [`ThreadStore::repair_log`] can set aside; `None` for a whole log and for one that lost a body.
+    pub damage: Option<Damage>,
     /// The ordinals of the `window` rows a compaction took out of the context: shown marked `archived`.
     pub archived: Vec<u64>,
     /// The compaction dividers among the window's rows, in display order.
@@ -337,6 +351,15 @@ pub struct OpenedLog {
     /// holds every record of the open runs.
     pub drafts: Vec<(String, super::turn_draft::RunDraft)>,
     pub append: AppendPosition,
+}
+
+/// What a repaired log says of the turns its damage cut off, which its open left unread.
+pub struct Repaired {
+    /// The ordinal of each record stored with the repair, in order.
+    pub ordinals: Vec<u64>,
+    pub approvals: Vec<(u64, ApprovalRecord)>,
+    /// The drafts of the open runs, by run id.
+    pub drafts: Vec<(String, super::turn_draft::RunDraft)>,
 }
 
 /// What a history page shows of one record beyond its rows, as the restored window shows it: whether a compaction took
@@ -616,6 +639,17 @@ pub trait ThreadStore: Send + Sync + 'static {
 
     /// The `log_id` of a session `read_header` found.
     fn read_log_id(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<String, CoreError>;
+
+    /// What the session of `head` left unfinished; `None` for nothing, and for a store that keeps no files.
+    fn unfinished(&self, _id: &ThreadId, _head: &HeadRead) -> Option<Unfinished> {
+        None
+    }
+
+    /// The drafts of the session's unfinished runs are moved to `dir` ([`Unfinished::dir`]), and `head` reads as if they had left
+    /// none.
+    fn set_drafts_aside(&self, _lane: &InLane<InteractiveIo>, _id: &ThreadId, head: HeadRead, _dir: &std::path::Path) -> Result<HeadRead, CoreError> {
+        Ok(head)
+    }
 
     /// J2.
     fn read_window(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, head: &HeadRead) -> Result<WindowRead, CoreError>;
@@ -919,12 +953,88 @@ pub trait ThreadStore: Send + Sync + 'static {
     /// `Opening`), at the thread's first write.
     fn open_log(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, at: AppendPosition) -> Result<Box<dyn SessionLog>, BarrierError>;
 
+    /// The repair the user asked for of the log opened at `at` with `damage`: the damaged bytes go to quarantine, the log ends
+    /// before them, and `records` are its next ones. An error leaves the damaged bytes where they were, or a log a second call
+    /// finishes. A log that is not damaged as `damage` says is not touched.
+    fn repair_log(
+        &self,
+        _lane: &InLane<DurabilityIo>,
+        id: &ThreadId,
+        _at: &AppendPosition,
+        damage: Damage,
+        _records: &[Record],
+    ) -> Result<(Box<dyn SessionLog>, Repaired), CoreError> {
+        Err(CoreError::StoreDamaged { thread_id: id.clone(), file_no: u64::from(damage.file_no), offset: damage.offset })
+    }
+
     /// A new session: publishes `log.000000` whose first frame is `session` (`publish_file`).
     /// Returns the writer and the session frame's ordinal.
     fn create_log(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, session: &CommitRecord) -> Result<(Box<dyn SessionLog>, u64), BarrierError>;
 
     /// A write of a run's draft file beside the thread's log (`mixdog_store::draft_file`).
     fn draft_write(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, write: &super::turn_draft::DraftWrite) -> Result<(), CoreError>;
+
+    /// Cold-patches an unloaded thread's header via a kept append writer without loading an actor or writing a close checkpoint.
+    /// Returns `Ok(None)` when the store does not support direct cold patching or the session needs a full actor open. `_durability` is the
+    /// lane the kept writer is retired on once it was idle for a while.
+    fn cold_patch_header(
+        &self,
+        _lane: &InLane<DurabilityIo>,
+        _durability: DurabilityIo,
+        _id: &ThreadId,
+        _set: &serde_json::Map<String, Value>,
+        _unset: &[String],
+    ) -> Result<Option<()>, CoreError> {
+        Ok(None)
+    }
+
+    /// Cleanly closes and retires any kept cold-patch writer for `id` (or every kept cold writer when `id` is `None`).
+    fn retire_cold_writer(&self, _durability: DurabilityIo, _id: Option<&ThreadId>) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Reads header and log_id in a single log open when supported, plus the active segment's `(file_no, committed_end, mtime)`.
+    fn read_header_and_log_id(
+        &self,
+        lane: &InLane<InteractiveIo>,
+        id: &ThreadId,
+    ) -> Result<(Header, String, Option<(u32, u64, Option<std::time::SystemTime>)>), CoreError> {
+        let header = self.read_header(lane, id)?;
+        let log_id = self.read_log_id(lane, id)?;
+        Ok((header, log_id, None))
+    }
+
+    /// Event-driven hook transcript export from live in-memory commit state (validated against log epoch & segment stamp); `_known` is the
+    /// revision the caller's export file holds.
+    fn export_delta(&self, _lane: &InLane<InteractiveIo>, _id: &ThreadId, _known: Option<u64>) -> Result<Option<ExportDelta>, CoreError> {
+        Ok(None)
+    }
+
+    /// Seeds the live hook export cache after a cold read when `epoch` still matches `log_epoch::settled(id)`; the revision it was given,
+    /// which no other content has in this process.
+    fn seed_export(
+        &self,
+        _id: &ThreadId,
+        _epoch: u64,
+        _log_id: String,
+        _header: Header,
+        _messages: Vec<String>,
+        _file_stamp: Option<(u32, u64, Option<std::time::SystemTime>)>,
+    ) -> Option<u64> {
+        None
+    }
+}
+
+/// Hook transcript export snapshot returned by [`ThreadStore::export_delta`].
+pub enum ExportDelta {
+    /// Session is missing or deleted.
+    Missing,
+    /// Session has no model context rows.
+    Empty,
+    /// Unchanged since the caller's known revision.
+    Unchanged { rev: u64 },
+    /// The whole transcript, at a revision the caller does not hold.
+    Full { rev: u64, log_id: String, header: Header, messages: Vec<String> },
 }
 
 /// One item a history row shows.

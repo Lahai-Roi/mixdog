@@ -165,7 +165,7 @@ impl AgentRegistry {
     pub(super) fn kept_maps(&self, st: &State) -> Vec<(String, Row)> {
         let mut kept: Vec<(&Place, String)> = self.store.kept_sessions().into_iter().filter_map(|id| Some((st.maps.key(&id)?, id))).collect();
         kept.sort();
-        kept.into_iter().filter_map(|(_, id)| Some((id.clone(), st.map(&id)?.clone()))).collect()
+        kept.into_iter().filter_map(|(_, id)| Some((id.clone(), st.map(&id).cloned()?))).collect()
     }
 
     /// `sweepGoneRows` (`gone-rows.mjs:107-115`, `:162-200`, a maintenance step of `agent-tool.mjs:207`): a kept row of a

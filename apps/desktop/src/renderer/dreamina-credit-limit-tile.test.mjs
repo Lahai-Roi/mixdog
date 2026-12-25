@@ -228,3 +228,59 @@ test('failed Studio tile shows localized Dreamina credit-limit copy as an action
     restore();
   }
 });
+
+test('a retained recoverable failed tile suppresses ordinary Retry', async () => {
+  const { restore } = installTestDom(null, {
+    jsdom: { url: 'http://localhost/' },
+    expose: ['navigator', 'HTMLElement', 'MutationObserver', 'Event'],
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    let retried = 0;
+    const retained = {
+      id: 'job-retained-1',
+      status: 'failed',
+      kind: 'video',
+      lane: 'xai',
+      model: 'grok-imagine-video',
+      progress: 0,
+      assetId: null,
+      error:
+        'xAI video poll budget exceeded. The provider has this generation and may still finish it: Mixdog asks for it again the next time it starts.',
+      errorCode: 'MEDIA_TIMEOUT',
+      recoverable: true,
+      request: {
+        lane: 'xai',
+        kind: 'video',
+        model: 'grok-imagine-video',
+        prompt: 'sunset',
+        options: {},
+        references: [],
+      },
+    };
+    await i18n.changeLanguage('en');
+    await act(async () => {
+      root.render(
+        React.createElement(
+          StudioGallery,
+          galleryProps(retained, {
+            onRetry: () => {
+              retried += 1;
+            },
+          })
+        )
+      );
+    });
+    const notice = host.querySelector('.studio-tile--failed .error-notice');
+    assert.ok(notice, 'failed tile renders an ErrorNotice');
+    const retryButton = [...notice.querySelectorAll('button')].find((button) => button.textContent.includes('Retry'));
+    assert.equal(retryButton, undefined, 'ordinary Retry must be suppressed for a recoverable run');
+    assert.equal(retried, 0);
+  } finally {
+    await i18n.changeLanguage('en');
+    await act(async () => root.unmount());
+    restore();
+  }
+});

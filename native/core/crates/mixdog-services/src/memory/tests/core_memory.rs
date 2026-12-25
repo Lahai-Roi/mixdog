@@ -39,14 +39,14 @@ async fn edit_and_delete_follow_the_listed_revision() {
 
     let snapshot = crate::memory::core::snapshot::read(mixdog_rt::testing::tokens().durability_io, &data_dir).await.expect("snapshot written");
     let payload = crate::memory::core::snapshot::session_payload(&snapshot, None, "");
-    assert_eq!(payload.user_lines, vec![revised]);
+    assert_eq!(payload.user_entries.iter().map(|entry| entry.summary.as_str()).collect::<Vec<_>>(), [revised.as_str()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
 async fn a_cancelled_delete_waiting_on_a_row_lock_does_not_commit() {
     use crate::memory::core::access::MemoryCaller;
-    use crate::memory::core::store::{DeleteSettlement, delete_cancellable};
+    use crate::memory::core::store::{WriteSettlement, WriteStop, delete_cancellable};
     use crate::memory::pg::db::Lease;
     use tokio_util::sync::CancellationToken;
 
@@ -67,9 +67,9 @@ async fn a_cancelled_delete_waiting_on_a_row_lock_does_not_commit() {
     blocker.query_one("SELECT id FROM core_entries WHERE id = $1 FOR UPDATE", &[&id]).await.unwrap();
     let pid: i32 = blocker.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
     let cancel = CancellationToken::new();
-    let settlement = DeleteSettlement::default();
+    let settlement = WriteSettlement::default();
     let caller = MemoryCaller::host();
-    let delete = delete_cancellable(&db, id, None, None, &caller, Some(&cancel), Some(&settlement));
+    let delete = delete_cancellable(&db, id, None, None, &caller, WriteStop { cancel: Some(&cancel), settlement: Some(&settlement) });
     let (result, ()) = tokio::join!(delete, async {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -92,9 +92,92 @@ async fn a_cancelled_delete_waiting_on_a_row_lock_does_not_commit() {
     assert!(db.query_opt("SELECT id FROM core_entries WHERE id = $1", &[&id]).await.unwrap().is_some());
 
     let completed = CancellationToken::new();
-    delete_cancellable(&db, id, None, None, &caller, Some(&completed), None).await.expect("commit without cancellation");
+    delete_cancellable(&db, id, None, None, &caller, WriteStop { cancel: Some(&completed), settlement: None }).await.expect("commit without cancellation");
     completed.cancel();
     assert!(db.query_opt("SELECT id FROM core_entries WHERE id = $1", &[&id]).await.unwrap().is_none());
+}
+
+/// A change that was saved is reported as saved whatever becomes of the steps after its commit; a caller told that it failed would
+/// make it again. Here the snapshot file cannot be written: the reply says so beside the change.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn a_saved_change_is_reported_as_saved_when_the_snapshot_cannot_be_written() {
+    let pg = TestPg::start().await;
+    let db = pg.db(Schema::Memory).await;
+    ensure_memory_schema(&db, 384, &Value::Null).await.expect("schema");
+    let revision = AtomicU64::new(0);
+    let data_dir = pg.dir.path().join("data");
+    std::fs::create_dir_all(data_dir.join("core-memory.json")).expect("a folder where the snapshot goes");
+    let ctx = core_context_over(&db, &data_dir, &revision).await;
+    let note = "Saved. New conversations start with the previous version until the next memory change or restart.";
+
+    let added = run(&ctx, &json!({ "op": "add", "summary": "first standing rule" })).await;
+    assert!(!added.is_error && added.text.starts_with("core added (project=COMMON id=1 ") && added.text.ends_with(note), "{}", added.text);
+    let listed = run(&ctx, &json!({ "op": "list" })).await;
+    let page: Value = serde_json::from_str(&listed.envelope()).expect("envelope");
+    let at = page["entries"][0]["index_revision"].as_str().expect("revision").to_owned();
+    let edited = run(&ctx, &json!({ "op": "edit", "id": 1, "index_revision": at, "summary": "changed standing rule" })).await;
+    assert!(!edited.is_error && edited.text.starts_with("core edited ") && edited.text.ends_with(note), "{}", edited.text);
+    let deleted = run(&ctx, &json!({ "op": "delete", "id": 1, "index_revision": at })).await;
+    assert!(!deleted.is_error && deleted.text.starts_with("core deleted ") && deleted.text.ends_with(note), "{}", deleted.text);
+    assert!(db.query("SELECT id FROM core_entries", &[]).await.unwrap().is_empty());
+}
+
+/// Standing memory over the limit of a conversation is told where it is written and where it is listed, by the entries concerned.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn memory_over_the_limit_is_told_on_add_and_list() {
+    let pg = TestPg::start().await;
+    let db = pg.db(Schema::Memory).await;
+    ensure_memory_schema(&db, 384, &Value::Null).await.expect("schema");
+    let revision = AtomicU64::new(0);
+    let data_dir = pg.dir.path().join("data");
+    let ctx = core_context_over(&db, &data_dir, &revision).await;
+    let long = |word: &str| format!("{word} ").repeat(20_000 / (word.len() + 1));
+    let first = run(&ctx, &json!({ "op": "add", "summary": long("first") })).await;
+    assert!(!first.is_error && !first.text.contains("over its"), "one entry fits");
+    let list = json!({ "op": "list", "project_id": "*", "format": "json", "project_paths": [pg.dir.path().to_string_lossy()] });
+    assert!(!run(&ctx, &list).await.text.contains("leftOut"));
+
+    let second = run(&ctx, &json!({ "op": "add", "summary": long("second") })).await;
+    let told = "Standing memory is over its 32 KB limit. Conversations do not carry these in full: project=COMMON id=2.";
+    assert!(!second.is_error && second.text.ends_with(told), "{}", &second.text[second.text.len() - 200..]);
+    let page: Value = serde_json::from_str(&run(&ctx, &list).await.text).expect("page");
+    let left_out = json!([{ "id": 2, "project_id": null, "agent_id": null }]);
+    assert_eq!((&page["leftOut"], &page["projectScopes"][0]["leftOut"]), (&left_out, &left_out));
+    assert!(run(&ctx, &json!({ "op": "list" })).await.text.ends_with(told));
+}
+
+/// An add or edit whose commit won is settled like a delete: a stop that arrives after it does not turn it into a cancelled call.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn an_add_and_an_edit_claim_their_commit_before_a_stop_can_report_them_cancelled() {
+    use crate::memory::core::access::MemoryCaller;
+    use crate::memory::core::store::{Edit, WriteSettlement, WriteStop, add_cancellable, edit_cancellable};
+    use tokio_util::sync::CancellationToken;
+
+    let pg = TestPg::start().await;
+    let db = pg.db(Schema::Memory).await;
+    ensure_memory_schema(&db, 384, &Value::Null).await.expect("schema");
+    let caller = MemoryCaller::host();
+    let cancel = CancellationToken::new();
+    let input = json!({ "element": "E", "summary": "S", "category": "fact" });
+
+    let stopped = WriteSettlement::default();
+    assert!(stopped.interrupt());
+    let refused = add_cancellable(&db, &input, None, None, &caller, WriteStop { cancel: Some(&cancel), settlement: Some(&stopped) }).await;
+    assert!(refused.unwrap_err().message().contains("aborted"));
+    assert!(db.query("SELECT id FROM core_entries", &[]).await.unwrap().is_empty(), "a stop that came first saves nothing");
+
+    let settled = WriteSettlement::default();
+    let entry = add_cancellable(&db, &input, None, None, &caller, WriteStop { cancel: Some(&cancel), settlement: Some(&settled) }).await.expect("saved");
+    assert!(!settled.interrupt(), "the saved add is reported");
+    for change in [json!({ "summary": "T" }), json!({ "category": "rule" })] {
+        let settled = WriteSettlement::default();
+        let request = Edit { input: &change, expected_project_id: None, expected_agent_id: None, target_project_id: None, caller: &caller };
+        edit_cancellable(&db, entry.id, request, WriteStop { cancel: Some(&cancel), settlement: Some(&settled) }).await.expect("saved");
+        assert!(!settled.interrupt(), "the saved edit is reported: {change}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

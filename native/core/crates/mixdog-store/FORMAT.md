@@ -193,10 +193,17 @@ journal entries use `ItemKey` = `Text<4096>` and fit as well.
   `damaged{file_no, offset, ordinal}` (catalog `sessions.damage`, JSON as in §8.2); rows before it stay
   pageable; writes answer `storeDamaged`. A positioned read that fails the CRC check in an
   older file marks the session damaged the same way.
-- The only repair is the user-confirmed `session.repair{confirm}`: move the bytes from the
+- The only repair is the user-confirmed `session.repair`. The confirmation is a person's own
+  message to the session, whose notice says that it sets the damaged part aside
+  (`StoreThreads::repair_log`); an open repairs nothing. It is refused, with nothing written,
+  while a body the state needs is lost (§4.5), when the log is not the damaged one the session
+  was opened on, and while a fork inherits the damaged frame.
+  The repair: move the bytes from the
   damage point to the end of that file, and every newer log file, to
   `quarantine/session_damage/<escaped "damage/<id>/<file_no>/<offset>">/`, truncate at the
-  damage point, `sync_file`, then append `meta{set:{repairedAt, repairCutOrdinal}}`.
+  damage point, `sync_file`, then append `meta{set:{repairedAt, repairCutOrdinal}}` and a
+  `rewind` to the damaged ordinal, in one group. The session's rows in the index end before the
+  damage before the log is cut.
   A place repaired before (the folder holds a `reason.json`) is repaired into
   `damage/<id>/<file_no>/<offset>/<n>`, n = 2, 3, …: no repair replaces another's files. A
   folder without `reason.json` is the same repair, interrupted, and is finished.

@@ -3,6 +3,7 @@ import type { ParkedPayload, ParkedPayloadStore } from './composer-parked-payloa
 import type { ComposerAttachment } from './composer-support';
 import type { PendingPromptItem } from './conversation-prompt-items';
 import { withoutIslandGitRequests } from './island-git-request-text';
+import { isRemoteContentSurface } from './remote-conversation-privacy';
 import { enforceRendererCacheBudget, registerBudgetedCache } from './renderer-cache-budget';
 import { forgetReplyQuotes } from './reply-quotes';
 import { sha256Hex } from './sha256';
@@ -33,7 +34,34 @@ type StoredComposerSubmissionRecovery = ComposerSubmissionRecovery & {
   rejected: boolean;
   sequence: number;
   sending?: { prompt: PendingPromptItem; result: Promise<unknown> };
+  /** A session's message as its "Not sent" bubble shows it, with what sends it again: known from its send on. */
+  unsent?: PendingPromptItem;
+  /** The bubble shows, and holds the message until it is sent again or taken back. */
+  failed?: boolean;
+  /** An editor or the transcript has the message: a send that fails after that brings it back no more. */
+  released?: boolean;
 };
+
+type UnsentRetry = NonNullable<PendingPromptItem['retry']>;
+type PromptPart = Exclude<UnsentRetry['content'], string>[number];
+/** A picture or file of a stored message: `payload` names its bytes in the parked-payload store, when they are there. */
+type StoredPart = PromptPart & { payload?: string };
+
+/** A message in storage whose send had not succeeded: a session's comes back as its "Not sent" bubble; a New task's, and
+ *  one that waited to come back (`returned`), in the draft. Storage names the payloads of its pictures and files. */
+type StoredSend = {
+  id: string;
+  text: string;
+  at?: number;
+  images?: PendingPromptItem['images'];
+  retry?: UnsentRetry;
+  key?: string;
+  attachments?: ComposerAttachment[];
+  returned?: boolean;
+};
+
+// The messages the drafts in storage name.
+const storedSends = new Set<string>();
 
 // The session each promoted draft scope became: what is parked for the draft from then on is that session's.
 const draftOwners = new Map<string, string>();
@@ -174,8 +202,13 @@ async function storedCopy(store: ParkedPayloadStore, chip: ComposerAttachment): 
 
 /** Swaps each chip of `chips` that holds its payload for its descriptor once the store has confirmed, in this park, that
  *  the payload is stored, while `chips` is still held (`held`) and the chip unchanged. A failed write or check leaves the
- *  payload where it is. */
-function parkPayloads(chips: ComposerAttachment[], held: () => boolean, swapped: () => void = () => {}): void {
+ *  payload where it is. `stored`: the chip once its payload is stored. */
+function parkPayloads(
+  chips: ComposerAttachment[],
+  held: () => boolean,
+  swapped: () => void = () => {},
+  stored: typeof descriptorOf = descriptorOf
+): void {
   const store = parkedPayloads;
   if (!store) return;
   chips.forEach((chip, index) => {
@@ -184,7 +217,7 @@ function parkPayloads(chips: ComposerAttachment[], held: () => boolean, swapped:
       (parked) => {
         if (held() && chips[index] === chip) {
           storedPayloads.add(parked.id);
-          chips[index] = descriptorOf(chip, parked);
+          chips[index] = stored(chip, parked);
           swapped();
         } else if (parked !== chip.parked) {
           // No chip ever named this copy: the chip left before its write landed, and holds its bytes.
@@ -194,6 +227,22 @@ function parkPayloads(chips: ComposerAttachment[], held: () => boolean, swapped:
       () => undefined
     );
   });
+}
+
+/** The payloads of a message going out are stored while it is held, so it can come back whole on another page. One of
+ *  texts alone needs none: storage takes them with it, but on the remote surface, which keeps no attachment. */
+function storeSendPayloads(id: string): void {
+  const attachments = composerSubmissionRecoveries.get(id)?.attachments ?? [];
+  if (!attachments.some((chip) => chip.kind !== 'text')) return;
+  parkPayloads(
+    attachments,
+    () => composerSubmissionRecoveries.get(id)?.attachments === attachments,
+    () => {
+      if (pageHidden() || storedSends.has(id)) persistComposerDrafts();
+    },
+    (chip, parked) =>
+      composerSubmissionRecoveries.get(id)?.rejected ? descriptorOf(chip, parked) : { ...chip, parked }
+  );
 }
 
 /** The payload of a parked chip, read back from the store; one read serves every caller while it runs. */
@@ -237,6 +286,20 @@ export function retainComposerSubmissionRecovery(recovery: ComposerSubmissionRec
     sequence: ++recoverySequence,
   });
   if (previous) discardReplacedPayloads(previous.attachments, recovery.attachments);
+  settleSubmissionKey(recovery.id);
+}
+
+/** Storage names a message by its key once that is worked out. */
+function settleSubmissionKey(id: string): void {
+  const key = composerSubmissionRecoveries.get(id)?.submission?.key;
+  if (!key || typeof key === 'string') return;
+  void key.then(
+    (known) => {
+      const recovery = composerSubmissionRecoveries.get(id);
+      if (recovery?.submission?.key === key) recovery.submission = { ...recovery.submission, key: known };
+    },
+    () => undefined
+  );
 }
 
 export function trackSendingPrompt(prompt: PendingPromptItem, result: Promise<unknown>): void {
@@ -250,26 +313,125 @@ export function sendingPromptsFor(sessionId: string) {
   );
 }
 
+/** A session's message goes out, `unsent` its bubble should it not arrive. True when it goes out again from that bubble:
+ *  the sender then settles it, no composer does. */
+export function noteUnsentPrompt(unsent: PendingPromptItem): boolean {
+  const recovery = composerSubmissionRecoveries.get(String(unsent.id));
+  if (!recovery) return false;
+  const again = recovery.failed === true;
+  recovery.unsent = unsent;
+  recovery.failed = false;
+  storeSendPayloads(recovery.id);
+  return again;
+}
+
+/** The message could not be sent into `sessionId`: its bubble holds it. */
+export function keepUnsentPrompt(sessionId: string, unsent: PendingPromptItem): void {
+  const id = String(unsent.id);
+  const known = composerSubmissionRecoveries.get(id);
+  if (known?.released) {
+    endSubmission(id);
+    return;
+  }
+  if (!known && forgottenComposerScopes.has(sessionId)) return;
+  const recovery = known ?? {
+    id,
+    scope: sessionId,
+    identity: sessionId,
+    text: unsent.text,
+    attachments: [],
+    rejected: false,
+    sequence: ++recoverySequence,
+  };
+  composerSubmissionRecoveries.set(id, {
+    ...recovery,
+    sessionId: recovery.sessionId || sessionId,
+    unsent,
+    failed: true,
+  });
+  if (pageHidden()) persistComposerDrafts();
+  tellSettled(recovery.identity ?? '', false);
+}
+
+/** The "Not sent" bubbles of a session, oldest first. */
+export function unsentPromptsFor(sessionId: string): PendingPromptItem[] {
+  loadPersistedDrafts();
+  return [...composerSubmissionRecoveries.values()].flatMap((entry) =>
+    entry.failed && entry.sessionId === sessionId && entry.unsent ? [entry.unsent] : []
+  );
+}
+
+/** What sends a "Not sent" message again, its pictures and files read back when another page stored them. `whole`: all of
+ *  its attachments are there; the tokens of texts that are not are out of its words. */
+export async function unsentRetry(item: PendingPromptItem): Promise<(UnsentRetry & { whole: boolean }) | undefined> {
+  const { retry } = item;
+  if (!retry) return undefined;
+  const lost = Object.values(retry.options?.pastedTexts ?? {}).filter(({ text }) => typeof text !== 'string');
+  const ids = lost.map(({ id }) => id).join('|');
+  const token = new RegExp(` ?\\[(?:Pasted text|File) #(?:${ids})(?:[ :][^\\]\\r\\n]*)?\\]`, 'g');
+  const words = (text: string) => (lost.length ? text.replace(token, '').trim() : text);
+  let whole = !lost.length;
+  if (typeof retry.content === 'string') return { ...retry, content: words(retry.content), whole };
+  const content = await Promise.all(
+    retry.content.map(async (part: StoredPart): Promise<PromptPart> => {
+      if (part.type === 'text') return { ...part, text: words(part.text) };
+      if (part.data) return part;
+      const { payload = '', ...rest } = part;
+      const data = await readParkedPayload(payload).catch(() => '');
+      if (!data) whole = false;
+      const recovery = composerSubmissionRecoveries.get(String(item.id));
+      if (recovery && data) {
+        recovery.attachments = recovery.attachments.map((chip) =>
+          chip.parked?.id === payload ? { ...chip, data } : chip
+        );
+      }
+      return { ...rest, data };
+    })
+  );
+  return { ...retry, content, whole };
+}
+
+/** An editor took the message back, or the transcript shows it: its bubble is gone. */
+export function releaseUnsentPrompt(id: string): void {
+  const recovery = composerSubmissionRecoveries.get(id);
+  if (recovery?.failed) endSubmission(id);
+  else if (recovery) recovery.released = true;
+}
+
+const pageHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
 /** A refused submission waits for its conversation to be shown again: its payloads go to the store meanwhile. */
 export function rejectComposerSubmissionRecovery(id: string, submission?: SubmissionRetry): boolean {
   const recovery = composerSubmissionRecoveries.get(id);
   if (!recovery || recovery.rejected) return false;
+  if (recovery.released) {
+    endSubmission(id);
+    return false;
+  }
   delete recovery.sending;
   recovery.rejected = true;
   if (submission) recovery.submission = submission;
-  // The page has gone to the background already, and may end there with no further event.
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') persistComposerDrafts();
+  settleSubmissionKey(id);
+  // The page has gone to the background already, and may end there with no further event; or storage has the message as
+  // one still being sent.
+  if (pageHidden() || storedSends.has(id)) persistComposerDrafts();
   parkPayloads(recovery.attachments, () => composerSubmissionRecoveries.get(id) === recovery);
   tellSettled(recovery.identity ?? '', true);
   return true;
 }
 
 /** The submission was acknowledged (or a Stop took it, whose hand-back carries the content): its attachments' stored
- *  copies go. */
+ *  copies go. A message its "Not sent" bubble took over stays that bubble's. */
 export function resolveComposerSubmissionRecovery(id: string): void {
+  if (!composerSubmissionRecoveries.get(id)?.failed) endSubmission(id);
+}
+
+function endSubmission(id: string): void {
   const recovery = composerSubmissionRecoveries.get(id);
   composerSubmissionRecoveries.delete(id);
   if (!recovery) return;
+  // Storage is rewritten now: a restart may come before any hide.
+  if (storedSends.has(id)) persistComposerDrafts();
   discardParkedPayloads(recovery.attachments);
   tellSettled(recovery.identity ?? '', false);
 }
@@ -286,6 +448,8 @@ export function takeRejectedComposerSubmissionRecoveries(scope: string, identity
     .sort((left, right) => left.sequence - right.sequence);
   for (const recovery of recoveries) {
     composerSubmissionRecoveries.delete(recovery.id);
+    // Storage goes on naming it with its conversation until that draft is stored, sent or cleared.
+    if (storedSends.has(recovery.id) && recovery.identity) storedReturns.add(recovery.identity);
     if (recovery.submission) keepSubmissionRetry(recoveryOwner(scope, identity), recovery.submission);
   }
   return recoveries.map(({ id, scope: recoveryScope, text, attachments }) => ({
@@ -313,38 +477,147 @@ const PERSISTED_DRAFTS_KEY = 'mixdog.composer-drafts';
 const PERSISTED_DRAFTS_LIMIT = 50;
 let persistedDraftsLoaded = false;
 
+/** What storage holds, by conversation: its text and its messages not sent. Nothing when storage cannot be read. */
+function storedDrafts(): Array<{ scope: string; text: string; sends: StoredSend[] }> {
+  try {
+    const stored: unknown = JSON.parse(globalThis.localStorage?.getItem(PERSISTED_DRAFTS_KEY) ?? '[]');
+    if (!Array.isArray(stored)) return [];
+    return stored.flatMap((entry) => {
+      if (!Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') return [];
+      const sends: StoredSend[] = Array.isArray(entry[2]) ? entry[2] : [];
+      const named = sends.filter((send) => typeof send?.id === 'string' && typeof send.text === 'string');
+      return [{ scope: entry[0], text: entry[1], sends: named }];
+    });
+  } catch {
+    return [];
+  }
+}
+
 function loadPersistedDrafts(): void {
   if (persistedDraftsLoaded) return;
   persistedDraftsLoaded = true;
-  try {
-    const stored: unknown = JSON.parse(globalThis.localStorage?.getItem(PERSISTED_DRAFTS_KEY) ?? '[]');
-    if (!Array.isArray(stored)) return;
-    for (const entry of stored) {
-      if (
-        Array.isArray(entry) &&
-        typeof entry[0] === 'string' &&
-        typeof entry[1] === 'string' &&
-        !composerDraftsByScope.has(entry[0])
-      ) {
-        composerDraftsByScope.set(entry[0], entry[1]);
-      }
-    }
-  } catch {
-    /* unreadable storage: start with the in-memory stash only */
+  for (const { scope, text, sends } of storedDrafts()) {
+    if (text && !composerDraftsByScope.has(scope)) composerDraftsByScope.set(scope, text);
+    for (const send of sends) loadStoredSend(scope, send);
   }
+}
+
+/** The payloads the messages in storage name: they outlive the page that stored them. */
+export function storedPayloadIds(): Set<string> {
+  const chips = storedDrafts().flatMap(({ sends }) => sends.flatMap(({ attachments = [] }) => attachments));
+  return new Set(chips.flatMap((chip) => chip.parked?.id ?? []));
+}
+
+/** The chip as storage holds it. One whose payload is not stored keeps its name alone; a text its text, on the desktop. */
+function storedChip(chip: ComposerAttachment): ComposerAttachment {
+  const { contentDigest: _digest, pendingOriginal: _original, pendingPageCount: _pages, parked, ...rest } = chip;
+  if (parked && storedPayloads.has(parked.id)) {
+    const { meta } = parked.preview;
+    return { ...rest, data: '', parked: { ...parked, preview: { meta, chars: meta.length } } };
+  }
+  return chip.kind === 'text' && !isRemoteContentSurface() ? rest : { ...rest, data: '' };
+}
+
+/** A stored chip of the message `id`: its payload is this page's now. One that has none reads as a payload lost. */
+function loadStoredChip(id: string, chip: ComposerAttachment): ComposerAttachment {
+  if (chip.parked) storedPayloads.add(chip.parked.id);
+  if (chip.parked || chip.data) return chip;
+  return { ...chip, parked: { id: `unstored/${id}/${chip.id}`, length: 0, preview: { meta: '', chars: 0 } } };
+}
+
+/** A message this page's predecessor was sending when it went: it may have arrived, so it keeps its id. */
+function loadStoredSend(scope: string, send: StoredSend): void {
+  const { id, text, at = 0, images, retry, key, returned } = send;
+  if (composerSubmissionRecoveries.has(id)) return;
+  const attachments = (send.attachments ?? []).map((chip) => loadStoredChip(id, chip));
+  const recovery = { id, scope, identity: scope, text, attachments, sequence: ++recoverySequence };
+  storedSends.add(id);
+  if (returned || composerScopeOpensFreshDraft(scope)) {
+    composerSubmissionRecoveries.set(id, {
+      ...recovery,
+      rejected: true,
+      ...(key ? { submission: { id, text: storedWords(recovery), chips: attachments.length, key } } : {}),
+    });
+    return;
+  }
+  composerSubmissionRecoveries.set(id, {
+    ...recovery,
+    rejected: false,
+    sessionId: scope,
+    failed: true,
+    unsent: {
+      id,
+      kind: 'user',
+      text,
+      typed: true,
+      pending: true,
+      accepted: false,
+      submittedAt: at,
+      at,
+      queuedBehindTurn: true,
+      steer: 'failed',
+      ...(images ? { images } : {}),
+      ...(retry ? { retry } : {}),
+    },
+  });
 }
 
 // Conversations whose stored text holds a prompt that waited for them.
 const storedReturns = new Set<string>();
 
-/** The parked drafts, each with the text of the prompts waiting to come back to it in front. */
-function draftsToStore(): Map<string, string> {
+/** The words of a prompt without its attachments' tokens, as its draft shows them. */
+function storedWords({ text, attachments }: ComposerSubmissionRecovery): string {
+  return attachments.length ? foldAttachmentTokens(text, attachments).text : text;
+}
+
+/** What a prompt is known by when it is sent again unchanged; '' until that is worked out. */
+function sendKey({ submission }: ComposerSubmissionRecovery): string {
+  return typeof submission?.key === 'string' ? submission.key : '';
+}
+
+/** Whether storage holds the prompt as a message that comes back to its draft: one with attachments, and a New task's. A
+ *  text waiting for its session is stored with that session's text. */
+function storedForDraft(recovery: StoredComposerSubmissionRecovery): boolean {
+  const { identity = '', submission, rejected, attachments } = recovery;
+  const newTask = composerScopeOpensFreshDraft(identity);
+  if (!rejected) return newTask && Boolean(submission);
+  return Boolean(identity) && (attachments.length > 0 || (newTask && Boolean(sendKey(recovery))));
+}
+
+/** The pasted texts and text files of a message as storage holds them: the remote surface keeps none of their content. */
+function storedOptions(options: UnsentRetry['options']): UnsentRetry['options'] {
+  if (!options?.pastedTexts || !isRemoteContentSurface()) return options;
+  const named = Object.entries(options.pastedTexts).map(([key, { text: _text, ...rest }]) => [key, rest]);
+  return { ...options, pastedTexts: Object.fromEntries(named) };
+}
+
+/** The pictures and files of `retry` by the payloads the message's chips have stored. */
+function storedRetry(retry: UnsentRetry, attachments: readonly ComposerAttachment[]): UnsentRetry {
+  const options = storedOptions(retry.options);
+  if (typeof retry.content === 'string') return { ...retry, options };
+  const content = retry.content.map((part: StoredPart): StoredPart => {
+    if (part.type === 'text' || !part.data) return part;
+    const chip = attachments.find(({ data, parked }) => data === part.data && parked && storedPayloads.has(parked.id));
+    return { ...part, data: '', ...(chip?.parked ? { payload: chip.parked.id } : {}) };
+  });
+  return { content, options };
+}
+
+/** Whether storage holds all of a "Not sent" message without the parked-payload store. */
+function storedWhole({ content, options }: UnsentRetry): boolean {
+  return typeof content === 'string' && !(isRemoteContentSurface() && Object.keys(options?.pastedTexts ?? {}).length);
+}
+
+/** The parked drafts, each with the text of the prompts waiting to come back to it in front, less those in `sends`. */
+function draftsToStore(sends: ReadonlyMap<string, StoredSend[]>): Map<string, string> {
+  const named = new Set([...sends.values()].flatMap((messages) => messages.map(({ id }) => id)));
   const drafts = new Map(composerDraftsByScope);
   const returns = new Map<string, string[]>();
   storedReturns.clear();
-  for (const { rejected, identity, text, attachments } of composerSubmissionRecoveries.values()) {
-    if (!rejected || !identity) continue;
-    const shown = attachments.length ? foldAttachmentTokens(text, attachments).text : text;
+  for (const recovery of composerSubmissionRecoveries.values()) {
+    const { rejected, identity } = recovery;
+    if (!rejected || !identity || named.has(recovery.id)) continue;
+    const shown = storedWords(recovery);
     if (shown.trim()) returns.set(identity, [...(returns.get(identity) ?? []), shown]);
   }
   for (const [scope, texts] of returns) {
@@ -356,17 +629,64 @@ function draftsToStore(): Map<string, string> {
   return drafts;
 }
 
-/** Writes every parked draft to storage, newest last, bounded. False when some text could not be stored. */
-export function persistComposerDrafts(): boolean {
-  loadPersistedDrafts();
-  const drafts = draftsToStore();
+/** The messages being sent and those that could not be, by the conversation they come back to. */
+function sendsToStore(): Map<string, StoredSend[]> {
+  const sends = new Map<string, StoredSend[]>();
+  for (const recovery of composerSubmissionRecoveries.values()) {
+    const { id, identity = '', sessionId, text, unsent, attachments, rejected, released } = recovery;
+    if (released) continue;
+    let scope = '';
+    let send: StoredSend | undefined;
+    if (storedForDraft(recovery)) {
+      const key = sendKey(recovery);
+      scope = identity;
+      send = { id, text, attachments: attachments.map(storedChip), ...(key ? { key } : {}), returned: true };
+    } else if (unsent?.retry && sessionId && !rejected) {
+      scope = sessionId;
+      // Pasted texts ride in the options; pictures and files are parts of the content.
+      const { submittedAt: at, images } = unsent;
+      const chips = attachments.filter((chip) => chip.kind !== 'text').map(storedChip);
+      const retry = storedRetry(unsent.retry, attachments);
+      send = { id, at, text: unsent.text, ...(images ? { images } : {}), retry, attachments: chips };
+    }
+    if (send && (send.text.trim() || send.images?.length || send.attachments?.length)) {
+      sends.set(scope, [...(sends.get(scope) ?? []), send]);
+    }
+  }
+  return sends;
+}
+
+function writePersistedDrafts(sends: ReadonlyMap<string, StoredSend[]>): number {
+  const drafts = draftsToStore(sends);
+  for (const scope of sends.keys()) {
+    const text = drafts.get(scope) ?? '';
+    drafts.delete(scope);
+    drafts.set(scope, text);
+  }
+  const entries = [...drafts].slice(-PERSISTED_DRAFTS_LIMIT).map(([scope, text]) => {
+    const messages = sends.get(scope);
+    return messages ? [scope, text, messages] : [scope, text];
+  });
   try {
-    globalThis.localStorage.setItem(PERSISTED_DRAFTS_KEY, JSON.stringify([...drafts].slice(-PERSISTED_DRAFTS_LIMIT)));
-    return true;
+    globalThis.localStorage.setItem(PERSISTED_DRAFTS_KEY, JSON.stringify(entries));
+    storedSends.clear();
+    for (const messages of sends.values()) for (const { id } of messages) storedSends.add(id);
+    return 0;
   } catch {
     /* storage full or blocked: the in-memory stash still serves tab switches */
-    return drafts.size === 0;
+    return drafts.size;
   }
+}
+
+/** Writes every parked draft to storage, newest last, bounded, with the messages not sent yet. False when some text could
+ *  not be stored. */
+export function persistComposerDrafts(): boolean {
+  loadPersistedDrafts();
+  const sends = sendsToStore();
+  const lost = writePersistedDrafts(sends);
+  // A long paste on its way must not take the drafts with it.
+  if (lost && sends.size) writePersistedDrafts(new Map());
+  return lost === 0;
 }
 
 // A mounted composer stores its text as the page goes; text parked by one since closed goes with none mounted.
@@ -577,7 +897,7 @@ export function forgetComposerScope(scope: string): void {
     const own = recovery.identity
       ? recovery.identity === scope
       : recovery.sessionId === scope || recoveryScopes.has(recovery.scope);
-    if (own) resolveComposerSubmissionRecovery(id);
+    if (own) endSubmission(id);
   }
   dropParkedTags(scope);
   appliedPromptRestores.delete(scope);
@@ -620,13 +940,15 @@ export function composerScopeHasContent(scope: string): boolean {
 }
 
 // The rest of a draft is in memory alone on the remote surface. The text of a prompt waiting to come back is stored as a
-// parked draft's is.
+// parked draft's is, and a "Not sent" message with what sends it again.
 holdsUnsentInput(
   () =>
     composerAttachmentsByScope.size > 0 ||
     composerTagsByScope.size > 0 ||
-    [...composerSubmissionRecoveries.values()].some(
-      (recovery) => !recovery.rejected || !recovery.identity || recovery.attachments.length > 0
+    [...composerSubmissionRecoveries.values()].some((recovery) =>
+      recovery.failed
+        ? !recovery.unsent?.retry || !storedWhole(recovery.unsent.retry)
+        : !recovery.rejected || !recovery.identity || recovery.attachments.length > 0
     )
 );
 // Text is stored as the page goes, unless storage refuses it. A mounted composer's own is asked of that composer, as are

@@ -14,7 +14,7 @@ use mixdog_core_api::ids::Method;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_api::service::Admit;
 use mixdog_core_api::service::DomainService;
-use mixdog_core_config::harness::HEADER_PRESET;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_domains::domains::instructions::setup_actions::InstructionCalls;
 use mixdog_core_domains::domains::instructions::setup_actions::PresetPins;
 use mixdog_core_ports::ports::setup_actions::SetupActions;
@@ -79,9 +79,9 @@ impl InstructionCalls for DomainCoreCalls {
 
 #[async_trait]
 impl PresetPins for LateCallerSessions {
-    async fn pinned_preset(&self, thread: &ThreadId) -> Result<Option<String>, String> {
+    async fn pinned_preset(&self, thread: &ThreadId) -> Result<Option<PresetPin>, String> {
         let header = self.header(thread).await.ok_or("the conversation's record is not readable")?;
-        Ok(header.get(HEADER_PRESET).and_then(Value::as_str).map(str::to_owned))
+        Ok(PresetPin::of(&header))
     }
 }
 
@@ -107,6 +107,7 @@ mod mixy_tests;
 
 #[cfg(test)]
 mod tests {
+    use mixdog_core_config::harness::HEADER_PRESET;
     use serde_json::json;
 
     use super::*;
@@ -150,7 +151,7 @@ mod tests {
         let header = serde_json::Map::from_iter([(HEADER_PRESET.to_owned(), json!("freedog"))]);
         directory.create_with_id(pinned.clone(), header, json!({})).await.expect("the pinned thread");
         directory.create_with_id(plain.clone(), serde_json::Map::new(), json!({})).await.expect("the plain thread");
-        assert_eq!(pins.pinned_preset(&pinned).await, Ok(Some("freedog".to_owned())));
+        assert_eq!(pins.pinned_preset(&pinned).await.unwrap().expect("a pin").preset, "freedog");
         assert_eq!(pins.pinned_preset(&plain).await, Ok(None));
         assert!(pins.pinned_preset(&ThreadId::from("sess_unknown")).await.is_err());
     }

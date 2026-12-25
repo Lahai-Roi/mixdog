@@ -6,6 +6,13 @@ import type {
   DesktopLspServerState,
   DesktopLspStatusEvent,
 } from '../shared/contract';
+import {
+  EMPTY_COMMAND_CAPABILITIES,
+  registerEditorLanguageBridge,
+  type ActiveEditorDocument,
+  type EditorCommandCapabilities,
+  type EditorLanguageSnapshot,
+} from './editor-language-bridge';
 import { recordOrNull } from './record-utils';
 
 export interface EditorProblem {
@@ -37,51 +44,6 @@ export interface EditorOutlineItem {
   endLine?: number;
   level: number;
 }
-
-interface ActiveEditorDocument {
-  projectPath: string;
-  relPath: string;
-  uri: string;
-  languageId: string;
-}
-
-interface EditorLanguageSnapshot {
-  revision: number;
-  active: ActiveEditorDocument | null;
-  activeLine: number;
-  activeColumn: number;
-  problems: readonly EditorProblem[];
-  outline: readonly EditorOutlineItem[];
-  statuses: readonly DesktopLspStatusEvent[];
-}
-
-interface EditorCommandCapabilities {
-  declaration: boolean;
-  definition: boolean;
-  typeDefinition: boolean;
-  implementation: boolean;
-  references: boolean;
-  signatureHelp: boolean;
-  rename: boolean;
-  codeAction: boolean;
-  formatting: boolean;
-  rangeFormatting: boolean;
-  callHierarchy: boolean;
-}
-
-const EMPTY_COMMAND_CAPABILITIES: EditorCommandCapabilities = Object.freeze({
-  declaration: false,
-  definition: false,
-  typeDefinition: false,
-  implementation: false,
-  references: false,
-  signatureHelp: false,
-  rename: false,
-  codeAction: false,
-  formatting: false,
-  rangeFormatting: false,
-  callHierarchy: false,
-});
 
 interface NativeMarker {
   severity: number;
@@ -377,6 +339,12 @@ export function getEditorLanguageSnapshot(): EditorLanguageSnapshot {
 export function getEditorCommandCapabilities(): EditorCommandCapabilities {
   return commandCapabilities;
 }
+
+registerEditorLanguageBridge({
+  getSnapshot: getEditorLanguageSnapshot,
+  getCommandCapabilities: getEditorCommandCapabilities,
+  subscribe: subscribeEditorLanguageStore,
+});
 
 export function setActiveEditorDocument(next: ActiveEditorDocument): void {
   if (

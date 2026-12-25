@@ -24,6 +24,7 @@ use mixdog_browser_policy::redaction::redact_browser_text;
 use mixdog_js::is_js_space;
 use mixdog_js::js_to_lowercase;
 use mixdog_js::js_words;
+use mixdog_js::slice_utf16;
 use mixdog_js::utf16_len;
 use mixdog_rt::CancellationToken;
 use serde::Deserialize;
@@ -33,6 +34,7 @@ use super::access::ActionabilityReason;
 use super::access::RefError;
 use crate::error::HostCallError;
 use crate::limits::CDP_REQUEST_TIMEOUT;
+use crate::limits::HREF_SHOWN_CHARS;
 use crate::limits::SNAPSHOT_TOOL_MAX_ELEMENTS;
 use crate::port::BrowserHost;
 use crate::reply::reply::json_string;
@@ -230,7 +232,7 @@ fn candidate_line(element: &BrowserSnapshotElement) -> String {
         json_string(&redact_browser_text(&element.name)),
     ];
     if let Some(href) = element.href.as_deref().filter(|href| !href.is_empty()) {
-        parts.push(format!("href={}", redact_browser_text(href)));
+        parts.push(format!("href={}", redact_browser_text(&slice_utf16(href, HREF_SHOWN_CHARS))));
     }
     if let Some(value) = element.value.as_deref().filter(|value| !value.is_empty()) {
         parts.push(format!("value={}", json_string(&redact_browser_text(value))));

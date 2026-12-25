@@ -1,8 +1,7 @@
 import { Globe } from 'lucide-react';
-import { useEffect, useState, useSyncExternalStore } from 'react';
 import { approvalAllowIsPointerOnly } from '../shared/approval-enter-rule';
 import { loginSiteLabel } from '../shared/login-site';
-import { actionLabel, actionQuestion, alwaysAllowScope } from './ApprovalCard';
+import { actionLabel, actionQuestion, alwaysAllowScope, sessionAllowScope } from './ApprovalCard';
 import {
   type ApprovalButton,
   ApprovalPageSnapshot,
@@ -12,16 +11,16 @@ import {
   parseApprovalPageSnapshot,
   safeApprovalImageUrl,
 } from './approval-prompt';
-import {
-  subscribeBrowserApprovals,
-  type BrowserApprovalAnswer,
-  type BrowserApprovalPrompt,
-  type BrowserApprovalStepSummary,
-} from './browser-approval-protocol';
+import type { BrowserApprovalPrompt, BrowserApprovalStepSummary } from './browser-approval-protocol';
 export type { BrowserApprovalPrompt, BrowserApprovalStepSummary } from './browser-approval-protocol';
-import { pcCoreClient } from './core-direct/client';
-import { setBrowserApprovalSessionIds, setHostBrowserApprovalSessionIds } from './browser-approval-marks';
-import { showDesktopToast } from './desktop-toasts';
+import {
+  answerBrowserApproval as answer,
+  BrowserApprovalHost,
+  registerBrowserApprovalCard,
+  surfaceOf,
+  useBrowserApprovals,
+} from './browser-approval-queue';
+export { BrowserApprovalHost, useBrowserApprovals };
 import { t } from './i18n';
 import { PixelIcon } from './pixel-icon';
 
@@ -145,56 +144,15 @@ function fileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const kindLabels = (kinds: readonly string[]) => kinds.map((kind) => actionLabel(KIND_ACTION[kind] ?? kind)).join(', ');
+
 /** What "Always allow" would change, in the card's own words. */
 export function alwaysAllowNote(requester: string, kinds: readonly string[]): string {
-  return alwaysAllowScope(requester, kinds.map((kind) => actionLabel(KIND_ACTION[kind] ?? kind)).join(', '));
+  return alwaysAllowScope(requester, kindLabels(kinds));
 }
 
 // The waiting browser approvals, oldest first: a conversation showing a prompt's top-level chat docks it. Each marks its
 // session in the session list.
-let queue: BrowserApprovalPrompt[] = [];
-const listeners = new Set<() => void>();
-const notify = () => {
-  setBrowserApprovalSessionIds(queue.flatMap((prompt) => [surfaceOf(prompt), prompt.sessionId]));
-  for (const listener of listeners) listener();
-};
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-};
-const surfaceOf = (prompt: BrowserApprovalPrompt) => prompt.surfaceSessionId || prompt.sessionId;
-const drop = (id: string) => {
-  const next = queue.filter((entry) => entry.id !== id);
-  if (next.length === queue.length) return;
-  queue = next;
-  notify();
-};
-const readQueue = () => queue;
-
-/** The browser approvals docked in `sessionId`'s chat. */
-export function useBrowserApprovals(sessionId: string): BrowserApprovalPrompt[] {
-  const waiting = useSyncExternalStore(subscribe, readQueue, readQueue);
-  return sessionId ? waiting.filter((prompt) => surfaceOf(prompt) === sessionId || prompt.sessionId === sessionId) : [];
-}
-
-// How a card the core raised is answered, by prompt id; a card without an entry came over the IPC channel.
-const protocolAnswers = new Map<string, BrowserApprovalAnswer>();
-
-function answer(prompt: BrowserApprovalPrompt, decision: 'once' | 'session' | 'always' | 'deny', reason = '') {
-  const viaCore = protocolAnswers.get(prompt.id);
-  if (viaCore) {
-    if (viaCore(decision, reason || undefined)) {
-      protocolAnswers.delete(prompt.id);
-      drop(prompt.id);
-    }
-    return;
-  }
-  drop(prompt.id);
-  void window.mixdogDesktop?.browserApprovalDecide?.(prompt.id, decision, reason || undefined);
-}
-
 /** One step as a row: a filled field as its label and value, any other step
  *  (a submit among them) as its sentence. */
 function stepRow(step: BrowserApprovalStepSummary, hasMarkedSpot: boolean): { label?: string; text: string } {
@@ -321,8 +279,8 @@ function BrowserApprovalRows({ prompt, hasMarkedSpot }: { prompt: BrowserApprova
 }
 
 /** A Browser Use submit, post or upload as the approval card: allow once,
- *  allow for this conversation on this site, always allow on this site
- *  (this bot, registrable origin; undone in the bot's profile), or deny.
+ *  allow for this conversation, always allow (this bot, on any site; undone
+ *  in the bot's profile), or deny.
  *  Operator-confirmed actions and real payments only ever ask once. */
 export function BrowserApprovalCard({
   prompt,
@@ -376,6 +334,19 @@ export function BrowserApprovalCard({
       onClick: () => answer(prompt, 'once'),
     },
   ];
+  const reach = prompt.remember && {
+    label: t('Always allow'),
+    text: scope,
+    narrower: prompt.remember.session
+      ? [
+          {
+            label: t('Allow for this conversation'),
+            hint: sessionAllowScope(requester, kindLabels(prompt.remember.kinds)),
+            onClick: () => answer(prompt, 'session'),
+          },
+        ]
+      : [],
+  };
   const surface = surfaceOf(prompt);
   const favicon = safeApprovalImageUrl(prompt.favicon);
   const snapshot = parseApprovalPageSnapshot(prompt.snapshot);
@@ -402,6 +373,7 @@ export function BrowserApprovalCard({
       preview={<BrowserApprovalRows prompt={prompt} hasMarkedSpot={hasMarkedSpot} />}
       more={prompt.details ? <pre className="approval-detail">{prompt.details}</pre> : undefined}
       buttons={buttons}
+      reach={reach}
       focus={pointerOnly ? 'deny' : 'primary'}
       enterAllows={!pointerOnly}
       onDeny={(reason) => answer(prompt, 'deny', reason)}
@@ -410,62 +382,4 @@ export function BrowserApprovalCard({
   );
 }
 
-/** Receives the browser approvals for this window: keeps the queue (each one
- *  leaves when answered, closed or expired), tells a failed "always allow"
- *  save. It renders nothing: a prompt docks in its own chat when that chat is
- *  open, and otherwise only marks its session (see browser-approval-marks). */
-export function BrowserApprovalHost({
-  client: given,
-}: {
-  client?: Parameters<typeof subscribeBrowserApprovals>[0] | null;
-} = {}) {
-  // The PC core's client as it is now: a reopen replaces it, and the connection says so (a status change, or the replaced store
-  // committing), so the cards are followed on the client that is open and not on the one the first render read.
-  const [current, setCurrent] = useState(() => pcCoreClient());
-  useEffect(() => {
-    const refresh = () => setCurrent(pcCoreClient());
-    refresh();
-    return window.mixdogDesktop?.sections?.subscribe((push) => {
-      if (push.kind === 'status' || (push.kind === 'replace' && push.stage === 'commit')) refresh();
-    });
-  }, []);
-  const client = given === undefined ? current : given;
-  // The core's own cards: each leaves when answered or when the core resolved it elsewhere.
-  useEffect(() => {
-    if (!client) return;
-    return subscribeBrowserApprovals(
-      client,
-      (prompt, viaCore) => {
-        protocolAnswers.set(prompt.id, viaCore);
-        queue = [...queue.filter((entry) => entry.id !== prompt.id), prompt];
-        notify();
-      },
-      (id) => {
-        protocolAnswers.delete(id);
-        drop(id);
-      }
-    );
-  }, [client]);
-  useEffect(
-    () =>
-      window.mixdogDesktop?.onBrowserApproval?.((prompt) => {
-        if ('saveFailed' in prompt) {
-          showDesktopToast(t('Allowed this once. The setting could not be saved.'), 'warn');
-          return;
-        }
-        const rest = queue.filter((entry) => entry.id !== prompt.id);
-        queue = prompt.closed ? rest : [...rest, prompt as BrowserApprovalPrompt];
-        notify();
-      }),
-    []
-  );
-  // A paired device: host marks light up unsubscribed sessions in the drawer before their chat attaches.
-  useEffect(() => {
-    const stop = window.mixdogDesktop?.onBrowserApprovalSessions?.(setHostBrowserApprovalSessionIds);
-    return () => {
-      stop?.();
-      setHostBrowserApprovalSessionIds([]);
-    };
-  }, []);
-  return null;
-}
+registerBrowserApprovalCard(BrowserApprovalCard);

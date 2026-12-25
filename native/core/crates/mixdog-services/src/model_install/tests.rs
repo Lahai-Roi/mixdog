@@ -239,6 +239,67 @@ async fn a_hash_mismatch_never_replaces_a_working_file() {
     assert_eq!(std::fs::read(dir.path().join("model.onnx")).expect("kept"), b"previous working model");
     assert!(!install::install_stamped(dir.path()));
 }
+/// A process killed at its download leaves its partial file, up to the size of the model. The next install removes it, whether it still
+/// has to fetch that file or not; a file another running process writes stays, and so does a name that is no partial file of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_removes_the_partial_files_of_processes_that_are_gone() {
+    let graph = "onnx/model_quantized.onnx";
+    let id = crate::memory::embed::config::DEFAULT_MODEL_ID;
+    let path = |file: &str| format!("/{id}/resolve/main/{file}").leak() as &str;
+    let hub = Server::start(vec![
+        (path("tokenizer.json"), Route::Body(b"{}".to_vec())),
+        (path("tokenizer_config.json"), Route::Body(b"{}".to_vec())),
+        (path(graph), Route::Body(b"graph".to_vec())),
+    ])
+    .await;
+    let gone = mixdog_testkit::dead_pid();
+    // The system's own process, on either platform.
+    let running = if cfg!(windows) { 4 } else { 1 };
+    let names = |dir: &Path| {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).expect("list").map(|entry| entry.expect("entry").file_name().into_string().expect("name")).collect();
+        names.sort();
+        names
+    };
+
+    let cache = tempfile::tempdir().expect("cache");
+    let config = embed_config_with(cache.path(), PathBuf::from("unused"));
+    let folder = crate::memory::embed::install::model_path(cache.path(), id, "onnx");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let kept = [format!("model_quantized.onnx.{running}.part"), "model_quantized.onnx.old.part".to_owned()];
+    for name in kept.iter().cloned().chain([format!("model_quantized.onnx.{gone}.part"), format!("model_quantized.onnx_data.{gone}.part")]) {
+        std::fs::write(folder.join(name), b"half").expect("partial");
+    }
+    let fetch = || async { crate::memory::embed::install::install(&config, &hub.base, None, &CancellationToken::new()).await.expect("installs") };
+    fetch().await;
+    let mut left = vec!["model_quantized.onnx".to_owned()];
+    left.extend(kept);
+    assert_eq!(names(&folder), left);
+    std::fs::write(folder.join(format!("model_quantized.onnx.{gone}.part")), b"half").expect("partial");
+    fetch().await;
+    assert_eq!(names(&folder), left, "with the model there too");
+    assert_eq!(hub.hits(path(graph)), 1);
+
+    let model = big(6, 5_000);
+    let server = Server::start(vec![("/model.onnx", Route::Body(model.clone()))]).await;
+    let judge = tempfile::tempdir().expect("dir");
+    std::fs::write(judge.path().join(format!("model.onnx.{gone}.part")), b"half").expect("partial");
+    install::install_model(judge.path(), &manifest(&server, "v1", &[("model.onnx", &model)]), lane(), None, &CancellationToken::new()).await.expect("installs");
+    assert_eq!(names(judge.path()), ["install.json", "model.onnx"]);
+}
+/// A file that arrived whole and cannot take its place (here a folder stands there) is not left beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_cannot_take_its_place_leaves_no_partial_file() {
+    let id = crate::memory::embed::config::DEFAULT_MODEL_ID;
+    let hub = Server::start(vec![(format!("/{id}/resolve/main/tokenizer.json").leak() as &str, Route::Body(b"{}".to_vec()))]).await;
+    let cache = tempfile::tempdir().expect("cache");
+    let target = crate::memory::embed::install::model_path(cache.path(), id, "tokenizer.json");
+    std::fs::create_dir_all(target.join("in the way")).expect("folder");
+    let config = embed_config_with(cache.path(), PathBuf::from("unused"));
+    crate::memory::embed::install::install(&config, &hub.base, None, &CancellationToken::new()).await.expect_err("the file cannot be placed");
+    let left: Vec<PathBuf> = std::fs::read_dir(target.parent().expect("model folder")).expect("list").map(|entry| entry.expect("entry").path()).collect();
+    assert_eq!(left, [target]);
+}
 /// The staged ONNX Runtime, for the integration tests that run real inference
 /// (those are `#[ignore]`d with the reason; run them with `--ignored`).
 pub(super) fn real_ort() -> PathBuf {

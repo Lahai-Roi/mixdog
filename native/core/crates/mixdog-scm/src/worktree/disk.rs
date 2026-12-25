@@ -206,7 +206,7 @@ fn fs_free(dir: &Path) -> Option<u64> {
 
 impl Worktrees {
     pub async fn tracked_checkout_bytes(&self, cwd: &Path, commit: &str, cancel: &CancellationToken) -> Result<Tracked, ScmFailure> {
-        let options = RunOptions { max_output: Some(1024 * 1024 * 1024), ..RunOptions::default() };
+        let options = RunOptions { max_output: Some(crate::git::LISTING_MAX_BYTES), ..RunOptions::default() };
         let listing = self.scm().git.text(cancel, cwd, &["ls-tree", "-r", "-l", "-z", "--full-tree", commit], &options).await?;
         Ok(parse_tree_sizes(&listing))
     }

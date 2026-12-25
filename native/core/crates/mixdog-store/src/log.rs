@@ -335,14 +335,38 @@ pub(crate) fn ordinal_of(header: &[u8]) -> Option<u64> {
     std::str::from_utf8(header.get(..ORDINAL_DIGITS).unwrap_or_default()).ok().and_then(|t| u64::from_str_radix(t, 16).ok())
 }
 
-/// A body reader over `blobs` that notes its losses in `gone` and adds the bytes it reads to `bytes_read`.
+/// What the body reads of an open came to: the digests of the bodies that are lost, and the last error that may pass.
+#[derive(Default)]
+struct Unread {
+    gone: RefCell<Vec<crate::schema::bounded::Digest>>,
+    passing: RefCell<Option<IoError>>,
+}
+
+impl Unread {
+    /// What stopped a fold that ended with `error`: the body read that may pass, which is no damage of the log, else `error`.
+    fn cause(&self, error: OpenError) -> OpenError {
+        self.passing.take().map_or(error, |passing| BlobError::Io(passing).into())
+    }
+}
+
+/// A body reader over `blobs` that notes its failures in `unread` and adds the bytes it reads to `bytes_read`.
 fn counting<'a>(
     blobs: &'a BlobStore,
-    gone: &'a RefCell<Vec<crate::schema::bounded::Digest>>,
+    unread: &'a Unread,
     bytes_read: &'a mut u64,
 ) -> impl FnMut(&crate::schema::blob::BodyBlob) -> Result<Vec<u8>, String> + 'a {
-    let mut read = crate::fold::noting(blobs, gone);
-    move |blob| read(blob).inspect(|bytes| *bytes_read += bytes.len() as u64)
+    move |blob| {
+        let digest = &blob.descriptor().digest;
+        let read = blobs.read_unlaned(digest).inspect(|bytes| *bytes_read += bytes.len() as u64);
+        read.map_err(|error| {
+            crate::fold::note_loss(&unread.gone, digest, &error);
+            let said = error.to_string();
+            if let BlobError::Io(error) = error {
+                *unread.passing.borrow_mut() = Some(error);
+            }
+            said
+        })
+    }
 }
 
 /// The newest anchor of the file holding `before` (a frame boundary) that lies before it, the fold right after that anchor
@@ -396,10 +420,11 @@ fn fold_at_anchor(record: Record, pos: FramePos, session_name: &str, resolve: &m
 /// changed in the header (`fold::fold_salvaging`). Fails `BlobError::Missing` when the session's own header is lost and
 /// no later checkpoint holds it: no session is opened without its header. With the fold, the losses no later checkpoint
 /// restored (`Losses::describe`): the log then opens read-only ([`OpenedLog::lost`]). Unbounded (the whole log), and
-/// only then.
+/// only then. A body read that may pass fails it as such ([`Unread::cause`]).
 fn salvage_fold(dir: &Path, blobs: &BlobStore, end: Option<u64>) -> Result<(Fold, Option<String>), OpenError> {
-    let gone = RefCell::new(Vec::new());
-    let mut resolve = crate::fold::noting(blobs, &gone);
+    let unread = Unread::default();
+    let mut uncounted = 0;
+    let mut resolve = counting(blobs, &unread, &mut uncounted);
     let mut losses = crate::fold::Losses::default();
     let mut fold = None;
     let mut pos = FramePos { ordinal: first_ordinal_unlaned(dir)?, file_no: 0, offset: 0 };
@@ -409,7 +434,7 @@ fn salvage_fold(dir: &Path, blobs: &BlobStore, end: Option<u64>) -> Result<(Fold
             if end.is_some_and(|end| at.ordinal >= end) {
                 break 'read;
             }
-            crate::fold::fold_salvaging(&mut fold, record, *at, &mut resolve, &gone, &mut losses).map_err(OpenError::Format)?;
+            crate::fold::fold_salvaging(&mut fold, record, *at, &mut resolve, &unread.gone, &mut losses).map_err(|e| unread.cause(OpenError::Format(e)))?;
         }
         match read.next {
             ForwardEnd::More(next) => pos = next,
@@ -494,14 +519,14 @@ fn read_group_file(mut head: HeadRead, blobs: &BlobStore, index: &dyn LineageInd
     let head_len = frame.len() as u64;
     let session_name = head.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut bytes_read = head.bytes_read;
-    let gone = RefCell::new(Vec::new());
-    let mut resolve = counting(blobs, &gone, &mut bytes_read);
+    let unread = Unread::default();
+    let mut resolve = counting(blobs, &unread, &mut bytes_read);
     // A head state or a member body whose blob is missing or corrupt: the fold is salvaged from the whole log (FORMAT.md
     // §4.5).
     let (before, lost) = match fold_at_anchor(checkpoint, FramePos { ordinal, file_no: head.newest, offset: 0 }, &session_name, &mut resolve) {
         Ok(before) => (before, None),
-        Err(_) if crate::fold::take_lost(&gone).is_some() => salvage_fold(&head.dir, blobs, Some(ordinal + 1))?,
-        Err(e) => return Err(e),
+        Err(_) if crate::fold::take_lost(&unread.gone).is_some() => salvage_fold(&head.dir, blobs, Some(ordinal + 1))?,
+        Err(e) => return Err(unread.cause(e)),
     };
     let mut fold = before.clone();
     let mut log_bytes = 0u64;
@@ -531,8 +556,8 @@ fn read_group_file(mut head: HeadRead, blobs: &BlobStore, index: &dyn LineageInd
     }
     let ((fold, lost), status, committed_end) = match (whole, halted) {
         (true, None) => ((fold, lost), LogStatus::Clean, head.size),
-        (true, Some(Some(_))) if crate::fold::take_lost(&gone).is_some() => (salvage_fold(&head.dir, blobs, None)?, LogStatus::Clean, head.size),
-        (true, Some(Some(failure))) => return Err(failure),
+        (true, Some(Some(_))) if crate::fold::take_lost(&unread.gone).is_some() => (salvage_fold(&head.dir, blobs, None)?, LogStatus::Clean, head.size),
+        (true, Some(Some(failure))) => return Err(unread.cause(failure)),
         _ => ((before, lost), LogStatus::Damaged(GroupFileHead::damage(head.newest, ordinal)), head_len),
     };
     let last_is_anchor = status != LogStatus::Clean;
@@ -583,8 +608,8 @@ pub fn read_tail<L: IoLane>(_lane: &InLane<L>, head: HeadRead, blobs: &BlobStore
     };
     let anchor_pos = FramePos { ordinal: anchor.ordinal, file_no: newest, offset: window_start + anchor.start as u64 };
     let session_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let gone = RefCell::new(Vec::new());
-    let mut resolve = counting(blobs, &gone, &mut bytes_read);
+    let unread = Unread::default();
+    let mut resolve = counting(blobs, &unread, &mut bytes_read);
     let anchor_record = parse_record(anchor.payload(buf)).map_err(OpenError::Format)?;
 
     // Fold the tail; a committed frame that is not a valid record is damage of the record
@@ -611,14 +636,14 @@ pub fn read_tail<L: IoLane>(_lane: &InLane<L>, head: HeadRead, blobs: &BlobStore
     });
     // A blob the anchor's state or a tail record names is missing or corrupt: the fold is salvaged from the whole log
     // (FORMAT.md §4.5), and the next clean close writes a checkpoint of it.
-    let salvaged = folded.is_err() && !gone.borrow().is_empty();
+    let salvaged = folded.is_err() && !unread.gone.borrow().is_empty();
     let (fold, effects, lost) = match folded {
         Ok((fold, effects)) => (fold, effects, None),
         Err(_) if salvaged => {
             let (fold, lost) = salvage_fold(dir, blobs, Some(anchor.ordinal + 1 + records.len() as u64))?;
             (fold, Vec::new(), lost)
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(unread.cause(e)),
     };
     let positions: Vec<(FramePos, u64)> = records
         .iter()
@@ -1262,6 +1287,16 @@ impl LogWriter {
             WriterState::Clean { end } => Some(FramePos { ordinal: self.fold.next_ordinal, file_no: self.file_no, offset: end }),
             _ => None,
         }
+    }
+
+    /// True when this writer is clean, still owns the data dir, and the active log file size still equals its last frame end.
+    pub fn still_current(&mut self) -> bool {
+        let WriterState::Clean { end } = self.state else { return false };
+        if self.deps.ownership.revalidate().is_err() {
+            return false;
+        }
+        let Ok(file) = self.file_handle() else { return false };
+        file.size().is_ok_and(|size| size == end)
     }
 
     /// Clean close: ends the file with a checkpoint unless its last frame is one. A group file

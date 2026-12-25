@@ -574,9 +574,11 @@ fn paste_inserts_short_text_raw_folds_large_text_and_resolves_image_paths_into_a
     assert_eq!(host.p.buffers.texts.entries().get(&1), Some(&big));
 
     assert_eq!(paste(&mut host, "before\n/tmp/p/a.png\nafter"), PasteResult::Insert("before\n[Image #1]\nafter".to_owned()));
+    assert_eq!(paste(&mut host, "see /tmp/p/a.png"), PasteResult::Insert("see [Image #2]".to_owned()));
+    assert_eq!(paste(&mut host, "/tmp/p/a.png /tmp/p/a.png"), PasteResult::Insert("[Image #3] [Image #4]".to_owned()));
     assert_eq!(host.hints().last(), Some(&("attached a.png".to_owned(), "plain".to_owned())));
     assert_eq!(paste(&mut host, "/tmp/p/missing.png"), PasteResult::Insert("/tmp/p/missing.png".to_owned()), "an unreadable image path stays plain text");
-    assert_eq!(host.p.buffers.images.entries().len(), 1);
+    assert_eq!(host.p.buffers.images.entries().len(), 4);
     assert_eq!(paste(&mut host, "/tmp/p/boom.png"), PasteResult::Insert("/tmp/p/boom.png".to_owned()), "a failing image read stays plain text and says so");
     assert_eq!(host.hints().last(), Some(&("image attach failed: boom".to_owned(), "warn".to_owned())));
 }
@@ -847,6 +849,19 @@ fn an_approval_key_resolves_the_approval_before_anything_else() {
     host.events.clear();
     assert_eq!(handle_global_key(&mut host, "y", &KeyFlags::default()), GlobalKeyOutcome::Pass);
     assert!(host.named("approval").is_empty(), "a question approval is answered only inside its panel");
+
+    host.approval = Some(ToolApproval { id: "a2".into(), kind: "tool".into(), lasting_only: false });
+    host.picker = true;
+    host.events.clear();
+    assert_eq!(handle_global_key(&mut host, "y", &KeyFlags::default()), GlobalKeyOutcome::Pass);
+    assert!(host.named("approval").is_empty(), "a picker open above approval blocks y/a shortcuts");
+    assert_eq!(handle_global_key(&mut host, "", &key(|k| k.escape = true)), GlobalKeyOutcome::Consumed);
+    assert_eq!(host.named("approval"), [json!(["approval", "a2", false, "denied by user"])], "plain Esc still denies visible approval over a picker");
+    host.picker = false;
+    host.events.clear();
+    assert_eq!(handle_global_key(&mut host, "a", &key(|k| k.ctrl = true)), GlobalKeyOutcome::Pass);
+    assert_eq!(handle_global_key(&mut host, "y", &key(|k| k.meta = true)), GlobalKeyOutcome::Pass);
+    assert!(host.named("approval").is_empty(), "modified chords must not approve a tool");
 }
 
 #[test]

@@ -140,15 +140,14 @@ impl FastMode {
             return Capacity::Ignored;
         }
         // The header's presence, even empty, is the signal.
-        if let Some(reason) = header(error.headers, OVERAGE_DISABLED_HEADER) {
-            if TRANSIENT_OVERAGE_REASONS.contains(&reason) {
-                return Capacity::Downgrade;
-            }
+        let overage = header(error.headers, OVERAGE_DISABLED_HEADER);
+        if let Some(reason) = overage.filter(|reason| !TRANSIENT_OVERAGE_REASONS.contains(reason)) {
             state.disabled_reason = Some(if reason.is_empty() { "overage_unavailable".to_owned() } else { reason.to_owned() });
             return Capacity::Disabled;
         }
         let window = server_window_ms(error);
-        if window.is_some_and(|ms| ms < SHORT_RETRY_THRESHOLD_MS) {
+        // An empty wallet is not waited out at fast speed, however short the window.
+        if overage.is_none() && window.is_some_and(|ms| ms < SHORT_RETRY_THRESHOLD_MS) {
             return Capacity::RetryFast;
         }
         let cooldown = window.unwrap_or(DEFAULT_COOLDOWN_MS).max(MIN_COOLDOWN_MS);

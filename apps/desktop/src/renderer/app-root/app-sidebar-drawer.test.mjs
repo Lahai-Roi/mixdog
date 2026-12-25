@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { refuseImports } from '../test-support/lazy-import.mjs';
 import { installTestDom } from '../test-support/test-dom.mjs';
+import { waitFor } from '../test-support/wait-for.mjs';
 import { loadSettingsViewModule } from '../app-shell-components.tsx';
 import { AppSidebarDrawer } from './AppSidebarDrawer.tsx';
 
@@ -126,5 +128,37 @@ test('AppSidebarDrawer: an open sidebar with settings closed leaves the settings
   assert.equal(frame.getAttribute('data-state'), 'open');
   assert.equal(settingsButton.classList.contains('selected'), false);
   assert.equal(settingsButton.getAttribute('aria-current'), null);
+  await unmount();
+});
+
+test('the sidebar diff is not mounted before it is shown, and stays mounted, hidden, once it was', async (t) => {
+  const column = refuseImports(t, 'sidebar-diff-column.tsx');
+  const { frame, render, unmount } = await mountDrawer();
+  const shown = {
+    workbenchSideLayout: {
+      layout: { left: [['scm']], right: [] },
+      sideOf: () => 'left',
+      moveGroup: () => {},
+      moveView: () => {},
+    },
+    activeSideViews: { left: 'scm', right: null },
+    sidebarDiff: { view: 'scm', diff: { project: 'C:/repo', rel: 'src/a.ts' } },
+  };
+  const diff = () => frame.querySelector('.sidebar-diff-column');
+  await render({ ...shown, sidebarOpen: false });
+  assert.equal(column.refused(), 0, 'its code is not asked for while the sidebar is closed');
+  column.allow();
+  await render(shown);
+  await waitFor(diff);
+  const first = diff();
+  assert.equal(first.hidden, false);
+  await render({ ...shown, sidebarOpen: false });
+  assert.equal(diff(), first, 'the same column, with its scroll and folds');
+  assert.equal(first.hidden, true);
+  await render({ ...shown, activeSideViews: { left: 'projects', right: null } });
+  assert.equal(diff(), first);
+  await render(shown);
+  assert.equal(diff(), first);
+  assert.equal(first.hidden, false);
   await unmount();
 });

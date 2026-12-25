@@ -273,7 +273,8 @@ fn main() {
                 send(&shared, json!({"jsonrpc": "2.0", "id": id, "result": result}));
             }
             (Some("initialize"), Some(id)) => {
-                if std::env::var_os("MOCK_HANG_INITIALIZE").is_some() {
+                // `MOCK_HANG_INITIALIZE`: never answers; a path hangs the starts made while that file exists.
+                if std::env::var_os("MOCK_HANG_INITIALIZE").is_some_and(|hung| hung == "1" || std::path::Path::new(&hung).exists()) {
                     continue;
                 }
                 *shared.client_capabilities.lock().unwrap() = message["params"]["capabilities"].clone();

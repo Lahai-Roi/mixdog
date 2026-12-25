@@ -1,17 +1,37 @@
+import { lazyComponent } from './deferred-module';
 import type React from 'react';
-import { memo, useContext, useLayoutEffect, useRef } from 'react';
+import { memo, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  agentHomeSessionId,
+  MIXY_AGENT_ID,
+} from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { useScreenSessions, useVisibleSessions } from './use-visible-sessions';
 import { EntryOnScreenContext, SessionEntryRegistration } from './use-session-entry-trace';
-import { DESKTOP_PET_SESSION_ID, DesktopPetPublisher, useDesktopPetSessionIds } from './desktop-pet-publisher';
+import { isSshConnectionWindow } from './desktop-connection';
 import { t } from './i18n';
-import { useMobileRemoteSurface } from './mobile-surface';
+import { isMobileRemoteSurface, useMobileRemoteSurface } from './mobile-surface';
+import { isRemoteHostRenderer } from './remote-ui-projection';
 import { DownloadSessionContext } from './project-file-download';
 import { PaneKeyContext } from './pane-key-context';
 import { type PanePresentation, PanePresentationContext } from './pane-presentation';
 import { keepReaderPlaces } from './transcript-list-reader-place';
 import { SurfaceActiveContext } from './surface-activity';
 import { PaneHandOverContext } from './session-rail-layout';
+
+const DESKTOP_PET_SESSION_ID = agentHomeSessionId(MIXY_AGENT_ID);
+const LazyDesktopPetHost = lazyComponent(() => import('./desktop-pet-publisher').then((module) => module.DesktopPetHost));
+function canHostDesktopPet(): boolean {
+  const api = (window as unknown as { mixdogDesktop?: { getDesktopPetConfig?: unknown; publishDesktopPet?: unknown } })
+    .mixdogDesktop;
+  return Boolean(
+    api?.getDesktopPetConfig &&
+      api?.publishDesktopPet &&
+      !isRemoteHostRenderer() &&
+      !isSshConnectionWindow() &&
+      !isMobileRemoteSurface()
+  );
+}
 import { ConversationReleaseContext } from './conversation-release';
 import { registerComposerPresenter } from './composer-text-inbox';
 import { PaneSplitLayout } from './PaneSplitLayout';
@@ -91,8 +111,8 @@ function handOverOf(entry: { preparing?: boolean; outgoing?: boolean }): 'incomi
 }
 
 const RetainedConversation = memo(
-  function RetainedConversation({ children }: { retained: boolean; children: React.ReactNode }) {
-    return <>{children}</>;
+  function RetainedConversation({ render }: { retained: boolean; render: () => React.ReactNode }) {
+    return <>{render()}</>;
   },
   (previous, next) => previous.retained && next.retained
 );
@@ -264,7 +284,8 @@ export function PaneWorkspace({
     ? paneScreenSessionIds(workspace.leaves, workspace.focusedLeafId, true)
     : paneActiveSessionIds(workspace.leaves, workspace.focusedLeafId);
   const singlePaneMode = useSinglePaneMode(workspace.layout);
-  const petSessionIds = useDesktopPetSessionIds();
+  const [petSessionIds, setPetSessionIds] = useState<string[]>([]);
+  const desktopPetAvailable = !mobileSurface && canHostDesktopPet();
   const { currentPaneSurfaces, paneSurfaceHandoffs, retireHandoffs } = usePaneSurfaceHandoffs(workspace.leaves);
   const { conversationLeaves, releaseGateFor, presentOwner, keepOwner } = usePaneConversationOwners(
     workspace,
@@ -369,13 +390,16 @@ export function PaneWorkspace({
                 value={presentationFor(owner, entry.preparing === true, entry.visit ?? 0)}
               >
                 <PaneHandOverContext.Provider value={handOverOf(entry)}>
-                  <RetainedConversation retained={retained}>
-                    <EntryOnScreenContext.Provider value={onScreen}>
-                      <PaneKeyContext.Provider value={leaf.id}>
-                        {renderConversation(active, focused && shown, focusPane, leaf.id, warm, !parked && !retained)}
-                      </PaneKeyContext.Provider>
-                    </EntryOnScreenContext.Provider>
-                  </RetainedConversation>
+                  <RetainedConversation
+                    retained={retained}
+                    render={() => (
+                      <EntryOnScreenContext.Provider value={onScreen}>
+                        <PaneKeyContext.Provider value={leaf.id}>
+                          {renderConversation(active, focused && shown, focusPane, leaf.id, warm, !parked && !retained)}
+                        </PaneKeyContext.Provider>
+                      </EntryOnScreenContext.Provider>
+                    )}
+                  />
                 </PaneHandOverContext.Provider>
                 <UnansweredPresentation />
               </PanePresentationContext.Provider>
@@ -386,14 +410,15 @@ export function PaneWorkspace({
     }
   }
   // The desktop pet: a side chat with Mixy.
-  if (!mobileSurface) {
+  if (desktopPetAvailable) {
     const focusedLeaf = workspace.leaves.find((leaf) => leaf.id === focusedLeafId);
     const focusedSelection = focusedLeaf ? paneActiveSelection(focusedLeaf) : null;
     conversationPortals.push(
-      <DesktopPetPublisher
+      <LazyDesktopPetHost
         key="desktop-pet"
         focusKey={focusedLeafId}
         mixyFocused={focusedSelection?.kind === 'session' && focusedSelection.id === DESKTOP_PET_SESSION_ID}
+        onSessionIds={setPetSessionIds}
       />
     );
   }

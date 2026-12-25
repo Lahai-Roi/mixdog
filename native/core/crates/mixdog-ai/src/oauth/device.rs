@@ -13,6 +13,16 @@ use super::pace::Pace;
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// The seconds an issuer's answer names; more than a `Duration` holds is `Duration::MAX`.
+pub fn seconds(named: f64) -> Duration {
+    Duration::try_from_secs_f64(named.max(0.0)).unwrap_or(Duration::MAX)
+}
+
+/// Unix milliseconds of `lifetime` after `now_ms`.
+pub fn deadline_ms(now_ms: u64, lifetime: Duration) -> u64 {
+    now_ms.saturating_add(u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// What one poll of the token endpoint said.
 pub enum Poll<T> {
     Granted(T),
@@ -135,7 +145,7 @@ where
             }
             Poll::SlowDown => {
                 failures = 0;
-                interval += SLOW_DOWN_STEP;
+                interval = interval.saturating_add(SLOW_DOWN_STEP);
                 interval
             }
             Poll::Expired => return Err(LoginFailure::Expired),
@@ -147,7 +157,7 @@ where
                     return Err(fault);
                 }
                 if rate_limited {
-                    interval += SLOW_DOWN_STEP;
+                    interval = interval.saturating_add(SLOW_DOWN_STEP);
                 }
                 interval.max(retry_after.unwrap_or_default())
             }
@@ -190,6 +200,16 @@ mod tests {
 
     fn waits_ms(pace: &FakePace) -> Vec<u128> {
         pace.waits.lock().unwrap().iter().map(Duration::as_millis).collect()
+    }
+
+    #[tokio::test]
+    async fn seconds_no_clock_can_hold_are_the_longest_wait_there_is() {
+        assert_eq!((seconds(2.5), seconds(-1.0)), (Duration::from_millis(2_500), Duration::ZERO));
+        assert_eq!((seconds(1e300), deadline_ms(5, Duration::MAX)), (Duration::MAX, u64::MAX));
+        let pace = FakePace::default();
+        let mut answers = vec![Poll::Granted(7), Poll::SlowDown];
+        let schedule = Schedule { interval: seconds(1e300), deadline_ms: Some(60_000), ..Schedule::default() };
+        let _ = run(&pace, schedule, || std::future::ready(answers.pop().unwrap())).await;
     }
 
     fn network() -> Poll<u32> {

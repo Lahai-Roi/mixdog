@@ -9,11 +9,17 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "every std::fs call in this module is the body of a lane job")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::ErrorKind;
@@ -69,9 +75,11 @@ impl CredentialIo {
 
     /// Runs `body` as a durability-lane job; it takes its own file locks. A full lane refuses it ([`LaneUnrun`]): nothing
     /// was written, and that is the caller's error.
-    pub(crate) async fn write_job<R: Send + 'static>(&self, body: impl FnOnce(&InLane<DurabilityIo>) -> io::Result<R> + Send + 'static) -> io::Result<R> {
-        let job = self.write.submit(&CancellationToken::new(), body).map_err(|_| io::Error::other(LaneUnrun))?;
-        job.await.map_err(|_| io::Error::other(LaneUnrun))?
+    pub(crate) fn write_job<R: Send + 'static>(
+        &self,
+        body: impl FnOnce(&InLane<DurabilityIo>) -> io::Result<R> + Send + 'static,
+    ) -> impl Future<Output = io::Result<R>> + Send {
+        offered(self.write, body)
     }
 
     /// [`Self::write_job`] for the recovery a read needs under the file's lock: waited out like the read.
@@ -81,6 +89,11 @@ impl CredentialIo {
     ) -> impl Future<Output = io::Result<R>> + Send {
         required(self.write, body)
     }
+}
+
+async fn offered<R: Send + 'static>(lane: DurabilityIo, body: impl FnOnce(&InLane<DurabilityIo>) -> io::Result<R> + Send + 'static) -> io::Result<R> {
+    let job = lane.submit(&CancellationToken::new(), body).map_err(|_| io::Error::other(LaneUnrun))?;
+    job.await.map_err(|_| io::Error::other(LaneUnrun))?
 }
 
 async fn required<L: LaneToken, R: Send + 'static>(lane: L, body: impl FnOnce(&InLane<L>) -> io::Result<R> + Send + 'static) -> io::Result<R> {
@@ -190,22 +203,115 @@ fn read_checked(path: &Path) -> io::Result<Probe<Document>> {
     }
 }
 
-fn read_document(path: &Path) -> Probe<Document> {
-    read_checked(path).unwrap_or_else(|error| {
-        // Node's watched-file cache logs the re-read of a watched input that failed (`watched-file-cache.mjs`), and keeps going.
-        tracing::warn!("[watch] re-read of {} failed: {error}", path.display());
-        Probe::Unreadable
-    })
+/// A renewed sign-in: what a refresh was granted for the sign-in whose refresh token it exchanged.
+struct Renewed {
+    /// Whether a document still holds the sign-in that was exchanged.
+    spent: Arc<dyn Fn(&Document) -> bool + Send + Sync>,
+    update: Document,
+    /// The keys `update` states under another name.
+    without: &'static [&'static str],
+    /// `update` is the whole document, not fields over it.
+    whole: bool,
+}
+
+/// The renewed sign-ins their files do not hold yet, by file. A refresh token is single-use, so from the exchange on the
+/// grant is the only copy of the sign-in: it is here from before its write until the file has it, whatever becomes of the
+/// write and of the refresh that asked for it.
+static UNWRITTEN: LazyLock<Mutex<HashMap<PathBuf, Arc<Renewed>>>> = LazyLock::new(Mutex::default);
+
+fn unwritten() -> MutexGuard<'static, HashMap<PathBuf, Arc<Renewed>>> {
+    UNWRITTEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Renewed {
+    fn over(&self, mut stored: Document) -> Document {
+        if self.whole {
+            return self.update.clone();
+        }
+        for key in self.without {
+            stored.shift_remove(*key);
+        }
+        stored.extend(self.update.clone());
+        stored
+    }
+
+    /// `stored` with this sign-in in place of the one it was exchanged for; `None` when `stored` holds another, or has it.
+    fn renew(&self, stored: &Document) -> Option<Document> {
+        let renewed = (self.spent)(stored).then(|| self.over(stored.clone()))?;
+        (renewed != *stored).then_some(renewed)
+    }
+
+    /// Keeps it as the sign-in of `path`. One renewed from a sign-in that is itself unwritten stands for both exchanges:
+    /// the file holds what the first was exchanged for, until a write of the first that is still under way puts that in.
+    fn keep(self, path: &Path) -> Arc<Self> {
+        let mut unwritten = unwritten();
+        let kept = Arc::new(match unwritten.get(path) {
+            Some(earlier) if (self.spent)(&earlier.over(Document::new())) => {
+                let (first, second) = (earlier.spent.clone(), self.spent.clone());
+                Self {
+                    spent: Arc::new(move |stored: &Document| first(stored) || second(stored)),
+                    update: self.over(earlier.update.clone()),
+                    without: earlier.without,
+                    whole: earlier.whole,
+                }
+            }
+            _ => self,
+        });
+        unwritten.insert(path.to_owned(), kept.clone());
+        kept
+    }
+
+    /// Whether the sign-in `path` holds now is the one this was exchanged for, or this one. `Err` when it cannot be read.
+    fn stands(&self, path: &Path) -> io::Result<bool> {
+        let stored = document_in(read_checked(path)?)?;
+        Ok((self.spent)(&stored) || self.over(stored.clone()) == stored)
+    }
+}
+
+/// The document a write goes over: a missing file is an empty one, and a broken one is refused.
+fn document_in(read: Probe<Document>) -> io::Result<Document> {
+    match read {
+        Probe::Present(document) => Ok(document),
+        Probe::Absent => Ok(Document::new()),
+        Probe::Unreadable => Err(io::Error::from(io::ErrorKind::InvalidData)),
+    }
+}
+
+/// [`read_checked`] with the file's unwritten sign-in ([`UNWRITTEN`]) in place of the one it was exchanged for, and whether
+/// it is. A missing file is offered to it as an empty document.
+fn read_current(path: &Path) -> io::Result<(Probe<Document>, bool)> {
+    // Taken before the file is read: a write that ends in between has put it there.
+    let kept = unwritten().get(path).cloned();
+    let stored = read_checked(path)?;
+    let renewed = kept.and_then(|kept| match &stored {
+        Probe::Present(stored) => kept.renew(stored),
+        Probe::Absent => kept.renew(&Document::new()),
+        Probe::Unreadable => None,
+    });
+    Ok(renewed.map_or((stored, false), |renewed| (Probe::Present(renewed), true)))
 }
 
 /// Node's token files: `writeJsonAtomicAsync({ lock, fsyncDir, mode: 0o600, secret })`; the
-/// caller holds the lock already.
+/// caller holds the lock already. An unwritten sign-in the file now has, or has another one instead of, is let go.
 fn publish(lane: &InLane<DurabilityIo>, path: &Path, document: &Document) -> io::Result<()> {
     let opts = Opts { secret: true, fsync_dir: true, ..Opts::default() };
     mixdog_statefile::write_json(lane, path, &Value::Object(document.clone()), &opts).map(drop).map_err(|error| match error {
         mixdog_statefile::StateError::Io(error) => error,
         other => io::Error::other(other.to_string()),
-    })
+    })?;
+    let mut unwritten = unwritten();
+    if unwritten.get(path).is_some_and(|kept| kept.renew(document).is_none()) {
+        unwritten.remove(path);
+    }
+    Ok(())
+}
+
+/// Writes the unwritten sign-in of `path`; the caller holds the lock. `None` when the file needs none.
+fn write_unwritten(lane: &InLane<DurabilityIo>, path: &Path) -> io::Result<Option<Document>> {
+    match read_current(path)? {
+        (Probe::Present(document), true) => publish(lane, path, &document).map(|()| Some(document)),
+        _ => Ok(None),
+    }
 }
 
 /// A busy lock is a timeout (`ELOCKTIMEOUT`); a write cannot go on without it.
@@ -217,12 +323,12 @@ fn lock_error(error: mixdog_statefile::LockError) -> io::Error {
 }
 
 /// The merged document: `update`'s fields over what is stored, so fields this
-/// code does not know stay.
+/// code does not know stay. A document that was read and is broken has none to
+/// keep, and storing a sign-in is what repairs it.
 fn merged(path: &Path, update: Document) -> io::Result<Document> {
-    let mut stored = match read_checked(path)? {
+    let mut stored = match read_current(path)?.0 {
         Probe::Present(map) => map,
-        Probe::Absent => Document::new(),
-        Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+        Probe::Absent | Probe::Unreadable => Document::new(),
     };
     stored.extend(update);
     Ok(stored)
@@ -287,13 +393,33 @@ impl CredentialFile {
         super::carried::keep(&format!("file {}", self.path.display()), values);
     }
 
+    /// The document of `path` as [`read_current`] tells it. An unwritten sign-in is written again here, in one try: while
+    /// the file cannot take it, it stays the answer.
+    async fn read_at(&self, path: PathBuf) -> io::Result<Probe<Document>> {
+        let read = path.clone();
+        // A busy lane says nothing about the file: the read waits for room.
+        let (document, unwritten) = self.io.read_job(move |_| read_current(&read)).await?;
+        if unwritten {
+            let once = LockOpts { timeout: Some(std::time::Duration::ZERO), ..LockOpts::default() };
+            let written =
+                self.io.write_job(move |lane| mixdog_statefile::with_lock(lane, &path, &once, || write_unwritten(lane, &path)).map_err(lock_error)?);
+            let _ = written.await;
+        }
+        Ok(document)
+    }
+
     async fn read_job(&self) -> Probe<Document> {
         if self.remote_client {
             return Probe::Absent;
         }
         let path = self.path_now().await;
-        // A busy lane says nothing about the file: the read waits for room.
-        self.io.read_job(move |_| Ok(read_document(&path))).await.unwrap_or(Probe::Unreadable)
+        self.read_at(path.clone()).await.unwrap_or_else(|error| {
+            if !is_lane_unrun(&error) {
+                // Node's watched-file cache logs the re-read of a watched input that failed (`watched-file-cache.mjs`), and keeps going.
+                tracing::warn!("[watch] re-read of {} failed: {error}", path.display());
+            }
+            Probe::Unreadable
+        })
     }
 
     pub async fn load_document(&self) -> Probe<Document> {
@@ -306,8 +432,7 @@ impl CredentialFile {
         if self.remote_client {
             return Ok(Probe::Absent);
         }
-        let path = self.path_now().await;
-        self.io.read_job(move |_| read_checked(&path)).await
+        self.read_at(self.path_now().await).await
     }
 
     /// The typed credential: `None` when signed out, `Err` a file that cannot be used now, with what its read stated.
@@ -368,6 +493,18 @@ impl CredentialFile {
         self.write_job(move |lane, path| publish(lane, path, &document)).await
     }
 
+    /// [`Self::replace`] only while the file holds `seen`, what [`Self::load_document_checked`] answered: another sign-in
+    /// stored since is left. Returns whether it published.
+    pub async fn replace_seen(&self, seen: Probe<Document>, document: Document) -> io::Result<bool> {
+        self.write_job(move |lane, path| {
+            if read_current(path)?.0 != seen {
+                return Ok(false);
+            }
+            publish(lane, path, &document).map(|()| true)
+        })
+        .await
+    }
+
     /// Publishes `update` only if `unchanged` accepts the stored document: a
     /// refresher that read the pair before another process refreshed it must
     /// not overwrite the newer login. A missing file is offered as an empty
@@ -387,24 +524,76 @@ impl CredentialFile {
         self.write_job(move |lane, path| Self::merge_if_locked(lane, path, unchanged, update, without)).await
     }
 
-    /// The exchanged grant is single-use. Wait for the writer off the I/O lane, then hand the lock to the
+    /// Stores a renewed sign-in as [`Self::replace_if_without`] does, `spent` telling the one whose refresh token was
+    /// exchanged for it. It is the sign-in from here on (`true`) also when it cannot be written while the file still holds
+    /// the one it was exchanged for: then every read answers with it and writes it again. `false` when the file holds
+    /// another sign-in or none, which wins. `Err` when it can be neither written nor told from the file: it is kept for
+    /// the reads after this, and its refresh token must not be exchanged again.
+    pub async fn replace_renewed(
+        &self,
+        spent: impl Fn(&Document) -> bool + Send + Sync + 'static,
+        update: Document,
+        without: &'static [&'static str],
+    ) -> io::Result<bool> {
+        self.store_renewed(Renewed { spent: Arc::new(spent), update, without, whole: false }).await
+    }
+
+    async fn store_renewed(&self, renewed: Renewed) -> io::Result<bool> {
+        let path = self.writable_path().await?;
+        let kept = renewed.keep(&path);
+        let writing = kept.clone();
+        let written = self.write_job(move |lane, path| Self::write_renewed(lane, path, &writing)).await;
+        self.settle_renewed(path, kept, written).await
+    }
+
+    /// Writes `kept`, unless a read did meanwhile. Whether the file has it; the caller holds the lock.
+    fn write_renewed(lane: &InLane<DurabilityIo>, path: &Path, kept: &Arc<Renewed>) -> io::Result<bool> {
+        let document = match write_unwritten(lane, path)? {
+            Some(document) => document,
+            None => document_in(read_checked(path)?)?,
+        };
+        let written = kept.over(document.clone()) == document;
+        let mut unwritten = unwritten();
+        if !written && unwritten.get(path).is_some_and(|other| Arc::ptr_eq(other, kept)) {
+            unwritten.remove(path);
+        }
+        Ok(written)
+    }
+
+    /// A write that failed says nothing about the sign-in in the file: that is read, as a write under the lock would have.
+    async fn settle_renewed(&self, path: PathBuf, kept: Arc<Renewed>, written: io::Result<bool>) -> io::Result<bool> {
+        let error = match written {
+            Err(error) => error,
+            told => return told,
+        };
+        tracing::warn!("[providers] the renewed sign-in could not be written to {} and is kept until it can be: {error}", path.display());
+        self.io.read_job(move |_| kept.stands(&path)).await.map_err(|_| error)
+    }
+
+    /// [`Self::replace_renewed`] that waits for the writer off the I/O lane, then hands the lock to the
     /// publishing job so cancellation cannot release it while the job is still writing.
     pub(crate) async fn replace_rotated_if(
         &self,
         process: &super::lease::LockProcess,
         pace: &dyn super::Pace,
-        unchanged: impl FnOnce(&Document) -> bool + Send + 'static,
+        spent: impl Fn(&Document) -> bool + Send + Sync + 'static,
         update: Document,
     ) -> io::Result<bool> {
         let path = self.writable_path().await?;
-        let lock = mixdog_statefile::lock_path(&path);
-        let guard = super::lease::LeaseIo::Publishing(self.io).acquire(&lock, process, pace, super::lease::REFRESH_LEASE).await.map_err(lock_error)?;
-        self.io
-            .write_required(move |lane| {
-                let _guard = guard;
-                Self::merge_if_locked(lane, &path, unchanged, update, &[])
-            })
-            .await
+        let kept = Renewed { spent: Arc::new(spent), update, without: &[], whole: false }.keep(&path);
+        let (lock, at, writing) = (mixdog_statefile::lock_path(&path), path.clone(), kept.clone());
+        let written = match super::lease::LeaseIo::Publishing(self.io).acquire(&lock, process, pace, super::lease::REFRESH_LEASE).await {
+            Err(error) => Err(lock_error(error)),
+            Ok(guard) => {
+                self.io
+                    .write_required(move |lane| {
+                        let _guard = guard;
+                        Self::write_renewed(lane, &at, &writing)
+                    })
+                    .await
+            }
+        };
+        self.settle_renewed(path, kept, written).await
     }
 
     fn merge_if_locked(
@@ -414,11 +603,7 @@ impl CredentialFile {
         update: Document,
         without: &[&str],
     ) -> io::Result<bool> {
-        let mut current = match read_checked(path)? {
-            Probe::Present(map) => map,
-            Probe::Absent => Document::new(),
-            Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
-        };
+        let mut current = document_in(read_current(path)?.0)?;
         if !unchanged(&current) {
             return Ok(false);
         }
@@ -447,29 +632,19 @@ impl CredentialFile {
         super::single_flight::refresh_once(&path, held, refresh(pinned)).await
     }
 
-    /// Stores `document` as the whole file for a refresh of the stored login, only if `unchanged` accepts the stored
-    /// document (the generation the refresh exchanged is still the one stored). Returns whether it published.
-    pub async fn replace_refreshed(&self, unchanged: impl FnOnce(&Document) -> bool + Send + 'static, document: Document) -> io::Result<bool> {
-        self.write_job(move |lane, path| {
-            let current = match read_checked(path)? {
-                Probe::Present(map) => map,
-                Probe::Absent => Document::new(),
-                Probe::Unreadable => return Err(io::Error::from(io::ErrorKind::InvalidData)),
-            };
-            if !unchanged(&current) {
-                return Ok(false);
-            }
-            publish(lane, path, &document)?;
-            Ok(true)
-        })
-        .await
+    /// [`Self::replace_renewed`] with `document` as the whole file.
+    pub async fn replace_refreshed(&self, spent: impl Fn(&Document) -> bool + Send + Sync + 'static, document: Document) -> io::Result<bool> {
+        self.store_renewed(Renewed { spent: Arc::new(spent), update: document, without: &[], whole: true }).await
     }
 
     /// Removes the credential (logout).
     pub async fn remove(&self) -> io::Result<()> {
         self.write_job(|_, path| match fs::remove_file(path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
+            _ => {
+                unwritten().remove(path);
+                Ok(())
+            }
         })
         .await
     }
@@ -523,7 +698,6 @@ mod tests {
         assert_ne!(expected, io::ErrorKind::InvalidData);
         assert_eq!(f.save(&json!({"revision": 2})).await.unwrap_err().kind(), expected);
         assert_eq!(f.replace_if(|_| true, Map::new()).await.unwrap_err().kind(), expected);
-        assert_eq!(f.replace_refreshed(|_| true, Map::new()).await.unwrap_err().kind(), expected);
         assert!(f.path().is_dir());
     }
 
@@ -540,9 +714,8 @@ mod tests {
         assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a2".into(), refresh: "r2".into() }));
         fs::write(f.path(), "{ half").unwrap();
         assert_eq!(f.load::<Tokens>().await, Probe::Unreadable);
-        assert_eq!(f.save(&json!({"revision":2})).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(fs::read_to_string(f.path()).unwrap(), "{ half");
         assert!(f.replace_if(|_| true, Map::new()).await.is_err(), "an unreadable file is never overwritten as if absent");
+        assert_eq!(fs::read_to_string(f.path()).unwrap(), "{ half");
     }
 
     #[tokio::test]
@@ -585,6 +758,81 @@ mod tests {
         assert!(!Unusable::from(&io::Error::from(io::ErrorKind::TimedOut)).lasting(), "a busy lock passes");
         f.remove().await.unwrap();
         assert_eq!(f.credential::<Tokens>().await.unwrap(), None);
+    }
+
+    /// A new sign-in is stored over a file whose content is broken: there is nothing in it to keep, and signing in again
+    /// is what the user is asked to do about it.
+    #[tokio::test]
+    async fn a_new_sign_in_repairs_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = file(&dir);
+        for broken in ["{ half", "[1]", ""] {
+            fs::write(f.path(), broken).unwrap();
+            f.save(&Tokens { access: "a".into(), refresh: "r".into() }).await.unwrap_or_else(|error| panic!("{broken:?}: {error}"));
+            assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a".into(), refresh: "r".into() }), "{broken:?}");
+        }
+    }
+
+    fn pair(access: &str, refresh: &str) -> Document {
+        let Value::Object(document) = json!({"access": access, "refresh": refresh}) else { unreachable!() };
+        document
+    }
+
+    /// Stores `next` as renewed from `spent` while no write can run: the write fails and every read works.
+    async fn renew_unwritten(f: &CredentialFile, spent: (&str, &str), next: Document) -> io::Result<bool> {
+        let _full = mixdog_rt::testing::hold_full(mixdog_rt::LaneKind::DurabilityIo);
+        let spent = pair(spent.0, spent.1);
+        f.replace_renewed(move |stored| ["access", "refresh"].iter().all(|key| stored.get(*key) == spent.get(*key)), next, &[]).await
+    }
+
+    /// A renewed sign-in that cannot be written stands only while the file still holds the one it was made for: a sign-in
+    /// another process stored meanwhile wins, and so does its sign-out.
+    #[tokio::test]
+    async fn an_unwritten_renewal_yields_to_what_the_file_holds_by_then() {
+        let new = || Tokens { access: "a2".into(), refresh: "r2".into() };
+        let other = Tokens { access: "b".into(), refresh: "s".into() };
+        for (name, stored, stands, read) in [
+            ("the sign-in exchanged", Some(r#"{"access":"a1","refresh":"r1"}"#), true, Probe::Present(new())),
+            ("another sign-in", Some(r#"{"access":"b","refresh":"s"}"#), false, Probe::Present(other)),
+            ("signed out", None, false, Probe::Absent),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = file(&dir);
+            if let Some(stored) = stored {
+                fs::write(f.path(), stored).unwrap();
+            }
+            assert_eq!(renew_unwritten(&f, ("a1", "r1"), pair("a2", "r2")).await.unwrap(), stands, "{name}");
+            assert_eq!(f.load::<Tokens>().await, read, "{name}");
+        }
+    }
+
+    /// A file that can be neither written nor read does not tell whose sign-in it holds: the renewal is an error and no
+    /// sign-out, and it is served once the file reads as the sign-in it was made for.
+    #[tokio::test]
+    async fn a_renewal_over_a_file_that_cannot_be_read_is_an_error_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = file(&dir);
+        fs::create_dir(f.path()).unwrap();
+        assert!(renew_unwritten(&f, ("a1", "r1"), pair("a2", "r2")).await.is_err(), "taken for the sign-in of a file nobody could read");
+        fs::remove_dir(f.path()).unwrap();
+        fs::write(f.path(), r#"{"access":"a1","refresh":"r1"}"#).unwrap();
+        assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a2".into(), refresh: "r2".into() }));
+        assert!(fs::read_to_string(f.path()).unwrap().contains("r2"), "the read wrote it");
+    }
+
+    /// Two renewals follow each other while the file cannot be written, and the write of the first reaches the file after
+    /// the second was granted: the second is still the sign-in.
+    #[tokio::test]
+    async fn a_late_write_of_the_first_unwritten_renewal_does_not_lose_the_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = file(&dir);
+        fs::write(f.path(), r#"{"access":"a1","refresh":"r1"}"#).unwrap();
+        assert!(renew_unwritten(&f, ("a1", "r1"), pair("a2", "r2")).await.unwrap());
+        assert!(renew_unwritten(&f, ("a2", "r2"), pair("a3", "r3")).await.unwrap());
+        let (path, late) = (f.path().to_owned(), pair("a2", "r2"));
+        f.io.write_job(move |lane| publish(lane, &path, &late)).await.unwrap();
+        assert_eq!(f.load::<Tokens>().await, Probe::Present(Tokens { access: "a3".into(), refresh: "r3".into() }));
+        assert!(fs::read_to_string(f.path()).unwrap().contains("r3"), "the read wrote it");
     }
 
     /// A read-lane job submitted while the lane's queue is full is not refused (which its callers read as nothing

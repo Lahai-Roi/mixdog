@@ -1,5 +1,5 @@
-//! Query tokenisation for lexical search: cleaned text → normalised terms →
-//! a Postgres `to_tsquery` prefix expression.
+//! Query tokenisation for lexical search: cleaned text → normalised terms
+//! (`fts_query` makes the Postgres text query of them).
 
 use mixdog_js::{JsRegex, js_trim, utf16_len};
 use std::collections::HashSet;
@@ -79,11 +79,6 @@ const STOPWORDS: &[&str] = &[
     "huh",
 ];
 
-/// From this many lexemes a prefix query is an OR: the conjunction of three or
-/// more almost never matched a stored row, which silently reduced recall to
-/// the dense leg; ts_rank_cd then orders by how many lexemes a row covers.
-const FTS_OR_MIN_LEXEMES: usize = 3;
-
 static WORD: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^[a-z][a-z0-9_-]+$", "i"));
 static IDENTIFIER_PUNCT: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"[_./:-]", ""));
 static HAS_NUMBER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\p{N}", "u"));
@@ -92,9 +87,8 @@ static HAS_HANGUL: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\p
 static DATE_TOKEN: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d{4}-\d{2}-\d{2}(?:~\d{4}-\d{2}-\d{2})?$", ""));
 static CLOCK_TOKEN: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d{1,2}:\d{2}(?:~\d{1,2}:\d{2})?$", ""));
 static SINGLE_DIGIT: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d$", ""));
-static LEXEME_SYNTAX: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"[&|!():*'"\\\s]+"#, "g"));
 
-fn normalize_token(token: &str) -> String {
+pub(crate) fn normalize_token(token: &str) -> String {
     let mut normalized = strip_light_korean_particle(&js_trim(token).to_lowercase());
     if normalized.is_empty() {
         return normalized;
@@ -184,7 +178,7 @@ pub fn tokenize_recall_query(text: &str, limit: usize) -> Vec<String> {
     merge_recall_concept_tokens(text, &light_ko_morph_stems(text), limit)
 }
 
-fn fts_tokens(tokens: Vec<String>) -> Vec<String> {
+pub(crate) fn fts_tokens(tokens: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     tokens
         .into_iter()
@@ -199,21 +193,4 @@ fn fts_tokens(tokens: Vec<String>) -> Vec<String> {
 /// Plain tokens for `websearch_to_tsquery`, space-joined; empty when nothing qualifies.
 pub fn build_fts_query(text: &str) -> String {
     fts_tokens(tokenize_recall_query(text, 24)).iter().map(|t| t.replace(['"', '\''], "")).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
-}
-
-/// A `to_tsquery` expression: every lexeme a prefix match (`:*`), AND-joined
-/// for short queries and OR-joined from three lexemes up. None when the text
-/// has no searchable token.
-pub fn build_fts_prefix_query(text: &str) -> Option<String> {
-    let mut seen = HashSet::new();
-    let lexemes: Vec<String> = fts_tokens(tokenize_recall_query(text, 24))
-        .iter()
-        .map(|t| LEXEME_SYNTAX.replace_all_with(t, |_| String::new()))
-        .filter(|lex| !lex.is_empty() && seen.insert(lex.clone()))
-        .collect();
-    if lexemes.is_empty() {
-        return None;
-    }
-    let joiner = if lexemes.len() >= FTS_OR_MIN_LEXEMES { " | " } else { " & " };
-    Some(lexemes.iter().map(|l| format!("{l}:*")).collect::<Vec<_>>().join(joiner))
 }

@@ -185,6 +185,11 @@ struct Routing {
     woken: bool,
     /// A cancelled prompt the agent has not answered yet: what it still sends belongs to that turn.
     unanswered: Option<u64>,
+    /// What the agent says in the `unanswered` prompt of a rollover, for the answer it may yet close it with
+    /// ([`AgentSession::await_late_answer`]).
+    late: Option<Vec<Incoming>>,
+    /// That answer, until the turn takes it.
+    late_answer: Option<LateAnswer>,
     /// A reply the agent began on its own was cancelled: what it still sends is that reply's, until the next prompt.
     quiet: bool,
     /// Tool calls the agent left running when their turn ended, by the agent's id of each.
@@ -211,6 +216,14 @@ struct Routing {
 
 /// Ends a session that was let go of while busy, where it can claim it ([`AgentSession::claim_idle_release`]).
 pub(crate) type IdleRelease = Arc<dyn Fn() + Send + Sync>;
+
+/// The agent's answer to a prompt it was told to cancel for a rollover, finished after the turn had stopped waiting for it.
+pub struct LateAnswer {
+    /// The prompt's request id.
+    pub(crate) prompt: u64,
+    /// What the agent said in it since the cancel, and how it closed it.
+    pub(crate) said: Vec<Incoming>,
+}
 
 /// Releases one [`Routing::active_uses`] claim when dropped.
 pub(crate) struct RoutingUse(Arc<Mutex<Routing>>);
@@ -246,6 +259,21 @@ fn settle_idle_release(routing: &Mutex<Routing>) {
 }
 
 impl Routing {
+    /// Leaves a cancelled `prompt` to the agent; what waited for a turn is to be refused.
+    fn cancel(&mut self, prompt: Option<u64>) -> Vec<Incoming> {
+        self.unanswered = prompt;
+        self.late = None;
+        self.late_answer = None;
+        self.quiet = prompt.is_none();
+        self.woken = false;
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// The agent's reports of its context that no turn told and `queued` does not hold.
+    fn owed_besides(&self, queued: &[Incoming]) -> Vec<(u64, ContextUse)> {
+        self.owed.iter().copied().filter(|(sequence, _)| !queued.iter().any(|kept| report_sequence(kept) == Some(*sequence))).collect()
+    }
+
     fn idle(&self) -> bool {
         !self.closing_for_idle
             && self.active_uses == 0
@@ -1386,10 +1414,21 @@ impl AgentSession {
         routing.woken = false;
         if prompt {
             routing.quiet = false;
+            routing.late_answer = None;
         }
         let waiting = std::mem::take(&mut routing.waiting);
-        let owed = routing.owed.iter().copied().filter(|(sequence, _)| !waiting.iter().any(|queued| report_sequence(queued) == Some(*sequence))).collect();
+        let owed = routing.owed_besides(&waiting);
         (waiting, rx, owed)
+    }
+
+    /// [`Self::attach_reported`] of the turn that shows the late answer `said`: what waits for a turn of its own stays.
+    pub(crate) fn attach_late(&self, said: &[Incoming]) -> (mpsc::UnboundedReceiver<Incoming>, Vec<(u64, ContextUse)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut routing = lock(&self.routing);
+        routing.turn = (!routing.ended).then_some(tx);
+        let mut owed = routing.owed_besides(said);
+        owed.retain(|(sequence, _)| !routing.waiting.iter().any(|kept| report_sequence(kept) == Some(*sequence)));
+        (rx, owed)
     }
 
     /// The turn ended; `background` are the tool calls it left running in the agent, by the agent's id of each. What
@@ -1484,17 +1523,37 @@ impl AgentSession {
     }
 
     fn cancelled(&self, prompt: Option<u64>, tell: impl FnOnce()) {
-        let dropped = {
-            let mut routing = lock(&self.routing);
-            routing.unanswered = prompt;
-            routing.quiet = prompt.is_none();
-            routing.woken = false;
-            std::mem::take(&mut routing.waiting)
-        };
+        let dropped = lock(&self.routing).cancel(prompt);
         self.refuse_waiting(dropped, NO_TURN);
         tell();
         self.settle_shared();
         self.settled();
+    }
+
+    /// [`Self::cancel_told`] for a rollover, which goes on while the agent has not closed `prompt`: what the agent said since it
+    /// was told, `said` and what the turn left unread in `stream`, and what it still says is kept for the answer it may close
+    /// the prompt with ([`Self::take_late_answer`]).
+    pub(crate) async fn await_late_answer(&self, prompt: Option<u64>, said: Vec<Value>, stream: &mut mpsc::UnboundedReceiver<Incoming>) {
+        let (dropped, unread) = {
+            let mut routing = lock(&self.routing);
+            let dropped = routing.cancel(prompt);
+            let said = said.into_iter().map(|params| Incoming::Notification { method: "session/update".to_owned(), params, report: None });
+            routing.late = Some(said.collect());
+            let unread: Vec<Routed> = std::iter::from_fn(|| stream.try_recv().ok()).map(|incoming| self.sort(&mut routing, incoming)).collect();
+            (dropped, unread)
+        };
+        self.refuse_waiting(dropped, NO_TURN);
+        for routed in unread {
+            self.act(routed).await;
+        }
+        self.settle_shared();
+        self.settled();
+    }
+
+    /// The answer the agent finished to the prompt a rollover cancelled; `None` where it has not closed that yet, closed it as
+    /// cancelled or failed, or was refused something in it: what it said then is of the refusal.
+    pub(crate) fn take_late_answer(&self) -> Option<LateAnswer> {
+        lock(&self.routing).late_answer.take()
     }
 
     /// Waits until the agent closes the prompt a turn cancelled, or the session is gone: the events after which the
@@ -1749,15 +1808,32 @@ impl AgentSession {
             // is with no prompt open. The rest is the cancelled prompt's.
             let background = of_background(routing, &incoming);
             match incoming {
-                Incoming::Response { id, .. } if id == cancelled => {
+                Incoming::Response { id, result } if id == cancelled => {
                     routing.unanswered = None;
+                    let finished = matches!(&result, Ok(answer) if answer.get("stopReason").and_then(Value::as_str) != Some("cancelled"));
+                    if let Some(mut said) = routing.late.take().filter(|_| finished) {
+                        said.push(Incoming::Response { id, result });
+                        routing.late_answer = Some(LateAnswer { prompt: id, said });
+                    }
                     self.closed_prompt.notify_waiters();
                     return Routed::Done;
                 }
-                Incoming::Request { id, .. } => return Routed::Refuse(id),
-                Incoming::Tool(ask) => return Routed::RefuseTool(ask),
+                Incoming::Request { id, .. } => {
+                    routing.late = None;
+                    return Routed::Refuse(id);
+                }
+                Incoming::Tool(ask) => {
+                    routing.late = None;
+                    return Routed::RefuseTool(ask);
+                }
                 _ if background => {}
-                _ => return Routed::Done,
+                Incoming::Notification { .. } => {
+                    if let Some(said) = &mut routing.late {
+                        said.push(incoming);
+                    }
+                    return Routed::Done;
+                }
+                Incoming::Response { .. } => return Routed::Done,
             }
         }
         // The agent's report of its context waits for the next turn, which tells it.

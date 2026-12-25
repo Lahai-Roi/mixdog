@@ -228,3 +228,76 @@ async fn a_scheduler_fire_records_its_retry_as_the_runtimes() {
     let retried: Vec<Value> = context.into_iter().filter_map(|(_, message)| message.pointer("/meta/transcript/retriedBy").cloned()).collect();
     assert_eq!(retried, [json!("runtime")], "only the resumed turn's row says who retried it");
 }
+
+/// A conversation the user archived while its resume waited is not woken at the reset: the resume is dropped, and nothing
+/// runs in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archived_conversation_is_not_resumed_at_the_reset() {
+    use super::super::quota_resume_host::QuotaUsage;
+    use super::super::quota_resume_host::SessionResumeHost;
+    use super::super::quota_resume_scheduler::{QuotaResumeScheduler, ResumeClock, SessionRoute};
+
+    struct Usable;
+    #[async_trait::async_trait]
+    impl QuotaUsage for Usable {
+        async fn usable(&self, _: &SessionRoute) -> Result<bool, mixdog_ai::service::oauth_usage::Unread> {
+            Ok(true)
+        }
+    }
+    struct PastTheReset;
+    #[async_trait::async_trait]
+    impl ResumeClock for PastTheReset {
+        fn now_ms(&self) -> f64 {
+            9e15
+        }
+        async fn sleep(&self, _: u64) {
+            std::future::pending().await
+        }
+    }
+
+    let rig = Rig::new();
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    rig.set_script(quota_failure());
+    let handle = start_routed_thread(&directory).await;
+    let id = handle.id.as_str().to_owned();
+    turn(&handle, "build the parser", "op-failed").await;
+    eventually_on!(&[&rig.quota_changed, &handle.cell.stepped], || rig.quota.entry(&id)).await;
+    rig.set_script(echo());
+    eventually_on!(&[&handle.cell.stepped, &rig.quota_changed], || (!handle.cell.retry_blocked.load(std::sync::atomic::Ordering::SeqCst)).then_some(())).await;
+    let header = handle.live_header().header().clone();
+    let archive = super::super::archive_trees::Mark::Archive(Box::new(|| 1.0));
+    assert!(directory.mark_archived(&id, &header, archive).await.expect("archived"));
+
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = log.clone();
+    let scheduler = QuotaResumeScheduler::new(
+        rig.quota.clone(),
+        Arc::new(SessionResumeHost::new(directory.clone(), Arc::new(Usable))),
+        Arc::new(PastTheReset),
+        Arc::new(|| true),
+        Arc::new(move |line: &str| lock(&sink).push(line.to_owned())),
+    );
+    scheduler.tick().await;
+    assert_eq!(*lock(&log), [format!("quota resume session={id} outcome=archived")]);
+    assert!(rig.quota.entry(&id).is_none(), "the resume does not wait on");
+    assert!(!rows(&handle).iter().any(|(role, _)| *role == "assistant"), "nothing ran");
+}
+
+/// A resume that ends on a dead sign-in says so in the conversation, naming the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_that_needs_a_sign_in_says_so_in_the_conversation() {
+    use super::super::quota_resume_host::SessionResumeHost;
+    use super::super::quota_resume_scheduler::ResumeHost;
+
+    let rig = Rig::new();
+    let directory = Arc::new(SessionDirectory::new(rig.deps()));
+    let handle = start_routed_thread(&directory).await;
+    let host = SessionResumeHost::new(directory.clone(), Arc::new(NoUsage));
+    host.sign_in_needed(handle.id.as_str(), "openai-oauth").await.expect("told");
+    let shown = eventually_on!(&[&rig.feeds.published], || {
+        let mut frames = rig.feeds.frames(handle.id.as_str()).into_iter();
+        frames.find(|(_, method, params)| method == "item/completed" && params["item"]["kind"] == "notice").map(|(_, _, params)| params["item"].to_string())
+    })
+    .await;
+    assert!(shown.contains("\"quota-resume-sign-in\"") && shown.contains("\"openai-oauth\""), "{shown}");
+}

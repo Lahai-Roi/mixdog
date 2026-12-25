@@ -8,8 +8,7 @@ use mixdog_core_ports::ports::setup_actions::SetupCall;
 use mixdog_js::js_trim;
 use mixdog_js::value_to_string;
 use mixdog_mcp::hook_bus::HookObserver;
-use mixdog_mcp::hook_bus::config::Unreadable;
-use mixdog_mcp::hook_bus::config::read_document;
+use mixdog_mcp::hook_bus::config::rules_in_force;
 use mixdog_mcp::hook_bus::rules::normalize_rules;
 use mixdog_rt::CancellationToken;
 use mixdog_rt::InLane;
@@ -68,13 +67,9 @@ fn first_truthy<'a>(rule: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().filter_map(|key| rule.get(*key)).find(|value| truthy(value))
 }
 
-/// `loadRules()`: the objects of the file's rule list. A missing or damaged file holds none.
+/// `loadRules()`: the objects of the rule list the hook bus goes by. A missing file holds none.
 fn load_rules(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<Vec<Value>, String> {
-    match read_document(lane, path, true) {
-        Ok(Some(document)) => Ok(normalize_rules(&document)),
-        Ok(None) | Err(Unreadable::Damaged(_)) => Ok(Vec::new()),
-        Err(Unreadable::Io(problem)) => Err(problem),
-    }
+    Ok(rules_in_force(lane, path)?.as_ref().map(normalize_rules).unwrap_or_default())
 }
 
 fn summaries(rules: &[Value]) -> Vec<Value> {
@@ -173,24 +168,19 @@ fn replace_rules(document: Option<Value>, rules: Vec<Value>) -> Value {
     }
 }
 
-/// `saveRules(update)` (`updateHookRules`): under the file's lock, the rule objects of the file go
-/// through `update` and come back written, the replaced file kept as `.bak`. Answers the new list.
+/// `saveRules(update)` (`updateHookRules`): under the file's lock, the rule objects the hook bus goes by there go through
+/// `update` and come back written, the replaced file kept as `.bak`. A damaged file is set aside by `update_json`, whose own
+/// starting point, the backup, does not count. Answers the new list.
 fn save_rules(lane: &InLane<MaintenanceIo>, path: &Path, update: impl FnOnce(Vec<Value>) -> Result<Vec<Value>, String>) -> Result<Vec<Value>, String> {
-    let mut saved = Vec::new();
-    let opts = mixdog_statefile::Opts { backup: true, ..mixdog_statefile::Opts::default() };
-    mixdog_statefile::update_json(
-        lane,
-        path,
-        |document| {
-            let rules = document.as_ref().map(normalize_rules).unwrap_or_default();
-            let next = update(rules)?;
-            saved = next.clone();
-            Ok::<_, String>(Some(replace_rules(document, next)))
-        },
-        &opts,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(saved)
+    let saved = mixdog_statefile::with_lock(lane, path, &mixdog_statefile::LockOpts::default(), || {
+        let document = rules_in_force(lane, path)?;
+        let next = update(document.as_ref().map(normalize_rules).unwrap_or_default())?;
+        let written = replace_rules(document, next.clone());
+        let opts = mixdog_statefile::Opts { backup: true, ..mixdog_statefile::Opts::default() };
+        mixdog_statefile::update_json(lane, path, |_| Ok::<_, std::convert::Infallible>(Some(written)), &opts).map_err(|error| error.to_string())?;
+        Ok::<_, String>(next)
+    });
+    saved.map_err(|error| error.to_string())?
 }
 
 fn without_enabled(rule: &Value) -> Value {

@@ -200,13 +200,14 @@ fn err(e: E) -> Result<V, Failure> {
     Ok(V::Error(e))
 }
 fn datedif(x: &V, y: &V, z: V) -> Result<V, Failure> {
+    if matches!(z, V::Null) {
+        return err(E::Num);
+    }
     // A raw unit cannot equal an ASCII DATEDIF keyword, but date conversion
     // still happens before the source's unknown-unit switch returns undefined.
     let z = if matches!(z, V::Utf16(_)) { V::Text(String::new()) } else { z };
     let V::Text(unit) = z else {
-        return Err(Failure::thrown(if matches!(z, V::Null) {
-            "Cannot read properties of null (reading 'toUpperCase')"
-        } else if matches!(z, V::Undefined) {
+        return Err(Failure::thrown(if matches!(z, V::Undefined) {
             "Cannot read properties of undefined (reading 'toUpperCase')"
         } else {
             "unit.toUpperCase is not a function"
@@ -264,6 +265,10 @@ fn edate_eomonth(name: &str, y: &V, start: f64) -> Result<V, Failure> {
     Ok(V::Date(t))
 }
 fn weekday_weeknum(name: &str, a: &[V], start: f64) -> Result<V, Failure> {
+    // Neither function has a type 0, and the library has no day 0.
+    if a.iter().any(|v| matches!(v, V::Null)) {
+        return err(E::Num);
+    }
     let ret = default(a, 1, V::Number(1.0));
     let key = String::from_utf16(&to_js_utf16(&ret)).ok();
     let n = key.as_ref().and_then(|key| key.parse::<u32>().ok().filter(|n| n.to_string() == *key));

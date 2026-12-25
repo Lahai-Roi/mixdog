@@ -184,6 +184,11 @@ impl super::turn_ops::ManualCompaction for TestCompaction {
     ) -> Result<Option<Vec<Value>>, mixdog_core_api::CoreError> {
         lock(&self.heir_asked).push((budget_tokens, summarize));
         lock(&self.heir_seen).push(rows.to_vec());
+        self.called.notify_waiters();
+        let hold = lock(&self.hold).clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         if self.heir_fails.load(Ordering::SeqCst) {
             return Err(mixdog_core_api::CoreError::Internal { incident_id: "compactor-failed".into() });
         }
@@ -896,6 +901,9 @@ impl ThreadStore for MemStore {
             approvals: Vec::new(),
             queue: Vec::new(),
             window: Vec::new(),
+            unread: None,
+            damaged: false,
+            damage: None,
             archived: Vec::new(),
             dividers: Vec::new(),
             has_older: false,
@@ -1518,6 +1526,14 @@ impl ThreadStore for CallCounted {
         fn context_cpu(&self, lane: &InLane<CpuInteractive>, read: ContextRead) -> Result<ContextStep, CoreError>;
     }
 
+    fn unfinished(&self, id: &ThreadId, head: &HeadRead) -> Option<super::seams::Unfinished> {
+        self.inner.unfinished(id, head)
+    }
+
+    fn set_drafts_aside(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, head: HeadRead, dir: &std::path::Path) -> Result<HeadRead, CoreError> {
+        self.inner.set_drafts_aside(lane, id, head, dir)
+    }
+
     fn committed_op(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, op: &str) -> Result<Option<super::seams::StoredOp>, CoreError> {
         lock(&self.calls).push("committed_op");
         self.gate("committed_op");
@@ -1750,13 +1766,15 @@ fn model_rows(records: &[(u64, Record)]) -> Vec<(ItemId, Value)> {
 /// The rows of [`model_rows`], each with the ordinal of the record that wrote it, so a rewind drops what it rewinds past.
 fn live_model(records: &[(u64, Record)]) -> Vec<(u64, &str, &Value)> {
     let mut out: Vec<(u64, &str, &Value)> = Vec::new();
+    let mut compacted_out = Vec::new();
     for (ordinal, record) in records {
         match record {
             Record::Compacted(compacted) => {
-                out = match &compacted.replacement {
+                let replacement = match &compacted.replacement {
                     Slot::Inline(entries) => entries.iter().map(|e| (*ordinal, e.iid.as_str(), &e.body)).collect(),
                     _ => Vec::new(),
                 };
+                compacted_out.push((*ordinal, std::mem::replace(&mut out, replacement)));
             }
             Record::Item(item) if item.model => {
                 if let Slot::Inline(body) = &item.body {
@@ -1769,8 +1787,13 @@ fn live_model(records: &[(u64, Record)]) -> Vec<(u64, &str, &Value)> {
                     row.2 = body;
                 }
             }
-            // A rewound row leaves the context, as it leaves the real store's.
-            Record::Rewind(rewind) => out.retain(|(o, _, _)| *o < rewind.to_ordinal),
+            // A rewound row leaves the context, and a rewound compaction brings back the one it replaced, as in the real store.
+            Record::Rewind(rewind) => {
+                while let Some((_, earlier)) = compacted_out.pop_if(|(at, _)| *at >= rewind.to_ordinal) {
+                    out = earlier;
+                }
+                out.retain(|(o, _, _)| *o < rewind.to_ordinal);
+            }
             _ => {}
         }
     }
@@ -2818,6 +2841,10 @@ pub struct Deletes(
     pub Mutex<std::collections::HashSet<String>>,
     /// When set, the process tree of an agent let go of exits only once it fires; unset, at once.
     pub Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// What the user's deletes told memory, in order: `asked:<id>:<steps of .0 taken by then>`, `ended:<id>:<gone>`, `untold:<id>`.
+    pub Mutex<Vec<String>>,
+    /// What the purge of a deleted bot finds.
+    pub Mutex<super::delete::RetiredAgent>,
 );
 
 impl Deletes {
@@ -2920,12 +2947,22 @@ impl super::delete::DeleteSeams for Deletes {
     fn forget_session_search(&self, session_id: &str) {
         self.note(format!("forgetSessionSearch:{session_id}"));
     }
+    async fn user_delete_asked(&self, session_id: &str) {
+        let taken = lock(&self.0).len();
+        lock(&self.10).push(format!("asked:{session_id}:{taken}"));
+    }
+    async fn user_delete_ended(&self, session_id: &str, gone: bool) {
+        lock(&self.10).push(format!("ended:{session_id}:{gone}"));
+    }
+    fn user_delete_untold(&self, session_id: &str) {
+        lock(&self.10).push(format!("untold:{session_id}"));
+    }
     async fn release_deleted_worktree(&self, session_id: &str) {
         self.note(format!("releaseDeletedWorktree:{session_id}"));
     }
-    async fn purge_retired_agent(&self, agent_id: &str) -> Result<(), String> {
+    async fn purge_retired_agent(&self, agent_id: &str) -> Result<super::delete::RetiredAgent, String> {
         self.note(format!("purgeAgentDefinition:{agent_id}"));
-        Ok(())
+        Ok(*lock(&self.11))
     }
     fn thread_deleted(&self, thread: &ThreadId) {
         self.note(format!("thread/deleted:{thread}"));

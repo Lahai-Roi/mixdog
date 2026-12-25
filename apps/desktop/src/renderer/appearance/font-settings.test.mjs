@@ -113,6 +113,30 @@ test('every bundled font is a family name the app ships a face for', () => {
   }
 });
 
+test('a full storage still applies the choice until the app closes, and the next save that lands is what counts', async (t) => {
+  const { window, document } = installTestDom(t, { actEnvironment: false });
+  const fonts = await import('./font-settings');
+  const proto = window.Storage.prototype;
+  const realSet = proto.setItem;
+  t.after(() => {
+    proto.setItem = realSet;
+  });
+  proto.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  fonts.setFontSettings({ ui: 'Inter' });
+  fonts.setFontSettings({ codeSize: 15 });
+  assert.equal(document.documentElement.style.getPropertyValue('--mx-font-ui-user'), '"Inter",');
+  assert.equal(fonts.getFontSettings().ui, 'Inter', 'the second choice did not undo the first');
+  assert.equal(fonts.getFontSettings().codeSize, 15);
+  proto.setItem = realSet;
+  // Written past this window's setter (a settings import): the stored value wins.
+  window.localStorage.setItem('mixdog.desktop.fonts.v1', JSON.stringify({ ui: 'Roboto' }));
+  assert.equal(fonts.getFontSettings().ui, 'Roboto');
+  fonts.resetFontSettings();
+  assert.equal(fonts.getFontSettings().ui, '');
+});
+
 test('stepUiScale steps by 5%, resets to default and clamps at 85% and 150%', async (t) => {
   const { document } = installTestDom(t, { actEnvironment: false });
   const fonts = await import('./font-settings');

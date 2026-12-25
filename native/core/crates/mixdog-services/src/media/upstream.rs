@@ -403,10 +403,10 @@ fn rate_limit_error(
         None if meta.per_minute => Some(ProviderWait::For(MINUTE_WINDOW)),
         None => window.map(ProviderWait::For),
     };
-    let resets_at = meta
-        .reset_at_iso
-        .clone()
-        .or_else(|| clears_ms.map(|ms| (now + chrono::Duration::milliseconds(ms as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+    let resets_at = meta.reset_at_iso.clone().or_else(|| {
+        let clears = now.checked_add_signed(chrono::Duration::try_milliseconds(i64::try_from(clears_ms?).ok()?)?)?;
+        Some(clears.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    });
     let delay = meta.delay.as_deref().filter(|_| !(meta.daily && meta.reset_at_ts.is_some()));
     let reset = match (delay, meta.reset_at_ts) {
         (Some(delay), Some(ts)) => Some(format!("resets in {delay} ({})", format_reset_at(ts))),

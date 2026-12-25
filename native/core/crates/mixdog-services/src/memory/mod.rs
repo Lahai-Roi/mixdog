@@ -9,6 +9,8 @@ pub mod core;
 pub mod cycles;
 pub mod embed;
 pub mod error;
+pub mod forget;
+pub mod fts_query;
 pub mod ingest;
 pub mod ingest_shape;
 pub mod ko_morph;

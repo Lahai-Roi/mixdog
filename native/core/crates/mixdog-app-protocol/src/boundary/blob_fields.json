@@ -19,6 +19,7 @@
     "desktop/attachment/write": ["/dataUrl"],
     "desktop/userFile/write": ["/dataBase64"],
     "projectFs/localPage/virtual": ["/files/*/dataBase64"],
-    "host/state/set": ["/value"]
+    "host/state/set": ["/value"],
+    "instructions/saveInstructionFile": ["/input/bundle"]
   }
 }

@@ -54,6 +54,10 @@ impl GlobalKeyHost for AppState {
         self.surface.picker().is_some()
     }
 
+    fn text_entry_open(&self) -> bool {
+        AppState::text_entry_open(self)
+    }
+
     fn prompt_selection_text(&self) -> Option<String> {
         self.prompt.selection.as_ref().map(|selection| selection.text.clone())
     }

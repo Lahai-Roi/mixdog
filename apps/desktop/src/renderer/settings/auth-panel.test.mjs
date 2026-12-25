@@ -618,6 +618,50 @@ test('automatic cookie import shows the bound profile as missing instead of subs
   assert.ok(!/\bMe\b/.test(doc.body.textContent), 'the first listed profile is not shown in its place');
 });
 
+test('pressing automatic cookie import again while saving leaves the switch matching the saved state', async (t) => {
+  let status = {
+    enabled: false,
+    profileId: 'Default',
+    keySaved: true,
+    keyStorageAvailable: true,
+    running: false,
+    needsManualImport: false,
+  };
+  const configured = [];
+  let finish;
+  const api = {
+    ...makeApi(),
+    browserProfileImportSources: async () => [
+      { id: 'chrome', name: 'Google Chrome', supports: { cookies: true }, profiles: [{ id: 'Default', name: 'Me' }] },
+    ],
+    browserCookieAutoImportStatus: async () => status,
+    browserCookieAutoImportConfigure: (request) => {
+      configured.push(request);
+      return new Promise((resolve) => {
+        finish = () => {
+          status = { ...status, ...request };
+          resolve(status);
+        };
+      });
+    },
+  };
+  const dom = await mount(t, api);
+  const toggle = () => dom.window.document.querySelector('input[aria-label="Import cookies automatically"]');
+  assert.equal(toggle().checked, false);
+
+  await act(async () => toggle().click());
+  assert.equal(configured.length, 1);
+  assert.equal(toggle().checked, true, 'first press shows optimistic ON');
+
+  await act(async () => toggle().click());
+  assert.equal(configured.length, 1, 'second press while saving does not start a second write');
+  assert.equal(toggle().checked, true, 'ignored press must not flip the switch to OFF');
+
+  await act(async () => finish());
+  await settle();
+  assert.equal(toggle().checked, true, 'settled switch matches stored ON state');
+});
+
 test('automatic cookie import is not offered where the host has no such setting', async (t) => {
   const dom = await mount(t, makeApi());
   assert.equal(dom.window.document.querySelector('input[aria-label="Import cookies automatically"]'), null);

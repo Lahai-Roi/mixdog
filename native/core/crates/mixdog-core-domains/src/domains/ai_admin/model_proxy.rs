@@ -13,6 +13,7 @@ use mixdog_ai::broker::{AttemptSink, ModelBroker, ModelProxyTransport, ProxyErro
 use mixdog_ai::registry::providers::ProviderRegistry;
 use mixdog_ai::service::model_proxy::{redacted_text, without_attachment_references};
 use mixdog_ai::service::model_proxy_inline::{AttachmentReader, MODEL_PROXY_INLINE_MAX_BYTES, ReadError, inline_attachments};
+use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_app_protocol::v2::model_proxy as w;
 use mixdog_core_api::domain::cache_tail::{
     Admission, Claim, Cold, ColdRequest, Counters, Digest, Marker, Permit, Purpose, Resolution, TailGate, TailGateHandle, TailRefusal, TailRoute, Verdict,
@@ -676,7 +677,7 @@ pub fn failure_in(f: w::ProxyFailure) -> Result<(p::ProviderError, w::ProxyOutco
     e.code = f.code;
     e.status = f.status;
     e.retry_after = f.retry_after_ms.map(Duration::from_millis);
-    e.reset_at = f.reset_at_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+    e.reset_at = f.reset_at_ms.and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
     e.quota_scope = f.quota_scope.map(|s| match s {
         w::ProxyQuotaScope::Minute => p::QuotaScope::Minute,
         w::ProxyQuotaScope::Day => p::QuotaScope::Day,
@@ -1239,10 +1240,11 @@ pub trait ProxyEvents: Send + Sync {
 
 /// `quotaUsable`: a forced usage reading per account, decided by
 /// `mixdog_ai::service::quota_usable` (the usage service takes the readings). `Err` is a
-/// measurement that failed (Node's rejected `measureProviderQuota`): the call fails with its message.
+/// measurement that failed (Node's rejected `measureProviderQuota`): the call fails with its message ([`unread_out`]).
+/// `account` is the one the asking session's route is pinned to: that one alone answers.
 #[async_trait]
 pub trait QuotaProbe: Send + Sync {
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, String>;
+    async fn usable(&self, provider: &str, model: &str, account: Option<&str>) -> Result<bool, Unread>;
 }
 
 /// `resolveWireRoute`: the PC adapter's wire for a model (its config and roster decide). `None`
@@ -1326,6 +1328,9 @@ impl AttemptSink for EventSink<'_> {
     }
 }
 
+/// The code of a call to a provider this PC does not offer: switched off, or with no sign-in in use.
+pub const PROVIDER_UNAVAILABLE: &str = "MODEL_PROXY_PROVIDER_UNAVAILABLE";
+
 fn refusal(code: &str, message: String, kind: p::ErrorKind) -> w::ProxyFailure {
     let mut error = p::ProviderError::new(kind, p::DeliveryState::NotSent);
     error.code = Some(code.to_owned());
@@ -1380,6 +1385,18 @@ fn plain_failure(message: String) -> w::ProxyFailure {
     failure_out(&error, w::ProxyOutcome::Provider)
 }
 
+/// Why this PC took no reading, as the fields of a [`plain_failure`] that say so: a dead sign-in as `reauth_required`, an
+/// answer that stands as `should_retry: false`.
+fn unread_out(unread: Unread) -> w::ProxyFailure {
+    let mut failure = plain_failure(unread.to_string());
+    match unread {
+        Unread::Unreached(_) => {}
+        Unread::SignedOut(_) => failure.reauth_required = true,
+        Unread::Refused(_) => failure.should_retry = Some(false),
+    }
+    failure
+}
+
 /// `cancelledError()` (model-proxy-host.ts): the abort of a call the server gave up.
 fn cancelled_failure() -> w::ProxyFailure {
     let mut error = p::ProviderError::new(p::ErrorKind::Transient, p::DeliveryState::Ambiguous);
@@ -1431,12 +1448,12 @@ impl ProxyRunner {
                 providers.retain(|(name, _)| allows(allowed, name));
                 Ok(w::ProxyAnswer::ProviderConfig { providers, ready: Some(ready) })
             }
-            w::ProxyCall::QuotaUsable { provider, model } => {
+            w::ProxyCall::QuotaUsable { provider, model, account } => {
                 self.adapter(&provider).await?;
                 if cancel.is_cancelled() {
                     return Err(cancelled_failure());
                 }
-                Ok(w::ProxyAnswer::Usable { usable: self.quota.usable(&provider, &model).await.map_err(plain_failure)? })
+                Ok(w::ProxyAnswer::Usable { usable: self.quota.usable(&provider, &model, account.as_deref()).await.map_err(unread_out)? })
             }
             w::ProxyCall::ResolveWireRoute { provider, model, context } => {
                 let adapter = self.adapter(&provider).await?;
@@ -1545,7 +1562,7 @@ impl ProxyRunner {
         self.providers
             .adapter(name)
             .await
-            .ok_or_else(|| refusal("MODEL_PROXY_PROVIDER_UNAVAILABLE", format!("Provider \"{name}\" is not enabled on this PC."), p::ErrorKind::InvalidRequest))
+            .ok_or_else(|| refusal(PROVIDER_UNAVAILABLE, format!("Provider \"{name}\" is not enabled on this PC."), p::ErrorKind::InvalidRequest))
     }
 }
 

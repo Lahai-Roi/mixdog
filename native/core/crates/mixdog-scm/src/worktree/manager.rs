@@ -23,6 +23,7 @@ use crate::locks::path_key;
 use crate::repo::on_lane;
 use crate::repo::operation_in_progress;
 use crate::repo::operation_verb;
+use crate::worktree::carry::Settled;
 use crate::worktree::errors;
 use crate::worktree::include;
 use crate::worktree::merge::MergeResult;
@@ -31,6 +32,8 @@ use crate::worktree::now_ms;
 use crate::worktree::ownership::Owner;
 use crate::worktree::registry::Registry;
 use crate::worktree::registry::WorktreeRecord;
+use crate::worktree::removal::RemovalConsent;
+use crate::worktree::removal::RemoveRequest;
 use crate::worktree::settings::SettingsSource;
 use crate::worktree::settings::WorktreeSettings;
 use crate::worktree::snapshots::SnapshotLedger;
@@ -49,6 +52,8 @@ pub struct RepoFacts {
     pub project_path: PathBuf,
     pub top_level: PathBuf,
     pub common_dir: PathBuf,
+    /// The checkout's own, a linked one's in `<common dir>/worktrees`.
+    pub git_dir: PathBuf,
     pub head: String,
     pub current_branch: Option<String>,
 }
@@ -269,6 +274,7 @@ fn creating_record(
     record.extra.insert("existingBranch".into(), json!(request.existing_branch));
     record.extra.insert("exactBranch".into(), json!(request.branch.is_some()));
     record.extra.insert("projectSubdir".into(), json!(project_subdir(facts)));
+    record.extra.insert(crate::worktree::carry::PROJECT_GIT_DIR.into(), json!(path_text(&facts.git_dir)));
     record.extra.insert("disposable".into(), json!(false));
     record.extra.insert("warnings".into(), json!(warnings));
     record.extra.insert("resources".into(), json!({ "worktree": null, "lock": null, "owner": null, "includes": [] }));
@@ -474,12 +480,12 @@ impl Worktrees {
     /// Repository facts of `project`: `WORKTREE_PROJECT_UNKNOWN` when the folder is gone,
     /// `WORKTREE_UNSUPPORTED_REPO` for a non-repository, a bare one or one without a commit.
     pub async fn inspect_repo(&self, project: &Path, cancel: &CancellationToken) -> Result<RepoFacts, ScmFailure> {
-        let (project, top_level, common_dir, _repo) = self.open_checkout_repo(project, cancel).await?;
+        let (project, top_level, common_dir, repo) = self.open_checkout_repo(project, cancel).await?;
         let Some((head, _head_tree)) = self.scm.head_commit_and_tree(cancel, &top_level).await? else {
             return Err(errors::unsupported_repo_text(path_text(&project), "The repository has no commits yet; commit once first."));
         };
         let current_branch = self.scm.checked_out_branch(cancel, &top_level).await?;
-        Ok(RepoFacts { project_path: project, current_branch, top_level, common_dir, head })
+        Ok(RepoFacts { project_path: project, current_branch, top_level, common_dir, git_dir: repo.identity.git_dir, head })
     }
 
     /// Node's `canonicalPath` for each path (git reports `C:/…`, short names and links; callers
@@ -622,14 +628,7 @@ impl Worktrees {
         }
     }
 
-    async fn undo_population(
-        &self,
-        record: &mut WorktreeRecord,
-        top: &Path,
-        subdir: &str,
-        mut failure: ScmFailure,
-        carried: Option<String>,
-    ) -> ScmFailure {
+    async fn undo_population(&self, record: &mut WorktreeRecord, top: &Path, subdir: &str, mut failure: ScmFailure, carried: Option<String>) -> ScmFailure {
         if let Some(reference) = carried
             && let Err(error) = self.restore_from_recovery_ref(top, subdir, &reference, &CancellationToken::new()).await
         {
@@ -741,8 +740,15 @@ impl Worktrees {
                     return self.settled(record, request, cancel).await.map(Some);
                 }
                 (false, deletion.remaining)
+            } else if let Settled::RollBack(carried) = self.settle_carried(&mut record, cancel).await? {
+                let rolled_back = self.rollback_record(&mut record, None, carried.as_deref(), cancel).await?;
+                // Someone worked in it until it was about to go: it is kept.
+                if record.state == "ready" {
+                    return self.settled(record, request, cancel).await.map(Some);
+                }
+                rolled_back
             } else {
-                self.rollback_record(&mut record, None, cancel).await?
+                return self.settled(record, request, cancel).await.map(Some);
             };
             if !removed {
                 return Err(errors::session_attempt_conflict(
@@ -764,7 +770,7 @@ impl Worktrees {
     }
 
     async fn undo_failed_creation(&self, record: &mut WorktreeRecord, failure: &ScmFailure) {
-        match self.rollback_record(record, Some(&failure.to_string()), &CancellationToken::new()).await {
+        match self.rollback_record(record, Some(&failure.to_string()), None, &CancellationToken::new()).await {
             Ok((true, _)) => {}
             Ok((false, remaining)) => tracing::warn!(id = %record.id, remaining = %json!(remaining), "a failed creation was not fully rolled back"),
             Err(error) => tracing::warn!(id = %record.id, "a failed creation was not rolled back: {error}"),
@@ -809,6 +815,10 @@ impl Worktrees {
         };
         let mut warnings: Vec<String> = record.extra.get("warnings").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
         warnings.extend(applied.iter().cloned());
+        // Until the session has followed them.
+        if carried.is_some() {
+            warnings.push(crate::worktree::carry::CARRIED_CHANGES.to_owned());
+        }
         record.extra.insert("warnings".into(), json!(warnings));
         let made: Vec<include::IncludeItem> = include::ledger_of(record).into_iter().filter(|i| i.status == "created").collect();
         let rels = |mode: &str| made.iter().filter(|i| i.mode == mode).map(|i| i.rel.clone()).collect::<Vec<_>>();
@@ -957,26 +967,32 @@ impl Worktrees {
         if others.is_empty() { Ok(()) } else { Err(errors::shared_by_others(others)) }
     }
 
-    /// `WORKTREE_DIRTY` / `WORKTREE_UNMERGED` that a ready worktree's removal would refuse.
-    pub(crate) async fn assert_removable(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+    /// `WORKTREE_DIRTY` / `WORKTREE_UNMERGED` that a ready worktree's removal would refuse. Ignored files that exist only there
+    /// are named with either. `consent` lets it pass while the checkout still holds exactly what the answered refusal found.
+    pub(crate) async fn assert_removable(&self, record: &WorktreeRecord, consent: &RemovalConsent, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let path = PathBuf::from(&record.path);
+        let mut holdings = self.holdings(record, cancel).await?;
         // A merge, rebase, pick, revert or bisect may hold work that neither the files nor HEAD
         // show yet.
-        if path.exists()
-            && let Ok(identity) = self.scm.open(&path, cancel).await
-            && operation_in_progress(&identity.identity.git_dir).is_some()
-        {
-            return Err(errors::dirty(Some(record.id.clone()), None, None, None));
+        let operating = path.exists()
+            && match self.scm.open(&path, cancel).await {
+                Ok(identity) => operation_in_progress(&identity.identity.git_dir).is_some(),
+                Err(_) => false,
+            };
+        let unmerged = if operating { 0 } else { self.checkout_unmerged_count(record, cancel).await? };
+        if !operating && unmerged == 0 && holdings.is_empty() {
+            return Ok(());
         }
-        let dirty = self.dirty_paths(record, cancel).await?;
-        if !dirty.is_empty() {
-            return Err(errors::dirty_files(record.id.clone(), dirty));
+        let found = self.found_in_checkout(record, (operating, unmerged), &mut holdings, cancel).await?;
+        if consent.found.as_ref() == Some(&found) {
+            return Ok(());
         }
-        let unmerged = self.checkout_unmerged_count(record, cancel).await?;
-        if unmerged > 0 {
-            return Err(errors::unmerged_commits(record.id.clone(), record.branch.clone(), record.merge_target.clone(), unmerged));
-        }
-        Ok(())
+        let id = record.id.clone();
+        Err(if !operating && holdings.is_empty() {
+            errors::unmerged_commits(id, record.branch.clone(), record.merge_target.clone(), unmerged, found)
+        } else {
+            errors::holds_work(id, operating, unmerged, holdings, found)
+        })
     }
 
     /// `assertManagedCheckoutPath` (manager.mjs): `WORKTREE_PATH_UNSAFE` unless the record's path is exactly the managed path of its id,
@@ -1049,7 +1065,14 @@ impl Worktrees {
     /// recovery records refuse whatever `force` is; only a ready entry has a checkout to check,
     /// and dirty or unmerged work in it needs `force`. `session_id` is the session asking (the
     /// owner when none).
-    pub async fn assert_worktree_removable(&self, entry_id: &str, force: bool, session_id: Option<&str>, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+    pub async fn assert_worktree_removable(
+        &self,
+        entry_id: &str,
+        consent: impl Into<RemovalConsent>,
+        session_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ScmFailure> {
+        let consent = consent.into();
         let mut record = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
         record.branch = self.checked_out_branch_of(&record, cancel).await?;
         Self::assert_not_shared(&record, session_id.or(record.owner_session_id.as_deref()))?;
@@ -1058,17 +1081,23 @@ impl Worktrees {
             return Ok(());
         }
         self.assert_managed_path(&record, cancel).await?;
-        if force {
+        if consent.unlimited() {
             return Ok(());
         }
-        self.assert_removable(&record, cancel).await
+        self.assert_removable(&record, &consent, cancel).await
     }
 
     /// Removes a managed worktree. Dirty or unmerged work needs `force`; the branch goes with it
     /// once git considers it merged.
-    pub async fn remove(&self, entry_id: &str, force: bool, session_id: Option<&str>, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
-        let request =
-            crate::worktree::removal::RemoveRequest { entry_id: entry_id.to_owned(), force, session_id: session_id.map(str::to_owned), ..Default::default() };
+    pub async fn remove(
+        &self,
+        entry_id: &str,
+        consent: impl Into<RemovalConsent>,
+        session_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ScmFailure> {
+        let RemovalConsent { force, found } = consent.into();
+        let request = RemoveRequest { entry_id: entry_id.to_owned(), force, found, session_id: session_id.map(str::to_owned), ..Default::default() };
         self.remove_managed(request, cancel).await
     }
 
@@ -1147,6 +1176,9 @@ impl Worktrees {
 mod creation_tests {
     use super::*;
     use crate::golden_tests::git;
+    use crate::worktree::carry::CARRIED_CHANGES;
+    use crate::worktree::carry::CARRY_STATE;
+    use crate::worktree::carry::PROJECT_GIT_DIR;
 
     #[tokio::test]
     async fn cancelled_creation_puts_carried_files_back_or_reports_the_retained_ref() {
@@ -1173,5 +1205,278 @@ mod creation_tests {
                 assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
             }
         }
+    }
+
+    /// What a crash right after the project folder's changes moved into the new worktree leaves behind: the folder clean,
+    /// the record still `creating`.
+    async fn crashed_carry() -> (tempfile::TempDir, PathBuf, Worktrees, CreateRequest, WorktreeRecord) {
+        let (dir, repo, wt, mut request) = lifecycle_fixture();
+        request.carry = Some("carry".into());
+        let record = crash_a_carry(&wt, &request).await;
+        (dir, repo, wt, request, record)
+    }
+
+    async fn crash_a_carry(wt: &Worktrees, request: &CreateRequest) -> WorktreeRecord {
+        let folder = &request.project_path;
+        std::fs::write(folder.join("a.txt"), "edited").unwrap();
+        std::fs::write(folder.join("draft"), "untracked").unwrap();
+        let created = wt.create_full(request.clone(), &CancellationToken::new()).await.unwrap();
+        assert!(!folder.join("draft").exists());
+        let mut record = created.record;
+        record.state = "creating".into();
+        record.extra.remove("setup");
+        wt.put(&CancellationToken::new(), record.clone()).await.unwrap();
+        record
+    }
+
+    fn reconcile_keeping(session: Option<&str>) -> crate::worktree::reconcile::ReconcileOptions {
+        crate::worktree::reconcile::ReconcileOptions { retained: session.into_iter().map(str::to_owned).collect(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_creation_that_crashed_after_the_carry_gives_the_project_folder_its_changes_back() {
+        let cancel = CancellationToken::new();
+        for (retained, partly_cleared, older_record) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let (_dir, repo, wt, _, mut record) = crashed_carry().await;
+            if partly_cleared {
+                std::fs::write(repo.join("a.txt"), "edited").unwrap();
+            }
+            if older_record {
+                record.extra.remove(PROJECT_GIT_DIR);
+                wt.put(&cancel, record.clone()).await.unwrap();
+            }
+            let report = wt.reconcile(&reconcile_keeping(retained.then_some("session")), &cancel).await.unwrap();
+            assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "edited", "{report:?}");
+            assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked", "{report:?}");
+            assert_eq!(Path::new(&record.path).exists(), retained, "a session's own unfinished creation waits for it");
+            assert_eq!(git(&repo, &["for-each-ref", "refs/mixdog/carry"]).is_empty(), !retained, "the ref goes with the worktree");
+        }
+    }
+
+    /// The project folder moved on since the crash, so it cannot take the changes back: the worktree they are in is kept,
+    /// as the session's own when it asks again.
+    #[tokio::test]
+    async fn carried_changes_the_project_folder_cannot_take_back_stay_in_a_kept_worktree() {
+        let cancel = CancellationToken::new();
+        for asked_again in [false, true] {
+            let (_dir, repo, wt, request, record) = crashed_carry().await;
+            std::fs::write(repo.join("a.txt"), "newer edit").unwrap();
+            if asked_again {
+                let again = wt.create_full(CreateRequest { tx_id: "again".into(), ..request }, &cancel).await.unwrap();
+                assert_eq!(again.record.id, record.id);
+            } else {
+                let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+                assert!(report.kept.iter().any(|k| k["id"] == record.id.as_str()), "{report:?}");
+                assert!(report.recovered.is_empty(), "{report:?}");
+            }
+            assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "newer edit");
+            assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("a.txt")).unwrap(), "edited");
+            assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("draft")).unwrap(), "untracked");
+            let kept = wt.record(&cancel, &record.id).await.unwrap().unwrap();
+            assert_eq!(kept.state, "ready");
+            assert_eq!(kept.extra["warnings"], json!([CARRIED_CHANGES]));
+        }
+    }
+
+    /// The project folder was moved since the crash and another checkout of the repository, on the same commit, stands at its
+    /// path. A record of an earlier version cannot tell the two apart, and gives nothing back.
+    #[tokio::test]
+    async fn carried_changes_do_not_go_to_another_checkout_at_the_project_folders_path() {
+        let cancel = CancellationToken::new();
+        for older_record in [false, true] {
+            let (dir, repo, wt, mut request) = lifecycle_fixture();
+            let (project, moved) = (dir.path().join("linked"), dir.path().join("moved"));
+            let (at, to) = (path_text(&project), path_text(&moved));
+            git(&repo, &["worktree", "add", "-q", "--detach", &at]);
+            request.project_path = project.clone();
+            request.carry = Some("carry".into());
+            let mut record = crash_a_carry(&wt, &request).await;
+            if older_record {
+                record.extra.remove(PROJECT_GIT_DIR);
+                wt.put(&cancel, record.clone()).await.unwrap();
+            }
+            git(&repo, &["worktree", "move", &at, &to]);
+            git(&repo, &["worktree", "add", "-q", "--detach", &at]);
+            let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+            for checkout in [&project, &moved] {
+                assert_eq!(git(checkout, &["status", "--porcelain"]), "", "{report:?}");
+            }
+            assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("a.txt")).unwrap(), "edited", "{report:?}");
+            let kept = wt.record(&cancel, &record.id).await.unwrap().unwrap();
+            assert_eq!((kept.state.as_str(), &kept.extra["warnings"]), ("ready", &json!([CARRIED_CHANGES])));
+            assert!(!git(&repo, &["for-each-ref", "refs/mixdog/carry"]).is_empty());
+        }
+    }
+
+    /// Someone worked in the worktree after the crash: with the changes or beside them, that is only there.
+    #[tokio::test]
+    async fn a_worktree_with_work_its_recovery_ref_does_not_hold_is_never_rolled_back() {
+        let cancel = CancellationToken::new();
+        for (file, folder_changed) in [("a.txt", true), ("a.txt", false), ("notes", true)] {
+            let (_dir, repo, wt, _, record) = crashed_carry().await;
+            let work = Path::new(&record.path).join(file);
+            std::fs::write(&work, "later work").unwrap();
+            if folder_changed {
+                std::fs::write(repo.join("a.txt"), "newer edit").unwrap();
+            }
+            let before = git(&repo, &["status", "--porcelain"]);
+            for _ in 0..2 {
+                let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&work).unwrap(), "later work", "{report:?}");
+            }
+            assert_eq!(git(&repo, &["status", "--porcelain"]), before);
+            assert_eq!(wt.record(&cancel, &record.id).await.unwrap().unwrap().state, "ready");
+        }
+    }
+
+    /// An earlier version had begun to take the worktree apart, and the project folder cannot take the changes: said once, with
+    /// the ref that keeps them, and not on every pass.
+    #[tokio::test]
+    async fn a_half_undone_creation_whose_changes_cannot_go_back_ends_on_the_next_pass() {
+        let cancel = CancellationToken::new();
+        let (_dir, repo, wt, _, mut record) = crashed_carry().await;
+        record.state = "recovery".into();
+        record.extra.insert("recovery".into(), json!({ "reason": crate::worktree::removal::INTERRUPTED_CREATION }));
+        wt.put(&cancel, record.clone()).await.unwrap();
+        std::fs::remove_file(Path::new(&record.path).join("draft")).unwrap();
+        std::fs::write(repo.join("a.txt"), "newer edit").unwrap();
+        let first = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+        assert_eq!(first.errors.len(), 1, "{first:?}");
+        let second = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+        assert_eq!((second.errors.len(), second.recovered), (0, vec![record.id.clone()]));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "newer edit");
+        let reference = git(&repo, &["for-each-ref", "--format=%(refname)", "refs/mixdog/carry"]);
+        assert_eq!(git(&repo, &["show", &format!("{}:draft", reference.trim())]), "untracked");
+    }
+
+    /// The process ended after the changes went back and before that was noted; the user then discarded them.
+    #[tokio::test]
+    async fn changes_discarded_after_an_unfinished_restore_stay_discarded() {
+        let cancel = CancellationToken::new();
+        let (_dir, repo, wt, _, mut record) = crashed_carry().await;
+        record.extra.insert(CARRY_STATE.into(), json!("restoring"));
+        wt.put(&cancel, record.clone()).await.unwrap();
+        wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+        assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("draft")).unwrap(), "untracked", "they are in the worktree");
+        assert_eq!(wt.record(&cancel, &record.id).await.unwrap().unwrap().extra["warnings"], json!([CARRIED_CHANGES]));
+
+        // Still in the folder, they are there for good and the worktree goes.
+        let (_dir, repo, wt, _, mut record) = crashed_carry().await;
+        record.extra.insert(CARRY_STATE.into(), json!("restoring"));
+        wt.put(&cancel, record.clone()).await.unwrap();
+        std::fs::write(repo.join("a.txt"), "edited").unwrap();
+        std::fs::write(repo.join("draft"), "untracked").unwrap();
+        let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+        assert_eq!(report.recovered, [record.id.clone()], "{report:?}");
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
+    }
+
+    /// The start after [`crashed_carry`], with `act` done right before each program is run, as another program would.
+    fn restarted(dir: &tempfile::TempDir, act: impl Fn(&[String]) + Send + Sync + 'static) -> Worktrees {
+        let data = dir.path().join("data");
+        let processes = Arc::new(crate::testing::BeforeSpawn { inner: crate::testing::TestProcesses::shared(), act });
+        Worktrees::new(Scm::new(processes, mixdog_rt::testing::tokens().maintenance_io, data.clone()), data)
+    }
+
+    /// An editor saves into the project folder after the look at it, when git is about to write the changes back.
+    #[tokio::test]
+    async fn a_save_while_carried_changes_go_back_is_never_overwritten() {
+        let cancel = CancellationToken::new();
+        for file in ["a.txt", "draft"] {
+            let (dir, repo, _, _, record) = crashed_carry().await;
+            let base = std::fs::read_to_string(repo.join("a.txt")).unwrap();
+            let saved = repo.join(file);
+            let wt = restarted(&dir, move |args| {
+                if args.iter().any(|arg| arg == "read-tree") && args.iter().any(|arg| arg == "-u") {
+                    std::fs::write(&saved, "later save").unwrap();
+                }
+            });
+            let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+            assert_eq!(std::fs::read_to_string(repo.join(file)).unwrap(), "later save", "{report:?}");
+            if file == "a.txt" {
+                assert!(!repo.join("draft").exists(), "nothing was written");
+            } else {
+                assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), base, "nothing was written");
+            }
+            assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("a.txt")).unwrap(), "edited", "{report:?}");
+            let kept = wt.record(&cancel, &record.id).await.unwrap().unwrap();
+            assert_eq!((kept.state.as_str(), &kept.extra["warnings"]), ("ready", &json!([CARRIED_CHANGES])));
+        }
+    }
+
+    /// A save in the worktree after the look at it: while its changes go back to the project folder, or when its rollback has
+    /// already lifted the lock.
+    #[tokio::test]
+    async fn a_save_in_the_worktree_before_its_rollback_deletes_it_keeps_it() {
+        let cancel = CancellationToken::new();
+        for (file, before) in [("a.txt", "read-tree"), ("notes", "unlock")] {
+            let (dir, repo, _, _, record) = crashed_carry().await;
+            let saved = Path::new(&record.path).join(file);
+            let wt = restarted(&dir, move |args| {
+                if args.iter().any(|arg| arg == before) {
+                    std::fs::write(&saved, "later work").unwrap();
+                }
+            });
+            let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+            assert_eq!(std::fs::read_to_string(Path::new(&record.path).join(file)).unwrap(), "later work", "{report:?}");
+            assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked", "{report:?}");
+            assert_eq!(wt.record(&cancel, &record.id).await.unwrap().unwrap().state, "ready");
+            assert!(git(&repo, &["worktree", "list", "--porcelain"]).contains("locked mixdog session=session"), "its lock is back");
+        }
+    }
+
+    /// The session asks for its worktree again, and someone saves in it when the changes are back in the project folder: it is
+    /// the session's, and its warnings do not claim them.
+    #[tokio::test]
+    async fn a_worktree_kept_after_its_changes_went_back_is_handed_out_without_the_warning() {
+        let cancel = CancellationToken::new();
+        let (dir, repo, _, request, record) = crashed_carry().await;
+        let saved = Path::new(&record.path).join("notes");
+        let wt = restarted(&dir, move |args| {
+            if args.iter().any(|arg| arg == "unlock") {
+                std::fs::write(&saved, "later work").unwrap();
+            }
+        });
+        let again = wt.create_full(CreateRequest { tx_id: "again".into(), carry: None, ..request }, &cancel).await.unwrap().record;
+        assert_eq!((again.id.as_str(), again.state.as_str()), (record.id.as_str(), "ready"));
+        assert_eq!(std::fs::read_to_string(Path::new(&record.path).join("notes")).unwrap(), "later work");
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
+        assert_eq!(again.extra["warnings"], json!([]));
+        assert!(crate::worktree::carry::carry_returned(&again));
+        assert!(wt.unfinished_carry(&again, &cancel).await.unwrap().is_none());
+        assert!(git(&repo, &["for-each-ref", "refs/mixdog/carry"]).is_empty(), "nothing needs the ref any more");
+    }
+
+    /// Git shows no change for such a file, and writes the changes back over it.
+    #[tokio::test]
+    async fn carried_changes_are_not_put_back_over_an_edit_git_does_not_show() {
+        let cancel = CancellationToken::new();
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let (_dir, repo, wt, _, record) = crashed_carry().await;
+            git(&repo, &["update-index", flag, "src/b.mjs"]);
+            std::fs::write(repo.join("src/b.mjs"), "hidden edit").unwrap();
+            wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+            assert_eq!(std::fs::read_to_string(repo.join("src/b.mjs")).unwrap(), "hidden edit", "{flag}");
+            assert_eq!(wt.record(&cancel, &record.id).await.unwrap().unwrap().state, "ready", "{flag}");
+        }
+    }
+
+    /// The changes went back and their recovery ref still stands: what the user discards after that stays discarded.
+    #[tokio::test]
+    async fn changes_given_back_once_do_not_come_back_after_the_user_discards_them() {
+        let cancel = CancellationToken::new();
+        let (_dir, repo, wt, _, record) = crashed_carry().await;
+        wt.reconcile(&reconcile_keeping(Some("session")), &cancel).await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
+        assert!(!git(&repo, &["for-each-ref", "refs/mixdog/carry"]).is_empty(), "the ref stays");
+        git(&repo, &["reset", "-q", "--hard"]);
+        std::fs::remove_file(repo.join("draft")).unwrap();
+        wt.reconcile(&reconcile_keeping(Some("session")), &cancel).await.unwrap();
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+        let report = wt.reconcile(&reconcile_keeping(None), &cancel).await.unwrap();
+        assert_eq!(report.recovered, [record.id.clone()], "{report:?}");
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+        assert!(git(&repo, &["for-each-ref", "refs/mixdog/carry"]).is_empty());
     }
 }

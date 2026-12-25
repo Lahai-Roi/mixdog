@@ -1719,8 +1719,10 @@ struct RetiredAgentPurge(Arc<mixdog_core_agents::agents::AgentDefinitions>);
 
 #[async_trait::async_trait]
 impl mixdog_core_session::session::purge::RetiredAgents for RetiredAgentPurge {
-    async fn purge(&self, agent_id: &str) -> Result<(), String> {
-        self.0.purge(agent_id).await.map(drop).map_err(|error| error.to_string())
+    async fn purge(&self, agent_id: &str) -> Result<mixdog_core_session::session::delete::RetiredAgent, String> {
+        use mixdog_core_session::session::delete::RetiredAgent;
+        let (_, live) = self.0.purge_unless_live(agent_id).await.map_err(|error| error.to_string())?;
+        Ok(if live { RetiredAgent::Live } else { RetiredAgent::Gone })
     }
 }
 
@@ -2734,6 +2736,8 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     ));
     let push_sink = Arc::new(mixdog_core_domains::domains::remote_push::RemotePushSink::new(built_remote.runtime.clone()));
     // The held-request phone push (flip-home-2): ids and the agent's name only; fired only while the daemon is not closing.
+    // The registry is built from the home that holds this notifier: bound once it exists (below).
+    let push_registry: Arc<std::sync::OnceLock<std::sync::Weak<crate::held_requests::HeldRequests>>> = Arc::default();
     let held_notifier: crate::held_home_draft::HeldNotifier = {
         let held_push = mixdog_core_domains::notify::held::HeldPushNotifier::new(
             notify_engine.clone(),
@@ -2742,6 +2746,10 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
             Arc::new({
                 let closing = close_requested.clone();
                 move || !closing.is_cancelled()
+            }),
+            Arc::new({
+                let registry = push_registry.clone();
+                move |id: &str| registry.get().and_then(std::sync::Weak::upgrade).is_some_and(|held| held.is_pending(id))
             }),
             now_ms.clone(),
             b.log.line_log(),
@@ -2766,6 +2774,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     );
     // The held-request registry: Mixy's heartbeat counts it (pendingHeldRequests) and every run's approval asks pass its gate (`TurnPathParts.approvals`).
     let held_requests = crate::held_requests::HeldRequests::new(held_home.clone(), now_ms.clone());
+    let _ = push_registry.set(Arc::downgrade(&held_requests));
 
     // The computer helper pool's cell, bound once the pool is built (below): the secret fill types on it, and the bridge fact asks it whether the `computer` tool exists.
     let late_computer_hosts = Arc::new(crate::late_session::LateComputerHosts::default());
@@ -3837,11 +3846,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // After `tools(..)` (the pool holds `explore`, which holds the host) and after the last read-only tool is registered: `bind` keeps one snapshot, and Node's
     // `readOnlyFilesystemTools()` (`tool-resolution.mjs:96`) is `code_graph, find, glob, list, grep, read`.
     explorer_host.bind(&tool_pool);
-    tool_pool.extend(memory.tools(Arc::new(crate::memory_callers::ThreadMemoryCallers::new(
+    let memory_callers = Arc::new(crate::memory_callers::ThreadMemoryCallers::new(
         Arc::new(crate::late_session::LateCallerSessions(late.clone())),
         mcp.callers.clone(),
         held_home.clone(),
-    ))));
+    ));
+    tool_pool.extend(memory.tools(memory_callers.clone()));
     #[cfg(test)]
     let kept_tool_pool = tool_pool.clone();
     // ---- 10. the ready rows, session deps, owed parts, the turn path and the directory's binds ---
@@ -4408,6 +4418,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 (routes.clone(), worker_turns.clone(), agent_registry.clone(), saved_login_turns.clone(), delegated.clone());
             let (early_todos, early_work) = (early.todos.clone(), early.work.clone());
             let (early_goals, mcp_catalog, memory_module, memory_search) = (early.goals.clone(), mcp.catalog.clone(), memory.module(), memory.search());
+            let memory_forgetting = memory.forgetting();
             // `SessionQuota::over_config(goals, config)` is exactly `{ goals, auto_resume: over_config }`; the closure is the one hoisted above.
             let quota = mixdog_core_session::session::quota_lane::SessionQuota {
                 goals: mixdog_core_goal::goal::quota::GoalQuotaResume::new(
@@ -4500,7 +4511,8 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 route_change,
                 deletion: Arc::new(mixdog_core_session::session::purge::SessionDeletion {
                     deleted: thread_deletions.clone(),
-                    search: Some(memory_search.clone()),
+                    search: (!skip_memory).then(|| memory_search.clone()),
+                    memory: Some(memory_forgetting.clone()), // without a memory runtime too: it only records what the next one has to forget
                     worktrees: worktree_maintenance.clone(),
                     board: job_board.clone(),
                     gateway_routes: gateway_routes.clone(),
@@ -5066,8 +5078,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     {
         let exec = b.exec.clone();
         drop(mixdog_rt::spawn("shell-restart-reconcile", mixdog_rt::TaskClass::Work, async move {
-            let alive = |pid: u32| mixdog_core_session::session::agent_registry::restart::ProcessProbe::alive(&crate::os_probe::OsProbe, u64::from(pid));
-            exec.reconcile_lost_jobs(Arc::new(alive)).await;
+            exec.reconcile_lost_jobs(Arc::new(crate::os_probe::started_ms)).await;
         }));
     }
     // The maintenance pass's deadline timer: a worker row leaves the index when its reap deadline comes, not at the next agent event.
@@ -6115,17 +6126,21 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     ))?;
     // ---- the services whose constructors the tree and the draft both have (registration-inventory.md; flip-brief.md "Unregistered services") ----
     // memory (`memory/recall`, `memory/memoryControl`): the memory stack's service over the stored sessions it recalls from.
-    builder.register(Arc::new(memory.service(Arc::new(mixdog_core_ports::ports::memory_source::SessionRecallSource::new(
-        Arc::new(LateThreads(late.clone())),
-        Arc::new(LateThreads(late.clone())),
-        Arc::new(config.clone()),
-    )))))?;
+    builder.register(Arc::new(memory.service(
+        Arc::new(mixdog_core_ports::ports::memory_source::SessionRecallSource::new(
+            Arc::new(LateThreads(late.clone())),
+            Arc::new(LateThreads(late.clone())),
+            Arc::new(config.clone()),
+        )),
+        memory_callers,
+    )))?;
     // thread/search: the read side of the session-search database the stack's ingest writer owns. A session still owing its
     // sensitive rewrite is never answered: its copy holds text from before the rewrite until the rewrite drops it.
     let search_hidden = store_threads.clone();
     builder.register(mixdog_services::memory::thread_search::ThreadSearchService::hiding(
         memory.search_access(),
         Arc::new(move || search_hidden.search_withheld()),
+        memory.forgetting(),
     ))?;
     // channel/*: the admin and the call dispatch of the channel worker; `ChannelRuntime` is the lifecycle `activate_channel_bridge`/`reload_config` drive.
     // `degraded` is `isChannelsDegraded()`, a constant `false` in Node (`crash-log.mjs:12`).
@@ -6456,26 +6471,27 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // Every late cell, once the last of them (the session workspaces) is bound.
     // The five owners of per-connection state (run-host-36); `compose()` binds them into `ComposedCore::connection_owners()`, which `verify_bound` checks.
     let connection_owners = crate::connection_close::ConnectionOwnersCell::default();
-    connection_owners
-        .bind(
-            crate::connection_close::ConnectionOwners::new(
-                terminal.clone(),
-                screen.clone(),
-                workspace.clone(),
-                composed.system.clone(),
-                built_remote.registry.clone(),
-                live_view,
-                scm_service.clone(),
-                browser_engine,
-            )
-            .with_owner(connections.service().clone())
-            .with_owner(built_remote.runtime.clone())
-            .with_owner(computer.scope_reports.clone())
-            .with_owner(composed.host.clone())
-            .with_owner(composed.client.clone())
-            .with_owner(composed.setup_requests.clone()),
-        )
-        .map_err(|_| ComposeError::AlreadyBound("connection owners"))?;
+    let owners = crate::connection_close::ConnectionOwners::new(
+        terminal.clone(),
+        screen.clone(),
+        workspace.clone(),
+        composed.system.clone(),
+        built_remote.registry.clone(),
+        live_view,
+        scm_service.clone(),
+        browser_engine,
+    )
+    .with_owner(connections.service().clone())
+    .with_owner(built_remote.runtime.clone())
+    .with_owner(computer.scope_reports.clone())
+    .with_owner(composed.host.clone())
+    .with_owner(composed.client.clone())
+    .with_owner(composed.setup_requests.clone());
+    let owners = match screens.connection_owner() {
+        Some(owner) => owners.with_owner(owner),
+        None => owners,
+    };
+    connection_owners.bind(owners).map_err(|_| ComposeError::AlreadyBound("connection owners"))?;
     crate::compose::verify_bound(&[
         &*late_requests,
         &*bot_world,

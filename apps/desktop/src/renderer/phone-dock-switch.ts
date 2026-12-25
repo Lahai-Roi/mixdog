@@ -4,7 +4,7 @@ import { startTransition, useMemo, useSyncExternalStore } from 'react';
 import { EgoLiteIcon } from './ego-lite-icon';
 import { openEgoRemote } from './ego-remote-request';
 import { t } from './i18n';
-import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
+import { useEgoRemoteAdvertised } from './remote-browser-tab-watch';
 import type { DockAction } from './pane-dock-chrome';
 import { openRemoteScreen, remoteScreenAvailable } from './remote-screen-request';
 

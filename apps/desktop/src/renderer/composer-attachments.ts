@@ -2,23 +2,41 @@ import type { RecordValue } from './desktop-types';
 import { fileLooksLikeText } from './file-content';
 import { asRecord } from './text-format';
 import {
-  MAX_COMPOSER_ATTACHMENTS,
   MAX_IMAGE_FILE_BYTES,
   MAX_INLINE_FILE_BASE64_TOTAL,
   MAX_INLINE_FILE_BYTES,
-  MAX_INLINE_IMAGE_BASE64_TOTAL,
-  MAX_INLINE_TEXT_TOTAL,
   MAX_OFFICE_FILE_BYTES,
   MAX_PDF_FILE_BYTES,
-  attachmentDataLength,
-  attachmentUnread,
   type ComposerAttachment,
 } from './composer-support';
 import { t } from './i18n';
-import { uiNumber } from './ui-format';
+import {
+  attachmentContextNotice,
+  attachmentPolicy,
+  attachmentPolicyError,
+  awaitWhileAttached,
+  cancelPendingPageCount,
+  claimOriginalUploadError,
+  isSupportedComposerImagePath,
+  notifyPendingAttachmentRemoved,
+  registerPendingPageCountCancel,
+  remoteAttachmentLimitBytes,
+  remoteAttachmentSizeError,
+} from './composer-attachment-policy';
+export {
+  attachmentContextNotice,
+  attachmentPolicy,
+  attachmentPolicyError,
+  awaitWhileAttached,
+  cancelPendingPageCount,
+  claimOriginalUploadError,
+  isSupportedComposerImagePath,
+  notifyPendingAttachmentRemoved,
+  remoteAttachmentLimitBytes,
+  remoteAttachmentSizeError,
+};
 import { createRemoteByteBudget } from './remote-file-range';
-import { isRemoteBrowserRenderer, isRemoteHostRenderer } from './remote-ui-projection';
-import { learnedRelayUplinkBinaryBytes } from './remote-shim-payload-limit';
+import { isRemoteBrowserRenderer } from './remote-ui-projection';
 import {
   MAX_PROMPT_IMAGE_BASE64_LENGTH,
   OFFICE_MIME_BY_EXTENSION,
@@ -43,14 +61,9 @@ export const IMAGE_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   gif: 'image/gif',
   webp: 'image/webp',
 };
-const SUPPORTED_IMAGE_PATH = /\.(?:png|jpe?g|gif|webp)$/i;
 const TEXT_LIKE_MIME = /^application\/(?:json|ld\+json|toml|x-toml|yaml|x-yaml|xml)$/;
 const TEXT_LIKE_EXTENSION =
   /\.(?:md|mdx|txt|json|jsonl|ya?ml|toml|xml|csv|tsv|[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|cs|cpp|cc|c|h|hh|hpp|sh|zsh|ps1|bat|cmd|sql|css|scss|sass|html|htm|vue|svelte|log|env|ini|conf|cfg|gql|graphql)$/i;
-
-export function isSupportedComposerImagePath(path: string): boolean {
-  return SUPPORTED_IMAGE_PATH.test(String(path || '').trim());
-}
 
 export function fileExtension(name: string): string {
   const match = /\.([^./\\]+)$/.exec(String(name || '').trim());
@@ -94,81 +107,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 /** Rejection that must not fall back to inserting the file's path. */
 export class RejectedComposerFileError extends Error {}
-
-// Prompt JSON, the encrypted envelope and the rest of the turn share the frame.
-const REMOTE_FRAME_RESERVE_BYTES = 8 * 1024;
-
-/** Largest raw attachment (bytes) one relay frame can carry as base64, or null
- *  when there is no learned ceiling to enforce. */
-export function remoteAttachmentLimitBytes(binaryCeiling: number | null): number | null {
-  if (binaryCeiling === null) return null;
-  return Math.max(0, Math.floor(((binaryCeiling - REMOTE_FRAME_RESERVE_BYTES) * 3) / 4));
-}
-
-/** Empty when `rawBytes` fits the relay's learned uplink ceiling (or this is
- *  not a remote session), else the message shown at attach time. */
-export function remoteAttachmentSizeError(
-  name: string,
-  rawBytes: number,
-  binaryCeiling: number | null = isRemoteHostRenderer() ? learnedRelayUplinkBinaryBytes() : null
-): string {
-  const limit = remoteAttachmentLimitBytes(binaryCeiling);
-  if (limit === null || rawBytes <= limit) return '';
-  const mb = (value: number) => `${(value / (1024 * 1024)).toFixed(value >= 1024 * 1024 ? 1 : 2)} MB`;
-  return t("{{name}}: {{size}} is over this remote connection's {{limit}} limit per attachment.", {
-    name,
-    size: mb(rawBytes),
-    limit: mb(limit),
-  });
-}
-
-/** Why `attachment` cannot join `currentAttachments` ('' when it can), and whether the reason is its size: a file that is
- *  only too large can still go by its path. */
-export function attachmentPolicy(
-  currentAttachments: ComposerAttachment[],
-  attachment: ComposerAttachment
-): { error: string; oversized: boolean } {
-  const refused = (error: string, oversized: boolean) => ({ error, oversized });
-  const dataLength = attachmentDataLength(attachment);
-  const remoteError = remoteAttachmentSizeError(
-    attachment.name,
-    attachment.kind !== 'text'
-      ? Math.ceil((dataLength * 3) / 4)
-      : attachmentUnread(attachment)
-        ? dataLength
-        : new TextEncoder().encode(attachment.data).length
-  );
-  if (remoteError) return refused(remoteError, true);
-  if (currentAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
-    return refused(t('Attach up to {{count}} items at a time.', { count: MAX_COMPOSER_ATTACHMENTS }), false);
-  }
-  const dataTotal = (matches: (item: ComposerAttachment) => boolean) =>
-    [...currentAttachments, attachment].reduce(
-      (sum, item) => sum + (matches(item) ? attachmentDataLength(item) : 0),
-      0
-    );
-  if (dataTotal((item) => item.kind === 'text') > MAX_INLINE_TEXT_TOTAL) {
-    return refused(t('Inline text attachments are too large together. Keep the total under 850 KB.'), true);
-  }
-  if (attachment.kind === 'image' && dataLength > MAX_PROMPT_IMAGE_BASE64_LENGTH) {
-    return refused(t('{{name}}: use PNG, JPEG, GIF, or WebP under 12 MB.', { name: attachment.name }), true);
-  }
-  if (dataTotal((item) => item.kind === 'image') > MAX_INLINE_IMAGE_BASE64_TOTAL) {
-    return refused(t('Attached images are too large together. Remove one or use smaller files.'), true);
-  }
-  if (dataTotal((item) => item.kind === 'pdf' || item.kind === 'office') > MAX_INLINE_FILE_BASE64_TOTAL) {
-    return refused(t('Attached PDFs and Office files are too large together. Remove one or use smaller files.'), true);
-  }
-  return refused('', false);
-}
-
-/** Empty when the attachment fits the per-turn budget, else the user message. */
-export function attachmentPolicyError(
-  currentAttachments: ComposerAttachment[],
-  attachment: ComposerAttachment
-): string {
-  return attachmentPolicy(currentAttachments, attachment).error;
-}
 
 async function base64Payload(file: Blob, failure: string): Promise<string> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -282,65 +220,6 @@ type PendingOriginalResult = {
   originalMimeType?: string;
   error?: string;
 };
-
-const reportedOriginalErrors = new WeakSet<Promise<unknown>>();
-const pendingRemovalListeners = new WeakMap<Promise<unknown>, Set<() => void>>();
-const pendingPageCountCancels = new WeakMap<Promise<number>, () => void>();
-
-/** Claims the one-time error report for a failed `pendingOriginal` upload so
- *  neither the composer chip watcher nor an in-flight send drops or duplicates it. */
-export function claimOriginalUploadError(pending: Promise<unknown>): boolean {
-  if (reportedOriginalErrors.has(pending)) return false;
-  reportedOriginalErrors.add(pending);
-  return true;
-}
-
-/** Wakes any in-flight `send()` awaiting `pending` when its chip is removed. */
-export function notifyPendingAttachmentRemoved(pending: Promise<unknown>): void {
-  const listeners = pendingRemovalListeners.get(pending);
-  if (!listeners) return;
-  pendingRemovalListeners.delete(pending);
-  for (const listener of listeners) listener();
-}
-
-/** Stops an in-flight PDF page count when its chip is explicitly removed or
- *  rejected before attaching (never called when a chip is parked on tab switch). */
-export function cancelPendingPageCount(pending: Promise<number>): void {
-  const cancel = pendingPageCountCancels.get(pending);
-  if (!cancel) return;
-  pendingPageCountCancels.delete(pending);
-  cancel();
-}
-
-/** Awaits `pending` only while its attachment remains in the composer; resolves
- *  with `{ removed: true }` immediately if the chip is removed first. */
-export function awaitWhileAttached<T>(
-  pending: Promise<T>,
-  isAttached: () => boolean
-): Promise<{ removed: true } | { removed: false; value: T }> {
-  if (!isAttached()) return Promise.resolve({ removed: true });
-  return new Promise((resolve) => {
-    let done = false;
-    let listeners = pendingRemovalListeners.get(pending);
-    if (!listeners) {
-      listeners = new Set();
-      pendingRemovalListeners.set(pending, listeners);
-    }
-    const onRemoved = () => {
-      if (done) return;
-      done = true;
-      listeners?.delete(onRemoved);
-      resolve({ removed: true });
-    };
-    listeners.add(onRemoved);
-    void pending.then((value) => {
-      if (done) return;
-      done = true;
-      listeners?.delete(onRemoved);
-      resolve(isAttached() ? { removed: false, value } : { removed: true });
-    });
-  });
-}
 
 /** The originals in memory at once: one of the largest size. A file waits on the device's own storage until its turn, since on
  *  its way it takes several times its size (base64, the call's copy, the bytes). */
@@ -507,7 +386,7 @@ async function pdfAttachment({
   // tab or session switch lets the count finish so the notice still appears.
   let chipCancelled = false;
   const pendingPageCount = pdfPageCountAsync(bytes, { cancelled: () => chipCancelled });
-  pendingPageCountCancels.set(pendingPageCount, () => {
+  registerPendingPageCountCancel(pendingPageCount, () => {
     chipCancelled = true;
   });
   return {
@@ -641,28 +520,6 @@ export async function pdfPageCountAsync(
     step = steps.next();
   }
   return step.value;
-}
-
-// Matches the runtime: a page reaches a native PDF reader as one image of at
-// most this many tokens, plus the text it carries.
-const PDF_PAGE_IMAGE_TOKENS = 1_568;
-// Above this, the notice explains that the files stay on this computer and
-// the model reads the pages it needs.
-const ATTACHMENT_NOTICE_TOKENS = 60_000;
-
-/**
- * The notice shown before sending when the attached PDFs are large enough
- * that they may go by reference (page count and a token estimate), else ''.
- */
-export function attachmentContextNotice(attachments: ComposerAttachment[]): string {
-  const pdfs = attachments.filter((item) => item.kind === 'pdf');
-  const pages = pdfs.reduce((sum, item) => sum + (item.pageCount || 0), 0);
-  const tokens = pages * PDF_PAGE_IMAGE_TOKENS;
-  if (tokens < ATTACHMENT_NOTICE_TOKENS) return '';
-  return t(
-    'The attached PDFs total about {{pages}} pages (~{{tokens}} tokens). If that is too much for the model, they stay on this computer and the model reads only the pages it needs.',
-    { pages: uiNumber(pages), tokens: uiNumber(tokens) }
-  );
 }
 
 async function officeAttachment(

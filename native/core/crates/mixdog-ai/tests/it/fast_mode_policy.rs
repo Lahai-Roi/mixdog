@@ -84,6 +84,12 @@ fn an_empty_wallet_reason_is_a_cooldown_not_a_permanent_switch_off() {
         let headers = [(OVERAGE.to_owned(), reason.to_owned())];
         assert_eq!(policy.note_capacity_error(&failure(429, "", &headers, None), true, NOW), Capacity::Downgrade, "{reason}");
         assert!(policy.disabled_reason().is_none());
+        assert!(!policy.available(NOW), "{reason}: the next request does not ask for fast speed only to be sent twice");
+        assert_eq!(policy.cooldown_remaining_ms(NOW), 1_800_000.0, "{reason}");
+
+        let short = FastMode::new();
+        assert_eq!(short.note_capacity_error(&failure(429, "", &headers, Some(5_000.0)), true, NOW), Capacity::Downgrade, "{reason}: no wait at fast speed");
+        assert_eq!(short.cooldown_remaining_ms(NOW), 600_000.0, "{reason}");
     }
 }
 

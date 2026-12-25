@@ -1,14 +1,14 @@
 // Argument shapes of the Lead worktree capabilities (contract-worktree.ts).
 // Shape only: names, refs and repository state are checked by the runtime.
+import type { DesktopCapability } from './contract-capabilities';
 import {
   DESKTOP_WORKTREE_CAPABILITIES,
   DESKTOP_WORKTREE_ERROR_CODES,
   DESKTOP_WORKTREE_MAX_WORKTREES_LIMIT,
   DESKTOP_WORKTREE_UNUSED_DAYS_LIMIT,
   DESKTOP_WORKTREE_NEW_TASK_DEFAULTS,
-  type DesktopCapability,
   type DesktopWorktreeCapability,
-} from './contract';
+} from './contract-worktree';
 import { appendErrorTrailer } from './error-trailer';
 
 const WORKTREE_ERROR_CODE_SET = new Set<string>(DESKTOP_WORKTREE_ERROR_CODES);
@@ -271,8 +271,9 @@ export function validateWorktreeCapabilityArgs(capability: DesktopWorktreeCapabi
     case 'removeWorktree': {
       if (args[0] === undefined) return;
       const input = objectArg(args[0], 'removeWorktree input');
-      allowKeys(input, ['force', 'expectedRevision'], 'removeWorktree input');
+      allowKeys(input, ['force', 'expectedRevision', 'confirmedFound'], 'removeWorktree input');
       optionalBoolean(input, 'force', 'removeWorktree input');
+      if (input.confirmedFound !== undefined) refText(input.confirmedFound, 'removeWorktree input.confirmedFound');
       optionalRevision(input, 'removeWorktree input');
       return;
     }
@@ -281,9 +282,10 @@ export function validateWorktreeCapabilityArgs(capability: DesktopWorktreeCapabi
       return;
     case 'deleteWorktree': {
       const input = objectArg(args[0], 'deleteWorktree input');
-      allowKeys(input, ['entryId', 'force'], 'deleteWorktree input');
+      allowKeys(input, ['entryId', 'force', 'confirmedFound'], 'deleteWorktree input');
       refText(input.entryId, 'deleteWorktree input.entryId');
       optionalBoolean(input, 'force', 'deleteWorktree input');
+      if (input.confirmedFound !== undefined) refText(input.confirmedFound, 'deleteWorktree input.confirmedFound');
       return;
     }
     case 'pruneWorktrees':

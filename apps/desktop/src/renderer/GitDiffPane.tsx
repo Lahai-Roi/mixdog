@@ -16,10 +16,9 @@ import {
 
 import { splitGitPatchHunks, type GitPatchHunk } from '../shared/git-patch';
 import { t } from './i18n';
-import { isOutcomeUnknown } from '../shared/outcome-unknown';
 import { ErrorNotice, rawNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
-import { gitActionFailureText } from './source-control-action-failure';
-import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { gitActionFailureText, gitActionMayHaveRun } from './source-control-action-failure';
+import { holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import type { WorkspaceSelection } from './nav-types';
 import { SCM_DIFF_STYLE_KEY, SESSION_DIFF_STYLE_KEY } from './desktop-types';
 import { ProgressSpinner } from './ProgressSpinner';
@@ -76,8 +75,12 @@ export function GitDiffPane({
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
   const metricKey = navigationKey(selection);
-  beginBootSurface('diff', metricKey);
-  reportBootSurfaceStage('diff', metricKey, 'module');
+  useLayoutEffect(() => {
+    if (!active) return undefined;
+    const release = holdBootSurface('diff', metricKey);
+    reportBootSurfaceStage('diff', metricKey, 'module');
+    return release;
+  }, [active, metricKey]);
   const epoch = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -191,7 +194,7 @@ export function GitDiffPane({
       await load();
       window.dispatchEvent(new Event('mixdog:git-changed'));
     } catch (reason) {
-      setError(isOutcomeUnknown(reason) ? gitActionFailureText(reason) : rawNotice(reason));
+      setError(gitActionMayHaveRun(reason) ? gitActionFailureText(reason) : rawNotice(reason));
     } finally {
       setBusyHunk(-1);
     }

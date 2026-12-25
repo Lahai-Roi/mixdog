@@ -99,48 +99,102 @@ const coalescedReadKey = (method: string, params: unknown[]): string => {
   } else if (!COALESCED_READS.has(method)) return '';
   return `${method}\0${JSON.stringify(params)}`;
 };
-/** The arguments as Node's PC received them: the relay wrote each call with `JSON.stringify` and the PC read it with `JSON.parse`, so
- *  values take their JSON form; arguments JSON cannot write (a cycle, a BigInt) fail the call. */
-const relayed = (params: unknown[]): unknown[] => JSON.parse(JSON.stringify(params)) as unknown[];
+const OMIT = Symbol('json-omit');
+
+function cloneJsonValue(value: unknown, key: string, seen: Set<object>): unknown {
+  if (value !== null && typeof value === 'object') {
+    const toJson = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJson === 'function') {
+      value = toJson.call(value, key);
+    }
+  }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
+  if (typeof value === 'bigint') throw new TypeError('Do not know how to serialize a BigInt');
+  if (typeof value !== 'object') return OMIT;
+  if (value instanceof Number) {
+    const n = value.valueOf();
+    return Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : null;
+  }
+  if (value instanceof String || value instanceof Boolean) return value.valueOf();
+  if (seen.has(value)) throw new TypeError('Converting circular structure to JSON');
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out = new Array<unknown>(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        const cloned = cloneJsonValue(value[i], String(i), seen);
+        out[i] = cloned === OMIT ? null : cloned;
+      }
+      return out;
+    }
+    const source = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(source)) {
+      const cloned = cloneJsonValue(source[k], k, seen);
+      if (cloned !== OMIT) {
+        if (k === '__proto__') {
+          Object.defineProperty(out, k, { value: cloned, enumerable: true, writable: true, configurable: true });
+        } else {
+          out[k] = cloned;
+        }
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/** The arguments in their JSON form (same normalization and cycle/BigInt errors as JSON.parse(JSON.stringify(params))),
+ *  cloned structurally so large strings are passed by reference instead of serialized and re-parsed. */
+const relayed = (params: unknown[]): unknown[] => cloneJsonValue(params, '', new Set()) as unknown[];
 /** Boot reads of state the view sync owns: they still wait for it, so their answer can never be older than the baseline the sync installs. */
 const SYNC_ORDERED_BOOT_READS = new Set(['getSnapshot', 'listProjects']);
 /** Whatever the app has not asked for when this window closes is dropped, so no later read is ever served from boot. */
 const BOOT_READ_WINDOW_MS = 10_000;
 
-/** The client an attempt of a send writes through. The client writes a call on a ready link at once, so each mutation is checked
- *  there, after any wait for the link to come back: one the send gave up on (`abandoned`) is never written, and one written marks
- *  the send as one the core may have. */
-function attemptClient(
+/** Whether a request changes something on the PC, so that it must not run once its call was reported as failed, nor be reported
+ *  as failed while it runs. The start of the connection's shared control thread changes nothing the user asked for. A
+ *  transcription changes nothing either, and says that it goes on (`voice/transcription/progress`): its silence is a failure. */
+const isChange = (method: string, params: unknown): boolean =>
+  methodInfo(method)?.mutation === true &&
+  method !== 'voice/transcribeAudio' &&
+  !(method === 'thread/start' && (params as { kind?: unknown } | null)?.kind === 'control');
+
+/** The client one call writes through. The client writes a request on a ready link at once, so each is checked there, after any
+ *  wait for the link to come back: one of a call given up on (`abandoned`) is never written, and `changing` is told before each
+ *  change the client is given. `over` ends the wait with the call. */
+function callClient(
   client: ProtocolClient<SessionFold>,
-  attempt: SendAttempt,
-  abandoned: () => boolean
+  over: AbortSignal,
+  abandoned: () => boolean,
+  changing: () => void
 ): ProtocolClient<SessionFold> {
   const linkBack = (): Promise<void> =>
     new Promise((resolve) => {
-      if (client.status.state !== 'reconnecting' || attempt.over.aborted) return resolve();
       const done = (): void => {
         off();
-        attempt.over.removeEventListener('abort', done);
+        over.removeEventListener('abort', done);
         resolve();
       };
       const off = client.on((event) => {
         if (event.type === 'status' && event.status.state !== 'reconnecting') done();
       });
-      attempt.over.addEventListener('abort', done);
+      over.addEventListener('abort', done);
     });
-  const write = async (method: string, params: unknown, options?: CallOptions): Promise<unknown> => {
-    await linkBack();
-    if (abandoned()) throw remoteConnectionInterruptedError();
-    attempt.written();
+  const write = (method: string, params: unknown, options?: CallOptions): Promise<unknown> => {
+    if (abandoned()) return Promise.reject(remoteConnectionInterruptedError());
+    if (isChange(method, params)) changing();
     return client.call(method as never, params as never, options);
   };
   return new Proxy(client, {
     get(target, key) {
       if (key === 'call')
         return (method: string, params: unknown, options?: CallOptions) =>
-          methodInfo(method)?.mutation
-            ? write(method, params, options)
-            : target.call(method as never, params as never, options);
+          target.status.state === 'reconnecting' && !over.aborted
+            ? linkBack().then(() => write(method, params, options))
+            : write(method, params, options);
       const value = Reflect.get(target, key, target) as unknown;
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -221,8 +275,8 @@ export function createProtocolRouter(
     return new Promise<T>((resolve, reject) => {
       // What the queue and the adapter read is what Node's PC read: the arguments after the relay's JSON (a failure rejects the call).
       const args = relayed(params);
-      // Node's send(): the call waits for the connection and the view sync first (remote-shim-calls.ts:298-303), and its deadline starts only
-      // when it is handed on (invoke, :239). A call held by the gate cannot time out, so one that timed out was always run.
+      // Node's send(): the call waits for the connection and the view sync first (remote-shim-calls.ts:298-303). Its deadline starts when its
+      // place in the queue does: no wait before that is a failure, and a call reported as failed is not waiting to run.
       let settle = (): void => undefined;
       const onAbort = (): void => {
         settle();
@@ -233,6 +287,67 @@ export function createProtocolRouter(
         signal?.removeEventListener('abort', onAbort);
         settle();
       };
+      const run = (left: () => void): unknown => {
+        const id = nextId++;
+        waiting.set(id, true);
+        const send = attempt?.link;
+        const clock = send ? liveClock(send.live, send.onChange) : undefined;
+        const over = new AbortController();
+        // An attempt's call is over with its send, or with its own deadline.
+        const sendOver = (): void => over.abort();
+        attempt?.over.addEventListener('abort', sendOver, { once: true });
+        let expired = false;
+        let changes = false;
+        // The deadline of this call alone; an overdue call first probes the connection. A change the PC has ends with its answer or its link,
+        // however long it takes: the clock then only asks again whether the link still carries it. An attempt of a send ends with the clock:
+        // its repeat is the same message.
+        const overdue = (error: Error): void => {
+          if (changes) {
+            waiting.set(id, true);
+            watch.progressed();
+            return;
+          }
+          expired = true;
+          over.abort();
+          reject(error);
+        };
+        const watch = armCallWatch(waiting, id, overdue, link.probe, link.silentSince, clock, clock?.now);
+        settle = (): void => {
+          watch.cancel();
+          clock?.stop();
+          waiting.delete(id);
+          attempt?.over.removeEventListener('abort', sendOver);
+          over.abort();
+        };
+        // Node restarts the deadline and starts measuring silence when this call's own frame has left, not when the call began (:258-268):
+        // the client the handler reaches hands that frame to this call's claim. A call that fails before sending claims nothing.
+        const own = firstFrame((sent) => void sent.then(watch.transmitted, () => undefined));
+        const claim = (sent: Promise<void>): void => {
+          own(sent);
+          // The place of a compaction or a fork in the queue ends once the change itself has left, whatever was read before it.
+          if (changes) void sent.then(left, () => undefined);
+        };
+        const transferProgress = (): void => {
+          if (!waiting.has(id)) throw remoteConnectionInterruptedError();
+          watch.progressed();
+        };
+        // An attempt given up on (its prompt may be back in the composer, its pairing replaced) is not sent: not when its slot
+        // opens, so the client it would take then is never that of a pairing it was not made for, and no mutation of it after.
+        const abandoned = (): boolean => signal?.aborted === true || expired || attempt?.withdrawn() === true;
+        const changing = (): void => {
+          if (attempt) attempt.written();
+          else changes = true;
+        };
+        const host: PhoneProtocolHost = {
+          ...link.host,
+          client: () =>
+            scopeClient(callClient(link.host.client(), over.signal, abandoned, changing), claim, transferProgress),
+          transferProgress,
+          signal,
+        };
+        if (abandoned()) throw signal?.aborted ? abortError() : remoteConnectionInterruptedError();
+        return handler(args, host);
+      };
       // The gate is the phone's (Node's send() waits before the frame leaves), the queue is the desktop's (remote-relay-client-calls.ts:481
       // enqueues a frame on receipt): a call waiting for its gate holds no lane slot, so the ungated boot reads leave beside the sync.
       (async () => {
@@ -242,47 +357,9 @@ export function createProtocolRouter(
         else await link.synced();
         if (signal?.aborted) throw abortError();
         onGate?.();
-        const id = nextId++;
-        waiting.set(id, true);
-        const send = attempt?.link;
-        const clock = send ? liveClock(send.live, send.onChange) : undefined;
-        // The deadline of this call alone; an overdue call first probes the connection.
-        const watch = armCallWatch(waiting, id, reject, link.probe, link.silentSince, clock, clock?.now);
-        settle = (): void => {
-          watch.cancel();
-          clock?.stop();
-          waiting.delete(id);
-        };
-        // Node restarts the deadline and starts measuring silence when this call's own frame has left, not when the call began (:258-268):
-        // the client the handler reaches hands that frame to this call's claim. A call that fails before sending claims nothing.
-        const claim = firstFrame((sent) => void sent.then(watch.transmitted, () => undefined));
-        const transferProgress = (): void => {
-          if (!waiting.has(id)) throw remoteConnectionInterruptedError();
-          watch.progressed();
-        };
-        // An attempt given up on (its prompt may be back in the composer, its pairing replaced) is not sent: not when its slot
-        // opens, so the client it would take then is never that of a pairing it was not made for, and no mutation of it after.
-        const abandoned = (): boolean =>
-          signal?.aborted === true || (attempt !== undefined && (attempt.withdrawn() || !waiting.has(id)));
-        const host: PhoneProtocolHost = {
-          ...link.host,
-          client: () => {
-            const current = link.host.client();
-            return scopeClient(attempt ? attemptClient(current, attempt, abandoned) : current, claim, transferProgress);
-          },
-          transferProgress,
-          signal,
-        };
-        return runQueued(
-          link.host.ctx,
-          method,
-          args,
-          () => {
-            if (abandoned()) throw signal?.aborted ? abortError() : remoteConnectionInterruptedError();
-            return handler(args, host);
-          },
-          signal
-        );
+        let leave!: () => void;
+        const left = new Promise<void>((resolveLeft) => (leave = resolveLeft));
+        return runQueued(link.host.ctx, method, args, () => run(leave), signal, left);
       })().then(
         (value) => {
           cleanup();

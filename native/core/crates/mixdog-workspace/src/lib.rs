@@ -17,6 +17,7 @@ pub mod inplace;
 pub mod killpoint;
 pub mod lanes;
 pub mod lease_end;
+pub mod links;
 pub mod localfs;
 pub mod lsp;
 pub mod lspcaps;

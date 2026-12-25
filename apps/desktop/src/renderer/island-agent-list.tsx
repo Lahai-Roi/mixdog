@@ -1,15 +1,14 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import { Fragment, memo, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, type ReactNode, type RefObject, useCallback, useMemo, useRef, } from 'react';
 import { AgentIslandRow } from './AgentIslandRow';
 import { agentKindPlace, agentRoleLabel, poolRowKey, type IslandAgentRow } from './agent-activity-model';
 import { agentFinishedAtMs, agentStateWords } from './agent-row-meta';
 import { rememberedRoute, useSharedRouteText } from './agent-row-parts';
 import {
   type IslandUsageSummary,
-  islandUsageCue,
-  islandUsageSummary,
-  useIslandSessionUsage,
+  useAgentsUsage,
 } from './island-session-usage';
+export { useAgentsUsage };
 import {
   cacheHitReadoutItem,
   costReadoutItem,
@@ -58,6 +57,37 @@ function agentKindGroups(sessionId: string, agents: readonly IslandAgentRow[]): 
   return [...groups.values()].sort((a, b) => Number(b.active > 0) - Number(a.active > 0) || a.place - b.place);
 }
 
+interface AgentKindFoldProps {
+  sessionId: string;
+  group: AgentKindGroup;
+  foldKey: string;
+  open: boolean;
+  onToggle(foldKey: string, open: boolean): void;
+}
+
+function sameAgentKindGroup(left: AgentKindGroup, right: AgentKindGroup): boolean {
+  if (left === right) return true;
+  if (left.kind !== right.kind || left.active !== right.active || left.rows.length !== right.rows.length) {
+    return false;
+  }
+  for (let i = 0; i < left.rows.length; i += 1) {
+    if (left.rows[i].node.agent !== right.rows[i].node.agent || left.rows[i].state !== right.rows[i].state) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameAgentKindFoldProps(prev: AgentKindFoldProps, next: AgentKindFoldProps): boolean {
+  return (
+    prev.sessionId === next.sessionId &&
+    prev.foldKey === next.foldKey &&
+    prev.open === next.open &&
+    prev.onToggle === next.onToggle &&
+    sameAgentKindGroup(prev.group, next.group)
+  );
+}
+
 /** A kind's fold, one line, as To-do's "Remaining 6" line: the kind, the chevron, then at the line's end the mark and
  *  how many are in progress, as a section head reads, neither with none in progress. The route (model and effort)
  *  is the line's tooltip where every agent of the kind whose route is known, now or last, shows the same one. */
@@ -67,13 +97,7 @@ const AgentKindFold = memo(function AgentKindFold({
   foldKey,
   open,
   onToggle,
-}: {
-  sessionId: string;
-  group: AgentKindGroup;
-  foldKey: string;
-  open: boolean;
-  onToggle(foldKey: string, open: boolean): void;
-}) {
+}: AgentKindFoldProps) {
   const { kind, rows, active } = group;
   const route = useSharedRouteText(rows.map(({ node }) => rememberedRoute(sessionId, node.agent)));
   const needs = rows.filter((row) => row.state === 'needs-user').length;
@@ -104,7 +128,7 @@ const AgentKindFold = memo(function AgentKindFold({
       </button>
     </div>
   );
-});
+}, sameAgentKindFoldProps);
 
 /** An agents list (the island's Agents tab, the session panel's Agents
  *  section), built as the To-do list: one fold a kind
@@ -278,37 +302,4 @@ export function AgentsPanel({
       </IslandPanelFoot>
     </section>
   );
-}
-
-/** How many turns of the session have settled (busy, then idle) since it was shown. */
-function useSettledTurns(busy: boolean): number {
-  const wasBusy = useRef(busy);
-  const [settled, setSettled] = useState(0);
-  useEffect(() => {
-    if (wasBusy.current && !busy) setSettled((count) => count + 1);
-    wasBusy.current = busy;
-  }, [busy]);
-  return settled;
-}
-
-/** The agents list's usage (its footer line and each row's total), read while
- *  the list is shown: the island's panel and the session panel's category. */
-export function useAgentsUsage({
-  sessionId,
-  agentRows,
-  poolRows,
-  busy,
-  open,
-}: {
-  sessionId: string;
-  agentRows: readonly IslandAgentRow[];
-  poolRows: Parameters<typeof islandUsageCue>[0];
-  busy: boolean;
-  open: boolean;
-}): IslandUsageSummary {
-  const agentSessionIds = useMemo(() => agentRows.map(({ node }) => node.sessionId).filter(Boolean), [agentRows]);
-  const settledTurns = useSettledTurns(busy);
-  const usageCue = islandUsageCue(poolRows, sessionId, settledTurns);
-  const sessionUsage = useIslandSessionUsage(sessionId, agentSessionIds, open, usageCue);
-  return useMemo(() => islandUsageSummary(sessionUsage, agentSessionIds), [sessionUsage, agentSessionIds]);
 }

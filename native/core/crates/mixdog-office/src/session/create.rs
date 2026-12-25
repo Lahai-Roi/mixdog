@@ -7,11 +7,13 @@
 //! - The initial operations are validated by the contract engine before anything is written, and again against the backend
 //!   the mode selected.
 //! - A target that exists is refused unless `overwrite:true`; an overwrite closes the session this runtime holds on the old
-//!   file first, and is refused when that session holds a document the user has open or has a transaction open.
+//!   file first, and is refused when that session holds a document the user has open or has a transaction open. The old file is kept
+//!   until the call has succeeded.
 //! - A PDF is written from blocks, CSV and TSV start empty, Word, Excel and PowerPoint start as a portable package, or as a
 //!   document Microsoft Office creates.
 
 use std::borrow::Cow;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use mixdog_fsio::WriteProof;
@@ -19,6 +21,8 @@ use mixdog_js::{js_trim, value_to_string};
 use mixdog_office_base::formats::{FORMATS, document_file_kind, document_format, is_tabular_format, normalize_office_format};
 use mixdog_office_base::ids::office_session_id;
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::{Earlier, Replace, build_name, fingerprint, land};
+use mixdog_office_base::write_note::NoWriteNote;
 use mixdog_office_design::design_system::apply_pdf_design;
 use mixdog_office_pdf::writer::create_pdf;
 use mixdog_ooxml::package::{CreateOptions, create_portable_ooxml_document, portable_create_supported};
@@ -30,10 +34,10 @@ use super::design::{DesignContext, resolve_office_design_context};
 use super::mode::{OfficeHost, requested_mode, select_mode, validate_author_mode};
 use super::open::{
     OpenedSession, Record, SessionCloser, SessionEnv, attach_microsoft_office, build_session, mark_owned, portable_create_design_state, review_design_state,
-    text_arg,
+    text_arg, with_put_back,
 };
 use super::registry::lock;
-use super::working_copy::{dirname, exists, full_path, stem};
+use super::working_copy::{dirname, exists, full_path, holds_own_file, stem};
 use super::{Backend, DesignState, Mode, Session, SessionHandle};
 use crate::contracts::assert_office_operation_contracts;
 use crate::tabular;
@@ -58,8 +62,13 @@ struct Creation {
     file_kind: String,
     format: String,
     target_existed: bool,
+    /// The call said `overwrite:true`.
+    overwrite: bool,
     design_context: DesignContext,
 }
+
+/// What a writer answers: the session on the new document, and the file it replaced.
+type Made = (SessionHandle, Option<Earlier>);
 
 fn filled_list(value: Option<&Value>) -> bool {
     value.and_then(Value::as_array).is_some_and(|items| !items.is_empty())
@@ -211,9 +220,13 @@ pub async fn release_overwritten_session<P: WriteProof, H: OfficeHost, C: Sessio
     closer.close(&existing).await
 }
 
+fn target_exists(target: &str) -> String {
+    format!("Office create target already exists: {target}")
+}
+
 fn assert_create_target_available(target: &str, existed: bool, overwrite: bool) -> Result<(), String> {
     if existed && !overwrite {
-        return Err(format!("Office create target already exists: {target}"));
+        return Err(target_exists(target));
     }
     Ok(())
 }
@@ -244,12 +257,37 @@ fn register_created<P: WriteProof, H: OfficeHost>(
             design_state,
         },
     );
+    session.written = fingerprint(env.design.lane, Path::new(&creation.target));
     extra(&mut session);
     env.registry.register(env.design, session)
 }
 
 fn make_parent<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, target: &str) -> Result<(), String> {
     mixdog_fsio::create_dir_all(env.design.lane, dirname(target)).map_err(|error| error.to_string())
+}
+
+/// Has `build` write the new document beside its target and moves it there: to a name nothing took meanwhile or, when the call said so,
+/// over the file there. Answers what `build` did, and the file replaced.
+fn build_and_land<P: WriteProof, H: OfficeHost, T>(
+    env: &SessionEnv<'_, P, H>,
+    creation: &Creation,
+    build: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<(T, Option<Earlier>), String> {
+    let (lane, target) = (env.design.lane, Path::new(&creation.target));
+    make_parent(env, &creation.target)?;
+    let built = build_name(target);
+    let landed = build(&built).and_then(|made| {
+        let replace = if creation.overwrite && exists(lane, &creation.target) { Replace::Any } else { Replace::Nothing };
+        match land(lane, &built, target, &replace) {
+            Ok(earlier) => Ok((made, earlier)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && replace == Replace::Nothing => Err(target_exists(&creation.target)),
+            Err(error) => Err(error.to_string()),
+        }
+    });
+    if landed.is_err() {
+        let _ = mixdog_fsio::remove_file(lane, &built);
+    }
+    landed
 }
 
 fn blocks_with_full_paths(blocks: &[Value], cwd: &str) -> Result<Vec<Value>, String> {
@@ -299,9 +337,7 @@ fn create_pdf_session<P: WriteProof, H: OfficeHost, C: SessionCloser>(
     tools: &CreateTools<'_, C>,
     creation: &Creation,
     args: &Value,
-) -> Result<SessionHandle, String> {
-    let target = &creation.target;
-    make_parent(env, target)?;
+) -> Result<Made, String> {
     let blocks = first_listed(args.get("blocks"), args.pointer("/design/blocks"));
     let fields = first_listed(args.get("fields"), args.pointer("/design/fields"));
     let resolved = blocks_with_full_paths(&blocks, env.cwd)?;
@@ -311,12 +347,15 @@ fn create_pdf_session<P: WriteProof, H: OfficeHost, C: SessionCloser>(
     let block_count = designed_blocks.as_array().map_or(0, Vec::len);
     let properties = pdf_properties(&designed, args, env.cwd)?;
     let spec = json!({ "blocks": designed_blocks, "fields": fields, "properties": Value::Object(properties) });
-    let written = create_pdf(env.design.lane, tools.fonts, tools.svg_fonts, target, &spec).map_err(|error| error.message().to_owned())?;
+    let (written, earlier) = build_and_land(env, creation, |built| {
+        create_pdf(env.design.lane, tools.fonts, tools.svg_fonts, &built.to_string_lossy(), &spec).map_err(|error| error.message().to_owned())
+    })?;
     let receipt = pdf_create_receipt(&written, block_count, fields.len());
-    Ok(register_created(env, creation, None, Mode::Portable, Backend::MixdogPdf, portable_create_design_state(), |session| {
+    let session = register_created(env, creation, None, Mode::Portable, Backend::MixdogPdf, portable_create_design_state(), |session| {
         session.create_receipt = Some(Value::Object(receipt));
         mark_owned(session);
-    }))
+    });
+    Ok((session, earlier))
 }
 
 /// `registerHtmlPdfSession(args, dataDir, target, { targetExisted, receipt })`: a PDF the author action printed from HTML is
@@ -329,44 +368,45 @@ pub fn register_html_pdf_session<P: WriteProof, H: OfficeHost>(
     receipt: Value,
 ) -> Result<SessionHandle, String> {
     let design_context = resolve_office_design_context(env.design, env.data_dir, args, target, "", "pdf", true)?;
-    let creation = Creation { target: target.to_owned(), file_kind: document_file_kind(target)?, format: "pdf".to_owned(), target_existed, design_context };
+    let creation = Creation {
+        target: target.to_owned(),
+        file_kind: document_file_kind(target)?,
+        format: "pdf".to_owned(),
+        target_existed,
+        overwrite: false,
+        design_context,
+    };
     Ok(register_created(env, &creation, None, Mode::Portable, Backend::MixdogPdf, portable_create_design_state(), |session| {
         session.create_receipt = Some(receipt);
         mark_owned(session);
     }))
 }
 
-fn create_tabular_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, creation: &Creation) -> Result<SessionHandle, String> {
-    make_parent(env, &creation.target)?;
-    tabular::create(env.design.lane, env.note, Path::new(&creation.target))?;
-    Ok(register_created(env, creation, None, Mode::Portable, Backend::MixdogTabular, portable_create_design_state(), mark_owned))
+fn create_tabular_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, creation: &Creation) -> Result<Made, String> {
+    let ((), earlier) = build_and_land(env, creation, |built| tabular::create(env.design.lane, &NoWriteNote, built))?;
+    Ok((register_created(env, creation, None, Mode::Portable, Backend::MixdogTabular, portable_create_design_state(), mark_owned), earlier))
 }
 
-fn create_portable_ooxml_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, creation: &Creation) -> Result<SessionHandle, String> {
+fn create_portable_ooxml_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, creation: &Creation) -> Result<Made, String> {
     if !portable_create_supported(&creation.file_kind) {
         return Err(format!(
             "Creating .{} without Microsoft Office is unsupported; open Microsoft Office or choose a docx, xlsx, or pptx target",
             creation.file_kind
         ));
     }
-    make_parent(env, &creation.target)?;
     let title = stem(&creation.target);
-    create_portable_ooxml_document(
-        env.design.lane,
-        env.note,
-        Path::new(&creation.target),
-        &CreateOptions { file_kind: &creation.file_kind, title: &title, sheet_name: "" },
-    )?;
+    let options = CreateOptions { file_kind: &creation.file_kind, title: &title, sheet_name: "" };
+    let (_, earlier) = build_and_land(env, creation, |built| create_portable_ooxml_document(env.design.lane, &NoWriteNote, built, &options))?;
     let design_state = review_design_state(&creation.design_context.design, &creation.format);
-    Ok(register_created(env, creation, None, Mode::Portable, Backend::MixdogOoxml, design_state, mark_owned))
+    Ok((register_created(env, creation, None, Mode::Portable, Backend::MixdogOoxml, design_state, mark_owned), earlier))
 }
 
-async fn create_microsoft_office_session<P: WriteProof, H: OfficeHost>(
-    env: &SessionEnv<'_, P, H>,
-    creation: &Creation,
-    args: &Value,
-    mode: Mode,
-) -> Result<SessionHandle, String> {
+/// The document Microsoft Office creates. Office writes the target itself, so the file there is kept before.
+async fn create_microsoft_office_session<P: WriteProof, H: OfficeHost>(env: &SessionEnv<'_, P, H>, creation: &Creation, mode: Mode) -> Result<Made, String> {
+    let (lane, target) = (env.design.lane, Path::new(&creation.target));
+    let earlier =
+        if creation.overwrite && exists(lane, &creation.target) { Some(Earlier::keep(lane, target).map_err(|error| error.to_string())?) } else { None };
+    let replaces = earlier.as_ref().and_then(|earlier| fingerprint(lane, earlier.kept()));
     let id = office_session_id();
     let payload = json!({
         "session": id,
@@ -375,14 +415,22 @@ async fn create_microsoft_office_session<P: WriteProof, H: OfficeHost>(
         "mode": mode.as_str(),
         "path": creation.target,
         "create": true,
-        "overwrite": args.get("overwrite") == Some(&Value::Bool(true)),
+        "overwrite": earlier.is_some(),
+        "replaces": replaces,
     });
     let opened = env.host.open_session(&payload, env.cancel).await;
     if !opened.get("ok").is_some_and(truthy) {
-        return Err(opened.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office document creation failed".to_owned(), value_to_string));
+        let error = opened.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office document creation failed".to_owned(), value_to_string);
+        // Only what Office says it saved is its own: it may have failed before that, and another program saved the file.
+        let written = opened.get("written").and_then(Value::as_str);
+        return Err(match earlier {
+            Some(earlier) => with_put_back(error, earlier.put_back(lane, written)),
+            None => error,
+        });
     }
     let design_state = review_design_state(&creation.design_context.design, &creation.format);
-    Ok(register_created(env, creation, Some(id), mode, Backend::MicrosoftOfficeCom, design_state, |session| session.apply_com_fields(&opened)))
+    let session = register_created(env, creation, Some(id), mode, Backend::MicrosoftOfficeCom, design_state, |session| session.apply_com_fields(&opened));
+    Ok((session, earlier))
 }
 
 /// The file a create names, its kind, and its format, which must agree with the kind.
@@ -423,34 +471,47 @@ pub async fn create_session<P: WriteProof, H: OfficeHost, C: SessionCloser>(
     let target_existed = exists(proof, &target);
     env.note.note_write(Path::new(&target));
     let design_context = resolve_office_design_context(env.design, env.data_dir, args, &target, "", format, true)?;
-    let creation = Creation { target, file_kind, format: format.to_owned(), target_existed, design_context };
     let overwrite = args.get("overwrite") == Some(&Value::Bool(true));
+    let creation = Creation { target, file_kind, format: format.to_owned(), target_existed, overwrite, design_context };
     release_overwritten_session(env, tools.closer, &creation.target, overwrite).await?;
-    let created = |handle: SessionHandle, operations: Vec<Value>| Created { session: OpenedSession::fresh(handle), operations };
-    if format == "pdf" {
-        assert_create_target_available(&creation.target, target_existed, overwrite)?;
-        return Ok(created(create_pdf_session(env, tools, &creation, args)?, operations));
-    }
-    if !FORMATS.contains(&format) {
+    if format != "pdf" && !FORMATS.contains(&format) {
         return Err("Office create currently supports Word, Excel, PowerPoint, CSV, and TSV files".to_owned());
     }
     assert_create_target_available(&creation.target, target_existed, overwrite)?;
-    if let Some(existing) = env.registry.for_document(env.design.env, &creation.target) {
+    if format != "pdf"
+        && let Some(existing) = env.registry.for_document(env.design.env, &creation.target)
+    {
         return Ok(Created { session: OpenedSession::reused(existing), operations });
     }
+    let (handle, earlier) = create_document(env, tools, &creation, args, &mut operations).await?;
+    Ok(Created { session: OpenedSession::fresh(handle).in_place_of(earlier), operations })
+}
+
+/// The new document at the target, by the writer of its format and mode, and its session.
+async fn create_document<P: WriteProof, H: OfficeHost, C: SessionCloser>(
+    env: &SessionEnv<'_, P, H>,
+    tools: &CreateTools<'_, C>,
+    creation: &Creation,
+    args: &Value,
+    operations: &mut [Value],
+) -> Result<Made, String> {
+    let format = creation.format.as_str();
+    if format == "pdf" {
+        return create_pdf_session(env, tools, creation, args);
+    }
     if is_tabular_format(format) {
-        return Ok(created(create_tabular_session(env, &creation)?, operations));
+        return create_tabular_session(env, creation);
     }
     let mode = requested_mode(args.get("mode"));
     if mode == "attach" || mode == "live" {
         return Err("Office create requires visible, background, or portable mode".to_owned());
     }
     let selected = select_mode(env.host, Some(&Value::String(mode)), format, &creation.target).await?;
-    assert_office_operation_contracts(format, selected.backend.as_str(), &mut operations)?;
+    assert_office_operation_contracts(format, selected.backend.as_str(), operations)?;
     if selected.backend == Backend::MixdogOoxml {
-        return Ok(created(create_portable_ooxml_session(env, &creation)?, operations));
+        return create_portable_ooxml_session(env, creation);
     }
-    Ok(created(create_microsoft_office_session(env, &creation, args, selected.mode).await?, operations))
+    create_microsoft_office_session(env, creation, selected.mode).await
 }
 
 /// `createAuthoredSession(args, cwd, dataDir, target)`: a deck written by an authoring script already exists on disk; the session
@@ -494,6 +555,7 @@ pub async fn create_authored_session<P: WriteProof, H: OfficeHost>(env: &Session
         },
     );
     session.authored.authored = true;
+    session.written = fingerprint(env.design.lane, Path::new(target));
     mark_owned(&mut session);
     if selected.backend == Backend::MicrosoftOfficeCom {
         attach_microsoft_office(env.host, &mut session, Some(&file_kind), env.cancel).await?;
@@ -503,8 +565,8 @@ pub async fn create_authored_session<P: WriteProof, H: OfficeHost>(env: &Session
 
 /// The file half of `discardFailedOfficeSession`: a create whose own operations failed must not leave the empty file it just
 /// wrote (the obvious retry would hit "target already exists" and the caller would be stuck choosing between overwrite and
-/// delete). Only a file this call brought into being is removed; a session that was reused, or whose initial edit settled, keeps
-/// its file.
+/// delete). Only a file this call brought into being is removed, and only as the call left it; a session that was reused, or whose
+/// initial edit settled, keeps its file.
 pub fn remove_failed_create<P: mixdog_fsio::WriteProof>(proof: &P, created: &OpenedSession, initial_edit_settled: bool) {
     if created.reused || initial_edit_settled {
         return;
@@ -513,7 +575,7 @@ pub fn remove_failed_create<P: mixdog_fsio::WriteProof>(proof: &P, created: &Ope
         let session = lock(&created.handle);
         (session.created && session.created_new_file == Some(true), session.target.clone())
     };
-    if brought_into_being {
+    if brought_into_being && holds_own_file(proof, &created.handle) {
         // `rm(target, { force: true })`: a file that is already gone, or cannot be removed, is not an error.
         let _ = mixdog_fsio::remove_file(proof, &target);
     }

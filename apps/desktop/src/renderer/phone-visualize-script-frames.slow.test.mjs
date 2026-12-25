@@ -8,6 +8,7 @@ const HARNESS = `
   import { createRemotePageCache, createRemotePreviewApi, readRemoteVisualizePane } from './remote-file-preview';
   import { REMOTE_CONNECTION_READY_EVENT, remoteConnectionInterruptedError, setRemoteConnectionState } from './remote-connection-state';
   import { openSandboxedPagePreview } from './sandboxed-page-preview';
+  import './transcript-visualize-card';
   import { VisualizePane } from './VisualizePane';
   import { applyVisualizeEvent } from './visualize-store';
   const PAGE = 'cmp/index.html';

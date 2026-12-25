@@ -1,10 +1,11 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazyComponent } from './deferred-module';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { paneComposerRouteView } from './desktop-snapshot-store';
-import { HandoffQuestionsContext } from './agent-task-line';
+import { HandoffQuestionsContext } from './handoff-questions-context';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { useAgentChatSession, useDeletedBotSession } from './agent-chat-mode';
 import { t } from './i18n';
-import { AgentChatIntro } from './agent-chat-header';
+import { LazyAgentChatIntro as AgentChatIntro, preloadAgentChatModules } from './agent-chat-lazy';
 import { conversationKeyDownCapture } from './conversation-support';
 import { ConversationTranscript } from './conversation-pane-transcript';
 import { useConversationPaintHandoff } from './conversation-pane-paint-handoff';
@@ -28,11 +29,24 @@ import { useConversationViewport } from './use-conversation-viewport';
 import { useSteerActions } from './steer-actions';
 import { ComposerQueueTray } from './composer-queue-tray';
 import { ComposerTray } from './ComposerTray';
-import { MessageUndoProvider, useUndoLocked } from './message-undo';
+import { MessageUndoProvider, useUndoLocked } from './message-undo-context';
 import { useSessionEntry } from './transcript-list-reader-place';
-import { ConversationFindBar, isConversationFindChord, useConversationFind } from './ConversationFindBar';
+import { offerConversationFind } from './conversation-find-store';
 import { ConversationFindQueryContext } from './conversation-find-hint';
+import { usePaneKey } from './pane-key-context';
 import { useMobileRemoteSurface } from './mobile-surface';
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+const OWN_FIND = '.xterm, .monaco-editor, .rich-markdown';
+function isConversationFindChord(event: KeyboardEvent): boolean {
+  if (event.key.toLowerCase() !== 'f' || event.shiftKey || event.altKey || event.isComposing) return false;
+  if (!(IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return false;
+  const target = event.target as Partial<Element> | null;
+  return !target?.closest?.(OWN_FIND);
+}
+const LazyConversationFindHost = lazyComponent(() =>
+  import('./ConversationFindBar').then((module) => module.ConversationFindHost)
+);
 
 /** Whether `revision` is a new defined value in this commit: true until the commit that shows it has landed. A revision that
  *  goes away is no arrival. */
@@ -69,6 +83,9 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
   // approvals, paint handoff, prompt release (submission), timeline, quota.
   const routeSessionId = String(routeSnapshot.sessionId || '');
   const agentMode = useAgentChatSession(draftMode ? '' : routeSessionId);
+  useEffect(() => {
+    if (agentMode) preloadAgentChatModules();
+  }, [agentMode]);
   // A deleted bot's chat stays to read: no composer, cards or retries.
   const botDeleted = useDeletedBotSession(draftMode ? '' : routeSessionId);
   const readOnly = readOnlyView || botDeleted;
@@ -177,19 +194,17 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
     agentMode,
     historyStart: source.transcriptHistoryStart,
   });
-  const find = useConversationFind({
-    rows: timeline.transcriptRows,
-    sessionKey: transcriptSessionKey,
-    sessionId: draftMode ? '' : routeSessionId,
-    viewport: view.viewport,
-    pauseFollow: view.follow.pause,
-    toEnd: timeline.jumpToLatest,
-    older:
-      source.transcriptHasOlder === true
-        ? { load: timeline.loadOlderHistory, reading: Boolean(source.transcriptOlderReading) }
-        : null,
-    offered: surfaceVisible,
-  });
+  const paneKey = usePaneKey();
+  const [findOpenNonce, setFindOpenNonce] = useState(0);
+  const [findQuery, setFindQuery] = useState('');
+  const findMounted = findOpenNonce > 0;
+  useEffect(() => {
+    if (findMounted || !surfaceVisible || !paneKey) return undefined;
+    return offerConversationFind(paneKey, {
+      open: false,
+      toggle: () => setFindOpenNonce((n) => n + 1),
+    });
+  }, [findMounted, surfaceVisible, paneKey]);
   const caughtUp =
     phone && (rowsSnapshot.snapshotRevision !== undefined || rowsSnapshot.catchUpRevision !== undefined)
       ? `${rowsSnapshot.snapshotRevision}:${rowsSnapshot.catchUpRevision}`
@@ -258,7 +273,7 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
           if (isConversationFindChord(event.nativeEvent)) {
             event.preventDefault();
             event.stopPropagation();
-            find.openFind();
+            setFindOpenNonce((n) => n + 1);
             return;
           }
           conversationKeyDownCapture(event, {
@@ -268,9 +283,27 @@ export const Conversation = memo(function Conversation(props: ConversationProps)
           });
         }}
       >
-        {find.open && <ConversationFindBar find={find} docked={phone} />}
+        {findMounted && (
+          <LazyConversationFindHost
+            docked={phone}
+            openNonce={findOpenNonce}
+            onQueryChange={setFindQuery}
+            rows={timeline.transcriptRows}
+            sessionKey={transcriptSessionKey}
+            sessionId={draftMode ? '' : routeSessionId}
+            viewport={view.viewport}
+            pauseFollow={view.follow.pause}
+            toEnd={timeline.jumpToLatest}
+            older={
+              source.transcriptHasOlder === true
+                ? { load: timeline.loadOlderHistory, reading: Boolean(source.transcriptOlderReading) }
+                : null
+            }
+            offered={surfaceVisible}
+          />
+        )}
         <HandoffQuestionsContext.Provider value={handoffQuestionsContext}>
-          <ConversationFindQueryContext.Provider value={find.open ? find.query : ''}>
+          <ConversationFindQueryContext.Provider value={findQuery}>
             <TurnLoopContext.Provider value={turnLoop}>
               <TurnEndWorkContext.Provider value={turnEndWork}>
                 <TranscriptEnteringContext.Provider value={restoring ? 'restore' : timeline.transcriptEntering}>

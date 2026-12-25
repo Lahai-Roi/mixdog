@@ -16,7 +16,7 @@ import { t } from './i18n';
 import { useDockVisibilityMenu } from './dock-icon-visibility';
 import { isMobileRemoteSurface, useMobileRemoteSurface, useWideTouchRemoteSurface } from './mobile-surface';
 import { phoneDockEgoAction } from './phone-dock-switch';
-import { useEgoRemoteAdvertised } from './use-remote-browser-tabs';
+import { useEgoRemoteAdvertised } from './remote-browser-tab-watch';
 import { useSessionPanelShown, useSidePanelPlacement } from './pane-side-dock-hooks';
 import { useSessionRailSlot } from './session-rail-layout';
 import { setSessionPanelShown } from './side-panel-preferences';

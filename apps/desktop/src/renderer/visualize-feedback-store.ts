@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 import { isRemoteContentSurface } from './remote-conversation-privacy';
 import { holdsUnsentInput } from './unsent-input';
+import { registerVisualizeFeedbackBridge, VISUALIZE_FEEDBACK_STORAGE_KEY } from './visualize-feedback-bridge';
 import type { VisualizePaneKind, VisualizePaneView } from '../shared/visualize';
 import {
   formatVisualizeTime,
@@ -249,7 +250,7 @@ export interface VisualizeFeedback {
 
 const EMPTY: VisualizeFeedback = Object.freeze({ pins: [], choices: [], tweaks: [] }) as VisualizeFeedback;
 
-const STORAGE_KEY = 'mixdog:visualize-feedback:v1';
+const STORAGE_KEY = VISUALIZE_FEEDBACK_STORAGE_KEY;
 
 function storedFeedback(): Map<string, VisualizeFeedback> {
   if (isRemoteContentSurface()) return new Map();
@@ -707,3 +708,10 @@ export function visualizeFeedbackPrompt(
   lines.push('</visualize_feedback>');
   return { text: lines.join('\n'), display: display.join('\n'), images };
 }
+
+registerVisualizeFeedbackBridge({
+  getFor: visualizeFeedbackFor,
+  subscribe,
+  consume: consumeVisualizeFeedback,
+  prompt: visualizeFeedbackPrompt,
+});

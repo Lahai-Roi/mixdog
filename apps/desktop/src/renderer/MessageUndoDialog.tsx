@@ -14,30 +14,11 @@ import type {
 import { t } from './i18n';
 import type { UndoFailure } from './message-undo';
 import { containDialogTab, PaneDialogLayer } from './sidebar-dialog';
+import { changeOriginLabel } from './turn-changes-model';
 import './desktop/message-undo.css';
 
-const FILE_REASON: Record<DesktopUndoFileReason, string> = {
-  recordMissing: 'No record of this change was kept',
-  reviewUnsealed: 'The change record is still being written',
-  reviewStateUnknown: 'The change record could not be read',
-  outsideRoot: 'Outside the workspace',
-  binaryOrOversized: 'Binary or too large to restore',
-  changedByUser: 'Changed after the agent edited it',
-  patchMismatch: 'Its contents no longer match the change',
-  renameDestinationExists: 'A file already has its earlier name',
-  missingFingerprint: 'Its earlier state was not recorded',
-  inherited: 'Changed in an earlier session',
-  rootUnavailable: 'The workspace folder is not available',
-  rootMismatch: 'The workspace folder is a different one',
-  unsupportedFilesystem: 'This filesystem does not support safe file restore',
-  unsafeReplacement: 'Restoring it would overwrite other content',
-  invalidOperation: 'The recorded change is not valid',
-};
-
-/** Why a file cannot be reverted, in one line. */
-export function fileReasonText(reason: DesktopUndoFileReason): string {
-  return t(FILE_REASON[reason]);
-}
+import { fileReasonText, notCoveredLines } from './message-undo-text';
+export { fileReasonText, notCoveredLines };
 
 /** A file's or turn's state in the preview, as a tag of a few words. */
 const FILE_TAG: Record<DesktopUndoFileReason, string> = {
@@ -81,17 +62,6 @@ const NOT_COVERED_TAG: Record<
   commandChanges: { sharedFolder: 'Shared-folder command changes' },
 };
 
-const NOT_COVERED: Record<DesktopUndoNotCoveredScope['scope'], Record<DesktopUndoNotCoveredScope['reason'], string>> = {
-  commandChanges: {
-    sharedFolder: 'Command changes in a folder shared with another session were not tracked and are not undone.',
-  },
-};
-
-/** What an undo did not reach because it was never recorded, one line per kind. */
-export function notCoveredLines(scopes: readonly DesktopUndoNotCoveredScope[] | undefined): string[] {
-  return [...new Set((scopes ?? []).map((entry) => t(NOT_COVERED[entry.scope][entry.reason])))];
-}
-
 /** The only obstacles restoring hand-edited files can overcome; any other reason keeps the files choice closed. */
 const FORCEABLE_REASONS: ReadonlySet<DesktopUndoChoiceReason> = new Set([
   'someFilesNotRevertable',
@@ -107,7 +77,17 @@ type DetailLine = { text: string; tag?: string };
 function fileTag(file: DesktopUndoTurnFile): string | undefined {
   if (file.state === 'alreadyReverted') return t('Already reverted');
   if (file.state === 'notRevertable') return file.reason ? t(FILE_TAG[file.reason]) : t('Cannot be reverted');
-  return undefined;
+  return changeOriginLabel(file);
+}
+
+/** The files the undo takes back whose change the agent's edits do not account for, counted by what is known of it. */
+function originCounts(files: readonly DesktopUndoTurnFile[]): [label: string, count: number][] {
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const label = file.state === 'revertable' ? changeOriginLabel(file) : undefined;
+    if (label) counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts];
 }
 
 /** A turn's reason when it covers the whole turn: the core also copies a file's own refusal onto its turn. */
@@ -216,6 +196,7 @@ export function MessageUndoDialog({
     return { kept: [t('Cannot be reverted'), ...blockedTags].join(' · ') };
   };
   const filesRow = preview ? filesValue() : undefined;
+  const origins = preview && filesGo ? originCounts(preview.files) : [];
   const excluded = [
     ...new Set((preview?.notCoveredScopes ?? []).map((entry) => t(NOT_COVERED_TAG[entry.scope][entry.reason]))),
   ];
@@ -287,6 +268,12 @@ export function MessageUndoDialog({
                     {filesRow?.kept && <span className="message-undo-kept">{filesRow.kept}</span>}
                   </dd>
                 </div>
+                {origins.map(([label, count]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>{t('{{count}} reverted', { count })}</dd>
+                  </div>
+                ))}
                 {excluded.length > 0 && (
                   <div>
                     <dt>{t('Excluded')}</dt>

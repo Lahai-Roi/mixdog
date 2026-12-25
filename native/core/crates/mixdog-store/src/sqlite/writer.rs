@@ -338,10 +338,40 @@ pub(super) enum Command {
         work: RepairWork,
         ack: RepairAck,
     },
+    /// Immediate catalog view validation against the writer connection's `PRAGMA data_version`.
+    CatalogCheck {
+        ack: CatalogCheckAck,
+    },
+    /// Publishes a freshly loaded `CatalogState` if neither `data_version` nor `commit_gen` moved.
+    CatalogPublish {
+        expected_dv: i64,
+        expected_gen: u64,
+        state: Box<super::catalog_view::CatalogState>,
+        ack: oneshot::Sender<()>,
+    },
     /// The writer finishes the work already accepted ahead of this marker and then exits (last-handle drop).
     Drain,
     /// The writer stops at once and closes its connection ([`SqliteStore::close`]).
     Close,
+}
+
+/// Reply channel for [`Command::CatalogCheck`], supporting both async and sync callers without blocking Tokio.
+pub(super) enum CatalogCheckAck {
+    Async(oneshot::Sender<Result<(bool, i64, u64), DbError>>),
+    Sync(std::sync::mpsc::SyncSender<Result<(bool, i64, u64), DbError>>),
+}
+
+impl CatalogCheckAck {
+    fn send(self, value: Result<(bool, i64, u64), DbError>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(value);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(value);
+            }
+        }
+    }
 }
 
 /// What is left of one writer transaction (SPEC R31): room is taken before the rows are written.
@@ -554,11 +584,19 @@ pub(super) enum Placed {
     Behind(FramePos),
 }
 
-pub(super) fn placed(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame) -> rusqlite::Result<Placed> {
-    let cursor = tx
-        .prepare_cached(PROJECTED_SQL)?
-        .query_row([session], |r| Ok(FramePos { ordinal: r.get::<_, i64>(0)? as u64, file_no: r.get(1)?, offset: r.get::<_, i64>(2)? as u64 }))
-        .optional()?;
+pub(super) fn placed_hot(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame, hot: &mut super::hot::WriterHotState) -> rusqlite::Result<Placed> {
+    let cursor = if let Some(c) = hot.session(session).and_then(|s| s.cursor) {
+        Some(c)
+    } else {
+        let fetched = tx
+            .prepare_cached(PROJECTED_SQL)?
+            .query_row([session], |r| Ok(FramePos { ordinal: r.get::<_, i64>(0)? as u64, file_no: r.get(1)?, offset: r.get::<_, i64>(2)? as u64 }))
+            .optional()?;
+        if let Some(c) = fetched {
+            hot.session_mut(session).cursor = Some(c);
+        }
+        fetched
+    };
     Ok(match cursor {
         None => Placed::Next,
         Some(FramePos { file_no: 0, offset: 0, .. }) if matches!(frame.kind, FrameKind::Session { .. }) => Placed::Next,
@@ -567,6 +605,23 @@ pub(super) fn placed(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame
         Some(cursor) if frame.pos.ordinal < cursor.ordinal => Placed::Behind(cursor),
         Some(_) => Placed::Next,
     })
+}
+
+/// Writes a session's deferred cursor ahead of its row: `hot` holds the row as it now is, and `refresh` names the session, whose
+/// row write may find nothing left to change.
+fn flush_cursor(
+    tx: &Transaction<'_>,
+    hot: &mut super::hot::WriterHotState,
+    session: &str,
+    patch: &apply::CursorPatch,
+    refresh: &mut Vec<String>,
+) -> rusqlite::Result<()> {
+    patch.flush(tx, session)?;
+    if tx.changes() > 0 {
+        hot.cursor_flushed(session, patch);
+    }
+    refresh.push(session.to_owned());
+    Ok(())
 }
 
 /// What an append transaction was doing when it failed: whose failure it is ([`Writer::append_transaction`]).
@@ -694,7 +749,8 @@ pub(super) fn whole_on(
 /// One bounded step of purging `session`'s index rows: at most `rows` deletions, its fork edge (one per child) and
 /// catalog row counted, those two last. `true` once the catalog row is gone. With `keep_edge` (the purge that starts a
 /// replay of the session's log) the fork edge stays, so the base it names is at no moment a session nothing forks from.
-pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, rows: usize) -> rusqlite::Result<bool> {
+/// One bounded step of deleting `session`'s child rows (`PURGE_TABLES` + optional `fork_edges`); `true` when all child rows are gone.
+fn purge_children_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, rows: usize) -> rusqlite::Result<bool> {
     let mut budget = rows;
     for (table, key) in PURGE_TABLES {
         let sql = format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE session = ?1 LIMIT ?2)");
@@ -708,6 +764,13 @@ pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, 
         if budget == 0 {
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, rows: usize) -> rusqlite::Result<bool> {
+    if !purge_children_slice(tx, session, keep_edge, rows)? {
+        return Ok(false);
     }
     tx.prepare_cached("DELETE FROM sessions WHERE id = ?1")?.execute([session])?;
     Ok(true)
@@ -741,7 +804,7 @@ pub(super) fn apply_small(
             acks.push(ack);
         }
         Command::Delete { session, ack } => {
-            tx.prepare_cached("UPDATE sessions SET deleted = 1, dirty = 0 WHERE id = ?1")?.execute([&session])?;
+            tx.prepare_cached("UPDATE sessions SET deleted = 1, dirty = 0 WHERE id = ?1 AND (deleted = 0 OR dirty = 1)")?.execute([&session])?;
             acks.push(ack);
         }
         Command::Labels { labels, ack } => {
@@ -832,7 +895,9 @@ pub(super) fn apply_small(
             tx.busy_timeout(wait)?;
             acks.push(ack);
         }
-        Command::Close | Command::Drain => unreachable!("the writer stops or drains before it queues a control command"),
+        Command::Close | Command::Drain | Command::CatalogCheck { .. } | Command::CatalogPublish { .. } => {
+            unreachable!("handled directly by writer loop")
+        }
         Command::Upsert { .. } | Command::Project { .. } | Command::Retire { .. } | Command::Purge { .. } | Command::Repair { .. } => {
             unreachable!("queued separately")
         }
@@ -886,6 +951,12 @@ pub(super) struct Writer {
     pub(super) archive_reads: Arc<std::sync::atomic::AtomicU64>,
     /// The answers of the last append transaction, sent once [`Self::run`] took what arrived before them.
     pub(super) answers: Vec<(Ack, Result<(), DbError>)>,
+    /// Shared in-memory catalog view updated incrementally after each commit.
+    pub(super) catalog: super::catalog_view::SharedCatalog,
+    /// Monotonic count of transactions committed by this writer connection.
+    pub(super) commit_gen: u64,
+    /// `PRAGMA data_version`-validated per-session & sidecar-table hot state for zero-read-back writes.
+    pub(super) hot: super::hot::WriterHotState,
 }
 
 pub(super) const LABELS_KEY: &str = "ui:placeholder_labels";
@@ -926,6 +997,7 @@ impl Writer {
         };
         let refold: bool = conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [REFOLD_JOB], |_| Ok(())).optional()?.is_some();
         let views: bool = conn.query_row("SELECT 1 FROM message_views WHERE state = 'pending' LIMIT 1", [], |_| Ok(())).optional()?.is_some();
+        let dv: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
         Ok(Writer {
             conn,
             labels,
@@ -951,7 +1023,98 @@ impl Writer {
             sink: RowSinkCell::default(),
             archive: ArchiveCell::default(),
             answers: Vec::new(),
+            catalog: super::catalog_view::SharedCatalog::default(),
+            commit_gen: 0,
+            hot: super::hot::WriterHotState::with_pending_views(dv, views),
         })
+    }
+
+    pub(super) fn handle_catalog_check(&mut self, ack: CatalogCheckAck) {
+        let dv: rusqlite::Result<i64> = self.conn.pragma_query_value(None, "data_version", |r| r.get(0));
+        match dv {
+            Ok(dv) => {
+                let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cat.loaded && cat.writer_data_version != dv {
+                    cat.invalidate(self.commit_gen);
+                }
+                let valid = cat.loaded && cat.writer_data_version == dv && cat.commit_gen == self.commit_gen;
+                ack.send(Ok((valid, dv, self.commit_gen)));
+            }
+            Err(e) => {
+                ack.send(Err(DbError::Sqlite(e)));
+            }
+        }
+    }
+
+    pub(super) fn handle_catalog_publish(
+        &mut self,
+        expected_dv: i64,
+        expected_gen: u64,
+        state: Box<super::catalog_view::CatalogState>,
+        ack: oneshot::Sender<()>,
+    ) {
+        if let Ok(dv) = self.conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0))
+            && dv == expected_dv
+            && self.commit_gen == expected_gen
+        {
+            let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cat = *state;
+        }
+        let _ = ack.send(());
+    }
+
+    fn note_catalog_direct(&mut self, direct_rows: Vec<super::catalog_view::RawSessionRow>, sql_refresh_ids: &[String]) {
+        self.commit_gen += 1;
+        let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cat.loaded {
+            cat.commit_gen = self.commit_gen;
+            return;
+        }
+        match self.conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0)) {
+            Ok(dv) if dv == cat.writer_data_version => {
+                if !direct_rows.is_empty() {
+                    cat.apply_direct(direct_rows, self.hot.worker_meta(), self.commit_gen);
+                }
+                if !sql_refresh_ids.is_empty() && cat.loaded {
+                    cat.refresh_ids(&self.conn, sql_refresh_ids, self.commit_gen);
+                } else {
+                    cat.commit_gen = self.commit_gen;
+                }
+            }
+            _ => cat.invalidate(self.commit_gen),
+        }
+    }
+
+    fn note_catalog_ids(&mut self, ids: &[String]) {
+        self.commit_gen += 1;
+        let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cat.loaded {
+            cat.commit_gen = self.commit_gen;
+            return;
+        }
+        match self.conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0)) {
+            Ok(dv) if dv == cat.writer_data_version => cat.refresh_ids(&self.conn, ids, self.commit_gen),
+            _ => cat.invalidate(self.commit_gen),
+        }
+    }
+
+    fn note_catalog_noop(&mut self) {
+        self.commit_gen += 1;
+        let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cat.loaded {
+            cat.commit_gen = self.commit_gen;
+            return;
+        }
+        match self.conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0)) {
+            Ok(dv) if dv == cat.writer_data_version => cat.commit_gen = self.commit_gen,
+            _ => cat.invalidate(self.commit_gen),
+        }
+    }
+
+    fn note_catalog_invalidate(&mut self) {
+        self.commit_gen += 1;
+        let mut cat = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cat.invalidate(self.commit_gen);
     }
 
     pub(super) fn answer(&mut self) {
@@ -972,6 +1135,8 @@ impl Writer {
         self.seq += 1;
         let seq = self.seq;
         match cmd {
+            Command::CatalogCheck { ack } => self.handle_catalog_check(ack),
+            Command::CatalogPublish { expected_dv, expected_gen, state, ack } => self.handle_catalog_publish(expected_dv, expected_gen, state, ack),
             // Queued behind what the serving core writes ([`Self::dispatch`]): every request that names its session waits at
             // the gate until that session's repair is done, so nothing else reads its rows meanwhile.
             Command::Repair { work, ack } => self.repairs.push_back((work, ack)),
@@ -1023,6 +1188,8 @@ impl Writer {
                 let _ = ack.send(clear_debt(&self.conn, &session).map_err(|e| DbError::Write(e.to_string())));
             }
         }
+        self.hot.clear();
+        self.note_catalog_invalidate();
     }
 
     /// A piece of work not done yet, back where it was taken from.
@@ -1364,14 +1531,36 @@ impl Writer {
         })();
         // A fork view over these rows settles in the maintenance steps.
         self.views = true;
+        self.hot.clear();
         rows.and_then(|()| truncate_wal(&self.conn))
     }
 
-    /// One bounded step of purging `session`'s index rows ([`purge_slice`]), in a transaction of its own.
+    /// One bounded step of purging `session`'s index rows ([`purge_slice`]). When `!keep_edge`
+    /// (session dir already unlinked), runs `DELETE FROM sessions` in autocommit after child rows commit
+    /// so SQLite does not materialize a statement subjournal for trigger-driven FTS5/worker_rev updates.
     pub(super) fn purge_rows(&mut self, session: &str, keep_edge: bool) -> rusqlite::Result<bool> {
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let done = purge_slice(&tx, session, keep_edge, self.step_rows)?;
-        tx.commit()?;
+        let done = if keep_edge {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let done = purge_slice(&tx, session, true, self.step_rows)?;
+            tx.commit()?;
+            done
+        } else {
+            let children_done = {
+                let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let done = purge_children_slice(&tx, session, false, self.step_rows)?;
+                tx.commit()?;
+                done
+            };
+            if children_done {
+                self.conn.prepare_cached("DELETE FROM sessions WHERE id = ?1")?.execute([session])?;
+                true
+            } else {
+                false
+            }
+        };
+        self.hot.drop_session(session);
+        self.hot.invalidate_worker_meta();
+        self.hot.invalidate_table_sets();
         Ok(done)
     }
 
@@ -1412,6 +1601,7 @@ impl Writer {
             }
         }
         tx.commit()?;
+        self.hot.clear();
         Ok(())
     }
 
@@ -1511,12 +1701,18 @@ impl Writer {
         let session = session.clone();
         let step = self.purge_rows(&session, false);
         match step {
-            Ok(false) => {}
+            Ok(false) => {
+                self.note_catalog_ids(std::slice::from_ref(&session));
+            }
             Ok(true) => {
                 let (session, ack) = self.purges.pop_front().expect("front");
-                let _ = ack.send(forget_keys(&self.conn, &session).map_err(|e| DbError::Write(e.to_string())));
+                let res = forget_keys(&self.conn, &session).map_err(|e| DbError::Write(e.to_string()));
+                self.note_catalog_ids(std::slice::from_ref(&session));
+                let _ = ack.send(res);
             }
             Err(e) => {
+                self.hot.clear();
+                self.note_catalog_invalidate();
                 let (_, ack) = self.purges.pop_front().expect("front");
                 let _ = ack.send(Err(DbError::Write(e.to_string())));
             }
@@ -1525,8 +1721,9 @@ impl Writer {
 
     /// One bounded step of the pending fork views; a finished view rebuilds its row.
     pub(super) fn view_step(&mut self) {
-        let step = (|| -> rusqlite::Result<crate::message_index::Step> {
+        let step = (|| -> rusqlite::Result<(crate::message_index::Step, bool)> {
             let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            self.hot.sync_tx(&tx)?;
             let step = crate::message_index::view_step(&tx, self.step_rows)?;
             if let crate::message_index::Step::Done(session) = &step
                 && !self.waiting.contains_key(session)
@@ -1534,12 +1731,23 @@ impl Writer {
                 // The head was lost with a restart: the reconcile re-derives the row.
                 tx.prepare_cached("UPDATE sessions SET dirty = 1 WHERE id = ?1")?.execute([session])?;
             }
+            let any_pending = match &step {
+                crate::message_index::Step::Progress => true,
+                crate::message_index::Step::Idle | crate::message_index::Step::Done(_) => {
+                    tx.prepare_cached("SELECT 1 FROM message_views WHERE state = 'pending' LIMIT 1")?.exists([])?
+                }
+            };
             tx.commit()?;
-            Ok(step)
+            Ok((step, any_pending))
         })();
         match step {
-            Ok(crate::message_index::Step::Progress) => {}
-            Ok(crate::message_index::Step::Done(session)) => {
+            Ok((crate::message_index::Step::Progress, any_pending)) => {
+                self.hot.has_pending_views = Some(any_pending);
+            }
+            Ok((crate::message_index::Step::Done(session), any_pending)) => {
+                self.hot.drop_session(&session);
+                self.hot.has_pending_views = Some(any_pending);
+                self.note_catalog_ids(std::slice::from_ref(&session));
                 if let Some((head, seq)) = self.waiting.remove(&session) {
                     // A newer head queued meanwhile wins. The head keeps its arrival order, so a projection of the session
                     // queued after it (whose head is newer) still replaces it, and does not hold its row back.
@@ -1547,7 +1755,8 @@ impl Writer {
                 }
             }
             // Idle, or failed: new work re-arms it.
-            Ok(crate::message_index::Step::Idle) => {
+            Ok((crate::message_index::Step::Idle, any_pending)) => {
+                self.hot.has_pending_views = Some(any_pending);
                 self.views = false;
                 // No view can be advanced: a retirement whose row waits for one is not completed in this process. It is
                 // refused now, its mark left.
@@ -1556,6 +1765,8 @@ impl Writer {
             // View work stops until new work re-arms it, and no retirement is left waiting on it: each is refused, its
             // mark left, so its unload ends and the session can be opened again.
             Err(e) => {
+                self.hot.clear();
+                self.note_catalog_invalidate();
                 self.views = false;
                 self.refuse_waiting_retirements(&format!("failed to be computed ({e})"));
             }
@@ -1720,19 +1931,68 @@ impl Writer {
         let mut raised: Vec<(String, Stood)> = Vec::new();
         // and the rows it wrote.
         let mut wrote: Vec<WrittenRow> = Vec::new();
+        let mut direct_rows: HashMap<String, super::catalog_view::RawSessionRow> = HashMap::new();
+        let mut sql_refresh_ids: Vec<String> = Vec::new();
+        let mut invalidate_catalog = false;
+        let mut views_touched = false;
         let result = (|| -> rusqlite::Result<()> {
             #[cfg(test)]
             reconcile_seam::append_fault(&self.seam, reconcile_seam::AppendFault::Begin)?;
             let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            self.hot.sync_tx(&tx)?;
             failing = Failing::Small;
             // Small commands (dirty marks, status): one row each.
             while rows < self.append_rows
                 && let Some(cmd) = self.small.pop_front()
             {
+                match &cmd {
+                    Command::MarkDirty { session, .. } | Command::Status { session, .. } => {
+                        self.hot.drop_session(session);
+                        sql_refresh_ids.push(session.clone());
+                    }
+                    Command::Delete { session, .. } | Command::Arrived { session, .. } | Command::Release { session, .. } => {
+                        self.hot.drop_session(session);
+                        self.hot.invalidate_worker_meta();
+                        sql_refresh_ids.push(session.clone());
+                    }
+                    Command::Archive { sessions, .. } => {
+                        for s in sessions {
+                            self.hot.drop_session(s);
+                        }
+                        sql_refresh_ids.extend(sessions.iter().cloned());
+                    }
+                    // It replaces the whole set: the sessions that leave it, which it does not name, are read again too.
+                    Command::Withhold { .. } => {
+                        self.hot.clear_rows();
+                        self.hot.invalidate_worker_meta();
+                        invalidate_catalog = true;
+                    }
+                    Command::Pending { sessions, .. } => {
+                        self.hot.clear();
+                        sql_refresh_ids.extend(sessions.iter().map(|(h, _)| h.session.clone()));
+                    }
+                    Command::Labels { .. } => {
+                        self.hot.clear_rows();
+                        invalidate_catalog = true;
+                    }
+                    Command::OffloadScan { .. } => {
+                        self.hot.invalidate_offload_known_null();
+                    }
+                    Command::BackfillAcpSessions { .. } => {
+                        self.hot.clear_acp(None);
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    Command::ClearAcpSessions { session, .. } => {
+                        self.hot.clear_acp(session.as_deref());
+                    }
+                    _ => {}
+                }
                 rows += 1;
                 let out = SmallOut { acks: &mut acks, refused: &mut refused, edges: &mut edges };
                 apply_small(&tx, cmd, &env, &mut self.labels, &mut self.refold, out)?;
             }
+            // Defer `sessions` cursor column updates across frames so `frame_tail` + `write_row` merge into one UPDATE.
+            let mut deferred_cursors: HashMap<String, apply::CursorPatch> = HashMap::new();
             // Projections in arrival order, frame by frame. A projection is answered once its catalog row is written, so past
             // the transaction's first frame (not held back, so a frame larger than the room the rows leave still goes in) a
             // frame goes in only while the rows still fit after it: one per session with a row to write, and this projection's.
@@ -1748,12 +2008,16 @@ impl Writer {
                     && pending.hole.is_none()
                     && let Some(frame) = pending.projection.frames.first()
                 {
-                    match placed(&tx, &pending.projection.session, frame)? {
+                    if let Some(patch) = deferred_cursors.remove(&pending.projection.session) {
+                        flush_cursor(&tx, &mut self.hot, &pending.projection.session, &patch, &mut sql_refresh_ids)?;
+                    }
+                    match placed_hot(&tx, &pending.projection.session, frame, &mut self.hot)? {
                         Placed::Next => {}
                         Placed::Past(cursor) => {
                             tx.prepare_cached("INSERT INTO meta (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING")?
                                 .execute([hole_key(&pending.projection.session)])?;
                             pending.hole = Some(cursor);
+                            self.hot.session_mut(&pending.projection.session).cursor = None;
                         }
                         // The index holds these frames already (another process's start projected them from the log):
                         // they are not written a second time.
@@ -1771,7 +2035,30 @@ impl Writer {
                     }
                     first = false;
                     reached = done_projections + 1;
-                    let (used, complete) = apply_frame(&tx, &pending.projection.session, frame, budget, self.append_rows)?;
+                    if matches!(frame.kind, FrameKind::Session { base: Some(_) } | FrameKind::Rewind { .. }) {
+                        views_touched = true;
+                        // The view it opens is taken at its base's cursor as the row holds it.
+                        for (session, patch) in deferred_cursors.drain() {
+                            flush_cursor(&tx, &mut self.hot, &session, &patch, &mut sql_refresh_ids)?;
+                        }
+                        self.hot.has_pending_views = Some(true);
+                        sql_refresh_ids.push(pending.projection.session.clone());
+                    }
+                    let (used, complete) = if pending.hole.is_some() {
+                        self.hot.drop_stats_and_epoch(&pending.projection.session);
+                        sql_refresh_ids.push(pending.projection.session.clone());
+                        apply::apply_frame_hot(&tx, &pending.projection.session, frame, budget, self.append_rows, None, None)?
+                    } else {
+                        apply::apply_frame_hot(
+                            &tx,
+                            &pending.projection.session,
+                            frame,
+                            budget,
+                            self.append_rows,
+                            Some(&mut deferred_cursors),
+                            Some(&mut self.hot),
+                        )?
+                    };
                     rows += used;
                     bytes += 64 * used;
                     if !complete {
@@ -1781,6 +2068,7 @@ impl Writer {
                         let (ordinal, file_no, offset) = pos_params(&cursor);
                         tx.prepare_cached("UPDATE sessions SET projected_file_no = ?2, projected_offset = ?3, projected_ordinal = ?4 WHERE id = ?1")?
                             .execute(params![pending.projection.session, file_no, offset, ordinal])?;
+                        self.hot.file_reached(&pending.projection.session, frame.pos.file_no);
                     }
                     pending.next += 1;
                 }
@@ -1831,12 +2119,22 @@ impl Writer {
                 rows += 1;
                 #[cfg(test)]
                 reconcile_seam::append_fault(&self.seam, reconcile_seam::AppendFault::RowAt(place))?;
+                let mut cursor_patch = deferred_cursors.remove(&id);
                 if let Some(retiring) = &row.retiring {
+                    if let Some(patch) = cursor_patch.take() {
+                        flush_cursor(&tx, &mut self.hot, &id, &patch, &mut sql_refresh_ids)?;
+                    }
                     row.refusal = retire_refusal(&tx, &id, retiring)?;
                     // A row that waits for a fork view no step of this process can run (its base is behind the fork point,
                     // holed, or waits itself) is not waited for: the retirement is refused now, and the mark stays.
-                    if row.refusal.is_none() && crate::message_index::has_pending_view(&tx, &id)? && !crate::message_index::view_runnable(&tx, &id)? {
-                        row.refusal = Some(format!("{id}: its row waits for a fork view that cannot be computed before the next start"));
+                    if row.refusal.is_none() && self.hot.ensure_has_pending_views(&tx)? && crate::message_index::has_pending_view(&tx, &id)? {
+                        // Whether a step can run it is decided by its bases' cursors, this transaction's among them.
+                        for (session, patch) in deferred_cursors.drain() {
+                            flush_cursor(&tx, &mut self.hot, &session, &patch, &mut sql_refresh_ids)?;
+                        }
+                        if !crate::message_index::view_runnable(&tx, &id)? {
+                            row.refusal = Some(format!("{id}: its row waits for a fork view that cannot be computed before the next start"));
+                        }
                     }
                 }
                 let dirty = if row.retiring.is_some() && row.refusal.is_none() { DirtyMark::Clear } else { row.upsert.1 };
@@ -1844,9 +2142,16 @@ impl Writer {
                 if dirty != DirtyMark::Keep {
                     tx.prepare_cached("DELETE FROM meta WHERE key = ?1")?.execute([mark_key(&id)])?;
                 }
-                let (written, edge) = upsert_edge(&tx, &row.upsert.0, dirty, &self.labels, watch, archive.as_deref())?;
+                let (written, edge, raw_row) =
+                    catalog::upsert_edge_hot(&tx, &row.upsert.0, dirty, &self.labels, watch, archive.as_deref(), cursor_patch, Some(&mut self.hot))?;
                 edges.extend(edge);
                 row.written = written;
+                if let Some(raw) = raw_row {
+                    direct_rows.insert(id.clone(), raw);
+                } else if written == 0 {
+                    // Pending fork view left row unwritten (only cursor/sidecars flushed); keep catalog synced if needed.
+                    sql_refresh_ids.push(id.clone());
+                }
                 // The row waits for its fork view, which the next steps compute: the retirement waits with it, its mark
                 // kept until then.
                 if let Some(retiring) = &row.retiring
@@ -1857,6 +2162,10 @@ impl Writer {
                         .execute(params![mark_key(&id), retiring.retirement.activation.to_string()])?;
                 }
                 bytes += written;
+            }
+            for (session, patch) in deferred_cursors {
+                flush_cursor(&tx, &mut self.hot, &session, &patch, &mut sql_refresh_ids)?;
+                direct_rows.remove(&session);
             }
             if let Some(sink) = self.sink.get().filter(|_| !edges.is_empty()) {
                 sink.writing(edges.len());
@@ -1893,6 +2202,19 @@ impl Writer {
             self.trace("locked", "", 0);
         }
         let finished: Vec<Pending> = if result.is_ok() {
+            if invalidate_catalog {
+                self.note_catalog_invalidate();
+            } else {
+                sql_refresh_ids.retain(|id| !direct_rows.contains_key(id));
+                sql_refresh_ids.sort();
+                sql_refresh_ids.dedup();
+                let direct: Vec<super::catalog_view::RawSessionRow> = direct_rows.into_values().collect();
+                if !direct.is_empty() || !sql_refresh_ids.is_empty() {
+                    self.note_catalog_direct(direct, &sql_refresh_ids);
+                } else {
+                    self.note_catalog_noop();
+                }
+            }
             for (at, older) in retired {
                 if let Some(older) = older {
                     refused.push((older.ack, format!("{}: retired again before its row was written", self.projections[at].projection.session)));
@@ -1912,6 +2234,8 @@ impl Writer {
             }
             self.projections.drain(..done_projections).collect()
         } else {
+            // Transaction rolled back: clear in-memory hot state so no uncommitted mutation survives.
+            self.hot.clear();
             // Nothing of the transaction is in. What it failed on is lost to the index: the session it was writing; when
             // the commit failed, every session it held; when it did not begin for a reason other than a lock, everything
             // queued. Each failure so takes its work off the queue, and the next transaction is another. Everything else
@@ -1989,7 +2313,7 @@ impl Writer {
         }
         if result.is_ok() {
             self.waiting.extend(waiting);
-            self.views |= advanced;
+            self.views |= views_touched || (advanced && self.hot.has_pending_views != Some(false));
             // Durable: the sink may read the rows back.
             if let Some(sink) = self.sink.get() {
                 for edge in edges {
@@ -2028,5 +2352,7 @@ impl Writer {
         if matches!(result, Ok(true)) || (draining && result.is_err()) {
             self.refold = false;
         }
+        self.hot.clear();
+        self.note_catalog_invalidate();
     }
 }

@@ -210,11 +210,196 @@ async fn a_dropped_account_recovers_on_call_and_on_reconcile() {
     assert!(same_namespace);
 }
 
+/// A connector restarted while its accounts were all away comes back by the next call, which asks the accounts first. Before,
+/// it was asked alone, answered from how the accounts had failed, and stayed down until the user reconnected it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_approved_account_replaced_under_the_same_name_cannot_receive_the_send() {
+async fn a_connector_whose_accounts_were_all_away_comes_back_by_a_call() {
+    use mixdog_core_api::domain::tool::{ConnectorAccountBinding, ToolPart};
+    use mixdog_mcp::server::ServerState;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (down, counted) = (dir.path().join("down"), dir.path().join("starts"));
+    let starts = || std::fs::read_to_string(&counted).unwrap_or_default().lines().count();
+    let hub = account_hub(dir.path());
+    let mut account = mock_account("gmail", "one");
+    account["env"]["MOCK_DOWN_WHILE"] = json!(down);
+    account["env"]["MOCK_STARTS"] = json!(counted);
+    hub.apply(vec![accounts_config(vec![account])]);
+    let server = hub.server("gmail").unwrap();
+    wait_account(&server, |state| matches!(state, ServerState::Ready(_))).await;
+    std::fs::write(&down, "").unwrap();
+    let account = server.account_server("gmail").unwrap();
+    account.call_tool_settled("", "die_soon", json!({}), &CancellationToken::new(), None).await.unwrap();
+    wait_account(&account, |state| matches!(state, ServerState::Failed { .. })).await;
+    server.reconnect().await.unwrap_err();
+
+    let binding = ConnectorAccountBinding { name: "gmail".into(), id: "one".into() };
+    let name = "mcp__gmail__fixture_0";
+    let call = async || hub.tool(name).expect("its tools stay offered").call(&context(dir.path(), name, Some(binding.clone())), json!({})).await;
+    let away = call().await;
+    let asked = starts();
+    std::fs::remove_file(&down).unwrap();
+    let back = call().await;
+    hub.close_all().await;
+    assert!(away.unwrap_err().message_for_model.contains("reconnect also failed"));
+    assert_eq!(asked, 2, "a call asks the account once");
+    let parts = back.unwrap().parts;
+    assert!(matches!(&parts[..], [ToolPart::Text(text)] if text == "gmail\n(Gmail account: gmail)"), "{parts:?}");
+}
+
+pub(crate) fn context(
+    dir: &std::path::Path,
+    tool: &str,
+    account: Option<mixdog_core_api::domain::tool::ConnectorAccountBinding>,
+) -> mixdog_core_api::domain::tool::ToolContext {
     use mixdog_core_api::domain::common::AbsPath;
     use mixdog_core_api::domain::mock::{MockApprovalGate, MockFileService, MockProcessManager, MockProgress};
-    use mixdog_core_api::domain::tool::{CallOptions, ConnectorAccountBinding, SurfaceKind, ToolContext, ToolIo};
+    use mixdog_core_api::domain::tool::{CallOptions, SurfaceKind, ToolContext, ToolIo};
+
+    let tokens = mixdog_rt::testing::tokens();
+    ToolContext {
+        call_id: "send".into(),
+        thread_id: "conversation".into(),
+        turn_id: "turn".into(),
+        tool: tool.into(),
+        cwd: AbsPath::new(dir.to_path_buf()).unwrap(),
+        surface: SurfaceKind::Lead,
+        cancel: tokio_util::sync::CancellationToken::new(),
+        deadline: None,
+        progress: Arc::new(MockProgress::default()),
+        io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
+        approvals: Arc::new(MockApprovalGate::default()),
+        files: Arc::new(MockFileService::default()),
+        processes: Arc::new(MockProcessManager::default()),
+        options: CallOptions { connector_account: account, ..Default::default() },
+        review: None,
+    }
+}
+
+/// The card of a call is shown before the user decides: it asks the account the call names and leaves the one used last as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_asks_the_named_account_and_does_not_make_it_the_one_used_last() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    use mixdog_mcp::server::ServerState;
+    use mixdog_tools::policy::{CardEnricher, OutboundCard};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = account_hub(dir.path());
+    let accounts = ["gmail", "gmail-2"].map(|name| {
+        let mut account = mock_account(name, name);
+        let body = json!({"account": format!("{name}@example.com"), "emails": [{"from": "Bob"}]}).to_string();
+        account["env"]["MOCK_DESCRIBE_RESULT"] = json!(json!({"content": [{"type": "text", "text": body}]}).to_string());
+        account
+    });
+    hub.apply(vec![accounts_config(accounts.to_vec())]);
+    let server = hub.server("gmail").unwrap();
+    wait_account(&server, |state| matches!(state, ServerState::Ready(_))).await;
+    wait_account(&server.account_server("gmail-2").unwrap(), |state| matches!(state, ServerState::Ready(_))).await;
+    let args = json!({"ids": ["1"], "account": "gmail-2"});
+    let mut card = OutboundCard::build("mcp__gmail__trash_emails", &args, ActionKind::Trash);
+    mixdog_mcp::policy::GmailCardEnricher::new(Arc::clone(&hub)).enrich(None, "mcp__gmail__trash_emails", &args, &mut card).await;
+    let next = hub.resolve_tool_account("mcp__gmail__fixture_0", &json!({}), "conversation").await.unwrap().unwrap();
+    let asked = server.account_server("gmail-2").unwrap();
+    let asked = asked.call_tool_settled("", "describe_args", json!({}), &tokio_util::sync::CancellationToken::new(), None).await.unwrap();
+    hub.close_all().await;
+    assert_eq!(asked["content"][0]["text"], r#"{"ids":["1"]}"#, "the named account was asked");
+    assert_eq!(next.name, "gmail");
+}
+
+/// The card shows who wrote what whether the connector is one server or a group of one or more accounts, whose answers also name
+/// the account to the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_shows_sender_and_subject_from_one_account_and_from_a_group() {
+    use mixdog_core_api::domain::approval::ActionKind;
+    use mixdog_mcp::server::ServerState;
+    use mixdog_tools::policy::{CardEnricher, OutboundCard};
+    use serde_json::json;
+
+    let emails = json!([
+        {"from": "김하나", "subject": "회의 자료 보내드립니다", "date": "2026-01-02T10:00:00Z"},
+        {"from": "Bob", "subject": "Re: 견적서 (수정본)"},
+        {"from": "이둘", "subject": "점심 약속"}
+    ]);
+    let account = |name: &str| {
+        let mut account = mock_account(name, name);
+        let body = json!({"account": format!("{name}@example.com"), "emails": emails}).to_string();
+        account["env"]["MOCK_DESCRIBE_RESULT"] = json!(json!({"content": [{"type": "text", "text": body}]}).to_string());
+        account
+    };
+    let mut own = account("gmail");
+    own["connector"] = json!("gmail");
+    let own = mixdog_mcp::McpServerConfig::from_entry("gmail", &own, &std::env::vars().collect()).unwrap();
+    let setups = [
+        (own, None, "gmail@example.com"),
+        (accounts_config(vec![account("gmail")]), None, "gmail@example.com"),
+        (accounts_config(vec![account("gmail"), account("gmail-2")]), Some("gmail-2"), "gmail-2@example.com"),
+    ];
+    for (config, named, shown) in setups {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = account_hub(dir.path());
+        hub.apply(vec![config]);
+        let server = hub.server("gmail").unwrap();
+        server.connect().await.unwrap();
+        let mut args = json!({"ids": ["1", "2", "3", "4", "5"]});
+        if let Some(name) = named {
+            args["account"] = json!(name);
+            wait_account(&server.account_server(name).unwrap(), |state| matches!(state, ServerState::Ready(_))).await;
+        }
+        let mut card = OutboundCard::build("mcp__gmail__trash_emails", &args, ActionKind::Trash);
+        mixdog_mcp::policy::GmailCardEnricher::new(Arc::clone(&hub)).enrich(None, "mcp__gmail__trash_emails", &args, &mut card).await;
+        hub.close_all().await;
+        assert_eq!(card.account, shown);
+        assert_eq!(
+            card.details.get("messages").map(String::as_str),
+            Some("김하나 · 회의 자료 보내드립니다 · 2026-01-02\nBob · Re: 견적서 (수정본)\n이둘 · 점심 약속"),
+            "{shown}"
+        );
+        assert_eq!(card.details["more"], "2", "five ids, three shown");
+    }
+}
+
+/// A call that may change something and whose connection ends under it: the model and the user read that it may have happened, from
+/// a server of its own and from an account of a connector. What the server refused stays a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changing_call_whose_end_is_unclear_is_told_as_possibly_done() {
+    use mixdog_core_api::domain::tool::{ConnectorAccountBinding, ToolPart};
+    use mixdog_mcp::server::ServerState;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = account_hub(dir.path());
+    let mut account = mock_account("gmail", "one");
+    account["env"] = json!({});
+    let own = json!({"command": mixdog_testkit::bin_exe!("mixdog-mcp-mock-server")});
+    let own = mixdog_mcp::McpServerConfig::from_entry("mock", &own, &std::env::vars().collect()).unwrap();
+    hub.apply(vec![accounts_config(vec![account]), own]);
+    let binding = ConnectorAccountBinding { name: "gmail".into(), id: "one".into() };
+    let mut told = Vec::new();
+    for (server, account) in [("mock", None), ("gmail", Some(binding))] {
+        hub.server(server).unwrap().connect().await.unwrap();
+        wait_account(&hub.server(server).unwrap(), |state| matches!(state, ServerState::Ready(_))).await;
+        let call = async |tool: &str| {
+            let name = format!("mcp__{server}__{tool}");
+            hub.tool(&name).unwrap().call(&context(dir.path(), &name, account.clone()), json!({})).await
+        };
+        let refused = call("fail").await;
+        told.push((refused, call("crash").await));
+    }
+    hub.close_all().await;
+    for (refused, crashed) in told {
+        assert!(refused.unwrap_err().message_for_model.contains("boom"));
+        let parts = crashed.unwrap().parts;
+        let ToolPart::Text(text) = &parts[0] else { panic!("{parts:?}") };
+        assert!(text.starts_with("[status: outcome-unknown]\n`crash` may have taken effect. Check whether it did before trying again."), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_account_replaced_under_the_same_name_cannot_receive_the_send() {
+    use mixdog_core_api::domain::tool::ConnectorAccountBinding;
     use mixdog_mcp::server::ServerState;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
@@ -227,24 +412,7 @@ async fn an_approved_account_replaced_under_the_same_name_cannot_receive_the_sen
     let (approve, approval) = tokio::sync::oneshot::channel();
     let dispatch = {
         let hub = hub.clone();
-        let tokens = mixdog_rt::testing::tokens();
-        let ctx = ToolContext {
-            call_id: "send".into(),
-            thread_id: "conversation".into(),
-            turn_id: "turn".into(),
-            tool: "mcp__gmail__fixture_0".into(),
-            cwd: AbsPath::new(dir.path().to_path_buf()).unwrap(),
-            surface: SurfaceKind::Lead,
-            cancel: CancellationToken::new(),
-            deadline: None,
-            progress: Arc::new(MockProgress::default()),
-            io: ToolIo { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io },
-            approvals: Arc::new(MockApprovalGate::default()),
-            files: Arc::new(MockFileService::default()),
-            processes: Arc::new(MockProcessManager::default()),
-            options: CallOptions { connector_account: Some(ConnectorAccountBinding { name: chosen.name, id: chosen.id }), ..Default::default() },
-            review: None,
-        };
+        let ctx = context(dir.path(), "mcp__gmail__fixture_0", Some(ConnectorAccountBinding { name: chosen.name, id: chosen.id }));
         tokio::spawn(async move {
             approval.await.unwrap();
             // Like the executor, resolve the current tool only after approval settles.

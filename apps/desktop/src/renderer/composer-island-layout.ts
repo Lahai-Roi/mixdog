@@ -106,16 +106,22 @@ function sizeReserves(pill: Element, form: number): void {
  *  (offsets: a running glide reads nothing), so no separator is drawn at a
  *  line's start (15-composer.css). The separator paints outside layout, so
  *  the mark never moves a line break. */
-function markLineStarts(pill: Element): void {
+export function markLineStarts(pill: Element): void {
   let lineBottom = Number.NEGATIVE_INFINITY;
   let first = true;
+  const updates: Array<[HTMLElement, boolean]> = [];
   for (const child of pill.children) {
     if (!(child instanceof HTMLElement) || child.getClientRects().length === 0) continue;
-    const starts = !first && child.offsetTop >= lineBottom - 0.5;
-    if (child.hasAttribute('data-line-start') !== starts) child.toggleAttribute('data-line-start', starts);
-    const bottom = child.offsetTop + child.offsetHeight;
+    const top = child.offsetTop;
+    const height = child.offsetHeight;
+    const starts = !first && top >= lineBottom - 0.5;
+    if (child.hasAttribute('data-line-start') !== starts) updates.push([child, starts]);
+    const bottom = top + height;
     lineBottom = starts ? bottom : Math.max(lineBottom, bottom);
     first = false;
+  }
+  for (const [child, starts] of updates) {
+    child.toggleAttribute('data-line-start', starts);
   }
 }
 

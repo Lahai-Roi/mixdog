@@ -240,7 +240,7 @@ where
     Fut: std::future::Future<Output = Result<reqwest::Response, TransportError>>,
 {
     let attempted = match auth {
-        Some(auth) => auth.token().await?,
+        Some(auth) => auth.token().await.map_err(TransportError::before_send)?,
         None => None,
     };
     let mut sent = attempted.clone();
@@ -248,8 +248,8 @@ where
     if let Some(auth) = auth
         && crate::transport::refused(response.status().as_u16(), crate::transport::challenge_of(&response).as_deref())
     {
-        auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await?;
-        let fresh = auth.token().await?;
+        auth.renew(attempted.clone(), crate::transport::challenge_of(&response)).await.map_err(TransportError::before_send)?;
+        let fresh = auth.token().await.map_err(TransportError::before_send)?;
         response = send(fresh.clone()).await?;
         let challenge = crate::transport::challenge_of(&response);
         if crate::transport::refused(response.status().as_u16(), challenge.as_deref()) {
@@ -325,7 +325,7 @@ impl Transport for SseTransport {
 impl SseTransport {
     async fn post_message(&self, message: Value) -> Result<(), TransportError> {
         if self.shutdown.is_cancelled() {
-            return Err(TransportError::Closed);
+            return Err(TransportError::Closed.before_send());
         }
         let post = |token: Option<String>| {
             let mut request = self.client.post(self.endpoint.clone()).headers(self.headers.clone()).json(&message);
@@ -336,7 +336,13 @@ impl SseTransport {
         };
         let (response, sent) = send_authorized(self.auth.as_deref(), |token| {
             let request = post(token);
-            async move { request.send().await.map_err(request_error) }
+            async move {
+                request.send().await.map_err(|error| {
+                    let left = !crate::transport::never_left(&error);
+                    let failed = request_error(error);
+                    if left { failed } else { failed.before_send() }
+                })
+            }
         })
         .await?;
         let status = response.status();

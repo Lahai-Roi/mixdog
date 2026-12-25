@@ -10,16 +10,19 @@ use mixdog_core_api::ids::{ConnectionId, Method};
 use mixdog_core_api::service::Admit;
 use mixdog_core_api::{CoreError, CoreRequest, DomainService, Reply};
 use mixdog_js::{JsRegex, js_trim, js_words, json_stringify, slice_utf16, to_number, value_to_string};
+use mixdog_protocol::ThreadId;
 use serde_json::{Map, Value, json};
 
 pub mod maintenance;
 
-use crate::memory::core::action::{CoreContext, run_cancellable};
-use crate::memory::core::store::DeleteSettlement;
+use crate::memory::core::action::{self, CoreContext, run_cancellable};
+use crate::memory::core::store::WriteSettlement;
+use crate::memory::forget::Forgetting;
 use crate::memory::ingest::SessionIngest;
 use crate::memory::pg::db::Db;
 use crate::memory::recall::{Recall, RecallOutcome};
 use crate::memory::reply::ToolReply;
+use crate::memory::tool::MemoryCallers;
 use maintenance::{Action, Maintenance, truthy};
 
 /// The session a call belongs to, as the memory domain reads it.
@@ -84,6 +87,12 @@ pub trait MemoryModule: Send + Sync {
     async fn memory_cancellable(&self, args: Value, _cancel: &tokio_util::sync::CancellationToken) -> String {
         self.memory(args).await
     }
+    /// [`Self::memory_cancellable`] for a caller that is told its cancel: `None` once `cancel` ended the call, unless a change
+    /// had been committed by then, whose outcome is the answer.
+    async fn memory_settled(&self, args: Value, cancel: &tokio_util::sync::CancellationToken) -> Option<String> {
+        let reply = self.memory_cancellable(args, cancel).await;
+        (!cancel.is_cancelled()).then_some(reply)
+    }
     /// The `recall` tool for a request `cancel` ends.
     async fn recall(&self, args: Value, cancel: &tokio_util::sync::CancellationToken) -> String;
     /// `getMemoryModule()` in the runtime of session `thread` (`runtime-modules.mjs:16-18`): Node runs one runtime per
@@ -121,6 +130,8 @@ pub struct LocalParts {
     session_uses: Mutex<HashSet<String>>,
     /// The cycle, embedding and transcript pieces of the maintenance actions, attached by the stack that owns them.
     maintenance: std::sync::OnceLock<Maintenance>,
+    /// What the user's deletes still owe, settled before a past conversation is read; attached by the stack.
+    forgetting: std::sync::OnceLock<Arc<Forgetting>>,
 }
 
 impl std::ops::Deref for LocalMemory {
@@ -134,6 +145,7 @@ impl std::ops::Deref for LocalMemory {
 pub struct MemoryService {
     memory: Arc<dyn MemoryModule>,
     sessions: Arc<dyn SessionSource>,
+    callers: Arc<dyn MemoryCallers>,
 }
 
 static IDENTITY_A: LazyLock<JsRegex> =
@@ -343,12 +355,18 @@ impl LocalMemory {
             lane,
             session_uses: Mutex::default(),
             maintenance: std::sync::OnceLock::new(),
+            forgetting: std::sync::OnceLock::new(),
         }))
     }
 
     /// Hands the maintenance actions what they run cycle1, embed and ingest transcripts with; the first attachment stands.
     pub fn attach_maintenance(&self, maintenance: Maintenance) {
         let _ = self.maintenance.set(maintenance);
+    }
+
+    /// Has every read of past conversations wait for the deletes `forgetting` owes; the first attachment stands.
+    pub(crate) fn attach_forgetting(&self, forgetting: Arc<Forgetting>) {
+        let _ = self.forgetting.set(forgetting);
     }
 
     pub fn db(&self) -> &Db {
@@ -378,7 +396,7 @@ impl LocalMemory {
         &self,
         args: &Value,
         cancel: &tokio_util::sync::CancellationToken,
-        settlement: Option<Arc<DeleteSettlement>>,
+        settlement: Option<Arc<WriteSettlement>>,
     ) -> ToolReply {
         if cancel.is_cancelled() {
             return maintenance::failure_reply(&crate::memory::recall::aborted());
@@ -404,8 +422,15 @@ impl LocalMemory {
 
     /// The `recall` tool's outcome, with the error flag the text alone does not carry, for a request `cancel` ends (the turn's stop: Node's request signal, `tool-routes.mjs:19-46`).
     pub async fn recall_outcome_cancellable(&self, args: &Value, cancel: &tokio_util::sync::CancellationToken) -> RecallOutcome {
-        let (recall, args, token) = (self.recall.clone(), args.clone(), cancel.clone());
-        let work = self.db.scope().spawn("services.memory.recall", async move { recall.recall_cancellable(&args, &token).await });
+        let (parts, args, token) = (self.0.clone(), args.clone(), cancel.clone());
+        let work = self.db.scope().spawn("services.memory.recall", async move {
+            match parts.deletes_settled(&token).await {
+                Ok(()) => parts.recall.recall_cancellable(&args, &token).await,
+                Err(error) => {
+                    RecallOutcome { text: format!("recall failed: {}", error.message()), next_cursor: None, is_error: true, cancelled: token.is_cancelled() }
+                }
+            }
+        });
         let answered = match work {
             Some(work) => work.await,
             None => None,
@@ -437,6 +462,13 @@ impl MemoryModule for LocalMemory {
         self.memory_reply_cancellable(&args, cancel).await.text
     }
 
+    async fn memory_settled(&self, args: Value, cancel: &tokio_util::sync::CancellationToken) -> Option<String> {
+        let settlement = action::is_write(&args).then(|| Arc::new(WriteSettlement::default()));
+        let reply = self.memory_reply_settled(&args, cancel, settlement.clone()).await;
+        let committed = settlement.is_some_and(|settlement| !settlement.interrupt());
+        (committed || !cancel.is_cancelled()).then_some(reply.text)
+    }
+
     async fn recall(&self, args: Value, cancel: &tokio_util::sync::CancellationToken) -> String {
         self.recall_outcome_cancellable(&args, cancel).await.text
     }
@@ -451,24 +483,30 @@ impl MemoryModule for LocalMemory {
 }
 
 impl MemoryService {
-    pub fn new(memory: Arc<dyn MemoryModule>, sessions: Arc<dyn SessionSource>) -> Self {
-        Self { memory, sessions }
+    /// `callers` tell whose runtime a thread's calls run in ([`MemoryCallers::runtime_owner`]).
+    pub fn new(memory: Arc<dyn MemoryModule>, sessions: Arc<dyn SessionSource>, callers: Arc<dyn MemoryCallers>) -> Self {
+        Self { memory, sessions, callers }
     }
 
     /// Node's `memoryModule()` (`resource-recall-api.mjs:39-43`) through its runtime proxy: a call waits for the memory runtime (up to
     /// [`RUNTIME_READY_WAIT`] from its arrival) and is refused with its step's code and running time when the opening still runs then, or with
     /// [`RUNTIME_FAILED`] (or [`RUNTIME_UNSUPPORTED_PATH`]) and the opening's cause when it failed.
-    /// The runtime of the session `thread` names has loaded the module from here, ready or not.
-    async fn runtime(&self, thread: Option<&str>) -> Result<(), CoreError> {
-        if let Some(thread) = thread.filter(|thread| !thread.is_empty()) {
-            self.memory.note_session_use(thread);
+    /// The runtime of the session `thread` names (a delegated worker's: its owner's) has loaded the module from here, ready or not; that session.
+    async fn runtime(&self, thread: Option<&str>) -> Result<Option<String>, CoreError> {
+        let owner = match thread.filter(|thread| !thread.is_empty()) {
+            Some(thread) => Some(self.callers.runtime_owner(&ThreadId::from(thread)).await),
+            None => None,
+        };
+        if let Some(owner) = &owner {
+            self.memory.note_session_use(owner);
         }
         self.memory.ready().await.map_err(|refused| CoreError::DomainError {
             domain: "memory".into(),
             code: Some(refused.code.into()),
             message: Some(refused.message.into()),
             detail: None,
-        })
+        })?;
+        Ok(owner)
     }
 
     async fn memory_control(&self, params: &Value, cancel: &tokio_util::sync::CancellationToken) -> Result<Value, CoreError> {
@@ -478,14 +516,11 @@ impl MemoryService {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(CoreError::Cancelled { by: "caller".into() }),
-            ready = self.runtime(params.get("threadId").and_then(Value::as_str)) => ready?,
+            ready = self.runtime(params.get("threadId").and_then(Value::as_str)) => drop(ready?),
         }
         let args = params.get("args").filter(|args| truthy(args)).cloned().unwrap_or_else(|| json!({}));
-        let reply = self.memory.memory_cancellable(args, cancel).await;
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled { by: "caller".into() });
-        }
-        Ok(Value::String(reply))
+        let reply = self.memory.memory_settled(args, cancel).await;
+        reply.map(Value::String).ok_or_else(|| CoreError::Cancelled { by: "caller".into() })
     }
 
     /// `recall(query, args)` of the session runtime.
@@ -517,7 +552,7 @@ impl MemoryService {
                 return Ok(Value::String(own));
             }
         }
-        self.runtime(thread).await?;
+        let owner = self.runtime(thread).await?;
         let mut base_args: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
         base_args.insert("query".into(), base_query);
         let cwd = args.get("cwd").filter(|cwd| truthy(cwd)).cloned().or_else(|| current_cwd.clone().map(Value::String));
@@ -529,8 +564,10 @@ impl MemoryService {
             base_args.insert("currentSessionId".into(), Value::String(session.id.clone()));
         }
         let mut result = String::from("(no results)");
+        // A delegated worker is not remembered under its own id: its conversation belongs to its owner's.
         if let (true, Some(session)) = (current_session_on && args.get("forceCycleOnEmpty") != Some(&Value::Bool(false)), &session)
             && !session.messages.is_empty()
+            && owner.as_ref().is_none_or(|owner| *owner == session.id)
         {
             let mut ingest = Map::new();
             ingest.insert("action".into(), json!("ingest_session"));
@@ -558,12 +595,22 @@ impl MemoryService {
 }
 
 impl LocalParts {
+    /// No past conversation is read while a deleted one is still among them ([`Forgetting::before_read`]).
+    async fn deletes_settled(&self, cancel: &tokio_util::sync::CancellationToken) -> crate::memory::error::Result<()> {
+        let Some(forgetting) = self.forgetting.get() else { return Ok(()) };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(crate::memory::recall::aborted()),
+            settled = forgetting.before_read() => settled,
+        }
+    }
+
     async fn run_action(
         &self,
         action: Action,
         args: &Value,
         cancel: &tokio_util::sync::CancellationToken,
-        settlement: Option<&DeleteSettlement>,
+        settlement: Option<&WriteSettlement>,
     ) -> crate::memory::error::Result<ToolReply> {
         if cancel.is_cancelled() {
             return Err(crate::memory::recall::aborted());
@@ -584,10 +631,14 @@ impl LocalParts {
                 ToolReply::ok(self.ingest.ingest_session_cancellable(&args, cancel).await?)
             }
             Action::Search => {
+                self.deletes_settled(cancel).await?;
                 let outcome = self.recall.handle_search(args, cancel).await?;
                 maintenance::search_reply(outcome)
             }
-            Action::DumpSessionRoots => maintenance::dump_session_roots(&self.db, args).await?,
+            Action::DumpSessionRoots => {
+                self.deletes_settled(cancel).await?;
+                maintenance::dump_session_roots(&self.db, args).await?
+            }
             Action::Prune => maintenance::prune(&self.db, args).await?,
             Action::Purge => maintenance::purge(&self.db, args).await?,
             Action::Cycle1 | Action::Flush | Action::Rebuild | Action::Backfill | Action::Manage => match self.maintenance.get() {

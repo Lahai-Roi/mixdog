@@ -994,12 +994,27 @@ mod provisional_tool_tests {
 /// (`agent-trace-format.mjs:526`, `summarizeToolArgs`) and takes the error line from the result text as it is, and so
 /// writes the value to disk: fixed on both sides (`redactSensitiveToolCall(sessionId, { arguments: toolArgs })`,
 /// `redactSensitiveText(sessionId, resultText)`, `node-fix-sensitive-side-writes.patch`).
-pub(super) struct SensitiveFailures {
-    pub(super) inner: Arc<dyn mixdog_agent::env::ToolFailureLog>,
-    pub(super) context: mixdog_core_session::session::run::ModelContext,
+pub(super) trait FailureRedactor: Send + Sync {
+    fn redact_arguments(&self, arguments: &Value) -> Value;
+    fn redact_text(&self, text: &str) -> String;
 }
 
-impl mixdog_agent::env::ToolFailureLog for SensitiveFailures {
+impl FailureRedactor for mixdog_core_session::session::run::ModelContext {
+    fn redact_arguments(&self, arguments: &Value) -> Value {
+        Self::redact_arguments(self, arguments)
+    }
+
+    fn redact_text(&self, text: &str) -> String {
+        Self::redact_text(self, text)
+    }
+}
+
+pub(super) struct SensitiveFailures<C = mixdog_core_session::session::run::ModelContext> {
+    pub(super) inner: Arc<dyn mixdog_agent::env::ToolFailureLog>,
+    pub(super) context: C,
+}
+
+impl<C: FailureRedactor> mixdog_agent::env::ToolFailureLog for SensitiveFailures<C> {
     fn failed(&self, mut call: mixdog_agent::env::FailedCall) {
         call.tool_args = self.context.redact_arguments(&call.tool_args);
         call.result_text = self.context.redact_text(&call.result_text);
@@ -1017,13 +1032,21 @@ impl mixdog_agent::env::ToolFailureLog for SensitiveFailures {
     }
 
     /// The `tool` row (and, for an error call, its failure row) holds the call's arguments and result: the arguments go through
-    /// the thread's projection and a text result has the thread's values replaced, as `traceAgentTool` does
-    /// (`agent-trace-format.mjs`: `redactSensitiveText` only when `resultText` is a string).
+    /// the thread's projection and each text result has the thread's values replaced once.
     fn tool(&self, mut call: mixdog_agent::env::TracedCall) {
-        call.tool_args = self.context.redact_arguments(&call.tool_args);
-        call.result_text = self.context.redact_text(&call.result_text);
-        if let Value::String(text) = &call.result {
-            call.result = Value::String(self.context.redact_text(text));
+        if !call.tool_args.is_null() {
+            call.tool_args = self.context.redact_arguments(&call.tool_args);
+        }
+        match &mut call.result {
+            Value::String(text) => *text = self.context.redact_text(text),
+            Value::Array(parts) => {
+                for part in parts {
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        *text = self.context.redact_text(text);
+                    }
+                }
+            }
+            _ => {}
         }
         self.inner.tool(call);
     }
@@ -1041,5 +1064,121 @@ impl mixdog_agent::env::ToolFailureLog for SensitiveFailures {
     /// The `usage_raw` row holds token counts and the provider's usage object, no call's text: passed on as it is.
     fn request_usage(&self, usage: mixdog_agent::env::RequestUsage) {
         self.inner.request_usage(usage);
+    }
+}
+
+#[cfg(test)]
+mod sensitive_failures_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use mixdog_agent::env::{FailedCall, ToolFailureLog, TracedCall};
+    use serde_json::{Value, json};
+
+    use super::{FailureRedactor, SensitiveFailures};
+
+    struct CountingRedactor {
+        secret: &'static str,
+        arg_calls: AtomicUsize,
+        text_calls: AtomicUsize,
+    }
+
+    impl FailureRedactor for CountingRedactor {
+        fn redact_arguments(&self, arguments: &Value) -> Value {
+            self.arg_calls.fetch_add(1, Ordering::Relaxed);
+            match arguments {
+                Value::String(text) => Value::String(text.replace(self.secret, "[REDACTED]")),
+                Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), self.redact_value(v))).collect()),
+                other => other.clone(),
+            }
+        }
+
+        fn redact_text(&self, text: &str) -> String {
+            self.text_calls.fetch_add(1, Ordering::Relaxed);
+            text.replace(self.secret, "[REDACTED]")
+        }
+    }
+
+    impl CountingRedactor {
+        fn redact_value(&self, value: &Value) -> Value {
+            match value {
+                Value::String(text) => Value::String(text.replace(self.secret, "[REDACTED]")),
+                other => other.clone(),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureLog {
+        traced: Mutex<Vec<TracedCall>>,
+        failed: Mutex<Vec<FailedCall>>,
+    }
+
+    impl ToolFailureLog for CaptureLog {
+        fn failed(&self, call: FailedCall) {
+            self.failed.lock().unwrap().push(call);
+        }
+
+        fn stall_abort(&self, _ctx: serde_json::Map<String, Value>) {}
+
+        fn tool(&self, call: TracedCall) {
+            self.traced.lock().unwrap().push(call.clone());
+            if call.result_kind == "error" {
+                let default_forward = ForwardDefault(&self.failed);
+                default_forward.tool(call);
+            }
+        }
+    }
+
+    struct ForwardDefault<'a>(&'a Mutex<Vec<FailedCall>>);
+
+    impl ToolFailureLog for ForwardDefault<'_> {
+        fn failed(&self, call: FailedCall) {
+            self.0.lock().unwrap().push(call);
+        }
+
+        fn stall_abort(&self, _ctx: serde_json::Map<String, Value>) {}
+    }
+
+    fn traced(result_kind: &'static str, tool_args: Value, result: Value) -> TracedCall {
+        TracedCall {
+            iteration: 1,
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            tool_kind: "builtin",
+            tool_ms: 5,
+            tool_args,
+            model: "m".into(),
+            result_kind,
+            result,
+            timing: None,
+            execution_intervals: Vec::new(),
+            result_telemetry: None,
+            local_search: None,
+        }
+    }
+
+    #[test]
+    fn sensitive_failures_redacts_text_once_and_skips_cache_hit_nulls() {
+        let inner = Arc::new(CaptureLog::default());
+        let redactor = CountingRedactor { secret: "tok_secret", arg_calls: AtomicUsize::new(0), text_calls: AtomicUsize::new(0) };
+        let wrapper = SensitiveFailures { inner: inner.clone(), context: redactor };
+
+        wrapper.tool(traced("error", json!({"cmd": "echo tok_secret"}), json!("Error: tok_secret")));
+        assert_eq!(wrapper.context.arg_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(wrapper.context.text_calls.load(Ordering::Relaxed), 1, "text result redacted once, not twice");
+        assert_eq!(inner.traced.lock().unwrap()[0].result, json!("Error: [REDACTED]"));
+        assert_eq!(inner.traced.lock().unwrap()[0].tool_args, json!({"cmd": "echo [REDACTED]"}));
+        assert_eq!(inner.failed.lock().unwrap()[0].result_text, "Error: [REDACTED]");
+
+        wrapper.tool(traced("error", json!({"cmd": "run"}), json!([{"type": "text", "text": "a tok_secret"}, {"type": "text", "text": "b"}])));
+        assert_eq!(wrapper.context.text_calls.load(Ordering::Relaxed), 3, "each structured text part redacted once");
+        assert_eq!(inner.failed.lock().unwrap()[1].result_text, "a [REDACTED]\nb");
+
+        wrapper.tool(traced("cache-hit", Value::Null, Value::Null));
+        assert_eq!(wrapper.context.arg_calls.load(Ordering::Relaxed), 2, "cache-hit null args skipped");
+        assert_eq!(wrapper.context.text_calls.load(Ordering::Relaxed), 3, "cache-hit null result skipped");
     }
 }

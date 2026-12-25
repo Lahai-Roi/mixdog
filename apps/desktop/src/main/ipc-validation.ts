@@ -108,6 +108,8 @@ import {
 import { IMAGE_TYPES } from '../shared/image-types.generated';
 import { requiredSessionId, requiredSessionIds } from './desktop-state';
 import { hasControlCharacter } from './ipc-control-chars';
+import { sessionDisplayName } from '../shared/session-name';
+export { sessionDisplayName };
 import { isWorktreeCapability, validateWorktreeCapabilityArgs, WORKTREE_CAPABILITY_ARITY } from './worktree-validation';
 import { IMPORT_CAPABILITY_ARITY, isImportCapability, validateImportCapabilityArgs } from './import-validation';
 
@@ -1059,15 +1061,6 @@ export function projectDisplayName(value: unknown): string {
   const text = value.trim();
   if (text.length > 120 || hasControlCharacter(text)) {
     throw new TypeError('alias is invalid.');
-  }
-  return text;
-}
-
-export function sessionDisplayName(value: unknown): string {
-  if (typeof value !== 'string') throw new TypeError('title must be a string.');
-  const text = value.trim();
-  if (!text || text.length > 1_024 || hasControlCharacter(text)) {
-    throw new TypeError('title is invalid.');
   }
   return text;
 }

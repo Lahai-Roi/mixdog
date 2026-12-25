@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::locks::path_key;
 use crate::repo::on_lane;
+use crate::worktree::carry::Settled;
 use crate::worktree::errors;
 use crate::worktree::housekeeping::admin_registrations;
 use crate::worktree::housekeeping::is_gone;
@@ -374,12 +375,17 @@ impl Worktrees {
             return Ok(None);
         }
         if record.state == "creating" || record.state == "recovery" {
+            // Holding the repository lock proves no creator is still running. The project folder gets its changes back
+            // whether or not a session still keeps the worktree.
+            let Settled::RollBack(carried) = self.settle_carried(record, cancel).await? else {
+                keep(report, record, "dirty");
+                return Ok(None);
+            };
             if is_retained {
                 keep(report, record, "retained");
                 return Ok(None);
             }
-            // Holding the repository lock proves no creator is still running.
-            let (complete, remaining) = self.rollback_record(record, None, cancel).await?;
+            let (complete, remaining) = self.rollback_record(record, None, carried.as_deref(), cancel).await?;
             if complete {
                 report.recovered.push(record.id.clone());
             } else {

@@ -126,6 +126,10 @@ pub trait Element {
     fn offscreen(&self) -> bool {
         false
     }
+    /// The lines of text it shows, as a predicate read lists them.
+    fn visible_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The element's whole observable state when its source reads one as a
     /// piece (MSAA's "value=..|state=.."), which replaces the per-pattern
     /// parts.
@@ -163,6 +167,9 @@ pub struct NodeExtra {
     pub access_key: String,
     /// The provider's help text (UIA HelpText).
     pub help: String,
+    /// The element's name where `name` shows a marker for it, since it is
+    /// a secret's text.
+    pub hidden_name: Option<String>,
     /// A keyboard-focusable text surface, where a terminal or editor takes
     /// input whatever its role.
     pub text_surface: bool,
@@ -243,6 +250,18 @@ impl PredicateRead {
     }
 }
 
+/// How far each bounds value may drift and still be the same control.
+const BOUNDS_SLACK: f64 = 2.0;
+
+/// Whether `now` lies within the slack of the bounds the ref was handed out
+/// with, on every side.
+pub fn near(seen: (f64, f64, f64, f64), now: (f64, f64, f64, f64)) -> bool {
+    (seen.0 - now.0).abs() <= BOUNDS_SLACK
+        && (seen.1 - now.1).abs() <= BOUNDS_SLACK
+        && (seen.2 - now.2).abs() <= BOUNDS_SLACK
+        && (seen.3 - now.3).abs() <= BOUNDS_SLACK
+}
+
 pub struct MenuOutcome {
     pub path: &'static str,
     pub verified: bool,
@@ -278,7 +297,8 @@ pub trait Accessibility {
         Ok((Vec::new(), 0, None))
     }
     /// The one element that stands in for a ref's element after its provider
-    /// rebuilt the tree (Find-ReboundElement).
+    /// rebuilt the tree (Find-ReboundElement); whether its row is still the
+    /// same is the caller's to judge.
     fn rebind(&self, _window: Wid, _record: &RefRecord) -> Option<Rc<dyn Element>> {
         None
     }
@@ -338,7 +358,7 @@ pub fn format_value(value: &str, maximum: usize) -> String {
 /// Format-ObservationValue (observation.ps1:90-95): breaks collapsed to one
 /// space, trimmed, cut at `maximum` UTF-16 units. Quotes stay, so a predicate
 /// matches the text as the window shows it.
-fn observation_text(value: &str, maximum: usize) -> String {
+pub fn observation_text(value: &str, maximum: usize) -> String {
     let mut text = String::with_capacity(value.len());
     let mut in_break = false;
     for c in value.chars() {
@@ -507,6 +527,14 @@ mod tests {
         fn invoke_menu(&self, _: &WindowInfo, _: &[String], _: crate::platform::Authorize<'_>) -> Result<MenuOutcome, String> {
             Err("no menu".into())
         }
+    }
+
+    #[test]
+    fn bounds_may_drift_two_pixels_on_each_side_and_no_more() {
+        let seen = (10.0, 20.0, 30.0, 40.0);
+        assert!(near(seen, (12.0, 18.0, 32.0, 38.0)));
+        assert!(!near(seen, (13.0, 20.0, 30.0, 40.0)));
+        assert!(!near(seen, (10.0, 20.0, 30.0, 43.0)));
     }
 
     #[test]

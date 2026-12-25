@@ -203,6 +203,67 @@ async fn a_hooks_file_with_no_usable_rule_list_gets_one_and_keeps_the_rest_of_it
     assert_eq!(kept["toolBefore"], json!([{ "tool": "bash", "action": "deny", "enabled": true }]));
 }
 
+/// A damaged hooks file repaired or removed while a write waits for the file's lock is written as it then is: the rules kept in
+/// force while it was damaged are not put back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_or_a_removal_made_while_a_write_waits_for_the_file_is_kept() {
+    for (meanwhile, rules) in [(Some(r#"[{"tool":"c","action":"ask"}]"#), vec!["c", "b"]), (None, vec!["b"])] {
+        let world = world_with(r#"[{"tool":"a","action":"deny"}]"#);
+        assert_eq!(world.decision("a").await, json!("deny"));
+        world.start_from("{ damaged");
+        assert_eq!(world.decision("a").await, json!("deny"), "kept in force");
+
+        let file = world.data.join("hooks.json");
+        let (taken, held) = std::sync::mpsc::channel();
+        let hold = mixdog_statefile::hold_lock(&mixdog_statefile::lock_path(&file), &mixdog_statefile::LockOpts::default(), move |outcome| {
+            taken.send(outcome.is_ok()).unwrap();
+        });
+        assert!(held.recv().unwrap(), "the test holds the lock");
+        let other = std::thread::spawn(move || {
+            // Time for the write asked for below to arrive at the lock.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            match meanwhile {
+                Some(repaired) => std::fs::write(&file, repaired).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            drop(hold);
+        });
+        let added = world.add(json!({ "tool": "b", "action": "deny" })).await.unwrap();
+        other.join().unwrap();
+        assert_eq!(listed(&added).iter().map(|row| row.2.as_str()).collect::<Vec<_>>(), rules, "{meanwhile:?}");
+        assert_eq!(world.decision("a").await, Value::Null, "{meanwhile:?}: gone with the change made meanwhile");
+        assert_eq!(world.decision("b").await, json!("deny"));
+    }
+}
+
+/// An editor empties the hooks file before it writes it, and the hook bus keeps the rules it held until then: a rule added or
+/// switched in that moment is written beside them. One left empty holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_over_a_file_emptied_just_now_starts_from_the_rules_still_in_force() {
+    let world = world_with(r#"[{"tool":"a","action":"deny"}]"#);
+    assert_eq!(world.decision("a").await, json!("deny"));
+    let emptied = |changed: std::time::SystemTime| {
+        world.start_from("");
+        std::fs::File::options().write(true).open(world.data.join("hooks.json")).unwrap().set_modified(changed).unwrap();
+    };
+    let minute = std::time::Duration::from_secs(60);
+    // A stamp ahead of the clock counts as just now for as long as the test runs.
+    let just_now = std::time::SystemTime::now() + minute;
+
+    emptied(just_now);
+    let added = world.add(json!({ "tool": "b", "action": "deny" })).await.unwrap();
+    assert_eq!(listed(&added), vec![row(0, true, "a", "deny"), row(1, true, "b", "deny")]);
+    assert_eq!((world.decision("a").await, world.decision("b").await), (json!("deny"), json!("deny")));
+
+    emptied(just_now);
+    assert_eq!(listed(&world.toggle(0, false).await.unwrap()), vec![row(0, false, "a", "deny"), row(1, true, "b", "deny")]);
+    assert_eq!((world.decision("a").await, world.decision("b").await), (Value::Null, json!("deny")));
+
+    emptied(std::time::SystemTime::now() - minute);
+    assert_eq!(listed(&world.add(json!({ "tool": "c", "action": "deny" })).await.unwrap()), vec![row(0, true, "c", "deny")]);
+    assert_eq!(world.decision("b").await, Value::Null, "the emptied file held no rules, whatever its backup holds");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_rule_list_in_force_is_the_first_of_toolbefore_beforetool_and_hooks_toolbefore_and_the_others_stay_untouched() {
     let world = world();

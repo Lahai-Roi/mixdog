@@ -27,12 +27,23 @@ impl SessionSource for NoSession {
     }
 }
 
+struct OwnCallers;
+#[async_trait]
+impl MemoryCallers for OwnCallers {
+    async fn memory_caller(&self, _: &ThreadId) -> Value {
+        Value::Null
+    }
+    async fn runtime_owner(&self, thread: &ThreadId) -> String {
+        thread.as_str().to_owned()
+    }
+}
+
 struct CancelledModule(Arc<Notify>);
 
 #[tokio::test]
 async fn memory_control_reports_caller_cancellation_instead_of_an_error_string_reply() {
     let entered = Arc::new(Notify::new());
-    let service = MemoryService::new(Arc::new(CancelledModule(entered.clone())), Arc::new(NoSession));
+    let service = MemoryService::new(Arc::new(CancelledModule(entered.clone())), Arc::new(NoSession), Arc::new(OwnCallers));
     let cancel = CancellationToken::new();
     let args = json!({"args": {"action": "search", "query": "restart"}});
     let (reply, ()) = tokio::join!(service.memory_control(&args, &cancel), async {
@@ -40,6 +51,50 @@ async fn memory_control_reports_caller_cancellation_instead_of_an_error_string_r
         cancel.cancel();
     },);
     assert!(matches!(reply, Err(CoreError::Cancelled { .. })), "{reply:?}");
+}
+
+/// A caller that cancels a memory change once it is committed is told that it was saved: told otherwise, it would make it again. Here
+/// the cancel falls while the snapshot is written, whose file another process holds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn a_change_saved_before_the_callers_cancel_is_reported_as_saved() {
+    let pg = crate::memory::tests::support::TestPg::start().await;
+    let db = pg.db(Schema::Memory).await;
+    crate::memory::schema::ensure_memory_schema(&db, 384, &Value::Null).await.expect("schema");
+    let lane = mixdog_rt::testing::tokens().durability_io;
+    let recall = Recall::new(RecallDeps {
+        db: db.clone(),
+        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: chrono_tz::UTC }),
+        embedder: None,
+        session_cwd: None,
+        lane,
+        estimate_tokens: Arc::new(mixdog_js::token_estimate::estimate_tokens),
+        trace: None,
+    });
+    let ingest = SessionIngest::new(db.clone(), Arc::new(RawEmbedFlush::new(db.clone(), None)), None, Arc::new(|| 1_700_000_000_000), lane);
+    let memory = Arc::new(LocalMemory::new(db.clone(), pg.dir.path().to_owned(), recall, ingest, lane));
+    let service = MemoryService::new(memory, Arc::new(NoSession), Arc::new(OwnCallers));
+    let snapshot_lock = pg.dir.path().join("core-memory.json.lock");
+    let (taken, held) = tokio::sync::oneshot::channel();
+    let hold = mixdog_statefile::hold_lock(&snapshot_lock, &mixdog_statefile::LockOpts::default(), move |outcome| {
+        let _ = taken.send(outcome);
+    });
+    held.await.expect("the holder").expect("the snapshot's lock");
+
+    let cancel = CancellationToken::new();
+    let args = json!({ "args": { "action": "core", "op": "add", "summary": "a standing rule" } });
+    let (reply, ()) = tokio::join!(service.memory_control(&args, &cancel), async {
+        let saved = async { while db.query("SELECT id FROM core_entries", &[]).await.expect("entries").is_empty() {} };
+        tokio::time::timeout(std::time::Duration::from_secs(20), saved).await.expect("the change is committed");
+        cancel.cancel();
+        hold.release_and_wait();
+    });
+    let reply = reply.expect("the change is answered, not its cancel");
+    assert!(reply.as_str().is_some_and(|text| text.starts_with("core added (project=COMMON id=1 ")), "{reply}");
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(service.memory_control(&args, &cancelled).await, Err(CoreError::Cancelled { .. })), "one cancelled before is not made");
 }
 
 #[async_trait]

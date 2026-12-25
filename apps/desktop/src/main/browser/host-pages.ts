@@ -9,6 +9,7 @@ import { createBrowserGuestLifecycle } from './guest-lifecycle';
 import type { BrowserGuestStateStore } from './host-state';
 import type { BrowserHostFoundation } from './host-types';
 import type { createBrowserHostPageIdentity } from './host-page-identity';
+import type { BrowserHttpSignIns } from './http-sign-in';
 import type { createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserNativeViews } from './native-view';
 import { createPageFullscreen } from './page-fullscreen';
@@ -26,6 +27,7 @@ function watchBrowserGuest(
     nativeViews: ReturnType<typeof createBrowserNativeViews> | null;
     fullscreen: ReturnType<typeof createPageFullscreen> | null;
     leave: ReturnType<typeof createBrowserLeaveConfirmation>;
+    httpSignIns: BrowserHttpSignIns;
     pageIdentity: ReturnType<typeof createBrowserHostPageIdentity>;
     linkedSignIns: BrowserHostFoundation['linkedSignIns'];
   }
@@ -43,6 +45,7 @@ function watchBrowserGuest(
   guest.on('did-start-navigation', (details) => {
     if (details.isMainFrame) leave.settled(guest, details.isSameDocument);
   });
+  watchers.httpSignIns.watch(guest);
   watchers.pageIdentity.track(guest);
 }
 
@@ -76,6 +79,7 @@ export function createBrowserHostPages(options: {
     | 'display'
     | 'displayTextures'
     | 'leave'
+    | 'httpSignIns'
     | 'pageIdentity'
     | 'nativeView'
     | 'sendToRenderer'
@@ -115,6 +119,7 @@ export function createBrowserHostPages(options: {
         nativeViews,
         fullscreen,
         leave: base.leave,
+        httpSignIns: base.httpSignIns,
         pageIdentity: base.pageIdentity,
         linkedSignIns: base.linkedSignIns,
       });
@@ -133,21 +138,24 @@ export function createBrowserHostPages(options: {
           if (guest.isDestroyed()) return;
           const owner = sessions.sessionIdForGuest(guest) ?? DEFAULT_BROWSER_SESSION_ID;
           const pageId = state.pageId(guest);
-          if (acts) state.personActed(guest);
+          if (acts) {
+            state.personActed(guest);
+            userTakesPage(guest);
+            const record = state.for(guest);
+            record.userInput = true;
+            record.actor = 'person';
+            record.personDialogAnswerAt = undefined;
+          }
           if (pointer === false) {
             options.interruptForLocal({ action: 'remote_control', session_id: owner, tab: pageId }, 'pointer', false);
             return;
           }
-          userTakesPage(guest);
           options.interruptForLocal(
             { action: 'remote_control', session_id: owner, tab: pageId },
             typing ? 'key' : 'pointer',
             pointer
           );
-          state.for(guest).userInput = true;
           if (typing) state.for(guest).userEdits = true;
-          state.for(guest).actor = 'person';
-          state.for(guest).personDialogAnswerAt = undefined;
           return base.cdp.stopDriving(guest);
         },
       })

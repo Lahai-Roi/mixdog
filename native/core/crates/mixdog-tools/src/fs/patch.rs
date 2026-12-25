@@ -7,7 +7,6 @@
 //! reported while the others stay committed. The text engine is `patch_hunk`.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -426,7 +425,7 @@ fn summary(entries: &[&Entry], js: bool, dry: bool) -> String {
 /// The path a section writes as its patch header: relative to the base when the patch named it
 /// absolutely and it lies inside.
 fn header_of(base: &AbsPath, abs: &AbsPath, display: &str) -> String {
-    if std::path::Path::new(display).is_absolute()
+    if std::path::Path::new(&super::expand_path_spelling(display)).is_absolute()
         && let Some(rel) = relative_inside(base.as_path(), abs.as_path()).filter(|r| !r.as_os_str().is_empty())
     {
         return fwd(&rel);

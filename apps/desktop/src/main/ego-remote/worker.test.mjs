@@ -535,3 +535,115 @@ test('an event of an agent’s page names its space, one of an own page none', a
     await bridge.dispose();
   }
 });
+
+test('B7/B1/B6: tabs poll lists spaces once, own tabs keep only Page.stopScreencast light, and key/cancelKey ops are removed', async () => {
+  const COUNTING_EGO = `
+    const spaces = [
+      { id: 4, name: 'copyedit', createdBy: 'agent', ownership: 'agent' },
+      { id: 9, name: 'Freedog Remote', createdBy: 'agent', ownership: 'agent' },
+    ];
+    const counts = { listTaskSpaces: 0, useTaskSpace: 0, listTabs: 0 };
+    const sent = [];
+    let used = null, serial = 0, releaseHold = null;
+    globalThis.ego = {
+      sendCDPMessage(...args) {
+        const [space, json] = args;
+        const message = JSON.parse(json);
+        sent.push([space, message.method, message.params]);
+        const reply = (result = {}) => ego.onCDPMessage(JSON.stringify({ id: message.id, result }));
+        if (message.method === 'Target.attachToTarget') {
+          setImmediate(() => reply({ sessionId: 'S' + ++serial }));
+          return;
+        }
+        if (message.method === 'Page.getFrameTree') {
+          setImmediate(() => reply({ counts: { ...counts }, sent: [...sent] }));
+          return;
+        }
+        if (message.method === 'Page.stopLoading') {
+          spaces.find((s) => s.id === 9).ownership = 'agentDelegatedToUser';
+          setImmediate(() => reply({}));
+          return;
+        }
+        if (message.method === 'Input.dispatchKeyEvent' && message.params?.type === 'rawKeyDown' && message.params?.key === 'Hold') {
+          releaseHold = () => reply({});
+          return;
+        }
+        if (message.method === 'Page.reload' && releaseHold) {
+          const fn = releaseHold;
+          releaseHold = null;
+          setImmediate(() => { fn(); reply({}); });
+          return;
+        }
+        setImmediate(() => reply({}));
+      },
+      async listTaskSpaces() {
+        counts.listTaskSpaces += 1;
+        return { taskSpaces: spaces.map((s) => ({ ...s })) };
+      },
+      async createTaskSpace(name) {
+        spaces.push({ id: 10, name, createdBy: 'agent', ownership: 'agent' });
+        return { id: 10 };
+      },
+      async useTaskSpace(id) {
+        counts.useTaskSpace += 1;
+        used = id;
+      },
+      async listTabs() {
+        counts.listTabs += 1;
+        return { tabs: [{ targetId: used === 4 ? 'A4' : used === 9 ? 'T1' : 'T10', title: 't', url: 'https://x.test/', active: true }] };
+      },
+      async createTab() { return { targetId: 'T2' }; },
+    };
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  const bridge = await startEgoWorkerBridge({
+    command: 'stub',
+    spawnImpl: () => ({
+      stdin: { on: () => undefined, end: (script) => child.stdin.end(COUNTING_EGO + script) },
+      get exitCode() {
+        return child.exitCode;
+      },
+      on: (event, listener) => child.on(event, listener),
+      kill: () => child.kill(),
+    }),
+  });
+  try {
+    const stats = async () => (await bridge.request('cdp', { targetId: 'T1', method: 'Page.getFrameTree', params: {} })).result;
+    // B7: one tabs poll calls listTaskSpaces once, not twice (stats() itself adds 1 full own-tab check).
+    await bridge.request('tabs');
+    await bridge.request('cdp', { targetId: 'T1', method: 'Page.startScreencast', params: {} });
+    const beforePoll = (await stats()).counts;
+    await bridge.request('tabs');
+    const afterPoll = (await stats()).counts;
+    assert.equal(afterPoll.listTaskSpaces - beforePoll.listTaskSpaces, 2, 'B7: one listTaskSpaces for tabs poll (+1 for stats)');
+
+    // B1 (item 6): on own tabs only Page.stopScreencast stays light; acks, focus reads, history and frame-tree all re-check ownership.
+    const beforeStop = (await stats()).counts;
+    await bridge.request('cdp', { targetId: 'T1', method: 'Page.stopScreencast', params: {} });
+    const afterStop = (await stats()).counts;
+    // Reading stats() itself calls Page.getFrameTree (1 full check); Page.stopScreencast added 0 of its own.
+    assert.equal(afterStop.listTaskSpaces - beforeStop.listTaskSpaces, 1, 'Page.stopScreencast is light on own tab');
+    assert.equal(afterStop.listTabs - beforeStop.listTabs, 1, 'Page.stopScreencast skips listTabs on own tab');
+
+    // B6 (item 7): batched key / cancelKey ops are removed; every key event goes via cdp with its own check.
+    await assert.rejects(
+      bridge.request('key', { targetId: 'T1', events: [{ type: 'rawKeyDown', key: 'a' }] }),
+      /unknown_op/
+    );
+    await assert.rejects(bridge.request('cancelKey', { keyId: 1 }), /unknown_op/);
+
+    // B1 (item 6): the moment the PC user takes over the own space, ack, focus read, history and frame-tree are refused at once without waiting for tabs poll.
+    const evalSpec = FOCUS_COMMANDS['Runtime.evaluate'];
+    await bridge.request('cdp', { targetId: 'T1', method: 'Page.stopLoading', params: {} });
+    for (const req of [
+      { targetId: 'T1', method: 'Page.screencastFrameAck', params: { sessionId: 9 } },
+      { targetId: 'T1', method: 'Runtime.evaluate', params: { [evalSpec.param]: evalSpec.script } },
+      { targetId: 'T1', method: 'Page.getNavigationHistory', params: {} },
+      { targetId: 'T1', method: 'Page.getFrameTree', params: {} },
+    ]) {
+      await assert.rejects(bridge.request('cdp', req), /target_not_in_space/, `${req.method} refused immediately`);
+    }
+  } finally {
+    await bridge.dispose();
+  }
+});

@@ -1042,6 +1042,10 @@ impl HandoffSource for FoldHandoff {
         self.planned.triggered(dropped_tokens)
     }
 
+    fn is_monotone(&self) -> bool {
+        self.planned.is_monotone()
+    }
+
     /// A model fallback moved the run: the summary routes resolve from the seated route, and the budgets are its own.
     fn resized(&self, seated: &SeatedRoute) -> Option<Arc<dyn HandoffSource>> {
         let planned = self.planned.sized(seated)?;

@@ -78,6 +78,8 @@ pub fn n(a: &[Value]) -> Result<Value, Failure> {
 pub fn type_of(a: &[Value]) -> Result<Value, Failure> {
     let v = arg(a);
     Ok(match v {
+        // An empty cell is 0 where one value is asked for.
+        Value::Null => Value::Number(1.0),
         Value::Number(n) if n.is_finite() => Value::Number(1.0),
         Value::Text(_) | Value::Utf16(_) => Value::Number(2.0),
         Value::Bool(_) => Value::Number(4.0),

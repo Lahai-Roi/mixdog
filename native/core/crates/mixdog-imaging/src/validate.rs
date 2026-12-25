@@ -44,6 +44,7 @@ use crate::policy::IMAGE_MAX_HEIGHT;
 use crate::policy::IMAGE_MAX_WIDTH;
 use crate::resize::fit_bytes;
 use crate::resize::fit_inside_owned;
+use crate::still::orient;
 use mixdog_image_egress::ImageKind;
 
 /// Raise with any change that alters a verdict or a rendition; stored verdicts of an older version are re-run by migration.
@@ -52,7 +53,8 @@ use mixdog_image_egress::ImageKind;
 /// 3: a rendition that would be beyond the size limit as PNG is a JPEG.
 /// 4: an APNG's frames are decoded into one canvas buffer and not composited, so its canvas may take the whole budget, and as
 /// many frames as the caps allow; a PNG's metadata is read where it lies, whatever its size.
-pub const VALIDATOR_VERSION: u32 = 4;
+/// 5: a still stored on its side or mirrored gets an upright rendition, and its size is the upright one.
+pub const VALIDATOR_VERSION: u32 = 5;
 
 /// Hard caps, independent of each other.
 pub const MAX_FRAMES: u32 = 2000;
@@ -73,6 +75,8 @@ pub struct Validated {
     /// GIF, HEIC) or is beyond the tightest edge or size a destination declares: JPEG for a JPEG or a HEIC, PNG otherwise. Never
     /// made for an animation. Which destination gets it, and which gets the original, is the destination's choice at send.
     pub rendition: Option<(ImageKind, Vec<u8>)>,
+    /// The original is upright only to a reader of its EXIF orientation: every destination gets the rendition.
+    pub turned: bool,
 }
 
 /// A permanent refusal, or a transient failure that is not recorded as a verdict.
@@ -226,7 +230,7 @@ fn convert_heic(bytes: &[u8], budget: u64, codec: &dyn HeicCodec) -> Result<Vali
     let (width, height) = (raster.width, raster.height);
     let fitted = fit_inside_owned(raster, IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT, true);
     let jpeg = crate::encode::encode_jpeg(&fitted, crate::encode::DEFAULT_JPEG_QUALITY, 255);
-    Ok(Validated { kind: ImageKind::Heic, width, height, frames: 1, rendition: Some((ImageKind::Jpeg, jpeg)) })
+    Ok(Validated { kind: ImageKind::Heic, width, height, frames: 1, rendition: Some((ImageKind::Jpeg, jpeg)), turned: false })
 }
 
 /// The picture fit inside the provider box: a JPEG stays a JPEG (a photograph as PNG would outgrow the limits it is made for),
@@ -234,7 +238,8 @@ fn convert_heic(bytes: &[u8], budget: u64, codec: &dyn HeicCodec) -> Result<Vali
 /// as PNG): then it is the JPEG, as 1.4.5's resizer made it, so the rendition always reaches every destination. The picture is
 /// let go once it is fitted.
 fn fit_rendition(decoded: Decoded, format: Format) -> Result<(ImageKind, Vec<u8>), Reject> {
-    let raster = fit_inside_owned(decoded.raster, IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT, true);
+    // The box is square, so the turned picture fits it as the fitted one does.
+    let raster = orient(fit_inside_owned(decoded.raster, IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT, true), decoded.orientation);
     // Transparency goes to black, as that resizer's JPEG had it.
     let jpeg = |quality: u8| (ImageKind::Jpeg, crate::encode::encode_jpeg(&raster, quality, 0));
     if format == Format::Jpeg {
@@ -373,7 +378,8 @@ pub fn validate_held(bytes: &[u8], held: u64, admission: &Admission, cancel: &Ca
     if format == Format::Svg {
         let decoded = rasterize_svg(bytes, DECODE_PIXEL_LIMIT, Some((IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT))).map_err(from_decode)?;
         let png = encode_in_format(&decoded.raster, Format::Png).map_err(|_| Reject::Corrupt)?;
-        return Ok(Validated { kind: ImageKind::Svg, width: decoded.width, height: decoded.height, frames: 1, rendition: Some((ImageKind::Png, png)) });
+        let rendition = Some((ImageKind::Png, png));
+        return Ok(Validated { kind: ImageKind::Svg, width: decoded.width, height: decoded.height, frames: 1, rendition, turned: false });
     }
 
     let (frames, known) = count_pictures(bytes, format, cancel, budget)?;
@@ -388,17 +394,18 @@ pub fn validate_held(bytes: &[u8], held: u64, admission: &Admission, cancel: &Ca
             let first = decode_within(bytes, DECODE_PIXEL_LIMIT, budget).map_err(from_decode)?;
             (first.width, first.height)
         };
-        return Ok(Validated { kind: kind_of(format), width, height, frames, rendition: None });
+        return Ok(Validated { kind: kind_of(format), width, height, frames, rendition: None, turned: false });
     }
     // The rendition may be made: its resize is held to the budget with the decode.
-    let fit = Fit { width: IMAGE_MAX_WIDTH, height: IMAGE_MAX_HEIGHT, upright: false };
+    let fit = Fit { width: IMAGE_MAX_WIDTH, height: IMAGE_MAX_HEIGHT, upright: true };
     let decoded = decode_to_fit(bytes, DECODE_PIXEL_LIMIT, budget, fit).map_err(from_decode)?;
     let direct = matches!(format, Format::Png | Format::Jpeg | Format::Webp);
     let (edge, base64) = mixdog_image_egress::policy::tightest_limits();
     let oversize = decoded.width.max(decoded.height) > edge || mixdog_image_egress::policy::base64_len(bytes.len() as u64) > base64;
-    let (width, height) = (decoded.width, decoded.height);
-    let rendition = if direct && !oversize { None } else { Some(fit_rendition(decoded, format)?) };
-    Ok(Validated { kind: kind_of(format), width, height, frames: 1, rendition })
+    let (width, height) = decoded.upright_size();
+    let turned = decoded.orientation != 1;
+    let rendition = if direct && !oversize && !turned { None } else { Some(fit_rendition(decoded, format)?) };
+    Ok(Validated { kind: kind_of(format), width, height, frames: 1, rendition, turned })
 }
 
 #[cfg(test)]

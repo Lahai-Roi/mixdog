@@ -106,6 +106,20 @@ fn management_needs_the_token_and_refuses_browser_origins() {
     assert_eq!(mgmt(port, &token, "GET", "/mgmt/nothing", None).0, 404);
 }
 
+/// The programs started from terminals are asked of the core at each status, and hold up no stop.
+#[test]
+fn the_status_names_the_programs_started_from_terminals() {
+    let fx = fixture();
+    let (server, token) = start(&fx);
+    let status = || mgmt(server.port(), &token, "GET", "/mgmt/status", None).1;
+    assert_eq!(status()["terminalPrograms"], json!(null), "a core that cannot say does not say none");
+    *fx.recorder.terminal_programs.lock().unwrap() = Some(Vec::new());
+    assert_eq!(status()["terminalPrograms"], json!([]));
+    *fx.recorder.terminal_programs.lock().unwrap() = Some(vec!["Code".to_owned()]);
+    assert_eq!(status()["terminalPrograms"], json!(["Code"]));
+    assert_eq!(status()["running"], json!([]));
+}
+
 #[test]
 fn stop_and_abort_run_the_one_procedure_over_the_wire() {
     let fx = fixture();

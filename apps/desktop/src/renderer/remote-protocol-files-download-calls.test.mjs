@@ -29,6 +29,10 @@ test('authorize names the conversation and the source the core resolves, by the 
       { kind: 'file', rel: 'src/a.txt' },
     ],
     [
+      { kind: 'project', sessionId: 's1', projectPath: 'C:/work/tree', relPath: 'src/a.txt' },
+      { kind: 'file', root: 'C:/work/tree', rel: 'src/a.txt' },
+    ],
+    [
       { kind: 'session', sessionId: 's1', path: 'C:/work/out.log' },
       { kind: 'sessionFile', path: 'C:/work/out.log' },
     ],

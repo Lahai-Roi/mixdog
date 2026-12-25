@@ -344,6 +344,26 @@ test('registerScreenIndicatorHost handles update and hide arriving while async s
   closeAll();
 });
 
+test('a pill that comes after its session was hidden is taken down and leaves the next session of the display its own', async () => {
+  const wire = fakeConnection();
+  const pending = [];
+  const closed = [];
+  registerScreenIndicatorHost(wire.connection, (options) => new Promise((resolve) => pending.push([options, resolve])));
+  const handle = (name) => ({ update() {}, close: () => closed.push(name) });
+  const show = (clientLabel) =>
+    wire.call('host/screen/indicator', { state: 'show', screenId: '1', clientLabel, controlling: false });
+
+  const silent = show('Phone 1');
+  await wire.call('host/screen/indicator', { state: 'hide', screenId: '1' });
+  const next = show('Phone 2');
+  assert.equal(pending.length, 2, 'the second does not wait for the first');
+  pending[1][1](handle('second'));
+  await next;
+  pending[0][1](handle('first'));
+  await silent;
+  assert.deepEqual(closed, ['first']);
+});
+
 test('P1b: registerScreenIndicatorHost stays usable across two reconnects (onClose does not latch)', async () => {
   const wire = fakeConnection();
   const events = [];

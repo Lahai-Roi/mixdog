@@ -206,6 +206,21 @@ async fn a_skill_added_is_written_listed_as_the_users_own_and_announced() {
     assert_eq!((content["content"].as_str(), content["name"].as_str(), content["source"].as_str()), (Some("Step one."), Some("demo"), Some("global")));
 }
 
+/// A file the user wrote and the app cannot take is told with its reason, and no longer once it is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_file_that_is_no_skill_is_listed_as_invalid_until_it_is_right() {
+    let f = fixture(&[("demo", DEMO), ("broken", "---\nname: broken\n---\n\nNo description.\n")]);
+    let status = call(&f.service, "skills/skillsStatus", json!({})).await.unwrap();
+    assert_eq!(names(&status), ["demo"]);
+    let file = f.data.join("skills").join("broken").join("SKILL.md");
+    let told = json!([{"name": "broken", "sourceKey": "global", "filePath": file.to_string_lossy(), "reason": "Skill description must be a string."}]);
+    assert_eq!(status["invalid"], told);
+
+    std::fs::write(&file, DEMO.replace("demo", "broken")).unwrap();
+    let status = call(&f.service, "skills/skillsStatus", json!({})).await.unwrap();
+    assert_eq!((names(&status), &status["invalid"]), (vec!["broken".to_owned(), "demo".to_owned()], &json!([])));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_skill_without_instructions_gets_the_placeholder_text() {
     let f = fixture(&[]);

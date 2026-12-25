@@ -15,6 +15,7 @@ pub mod file_restore;
 pub mod fresh;
 pub mod image;
 pub mod ingest;
+mod live;
 pub mod messages;
 pub mod observation;
 pub mod prep;

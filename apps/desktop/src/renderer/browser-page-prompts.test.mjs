@@ -32,6 +32,54 @@ const chooser = (id, devices) => ({
   },
 });
 
+test('a server that asks for a name and password gets them, or the refusal, from the card', async (context) => {
+  const show = render(context);
+  const sent = [];
+  const control = async (action) => sent.push(action);
+  const frame = (id) => ({
+    url: 'about:blank',
+    dialog: { id, type: 'sign-in', message: '', signIn: { host: '192.168.0.1:8080' } },
+  });
+  await show({ frame: frame('sign_in_1'), control });
+  const field = (label) => document.querySelector(`input[aria-label="${label}"]`);
+  assert.equal(document.querySelector('h3').textContent, t('Sign in to {{name}}', { name: '192.168.0.1:8080' }));
+  assert.equal(document.activeElement, field(t('Username')));
+  assert.equal(field(t('Password')).type, 'password');
+  field(t('Username')).value = 'admin';
+  field(t('Password')).value = 'pw';
+  await act(async () => document.querySelector('footer .primary').click());
+  assert.deepEqual(sent, [
+    {
+      ...{ type: 'answer-dialog', requestId: 'sign_in_1', accept: true, promptText: '' },
+      ...{ username: 'admin', password: 'pw' },
+    },
+  ]);
+  assert.equal(field(t('Password')).value, '', 'the password does not stay in the pane');
+  await act(async () => document.querySelector('footer button:not(.primary)').click());
+  assert.deepEqual(sent.at(-1), { type: 'answer-dialog', requestId: 'sign_in_1', accept: false });
+});
+
+test('the card says why a password is asked for again, that a proxy asks, and that others could read it', async (context) => {
+  const show = render(context);
+  const told = async (id, signIn) => {
+    const dialog = { id, type: 'sign-in', message: '', signIn: { host: 'nas.lan', ...signIn } };
+    await show({ frame: { url: 'about:blank', dialog }, control: async () => {} });
+    return document.querySelector('.mx-dialog-body p')?.textContent;
+  };
+  assert.equal(await told('sign_in_1', {}), undefined);
+  assert.equal(
+    await told('sign_in_2', { refused: true, plain: true }),
+    [
+      t('The password was not accepted. Check it and try again.'),
+      t('This connection is not encrypted. Others on the network could read the password.'),
+    ].join('\n')
+  );
+  assert.equal(
+    await told('sign_in_3', { proxy: true }),
+    t('The proxy of your connection asks for this, not the site.')
+  );
+});
+
 test('a HID chooser connects only the device a person picks', async (context) => {
   const show = render(context);
   const sent = [];

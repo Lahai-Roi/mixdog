@@ -26,6 +26,8 @@ pub const SNAPSHOT_MAX_ELEMENTS: usize = 160;
 /// The most elements a snapshot call may ask for.
 pub const SNAPSHOT_TOOL_MAX_ELEMENTS: usize = 500;
 pub const SNAPSHOT_TEXT_CHARS: usize = 2_400;
+/// How much of a link's address a line shows; the element itself keeps the whole one, which recovery compares.
+pub const HREF_SHOWN_CHARS: usize = 240;
 pub const READ_DEFAULT_CHARS: usize = 8_000;
 pub const READ_MAX_CHARS: usize = 30_000;
 pub const EVALUATE_DEFAULT_CHARS: usize = 12_000;

@@ -88,6 +88,7 @@ test('session activity preserves pinned titles, reconciles readiness, and does n
       });
     },
     setSessionCatalogReady: (value) => ready.push(value),
+    setSessionListFailed: () => {},
     subscribeSessionsRemoved: () => () => {},
     closePaneTab: () => {},
   };

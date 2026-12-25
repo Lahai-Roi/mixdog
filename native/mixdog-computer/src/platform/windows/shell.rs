@@ -13,8 +13,8 @@ use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
     SIGDN_PARENTRELATIVEPARSING,
@@ -22,6 +22,14 @@ use windows::Win32::UI::Shell::{
 use windows::core::HSTRING;
 
 const CF_UNICODETEXT: u32 = 13;
+
+/// The formats whose presence keeps a content from whatever watches the clipboard: the system's own, and the mark password managers
+/// set before it existed.
+const UNWATCHED: [&str; 2] = ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"];
+/// Holds a DWORD, zero when the content is to stay out of the clipboard history.
+const IN_HISTORY: &str = "CanIncludeInClipboardHistory";
+const WITHHELD: &str =
+    "clipboard_withheld: the application that filled the clipboard marked its content as not to be recorded, as password managers do; it was not read";
 
 fn open_clipboard() -> Result<(), String> {
     for _ in 0..10 {
@@ -50,8 +58,42 @@ impl Drop for Clipboard {
     }
 }
 
+/// The clipboard's text, unless the application that put it there marked it as not to be recorded: `number` is the DWORD a format holds.
+fn unless_withheld(has: impl Fn(&str) -> bool, number: impl Fn(&str) -> Option<u32>, text: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let withheld = UNWATCHED.iter().any(|format| has(format)) || (has(IN_HISTORY) && number(IN_HISTORY).is_none_or(|include| include == 0));
+    if withheld { Err(WITHHELD.into()) } else { text() }
+}
+
+/// The number of a named format; 0, which is no format, when the system has none left to give.
+fn format_id(name: &str) -> u32 {
+    // SAFETY: the name is a NUL-terminated string that outlives the call.
+    unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) }
+}
+
+/// The DWORD the open clipboard holds in a format.
+fn clipboard_number(format: u32) -> Option<u32> {
+    // SAFETY: the clipboard is open; the global is locked only while it is read, and read only when it holds a whole DWORD.
+    unsafe {
+        let global = HGLOBAL(GetClipboardData(format).ok()?.0);
+        let pointer = GlobalLock(global) as *const u32;
+        if pointer.is_null() {
+            return None;
+        }
+        let number = (GlobalSize(global) >= std::mem::size_of::<u32>()).then(|| pointer.read_unaligned());
+        let _ = GlobalUnlock(global);
+        number
+    }
+}
+
 pub fn clipboard_read() -> Result<String, String> {
     let _clipboard = Clipboard::open()?;
+    // SAFETY: a plain query.
+    let has = |name: &str| unsafe { IsClipboardFormatAvailable(format_id(name)) }.is_ok();
+    unless_withheld(has, |name| clipboard_number(format_id(name)), clipboard_text)
+}
+
+/// The text of the open clipboard.
+fn clipboard_text() -> Result<String, String> {
     // SAFETY: the clipboard is open; the global is locked only while it is read.
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
@@ -79,8 +121,8 @@ pub fn clipboard_write(port: &WinPort, text: &str) -> Result<bool, String> {
         // The write is one submission through the port; opening the clipboard was preparation.
         port.clipboard_write(text)?;
     }
-    let now = clipboard_read()?;
-    Ok(now == text)
+    let _clipboard = Clipboard::open()?;
+    Ok(clipboard_text()? == text)
 }
 
 // --- launching ----------------------------------------------------------------------
@@ -305,4 +347,36 @@ pub fn ocr_status(language: &str) -> Value {
             .unwrap_or(Value::Null),
         "installed_languages": installed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Over the formats alone, never the desktop's clipboard: what is marked is refused before its text is read.
+    #[test]
+    fn a_content_marked_as_not_to_be_recorded_is_not_read() {
+        let read = |formats: &[(&str, Option<u32>)]| {
+            let find = |name: &str| formats.iter().find(|(format, _)| *format == name);
+            let asked = std::cell::Cell::new(false);
+            let text = unless_withheld(
+                |name| find(name).is_some(),
+                |name| find(name).and_then(|(_, number)| *number),
+                || {
+                    asked.set(true);
+                    Ok("made up".to_string())
+                },
+            );
+            (text, asked.get())
+        };
+        let refused = (Err(WITHHELD.to_string()), false);
+        for name in ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"] {
+            assert_eq!(read(&[(name, None)]), refused, "{name}");
+        }
+        assert_eq!(read(&[("CanIncludeInClipboardHistory", Some(0))]), refused);
+        assert_eq!(read(&[("CanIncludeInClipboardHistory", None)]), refused, "a mark that cannot be read");
+        for open in [[].as_slice(), &[("CanIncludeInClipboardHistory", Some(1))], &[("CanUploadToCloudClipboard", Some(0))]] {
+            assert_eq!(read(open), (Ok("made up".to_string()), true), "{open:?}");
+        }
+    }
 }

@@ -20,17 +20,18 @@ use mixdog_office_base::values::truthy;
 use mixdog_rt::CancellationToken;
 use serde_json::{Value, json};
 
-use crate::actions::{Host, Machine};
+use crate::actions::{ComSessions, Host, Machine};
 use crate::batch::BatchHost;
 use crate::digest::{FinalizeOptions, finalize_office_result};
 use crate::render::RenderEngine;
-use crate::session::open::{SessionCloser, resolve_session};
+use crate::session::open::{OpenedSession, SessionCloser, resolve_session, with_put_back};
 use crate::session::registry::lock;
+use crate::session::working_copy::OwnCopy;
 use crate::session::{EnsureOptions, SessionHandle, ensure_office_session_design};
 use crate::transactions::TransactionError;
 
-/// Actions that only look at the document. Opening one of these on a path reads the file itself instead of stamping a working copy
-/// over whatever an earlier edit left at that name. `qa` with `autoFix` repairs the document, so it is excluded at the call site.
+/// Actions that only look at the document. Opening one of these on a path reads the file itself instead of making a working copy.
+/// `qa` with `autoFix` repairs the document, so it is excluded at the call site.
 const READ_ONLY_ACTIONS: [&str; 8] = ["snapshot", "get", "query", "issues", "validate", "describe", "render", "qa"];
 
 /// The message of a call that was cancelled before it began.
@@ -89,6 +90,10 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
                 && lock(handle).is_microsoft_office()
             {
                 self.registry().release(self.environment(), handle);
+                let unedited = OwnCopy::unedited(&lock(handle));
+                if let Some(copy) = unedited {
+                    copy.remove(self.design().lane);
+                }
             }
         })
     }
@@ -98,7 +103,7 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         args: &Value,
         signal: Option<&CancellationToken>,
         started: Instant,
-        active: &mut Option<SessionHandle>,
+        active: &mut Option<OpenedSession>,
     ) -> Result<Value, TransactionError> {
         if signal.is_some_and(CancellationToken::is_cancelled) {
             return Err(CANCELLED.into());
@@ -112,6 +117,7 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         let env = self.call_env(signal);
         let resolved = resolve_session(&env, args, read_only).await?;
         let handle = resolved.opened.handle.clone();
+        *active = Some(resolved.opened.clone());
         {
             let mut session = lock(&handle);
             let created = session.created;
@@ -124,7 +130,6 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             )?;
             session.active_signal = signal.cloned();
         }
-        *active = Some(handle.clone());
         let mut value = self.dispatch_session_action(&action, &handle, args, cwd, signal).await?;
         if resolved.implicit
             && action != "close"
@@ -136,17 +141,52 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         Ok(self.tool_result(value, &action, Some(&handle), started, &images))
     }
 
+    /// The file a call replaced: gone when the call succeeded. When it failed the session on the new file ends, the earlier one is back,
+    /// and the error says where it is if not.
+    pub(crate) async fn settle_replaced<T>(&self, opened: &OpenedSession, outcome: Result<T, TransactionError>) -> Result<T, TransactionError> {
+        let Some(earlier) = &opened.earlier else { return outcome };
+        let error = match outcome {
+            Ok(result) => {
+                earlier.let_go(self.design().lane);
+                return Ok(result);
+            }
+            Err(error) => error,
+        };
+        let (id, microsoft_office, written) = {
+            let session = lock(&opened.handle);
+            (session.id.clone(), session.is_microsoft_office(), session.written.clone())
+        };
+        if self.registry().get(&id).is_some() {
+            if microsoft_office {
+                let _ = ComSessions::close_session(self.host(), &id, false, None).await;
+            }
+            self.registry().release(self.environment(), &opened.handle);
+            self.forget(&opened.handle);
+        }
+        let put_back = earlier.put_back(self.design().lane, written.as_deref());
+        Err(match error {
+            TransactionError::Failed(message) => TransactionError::Failed(with_put_back(message, put_back)),
+            TransactionError::Conflict(mut conflict) => {
+                if let (Err(told), Some(details)) = (put_back, conflict.details.as_object_mut()) {
+                    details.insert("replacedFile".to_owned(), Value::String(told));
+                }
+                TransactionError::Conflict(conflict)
+            }
+        })
+    }
+
     /// `runOfficeTool(args, { cwd, dataDir, signal })`: the call answered as a tool result.
     pub async fn run_office_tool(&self, args: &Value, signal: Option<&CancellationToken>) -> Value {
         let started = Instant::now();
-        let mut active: Option<SessionHandle> = None;
-        let outcome = self.run_tool(args, signal, started, &mut active).await;
-        if let Some(handle) = &active {
-            lock(handle).active_signal = None;
+        let mut active: Option<OpenedSession> = None;
+        let mut outcome = self.run_tool(args, signal, started, &mut active).await;
+        if let Some(opened) = &active {
+            lock(&opened.handle).active_signal = None;
+            outcome = self.settle_replaced(opened, outcome).await;
         }
         match outcome {
             Ok(result) => result,
-            Err(error) => self.failure(error, signal, active.as_ref()),
+            Err(error) => self.failure(error, signal, active.as_ref().map(|opened| &opened.handle)),
         }
     }
 }

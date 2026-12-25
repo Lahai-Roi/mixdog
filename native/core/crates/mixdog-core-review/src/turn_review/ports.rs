@@ -32,7 +32,7 @@ pub trait WorktreeBase: Send + Sync {
     fn current_tree(&self) -> String {
         self.baseline_tree()
     }
-    /// Paths excluded during the most recent `capture_tree` (e.g. untracked > 2 MiB, unreadable,
+    /// Paths excluded during the most recent `capture_tree` (e.g. untracked over the size limit, unreadable,
     /// special/non-regular, nested repo) so seal never mistakes them for deletions.
     fn capture_excluded(&self) -> std::collections::HashMap<String, ExcludedPathEntry> {
         std::collections::HashMap::new()

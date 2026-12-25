@@ -5,6 +5,7 @@ import type { BrowserGuestStateStore } from './host-state';
 import type { BrowserUrlPolicy } from './url-policy';
 import type { BrowserScreenshotCapture } from './screenshot';
 import type { BrowserDisplayTexture } from './display-textures';
+import type { createBrowserDownloadLedger } from './downloads';
 import type { createBrowserInputDispatch } from './input-dispatch';
 import type { createBrowserLocalPrompts } from './local-prompts';
 import type { BrowserLeaveConfirmation } from './leave-confirmation';
@@ -60,6 +61,8 @@ export interface BrowserPageSurfaceHost {
     create(sessionId: string, requestId?: string): void;
     close(sessionId: string, tabId: string): void;
   };
+  /** The files a person's own browsing in the session downloads. */
+  downloads?: ReturnType<typeof createBrowserDownloadLedger>['shown'];
 }
 
 export function createBrowserPageSurface(host: BrowserPageSurfaceHost) {

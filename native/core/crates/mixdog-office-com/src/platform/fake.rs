@@ -56,6 +56,7 @@ struct State {
     locked: HashSet<String>,
     temp_dir: PathBuf,
     guids: u64,
+    on_next_guid: Option<Box<dyn FnOnce() + Send>>,
     slept_ms: u64,
 }
 
@@ -87,6 +88,7 @@ impl FakePlatform {
                 locked: HashSet::new(),
                 temp_dir: PathBuf::from("C:\\Temp\\"),
                 guids: 0,
+                on_next_guid: None,
                 slept_ms: 0,
             }),
             base: Instant::now(),
@@ -147,6 +149,11 @@ impl FakePlatform {
         } else {
             state.locked.remove(&key);
         }
+    }
+
+    /// What happens elsewhere when the next name nothing else uses is asked for: right before a file is copied under it.
+    pub fn on_next_guid(&self, happens: impl FnOnce() + Send + 'static) {
+        self.state().on_next_guid = Some(Box::new(happens));
     }
 
     pub fn set_temp_dir(&self, path: &str) {
@@ -313,9 +320,14 @@ impl Platform for FakePlatform {
     }
 
     fn new_guid_n(&self) -> String {
-        let mut state = self.state();
-        state.guids += 1;
-        let count = state.guids;
+        let (count, happens) = {
+            let mut state = self.state();
+            state.guids += 1;
+            (state.guids, state.on_next_guid.take())
+        };
+        if let Some(happens) = happens {
+            happens();
+        }
         guid_text_n(0xF4C3_0000 + (count >> 32) as u32, 0x4A1B, 0x4C2D, count.to_be_bytes())
     }
 

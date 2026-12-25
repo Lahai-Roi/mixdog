@@ -26,6 +26,7 @@ function fakePartitionSession() {
     },
     webRequest: {
       onBeforeRequest() {},
+      onErrorOccurred() {},
       onBeforeSendHeaders() {},
     },
     registerPreloadScript() {},
@@ -161,6 +162,26 @@ test('createBrowserHostFoundation defers persist:mixdog-browser partition until 
     assert.equal(first, second);
     assert.deepEqual(fromPartitionCalls, [BROWSER_PARTITION]);
     assert.equal(readyCount, 1);
+
+    // What the agent does in a page reaches the ledger that marks the page's downloads.
+    const guest = { id: 7, isDestroyed: () => false, on() {}, once() {} };
+    const item = {
+      getFilename: () => 'report.pdf',
+      getURL: () => 'https://example.test/report.pdf',
+      getMimeType: () => 'application/pdf',
+      setSavePath() {},
+      getTotalBytes: () => 10,
+      getReceivedBytes: () => 0,
+      on() {},
+      once() {},
+    };
+    const { downloadLedger } = foundation.partition;
+    downloadLedger.agentActs(guest, foundation.state.agentActs(guest));
+    downloadLedger.onWillDownload({}, item, guest);
+    assert.deepEqual(
+      downloadLedger.downloadsForSession('browser').map((entry) => entry.fromLastAction),
+      [true]
+    );
   } finally {
     foundation.stopSessionAutosave();
     await foundation.cookieJar.dispose();

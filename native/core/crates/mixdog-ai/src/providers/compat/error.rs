@@ -44,7 +44,7 @@ fn lowered(value: Option<&JsonValue>) -> Option<String> {
 /// seconds, epoch milliseconds or an ISO date.
 fn reset_at(detail: &JsonValue, now: SystemTime) -> Option<SystemTime> {
     if let Some(relative) = advice::resets_in(detail) {
-        return Some(now + relative);
+        return now.checked_add(relative);
     }
     let raw = detail.get("resets_at").or_else(|| detail.get("reset_at")).or_else(|| detail.get("metadata").and_then(|m| m.get("resets_at")))?;
     if let Some(n) = raw.as_f64().or_else(|| raw.as_str().and_then(|s| s.parse().ok())) {
@@ -52,13 +52,13 @@ fn reset_at(detail: &JsonValue, now: SystemTime) -> Option<SystemTime> {
             return None;
         }
         let ms = if n < 1e12 { n * 1000.0 } else { n };
-        return Some(UNIX_EPOCH + Duration::from_millis(ms.round() as u64));
+        return UNIX_EPOCH.checked_add(Duration::from_millis(ms.round() as u64));
     }
     let when = mixdog_js::time::date_parse(raw.as_str()?);
     if !when.is_finite() {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_millis(u64::try_from(when as i64).ok()?))
+    UNIX_EPOCH.checked_add(Duration::from_millis(u64::try_from(when as i64).ok()?))
 }
 
 /// The wire error object of a body: `{error:{…}}`, `{error:"text"}` or a bare

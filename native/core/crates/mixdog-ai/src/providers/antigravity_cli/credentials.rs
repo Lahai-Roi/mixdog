@@ -803,12 +803,13 @@ async fn refresh_grant_once(
     let prev_refresh_token = grant.refresh_token;
     let prev_refresh_for_check = prev_refresh_token.clone();
     let published = file
-        .replace_if(
+        .replace_renewed(
             move |stored| {
                 stored.get("refresh_token").and_then(Value::as_str) == Some(prev_refresh_token.as_str())
                     && stored.get("access_token").and_then(Value::as_str) == Some(prev_access_token.as_str())
             },
             grant_to_document(&refreshed),
+            &[],
         )
         .await
         .map_err(|e| transient_error(format!("failed to save Antigravity CLI credential file: {e}"), None))?;

@@ -76,14 +76,14 @@ impl FindTool {
             server: Some(SearchClass::Fuzzy),
         };
         let atoms: Vec<Pattern> = query.split_whitespace().map(|t| Pattern::new(t, CaseMatching::Ignore, Normalization::Smart, AtomKind::Fuzzy)).collect();
-        let (top, matched, complete) = broad_search(ctx, BROAD_REFUSALS[2], |budget| async move {
+        let (top, matched, end) = broad_search(ctx, BROAD_REFUSALS[2], |budget| async move {
             let mut matcher = FuzzyMatcher::new(FuzzyConfig::DEFAULT.match_paths());
             let mut top: Top<(Reverse<u32>, String)> = Top::new(limit);
             let mut matched = 0usize;
             let mut buf = Vec::new();
             let mut rel_buf = String::new();
             let mut shown_buf = String::new();
-            let (complete, _) = visit_walk(
+            let end = visit_walk(
                 ctx,
                 request,
                 |entry| {
@@ -132,18 +132,22 @@ impl FindTool {
                 },
             )
             .await?;
-            Ok((top, matched, complete))
+            Ok((top, matched, end))
         })
         .await?;
         let mut lines: Vec<String> = top.sorted().into_iter().map(|(_, path)| path).collect();
         let more = matched > limit;
         if lines.is_empty() {
-            lines.push(format!("(no fuzzy match for \"{query}\")"));
+            let ignored = if include_noise { String::new() } else { format!(" [{IGNORED_HINT}]") };
+            lines.push(format!("(no fuzzy match for \"{query}\"){ignored}"));
         } else if more {
             lines.push(format!("[top {limit} of {matched} matches; narrow query or raise limit]"));
         }
-        if !complete {
+        if end.timed_out {
             lines.push("... [search deadline reached; partial results shown]".to_owned());
+        }
+        if let Some(unread) = end.unread_text() {
+            lines.push(format!("... [{unread}]"));
         }
         let text = lines.join("\n");
         let output = |text, complete| {
@@ -162,6 +166,6 @@ impl FindTool {
             );
             return Ok(output(format!("{kept}\n{marker}"), false));
         }
-        Ok(output(text, complete))
+        Ok(output(text, end.complete()))
     }
 }

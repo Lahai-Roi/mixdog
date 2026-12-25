@@ -10,6 +10,7 @@ import {
   EGO_DISABLED_MESSAGE,
   EGO_NOT_RUNNING_MESSAGE,
   EGO_STALE_DOCUMENT_MESSAGE,
+  EGO_UNAVAILABLE_MESSAGE,
   egoKeyEvents,
 } from './remote.ts';
 
@@ -146,9 +147,10 @@ function fixture({
       log.tabsChanged++;
       log.lists.push(remote.tabs());
     },
-    showIndicator: (onStop) => {
+    showIndicator: (onStop, onUnseen) => {
       log.indicator.push('show');
       log.onStop = onStop;
+      log.onUnseen = onUnseen;
       return { close: () => log.indicator.push('close') };
     },
     disable: () => void log.disabled++,
@@ -485,6 +487,22 @@ test('the on-PC indicator shows while a phone views and its Stop turns the opt-i
   await f.remote.stream(id, null);
   await f.remote.stream('main-browser-ego-home', null);
   assert.deepEqual(f.log.indicator, ['show', 'close']);
+});
+
+test('when the pill cannot be shown, Ego Lite ends viewing without turning the opt-in off', async () => {
+  const f = fixture();
+  const id = await openTab(f);
+  assert.deepEqual(f.log.indicator, ['show']);
+  assert.equal(typeof f.log.onUnseen, 'function');
+  f.log.onUnseen();
+  await flush();
+  assert.equal(f.log.disabled, 0);
+  assert.deepEqual(f.log.indicator, ['show', 'close']);
+  assert.equal(f.log.disposed, 1);
+  assert.equal(
+    f.log.frames.some((frame) => frame.sessionId === id && frame.title === EGO_UNAVAILABLE_MESSAGE),
+    true
+  );
 });
 
 test('stopping releases the worker without publishing', async () => {
@@ -1655,7 +1673,9 @@ test('what began on one worker neither opens, lists, types nor releases through 
   await flush();
   assert.deepEqual(second(), ['status', 'tabs']);
   assert.deepEqual(
-    f.log.launches.filter(([, , body]) => body.method === 'Input.dispatchKeyEvent').map(([launch, , { params }]) => [launch, params.type]),
+    f.log.launches
+      .filter(([, , body]) => body.method === 'Input.dispatchKeyEvent')
+      .map(([launch, , { params }]) => [launch, params.type]),
     [[1, 'rawKeyDown'], [1, 'keyUp']],
     'a key held down comes up where it went down'
   );
@@ -1707,4 +1727,64 @@ test('text typed under an open dialog is refused before the page is asked for it
   await assert.rejects(f.remote.control(f.id, text('x')), new RegExp(BROWSER_DIALOG_BLOCKING));
   await flush();
   assert.deepEqual(f.log.focus, []);
+});
+
+test('B6 revert: each key event goes through its own cdp RPC and Insert/F2 leave focus tracking ready for plain typing', async () => {
+  const f = fixture();
+  f.state.focused = '1:';
+  const id = await openTab(f);
+  await flush();
+  const reqBefore = f.log.requests.length;
+  await f.remote.control(id, { type: 'key', documentId: 'p1:1', key: 'Enter' });
+  const keyReqs = f.log.requests.slice(reqBefore);
+  assert.equal(keyReqs.filter(([op]) => op === 'key' || op === 'cancelKey').length, 0, 'no batched key/cancelKey RPCs');
+  assert.deepEqual(
+    keyReqs
+      .filter(([op, body]) => op === 'cdp' && body.method === 'Input.dispatchKeyEvent')
+      .map(([, body]) => body.params.type),
+    ['rawKeyDown', 'char', 'keyUp'],
+    'each key event is dispatched through its own cdp RPC'
+  );
+  // Unsupported keys like Insert and F2 reject cleanly without leaving the focus input counter raised.
+  await assert.rejects(f.remote.control(id, { type: 'key', documentId: 'p1:1', key: 'Insert' }), /unsupported key/);
+  await assert.rejects(f.remote.control(id, { type: 'key', documentId: 'p1:1', key: 'F2' }), /unsupported key/);
+  await f.remote.control(id, { type: 'text', documentId: 'p1:1', text: 'ok' });
+  assert.ok(
+    f.log.cdp.some(([, method, params]) => method === 'Input.insertText' && params.text === 'ok'),
+    'plain typing succeeds after Insert and F2'
+  );
+  await f.remote.stop();
+});
+
+test('B12: onEvent routes frames via O(1) address index without scanning tabs.values()', async () => {
+  const f = fixture();
+  f.state.tabs = Array.from({ length: 50 }, (_, index) => ({
+    targetId: `T${index + 1}`,
+    title: `Tab ${index + 1}`,
+    url: `https://tab${index + 1}.test/`,
+    ...(index >= 25 ? { agent: { spaceId: 10 + index, name: `agent-${index}` } } : {}),
+  }));
+  await f.remote.stream('main-browser-ego-home', OPTIONS);
+  const lastId = f.tabIds().at(-1);
+  await f.remote.stream(lastId, OPTIONS);
+  await flush();
+  let valuesCalls = 0;
+  const origValues = Map.prototype.values;
+  Map.prototype.values = function patched() {
+    valuesCalls += 1;
+    return origValues.call(this);
+  };
+  try {
+    for (let i = 1; i <= 50; i += 1) {
+      f.emit('T50', 'Page.screencastFrame', {
+        data: JPEG_BASE64,
+        sessionId: i,
+        metadata: { deviceWidth: 800, deviceHeight: 600 },
+      });
+    }
+  } finally {
+    Map.prototype.values = origValues;
+  }
+  assert.equal(valuesCalls, 0, '50 screencastFrame events perform 0 Map.values() linear scans');
+  await f.remote.stop();
 });

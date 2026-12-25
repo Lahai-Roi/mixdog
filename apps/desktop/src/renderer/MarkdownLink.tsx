@@ -1,5 +1,15 @@
-import { createContext, isValidElement, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { showErrorToast, showLocalizedErrorToast } from './desktop-toasts';
+import {
+  createContext,
+  isValidElement,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  type ReactNode,
+} from 'react';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import { showErrorToast, showLocalizedErrorToast } from './desktop-toast-emit';
 import { LinkKindIcon } from './link-kind-icon';
 import { errorMessageText } from './ErrorNotice';
 import { t } from './i18n';
@@ -10,31 +20,31 @@ import { cancelEditorPanePrefetch, prefetchEditorPane, scheduleEditorPanePrefetc
 import { resolveLocalLinkForOpen, verifyLocalLink, type ResolvedLocalLink } from './local-link-resolver';
 import { isLocalWebPage, localLinkKind, parseLocalFileLocation } from '../shared/local-files';
 import { documentPreviewFormatForPath, editorFileOpener } from '../shared/file-preview';
-import {
-  ScmContextMenu,
-  elementMenuPoint,
-  isContextMenuKey,
-  pointerMenuPoint,
-  type ScmContextMenuState,
-} from './ScmContextMenu';
+import { elementMenuPoint, isContextMenuKey, pointerMenuPoint } from './menu-focus';
+import type { ScmContextMenuState } from './ScmContextMenu';
 import { copyTextToClipboard } from './text-format';
-import { openEditorFileExternally } from './editor-external-file';
 import { isSshConnectionWindow } from './desktop-connection';
-import { downloadAndOpenServerFile, revealFileFromWindow } from './server-transfers';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { browserPageRequestsAvailable } from './browser-page-request';
 import { useBrowserSiteFavicon } from './browser-page-identity';
-import { openConfirmedFile } from './file-launch-confirmation';
-import { openSandboxedPagePreview, warmPreviewFrame } from './sandboxed-page-preview';
 import type { FileDownloadSource } from '../shared/file-downloads';
-import { fileDownloadReasonMessage } from './file-download-transfer';
-import { fileDownloadBlockedReason, startFileDownload, useFileDownloadSupport } from './file-download-panel';
-import { startFolderDownload } from './project-file-download';
-import { visualizeKindForPath } from '../shared/visualize';
-import { reopenVisualizeTargets } from './visualize-store';
 import { openWebLink, openWebLinkInSystemBrowser, reportOpenFailure, webLinkMenu } from './web-link-open';
 import { sessionIdFromLink } from '../shared/session-link';
+import { visualizeKindForPath } from '../shared/visualize-light';
 import { followSessionLink } from './session-link-events';
+
+const linkMenuModule = deferredModule(() => import('./ScmContextMenu'));
+
+async function resolveDownloadBlocked(): Promise<string | undefined> {
+  const [{ fileDownloadBlockedReason }, { defaultFileDownloadEnvironment, fileDownloadSupport }] = await Promise.all([
+    import('./file-download-panel'),
+    import('./file-download-transfer'),
+  ]);
+  const support = await fileDownloadSupport(defaultFileDownloadEnvironment());
+  return fileDownloadBlockedReason(support);
+}
+
+const downloadFailed = (error: unknown) => showErrorToast(t('Unable to download the file'), error);
 
 export { openWebLinkInSystemBrowser, webLinkMenu };
 
@@ -360,30 +370,38 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
     (network ? `${location.path}${suffix}` : undefined) ||
     (rel && !bare && projectPath ? displayPath(projectPath, rel, suffix) : undefined);
   const downloadable = local && kind !== 'folder';
-  const downloadSupport = useFileDownloadSupport(local && isRemoteHostRenderer());
-  const downloadBlocked = fileDownloadBlockedReason(downloadSupport);
   // A paired device downloads the host file (GitHub #40).
   const download = () => {
     let source: FileDownloadSource | null = null;
     if (sessionId && itemId) source = { kind: 'link', sessionId, itemId, href: target };
-    else if (sessionId && rel && rel !== '.') source = { kind: 'project', sessionId, relPath: rel };
+    else if (sessionId && rel && rel !== '.')
+      source = { kind: 'project', sessionId, ...(projectPath && { projectPath }), relPath: rel };
     else if (sessionId && local && localMarkdownPath(location.path)) {
       source = { kind: 'session', sessionId, path: localMarkdownPath(location.path) };
     }
-    if (downloadBlocked || !source) {
-      showErrorToast(downloadBlocked || fileDownloadReasonMessage('not-linked'));
-      return;
-    }
-    startFileDownload(source, name);
+    void (async () => {
+      const blocked = await resolveDownloadBlocked();
+      if (blocked || !source) {
+        const { fileDownloadReasonMessage } = await import('./file-download-transfer');
+        showErrorToast(blocked || fileDownloadReasonMessage('not-linked'));
+        return;
+      }
+      const { startFileDownload } = await import('./file-download-panel');
+      startFileDownload(source, name);
+    })().catch(downloadFailed);
   };
   // A folder the conversation links downloads as a zip the host builds
   // (size-capped; the host says so when it is too large).
   const downloadFolder = () => {
-    if (downloadBlocked) {
-      showErrorToast(downloadBlocked);
-      return;
-    }
-    void startFolderDownload(sessionId, location.path, `${name.replace(/\/$/, '')}.zip`);
+    void (async () => {
+      const blocked = await resolveDownloadBlocked();
+      if (blocked) {
+        showErrorToast(blocked);
+        return;
+      }
+      const { startFolderDownload } = await import('./project-file-download');
+      await startFolderDownload(sessionId, location.path, `${name.replace(/\/$/, '')}.zip`);
+    })().catch(downloadFailed);
   };
 
   const resolveTarget = async (): Promise<ResolvedLocalLink> => {
@@ -444,9 +462,10 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
         window.mixdogDesktop?.visualizeCommand
           ? file
           : null;
-      if (previewFile && visualizeKindForPath(previewFile) && (pageLink || !isLocalWebPage(previewFile))) {
+      if (previewFile && (pageLink || !isLocalWebPage(previewFile)) && visualizeKindForPath(previewFile)) {
         try {
           const absolute = `${project.replace(/\\/g, '/').replace(/\/+$/, '')}/${previewFile}`;
+          const { reopenVisualizeTargets } = await import('./visualize-store');
           await reopenVisualizeTargets(sessionId, 'preview', [absolute]);
           return;
         } catch {
@@ -469,6 +488,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
       // arrives as a self-contained document for a sandboxed frame instead.
       const pageSource = window.mixdogDesktop?.localPageSource;
       if (!directory && pageLink && pageSource) {
+        const { openSandboxedPagePreview, warmPreviewFrame } = await import('./sandboxed-page-preview');
         const coolFrame = warmPreviewFrame();
         try {
           openSandboxedPagePreview(await pageSource(project, file, accessToken), file);
@@ -498,6 +518,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
       }
       if (serverWindow && kind === 'file' && editorFileOpener(file) === 'os') {
         // This PC's app can open a server file only after an explicit download.
+        const { downloadAndOpenServerFile } = await import('./server-transfers');
         await downloadAndOpenServerFile(project, file, accessToken);
         return;
       }
@@ -515,6 +536,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
         // Main reads the href as a URL path: `report #1.docx` must travel as
         // `report%20%231.docx` or the `#` would start a fragment.
         const href = file.split('/').map(encodeURIComponent).join('/');
+        const { openConfirmedFile } = await import('./file-launch-confirmation');
         const opened = await openConfirmedFile((confirmedPath) =>
           confirmedPath ? api.openLocalFileLink!(project, href, confirmedPath) : api.openLocalFileLink!(project, href)
         );
@@ -542,6 +564,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
   const openDefault = async () => {
     try {
       const { project, path: file, accessToken } = await resolveTarget();
+      const { openEditorFileExternally } = await import('./editor-external-file');
       await openEditorFileExternally(project, file, accessToken, sessionId);
     } catch (error) {
       showErrorToast(t('Unable to open file'), error);
@@ -553,7 +576,10 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
       // A server window reveals in the conversation's own Files tree.
       if (serverWindow) {
         if (openFolder) openFolder(project, file);
-        else await revealFileFromWindow(project, file, accessToken);
+        else {
+          const { revealFileFromWindow } = await import('./server-transfers');
+          await revealFileFromWindow(project, file, accessToken);
+        }
         return;
       }
       const api = window.mixdogDesktop;
@@ -577,7 +603,7 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
     copyPath,
     download: downloadable ? download : undefined,
     downloadFolder: local && kind === 'folder' ? downloadFolder : undefined,
-    downloadBlocked,
+    downloadBlocked: undefined,
     webPage,
     local,
     network,
@@ -667,229 +693,290 @@ function localLinkMenuItems(link: LocalLinkTarget, external: boolean): ScmContex
   ];
 }
 
-export function MarkdownLink({
-  href,
-  children,
-  className,
-  title,
-}: {
-  href?: string;
-  children?: ReactNode;
-  className?: string;
-  title?: string;
-}) {
-  const raw = String(href || '').trim();
-  const text = childrenText(children).trim();
-  const pendingTarget = !raw ? localPathMentionHref(text) : null;
-  const target = /^www\./i.test(raw) ? `https://${raw}` : raw || pendingTarget || '';
-  const external = /^https?:\/\//i.test(target);
-  const automatic = String(className || '')
-    .split(/\s+/)
-    .includes(PATH_LINK_CLASS);
-  const verify = automatic && typeof window !== 'undefined';
-  const link = useLocalLinkTarget(target, verify);
-  const sessionId = useContext(MarkdownSessionContext);
-  const siteFavicon = useBrowserSiteFavicon(external ? target : undefined);
-  const local = link.local;
-  const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
-  const openWebLinkExternal = () => openWebLinkInSystemBrowser(sessionId, target);
-  const openMenu = (point: { x: number; y: number }) => {
-    if (!local) {
-      setMenu(webLinkMenu(sessionId, target, point));
-      return;
+function sameLinkChildren(a: ReactNode, b: ReactNode, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 2) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameLinkChildren(a[i], b[i], depth + 1)) return false;
     }
-    setMenu({ label: link.name, ...point, items: localLinkMenuItems(link, !isRemoteHostRenderer()) });
-  };
-  const pathLike =
-    local &&
-    (automatic ||
-      Boolean(pendingTarget) ||
-      text === raw ||
-      text === link.path.replace(/^\.\//, '') ||
-      text === link.path);
-  const linkClass = pathLike
-    ? [...new Set([...String(className || '').split(/\s+/), PATH_LINK_CLASS])].filter(Boolean).join(' ')
-    : className;
-  // An automatic mention keeps the reply's own text in every state: no icon,
-  // no file-name caption. Verification only adds link ink and the click, so
-  // resolving one can never change the line's text, width or height.
-  const mention = automatic && local;
-  // A new caption (a streamed link growing in place) is fitted again: the
-  // changed key re-attaches the ref, which measures it.
-  const fileCaption = pathLike && !mention ? `${target}\n${text}` : '';
-  const fitRef = useCallback(
-    (element: HTMLElement | null) => (element && fileCaption ? observeFileLinkFit(element) : undefined),
-    [fileCaption]
-  );
-  let label: ReactNode = children;
-  // An icon-button link brings its own glyph; the file icon on top of it
-  // drew two icons over each other in the artifact card corner.
-  const iconButton = String(className || '')
-    .split(/\s+/)
-    .includes('icon-button');
-  if (mention || iconButton) {
-    label = children;
-  } else if (pathLike) {
-    label = (
-      <>
-        <LocalLinkIcon target={link} />
-        {link.name}
-        {link.suffix}
-      </>
-    );
-  } else if (local) {
-    label = (
-      <>
-        <LocalLinkIcon target={link} />
-        {children}
-      </>
-    );
-  } else if (external) {
-    label = (
-      <>
-        <LinkKindIcon kind="external" favicon={siteFavicon} />
-        {children}
-      </>
-    );
+    return true;
   }
-  const mentionClass = [linkClass, MENTION_CLASS].filter(Boolean).join(' ');
-  // A mention still being verified, or whose lookup failed, is plain text:
-  // the same children as the verified link, with no ink, underline or click.
-  if (verify && mention && !link.verified && !link.network) {
-    // A paired phone has no hover for the reason (a secret, a missing file):
-    // a tap says it instead.
-    const explain =
-      link.missingReason && isRemoteHostRenderer() ? () => showLocalizedErrorToast(link.missingReason) : undefined;
-    return link.missing ? (
-      // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: the tap only repeats the tooltip for touch surfaces; the text itself is no control.
-      <span
-        className={`${mentionClass} markdown-path-missing`}
-        title={link.missingReason || undefined}
-        onClick={explain}
-      >
-        {children}
-      </span>
-    ) : (
-      <span className={`${mentionClass} markdown-path-pending`} title={title || link.title} aria-disabled="true">
-        {children}
-      </span>
-    );
+  if (isValidElement(a) && isValidElement(b)) {
+    if (a.type !== b.type || a.key !== b.key) return false;
+    const ap = a.props as Record<string, unknown>;
+    const bp = b.props as Record<string, unknown>;
+    const aKeys = Object.keys(ap);
+    const bKeys = Object.keys(bp);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!Object.hasOwn(bp, key)) return false;
+      if (key === 'children') {
+        if (!sameLinkChildren(ap.children as ReactNode, bp.children as ReactNode, depth + 1)) return false;
+      } else if (!Object.is(ap[key], bp[key])) {
+        return false;
+      }
+    }
+    return true;
   }
-  // A healed explicit link may preview a path caption, never open its
-  // partial destination. Empty/sanitized hrefs remain noninteractive as well.
-  if (!raw) {
-    return (
-      <span
-        ref={fitRef}
-        className={[linkClass, 'markdown-link-pending'].filter(Boolean).join(' ')}
-        title={title || link.title}
-        aria-disabled="true"
-      >
-        {label}
-      </span>
+  return false;
+}
+
+export const MarkdownLink = memo(
+  function MarkdownLink({
+    href,
+    children,
+    className,
+    title,
+  }: {
+    href?: string;
+    children?: ReactNode;
+    className?: string;
+    title?: string;
+  }) {
+    const raw = String(href || '').trim();
+    const text = childrenText(children).trim();
+    const pendingTarget = !raw ? localPathMentionHref(text) : null;
+    const target = /^www\./i.test(raw) ? `https://${raw}` : raw || pendingTarget || '';
+    const external = /^https?:\/\//i.test(target);
+    const automatic = String(className || '')
+      .split(/\s+/)
+      .includes(PATH_LINK_CLASS);
+    const verify = automatic && typeof window !== 'undefined';
+    const link = useLocalLinkTarget(target, verify);
+    const sessionId = useContext(MarkdownSessionContext);
+    const siteFavicon = useBrowserSiteFavicon(external ? target : undefined);
+    const local = link.local;
+    const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
+    const linkMenu = useDeferredModule(linkMenuModule, { load: false });
+    const openWebLinkExternal = () => openWebLinkInSystemBrowser(sessionId, target);
+    const openMenu = (point: { x: number; y: number }) => {
+      void linkMenuModule.load().catch((error: unknown) => {
+        setMenu(null);
+        showErrorToast(t('Something went wrong.'), error);
+      });
+      if (!local) {
+        setMenu(webLinkMenu(sessionId, target, point));
+        return;
+      }
+      const desktop = !isRemoteHostRenderer();
+      const initial: ScmContextMenuState = { label: link.name, ...point, items: localLinkMenuItems(link, desktop) };
+      setMenu(initial);
+      if (!desktop && (link.download || link.downloadFolder)) {
+        // Unread, the item stays enabled and its own download says why it cannot run.
+        void resolveDownloadBlocked()
+          .then((blocked) => {
+            if (!blocked) return;
+            setMenu((current) =>
+              current === initial
+                ? {
+                    label: link.name,
+                    ...point,
+                    items: localLinkMenuItems({ ...link, downloadBlocked: blocked }, false),
+                  }
+                : current
+            );
+          })
+          .catch(() => undefined);
+      }
+    };
+    const pathLike =
+      local &&
+      (automatic ||
+        Boolean(pendingTarget) ||
+        text === raw ||
+        text === link.path.replace(/^\.\//, '') ||
+        text === link.path);
+    const linkClass = pathLike
+      ? [...new Set([...String(className || '').split(/\s+/), PATH_LINK_CLASS])].filter(Boolean).join(' ')
+      : className;
+    // An automatic mention keeps the reply's own text in every state: no icon,
+    // no file-name caption. Verification only adds link ink and the click, so
+    // resolving one can never change the line's text, width or height.
+    const mention = automatic && local;
+    // A new caption (a streamed link growing in place) is fitted again: the
+    // changed key re-attaches the ref, which measures it.
+    const fileCaption = pathLike && !mention ? `${target}\n${text}` : '';
+    const fitRef = useCallback(
+      (element: HTMLElement | null) => (element && fileCaption ? observeFileLinkFit(element) : undefined),
+      [fileCaption]
     );
-  }
-  if (!external && !local) {
-    // A mail address opens the system mail app; left to the anchor, the click
-    // was a renderer navigation the window blocks, so nothing happened.
-    const mail = /^mailto:/i.test(target);
-    // A session link opens the session here, never through the OS.
-    const linkedSession = sessionIdFromLink(target);
-    return (
-      <a
-        href={href}
-        className={className}
-        title={title}
-        onAuxClick={linkedSession ? (event) => event.preventDefault() : undefined}
-        onClick={
-          linkedSession
-            ? (event) => {
-                event.preventDefault();
-                if (event.button === 0) followSessionLink(linkedSession);
-              }
-            : mail
+    let label: ReactNode = children;
+    // An icon-button link brings its own glyph; the file icon on top of it
+    // drew two icons over each other in the artifact card corner.
+    const iconButton = String(className || '')
+      .split(/\s+/)
+      .includes('icon-button');
+    if (mention || iconButton) {
+      label = children;
+    } else if (pathLike) {
+      label = (
+        <>
+          <LocalLinkIcon target={link} />
+          {link.name}
+          {link.suffix}
+        </>
+      );
+    } else if (local) {
+      label = (
+        <>
+          <LocalLinkIcon target={link} />
+          {children}
+        </>
+      );
+    } else if (external) {
+      label = (
+        <>
+          <LinkKindIcon kind="external" favicon={siteFavicon} />
+          {children}
+        </>
+      );
+    }
+    const mentionClass = [linkClass, MENTION_CLASS].filter(Boolean).join(' ');
+    // A mention still being verified, or whose lookup failed, is plain text:
+    // the same children as the verified link, with no ink, underline or click.
+    if (verify && mention && !link.verified && !link.network) {
+      // A paired phone has no hover for the reason (a secret, a missing file):
+      // a tap says it instead.
+      const explain =
+        link.missingReason && isRemoteHostRenderer() ? () => showLocalizedErrorToast(link.missingReason) : undefined;
+      return link.missing ? (
+        // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: the tap only repeats the tooltip for touch surfaces; the text itself is no control.
+        <span
+          className={`${mentionClass} markdown-path-missing`}
+          title={link.missingReason || undefined}
+          onClick={explain}
+        >
+          {children}
+        </span>
+      ) : (
+        <span className={`${mentionClass} markdown-path-pending`} title={title || link.title} aria-disabled="true">
+          {children}
+        </span>
+      );
+    }
+    // A healed explicit link may preview a path caption, never open its
+    // partial destination. Empty/sanitized hrefs remain noninteractive as well.
+    if (!raw) {
+      return (
+        <span
+          ref={fitRef}
+          className={[linkClass, 'markdown-link-pending'].filter(Boolean).join(' ')}
+          title={title || link.title}
+          aria-disabled="true"
+        >
+          {label}
+        </span>
+      );
+    }
+    if (!external && !local) {
+      // A mail address opens the system mail app; left to the anchor, the click
+      // was a renderer navigation the window blocks, so nothing happened.
+      const mail = /^mailto:/i.test(target);
+      // A session link opens the session here, never through the OS.
+      const linkedSession = sessionIdFromLink(target);
+      return (
+        <a
+          href={href}
+          className={className}
+          title={title}
+          onAuxClick={linkedSession ? (event) => event.preventDefault() : undefined}
+          onClick={
+            linkedSession
               ? (event) => {
                   event.preventDefault();
-                  openWebLinkInSystemBrowser(sessionId, target);
+                  if (event.button === 0) followSessionLink(linkedSession);
+                }
+              : mail
+                ? (event) => {
+                    event.preventDefault();
+                    openWebLinkInSystemBrowser(sessionId, target);
+                  }
+                : undefined
+          }
+        >
+          {children}
+        </a>
+      );
+    }
+    return (
+      <>
+        {menu && linkMenu && <linkMenu.ScmContextMenu state={menu} onClose={() => setMenu(null)} />}
+        <a
+          ref={fitRef}
+          href={target}
+          className={mention ? mentionClass : linkClass}
+          title={local ? title || link.title : title}
+          onMouseEnter={link.revealTitle}
+          onMouseLeave={link.leaveHover}
+          onPointerEnter={
+            link.prefetchDocument
+              ? (event) => {
+                  if (event.pointerType === 'mouse') link.prefetchDocument?.();
                 }
               : undefined
-        }
-      >
-        {children}
-      </a>
+          }
+          onFocus={
+            link.prefetchDocument
+              ? (event) => {
+                  if (focusIsKeyboard(event.currentTarget)) link.prefetchDocument?.();
+                }
+              : undefined
+          }
+          onContextMenu={(event) => {
+            event.preventDefault();
+            openMenu(pointerMenuPoint(event));
+          }}
+          onKeyDown={(event) => {
+            if (!isContextMenuKey(event)) return;
+            event.preventDefault();
+            openMenu(elementMenuPoint(event.currentTarget));
+          }}
+          onPointerDown={local ? link.onPointerDown : undefined}
+          onPointerUp={local ? link.onPointerUp : undefined}
+          onPointerCancel={local ? link.onPointerCancel : undefined}
+          // Windows middle-click autoscroll swallows auxclick unless the press is cancelled.
+          onMouseDown={(event) => {
+            if (event.button === 1) event.preventDefault();
+          }}
+          onAuxClick={(event) => {
+            // Never a renderer navigation or Electron window; middle click asks
+            // for the system browser on web links and local web pages.
+            event.preventDefault();
+            if (event.button !== 1) return;
+            if (local) {
+              if (link.webPage) void link.open(true);
+            } else openWebLinkExternal();
+          }}
+          onClick={(event) => {
+            const asksExternal = event.ctrlKey || event.metaKey;
+            if (local) {
+              // A local link must never navigate the renderer, including modified clicks.
+              event.preventDefault();
+              if (event.button === 0) void link.open(asksExternal);
+              return;
+            }
+            if (event.button !== undefined && event.button !== 0) return;
+            if (asksExternal) {
+              event.preventDefault();
+              openWebLinkExternal();
+              return;
+            }
+            if (event.altKey) return;
+            event.preventDefault();
+            // Shift-click keeps a remote page in the in-app panel.
+            void openWebLink(sessionId, target, event.shiftKey ? false : undefined).catch(reportOpenFailure);
+          }}
+        >
+          {label}
+        </a>
+      </>
     );
-  }
-  return (
-    <>
-      {menu && <ScmContextMenu state={menu} onClose={() => setMenu(null)} />}
-      <a
-        ref={fitRef}
-        href={target}
-        className={mention ? mentionClass : linkClass}
-        title={local ? title || link.title : title}
-        onMouseEnter={link.revealTitle}
-        onMouseLeave={link.leaveHover}
-        onPointerEnter={
-          link.prefetchDocument
-            ? (event) => {
-                if (event.pointerType === 'mouse') link.prefetchDocument?.();
-              }
-            : undefined
-        }
-        onFocus={
-          link.prefetchDocument
-            ? (event) => {
-                if (focusIsKeyboard(event.currentTarget)) link.prefetchDocument?.();
-              }
-            : undefined
-        }
-        onContextMenu={(event) => {
-          event.preventDefault();
-          openMenu(pointerMenuPoint(event));
-        }}
-        onKeyDown={(event) => {
-          if (!isContextMenuKey(event)) return;
-          event.preventDefault();
-          openMenu(elementMenuPoint(event.currentTarget));
-        }}
-        onPointerDown={local ? link.onPointerDown : undefined}
-        onPointerUp={local ? link.onPointerUp : undefined}
-        onPointerCancel={local ? link.onPointerCancel : undefined}
-        // Windows middle-click autoscroll swallows auxclick unless the press is cancelled.
-        onMouseDown={(event) => {
-          if (event.button === 1) event.preventDefault();
-        }}
-        onAuxClick={(event) => {
-          // Never a renderer navigation or Electron window; middle click asks
-          // for the system browser on web links and local web pages.
-          event.preventDefault();
-          if (event.button !== 1) return;
-          if (local) {
-            if (link.webPage) void link.open(true);
-          } else openWebLinkExternal();
-        }}
-        onClick={(event) => {
-          const asksExternal = event.ctrlKey || event.metaKey;
-          if (local) {
-            // A local link must never navigate the renderer, including modified clicks.
-            event.preventDefault();
-            if (event.button === 0) void link.open(asksExternal);
-            return;
-          }
-          if (event.button !== undefined && event.button !== 0) return;
-          if (asksExternal) {
-            event.preventDefault();
-            openWebLinkExternal();
-            return;
-          }
-          if (event.altKey) return;
-          event.preventDefault();
-          // Shift-click keeps a remote page in the in-app panel.
-          void openWebLink(sessionId, target, event.shiftKey ? false : undefined).catch(reportOpenFailure);
-        }}
-      >
-        {label}
-      </a>
-    </>
-  );
-}
+  },
+  (prev, next) =>
+    prev.href === next.href &&
+    prev.className === next.className &&
+    prev.title === next.title &&
+    sameLinkChildren(prev.children, next.children)
+);

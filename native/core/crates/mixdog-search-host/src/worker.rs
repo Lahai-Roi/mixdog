@@ -2,7 +2,7 @@
 //! (`mixdog_workspace::localfs`, [`served_walk`], [`served_search`]) and streams its items back as they are found.
 //!
 //! A thread reads the input and a thread writes the output. Each stream is handed on by a task of its own on the caller's
-//! thread: it sends an item as the engine gives it, gives the item's room in the engine's queue back when the core says its
+//! thread: it sends the items the engine has ready, gives an item's room in the engine's queue back when the core says its
 //! consumer took it, and closes or lets go of the stream when the core says so; the engine's producers run on threads of
 //! their own, admitted by its one scheduler, as they would in the core. At the input's end every stream is let go of and
 //! the helper exits. Nothing else may write to the output: a byte outside a frame ends the helper's generation.
@@ -18,6 +18,7 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::Instant;
 
+use futures::FutureExt;
 use mixdog_core_api::domain::fs::FsError;
 use mixdog_core_api::domain::fs::FsErrorKind;
 use mixdog_core_api::domain::fs::SearchMatch;
@@ -208,17 +209,20 @@ async fn forward<S: Source>(id: StreamId, mut source: S, mut hears: UnboundedRec
                 // Let go of: dropping the stream stops its producer.
                 None => return,
             },
-            next = source.pull(), if !ended => {
-                let sent = match next {
-                    Some((item, weight)) => {
-                        held.push_back(weight);
-                        out.item(id, item)
-                    }
-                    None => {
+            first = source.pull(), if !ended => {
+                // Their room is given back between messages only, so the engine's queue bounds what one carries.
+                let mut items = Vec::new();
+                let mut next = Some(first);
+                while let Some(pulled) = next {
+                    let Some((item, weight)) = pulled else {
                         ended = true;
-                        out.send(&FromWorker::End { id })
-                    }
-                };
+                        break;
+                    };
+                    held.push_back(weight);
+                    items.push(item);
+                    next = source.pull().now_or_never();
+                }
+                let sent = (items.is_empty() || out.items(id, items)) && (!ended || out.send(&FromWorker::End { id }));
                 if !sent {
                     return;
                 }
@@ -237,14 +241,74 @@ impl Output {
         frame::encode(message).is_ok_and(|bytes| self.0.send(bytes).is_ok())
     }
 
-    /// An item too large for a message crosses as the failure of a read instead.
-    fn item(&self, id: StreamId, item: Item) -> bool {
-        match frame::encode(&FromWorker::Item { id, item }) {
+    /// Items too large for a message cross as the failure of a read instead: the queue's bytes make that one item alone.
+    fn items(&self, id: StreamId, items: Vec<Item>) -> bool {
+        match frame::encode(&FromWorker::Items { id, items }) {
             Ok(bytes) => self.0.send(bytes).is_ok(),
             Err(_) => {
                 let failure = Failure::of(&FsError::new(FsErrorKind::Io { os_code: None }, None));
-                self.send(&FromWorker::Item { id, item: Item::Failure { failure } })
+                self.send(&FromWorker::Items { id, items: vec![Item::Failure { failure }] })
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "the test names its folder with blocking calls on the test thread")]
+mod tests {
+    use mixdog_core_api::domain::common::AbsPath;
+    use mixdog_core_api::domain::fs::WalkRequest;
+
+    use super::*;
+
+    /// Items the engine has ready, or not yet (`None`).
+    struct Script(VecDeque<Option<Item>>, Served<WalkEntry>);
+
+    impl Source for Script {
+        async fn pull(&mut self) -> Option<(Item, Option<usize>)> {
+            if let Some(None) = self.0.front() {
+                self.0.pop_front();
+                tokio::task::yield_now().await;
+            }
+            self.0.pop_front().flatten().map(|item| (item, None))
+        }
+
+        fn room(&self) -> Room {
+            self.1.room()
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn items_ready_together_cross_in_one_message_and_wait_for_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::new(dir.path().canonicalize().unwrap()).unwrap();
+        let served = served_walk_stamped(&WalkRequest {
+            root: root.clone(),
+            recursive: false,
+            include_hidden: true,
+            respect_ignore: false,
+            require_git: false,
+            include_dirs: false,
+            prune: Vec::new(),
+            descent: Default::default(),
+            server: None,
+        });
+        let row = |line| Item::found(Ok(SearchMatch { path: root.clone(), line, column: 1, text: "needle".into(), count: 1 }));
+        let rows = |lines: std::ops::RangeInclusive<u64>| lines.map(row).collect::<Vec<_>>();
+        let script = rows(1..=256).into_iter().map(Some).chain([None]).chain(rows(257..=300).into_iter().map(Some)).collect();
+        let (queue, written) = mpsc::channel();
+        let (_said, hears) = unbounded_channel();
+        let forwarding = tokio::spawn(forward(1, Script(script, served), hears, Output(queue)));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        forwarding.abort();
+        let crossed: Vec<FromWorker> = written.try_iter().map(|bytes| FrameReader::new(&bytes[..]).read().unwrap().unwrap()).collect();
+        assert_eq!(
+            crossed,
+            [FromWorker::Items { id: 1, items: rows(1..=256) }, FromWorker::Items { id: 1, items: rows(257..=300) }, FromWorker::End { id: 1 }]
+        );
     }
 }

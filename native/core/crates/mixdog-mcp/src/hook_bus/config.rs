@@ -2,10 +2,12 @@
 //! data, project, plugins) parsed once per file-stamp set, standard events merged, legacy rules
 //! collected, and the parse problems recorded (Node `config-loader.mjs`).
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -24,15 +26,13 @@ use crate::hooks::HookConfigEntry;
 use crate::hooks::HookEvents;
 use crate::hooks::HookSources;
 use crate::hooks::SourceType;
-use crate::hooks::collect_trusted_projects_bytes;
 use crate::hooks::config_entries;
 use crate::hooks::config_report;
 use crate::hooks::merge_events;
 use crate::hooks::parse_standard;
-use crate::hooks::read_trusted_projects;
+use crate::hooks::trusted_projects_of;
 use crate::plugins::RegisteredPlugin;
 use crate::plugins::parse_registered_plugins;
-use crate::plugins::read_registry;
 
 #[derive(Default)]
 pub struct HookConfig {
@@ -58,17 +58,50 @@ pub struct HookConfig {
 pub enum FileProblem {
     /// Nothing of the file was read.
     Unread(String),
+    /// The file does not read any more: what it last held stays in force.
+    Kept(String),
     /// The file was read and part of it left out.
     Partial(String),
 }
 
+/// What each file the configuration is made of held when it was last read: a hooks file its document, the plugin registry the
+/// plugins in it. A guard hook must not go off because a file is half written, locked or damaged, so a file that does not read
+/// keeps this in force. One table for every load: a folder no conversation was in before and the status see the rules the others
+/// run under. The files that trust a project are not in it: trust lets that project's commands run.
+static LAST_READ: LazyLock<Mutex<HashMap<PathBuf, Value>>> = LazyLock::new(Mutex::default);
+
+fn last_read() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Value>> {
+    LAST_READ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What stays in force of the file `path` while it does not read.
+fn kept_document(path: &Path) -> Option<Value> {
+    last_read().get(path).cloned()
+}
+
+type Problems = Vec<(PathBuf, FileProblem)>;
+
+fn kept_problem(shown: &str) -> FileProblem {
+    FileProblem::Kept(format!("{shown}; what it last held stays in force"))
+}
+
+fn registry_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugins").join("registry.json")
+}
+
+/// The plugins a registry file of these bytes lists; `None`: it is damaged.
+fn plugins_of(bytes: &[u8]) -> Option<Vec<Value>> {
+    mixdog_statefile::parse_json_text(bytes).ok()?.get("plugins")?.as_array().cloned()
+}
+
+fn installed(plugins: &[RegisteredPlugin]) -> Vec<RegisteredPlugin> {
+    plugins.iter().filter(|plugin| path_exists(&plugin.root)).cloned().collect()
+}
+
 impl HookConfig {
-    fn unread(&mut self, path: &Path, unreadable: Unreadable) {
-        let shown = match unreadable {
-            Unreadable::Damaged(damage) => damage.shown,
-            Unreadable::Io(error) => format!("could not be read: {error}"),
-        };
-        self.problems.push((path.to_path_buf(), FileProblem::Unread(shown)));
+    fn unread(&mut self, path: &Path, shown: String, kept: bool) {
+        let problem = if kept { kept_problem(&shown) } else { FileProblem::Unread(shown) };
+        self.problems.push((path.to_path_buf(), problem));
     }
 
     fn partial(&mut self, path: &Path, shown: String) {
@@ -80,7 +113,7 @@ impl HookConfig {
         self.problems
             .iter()
             .map(|(file, problem)| {
-                let (FileProblem::Unread(shown) | FileProblem::Partial(shown)) = problem;
+                let (FileProblem::Unread(shown) | FileProblem::Kept(shown) | FileProblem::Partial(shown)) = problem;
                 serde_json::json!({ "error": format!("failed to parse hooks file {}: {shown}", file.display()) })
             })
             .collect()
@@ -232,7 +265,7 @@ fn read_merges_fast(path: &Path) -> Merges {
     }
 }
 
-/// Signals that the damaged state file at this path needs atomic `.bak` quarantine/recovery on the maintenance lane.
+/// Signals that the damaged rules file at this path needs atomic `.bak` quarantine/recovery on the maintenance lane.
 #[derive(Debug)]
 pub(crate) struct NeedsRecovery(PathBuf);
 
@@ -240,6 +273,7 @@ struct CachedTrusted {
     config_stamp: ContentStamp,
     settings_stamp: ContentStamp,
     projects: Arc<HashSet<String>>,
+    problems: Problems,
 }
 
 struct CachedRegistry {
@@ -258,17 +292,15 @@ pub(crate) struct SourceCache {
 }
 
 impl SourceCache {
-    pub(crate) fn clear_registry(&mut self) {
-        self.registry = None;
-    }
-
-    fn trusted_projects(&mut self, data_dir: &Path) -> Arc<HashSet<String>> {
-        let (config_stamp, config_bytes) = read_content_stamp(&data_dir.join("config.json"));
-        let (settings_stamp, settings_bytes) = read_content_stamp(&data_dir.join("settings.json"));
+    fn trusted_projects(&mut self, data_dir: &Path, problems: &mut Problems) -> Arc<HashSet<String>> {
+        let (config, settings) = (data_dir.join("config.json"), data_dir.join("settings.json"));
+        let (config_stamp, config_bytes) = read_content_stamp(&config);
+        let (settings_stamp, settings_bytes) = read_content_stamp(&settings);
         if let Some(cached) = &self.trusted
             && cached.config_stamp.matches(config_stamp)
             && cached.settings_stamp.matches(settings_stamp)
         {
+            problems.extend(cached.problems.iter().cloned());
             return Arc::clone(&cached.projects);
         }
         #[cfg(test)]
@@ -276,73 +308,83 @@ impl SourceCache {
             self.source_parses += 1;
         }
         let mut projects = HashSet::new();
-        for bytes in [config_bytes.as_deref(), settings_bytes.as_deref()].into_iter().flatten() {
-            collect_trusted_projects_bytes(bytes, &mut projects);
+        let mut found = Problems::new();
+        for (path, stamp, bytes) in [(config, config_stamp, config_bytes), (settings, settings_stamp, settings_bytes)] {
+            let shown = match bytes.as_deref().map(trusted_projects_of) {
+                Some(Some(trusted)) => {
+                    projects.extend(trusted);
+                    continue;
+                }
+                None if matches!(stamp, ContentStamp::Missing) => continue,
+                Some(None) => "not valid JSON",
+                None => "could not be read",
+            };
+            found.push((path, FileProblem::Partial(format!("{shown}; no project counts as trusted by it, so their own hooks do not run"))));
         }
         let projects = Arc::new(projects);
+        problems.extend(found.iter().cloned());
         if !matches!(config_stamp, ContentStamp::Error) && !matches!(settings_stamp, ContentStamp::Error) {
-            self.trusted = Some(CachedTrusted { config_stamp, settings_stamp, projects: Arc::clone(&projects) });
+            self.trusted = Some(CachedTrusted { config_stamp, settings_stamp, projects: Arc::clone(&projects), problems: found });
         } else {
             self.trusted = None;
         }
         projects
     }
 
-    fn plugins(&mut self, data_dir: &Path) -> Result<Vec<RegisteredPlugin>, NeedsRecovery> {
-        let reg_path = data_dir.join("plugins").join("registry.json");
-        let (reg_stamp, prefetched_bytes) = read_file_stamp_and_bytes(&reg_path);
+    /// The registered plugins that are installed. The registry is only read here, the plugin store repairs it: while it does not
+    /// read, the plugins it last listed count, or those its last good copy lists when it was never read.
+    fn plugins(&mut self, data_dir: &Path, problems: &mut Problems) -> Vec<RegisteredPlugin> {
+        let path = registry_path(data_dir);
+        let (stamp, prefetched) = read_file_stamp_and_bytes(&path);
         if let Some(cached) = &self.registry
-            && cached.stamp.matches(reg_stamp)
+            && cached.stamp.matches(stamp)
         {
-            return Ok(cached.entries.iter().filter(|plugin| path_exists(&plugin.root)).cloned().collect());
+            return installed(&cached.entries);
         }
         #[cfg(test)]
         {
             self.source_parses += 1;
         }
-        if matches!(reg_stamp, FileStamp::Missing) {
-            self.registry = Some(CachedRegistry { stamp: reg_stamp, entries: Arc::new(Vec::new()) });
-            return Ok(Vec::new());
-        }
-        let bytes = match prefetched_bytes {
-            Some(bytes) => bytes,
-            None => match mixdog_statefile::read_content(&reg_path) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
-                    self.registry = Some(CachedRegistry { stamp: FileStamp::Missing, entries: Arc::new(Vec::new()) });
-                    return Ok(Vec::new());
-                }
-                Err(_) => {
-                    self.registry = None;
-                    return Ok(Vec::new());
-                }
+        self.registry = None;
+        let read = match prefetched {
+            Some(bytes) => Ok(Some(bytes)),
+            None if matches!(stamp, FileStamp::Missing) => Ok(None),
+            None => mixdog_statefile::read_content(&path),
+        };
+        let listed = match read {
+            Ok(Some(bytes)) => plugins_of(&bytes).ok_or_else(|| "not a valid plugin registry".to_owned()),
+            Ok(None) => {
+                last_read().remove(&path);
+                self.registry = Some(CachedRegistry { stamp, entries: Arc::default() });
+                return Vec::new();
+            }
+            Err(error) => Err(format!("could not be read: {error}")),
+        };
+        let shown = match listed {
+            Ok(list) => {
+                let entries = Arc::new(parse_registered_plugins(&list));
+                last_read().insert(path, Value::Array(list));
+                self.registry = Some(CachedRegistry { stamp, entries: Arc::clone(&entries) });
+                return installed(&entries);
+            }
+            Err(shown) => shown,
+        };
+        let kept = kept_document(&path).and_then(|kept| kept.as_array().cloned());
+        let (list, problem) = match kept {
+            Some(list) => (list, kept_problem(&shown)),
+            None => match mixdog_statefile::read_content(&backup_path(&path)).ok().flatten().and_then(|bytes| plugins_of(&bytes)) {
+                Some(list) => (list, FileProblem::Partial(format!("{shown}; its backup is read, so the hooks of plugins added since are missing"))),
+                None => (Vec::new(), FileProblem::Partial(format!("{shown}; the hooks of the plugins are not loaded"))),
             },
         };
-        if mixdog_statefile::holds_no_data(&bytes) {
-            self.registry = None;
-            return Err(NeedsRecovery(reg_path));
-        }
-        let Ok(parsed) = mixdog_statefile::parse_json_text(&bytes) else {
-            self.registry = None;
-            return Err(NeedsRecovery(reg_path));
-        };
-        let Some(list) = parsed.get("plugins").and_then(Value::as_array) else {
-            self.registry = None;
-            return Err(NeedsRecovery(reg_path));
-        };
-        let entries = Arc::new(parse_registered_plugins(list));
-        if !matches!(reg_stamp, FileStamp::Error) {
-            self.registry = Some(CachedRegistry { stamp: reg_stamp, entries: Arc::clone(&entries) });
-        } else {
-            self.registry = None;
-        }
-        Ok(entries.iter().filter(|plugin| path_exists(&plugin.root)).cloned().collect())
+        problems.push((path, problem));
+        installed(&parse_registered_plugins(&list))
     }
 }
 
 pub(crate) enum FastLoad {
     Ready(Loaded),
-    /// The damaged file a load must restore from its `.bak` first.
+    /// The damaged rules file a load must restore from its `.bak` first.
     NeedsRecovery(PathBuf),
 }
 
@@ -361,22 +403,26 @@ fn cache_key(entries: &[HookConfigEntry]) -> (String, bool) {
     (parts.join("\n"), cacheable)
 }
 
-/// Why a hooks file gave no document.
-pub enum Unreadable {
-    /// Damaged (empty, NUL-filled or not JSON): reported once, holds no hooks.
+/// Why a hooks file gave no document of its own.
+enum Unreadable {
+    /// Damaged (NUL-filled or not JSON): holds no hooks.
     Damaged(Damage),
+    /// Nothing in it: its hooks were taken out, or an editor is writing it right now.
+    Empty,
+    /// A damaged rules file never read before, read from its last good copy `<file>.bak` instead.
+    Recovered { document: Value, damage: Damage },
     /// A real I/O error: the load is not cached, so it is retried.
     Io(String),
 }
 
 /// A damaged hooks file, in words that quote none of its text.
-pub struct Damage {
-    pub shown: String,
+struct Damage {
+    shown: String,
 }
 
 fn parse_document_bytes(content: &[u8]) -> Result<Value, Damage> {
     if mixdog_statefile::holds_no_data(content) {
-        Err(Damage { shown: "the file holds no data (empty or NUL-filled)".to_owned() })
+        Err(Damage { shown: "the file holds no data (NUL-filled)".to_owned() })
     } else {
         mixdog_statefile::parse_json_text(content).map_err(|_| Damage {
             shown: mixdog_statefile::json_text_damage(content).map_or_else(|| "not valid JSON".to_owned(), |damage| format!("not valid JSON: {damage}")),
@@ -384,30 +430,18 @@ fn parse_document_bytes(content: &[u8]) -> Result<Value, Damage> {
     }
 }
 
-/// A hooks file's document (`readHookDocument`): `Ok(None)` when it is missing. A damaged rules
-/// file (`restore`) goes through `readJsonStateSync` with `keepWithoutBackup`: a valid `.bak` is
-/// restored and read, the damaged bytes kept aside as `<file>.corrupt-<ts>`; without one the
-/// file stays in place. Hooks files the user or a plugin owns are never moved or locked.
-pub fn read_document(lane: &InLane<MaintenanceIo>, path: &Path, restore: bool) -> Result<Option<Value>, Unreadable> {
+/// A hooks file's document (`readHookDocument`): `Ok(None)` when it is missing. The file is never moved or locked.
+fn read_document(path: &Path) -> Result<Option<Value>, Unreadable> {
     let content = match mixdog_statefile::read_content(path) {
         Ok(Some(content)) => content,
         Ok(None) => return Ok(None),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotADirectory) => return Ok(None),
         Err(e) => return Err(Unreadable::Io(e.to_string())),
     };
-    let damage = match parse_document_bytes(&content) {
-        Ok(value) => return Ok(Some(value)),
-        Err(damage) => damage,
-    };
-    if restore {
-        let opts = mixdog_statefile::Opts { keep_without_backup: true, ..mixdog_statefile::Opts::default() };
-        match mixdog_statefile::read_json(lane, path, None, &opts) {
-            Ok(Some(value)) => return Ok(Some(value)),
-            Ok(None) => {}
-            Err(e) => return Err(Unreadable::Io(e.to_string())),
-        }
+    if content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&content).trim_ascii().is_empty() {
+        return Err(Unreadable::Empty);
     }
-    Err(Unreadable::Damaged(damage))
+    parse_document_bytes(&content).map(Some).map_err(Unreadable::Damaged)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -416,42 +450,56 @@ fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(backup)
 }
 
-fn read_document_fast(path: &Path, restore: bool) -> Result<Result<Option<Value>, Unreadable>, NeedsRecovery> {
-    let content = match mixdog_statefile::read_content(path) {
-        Ok(Some(content)) => content,
-        Ok(None) => return Ok(Ok(None)),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotADirectory) => return Ok(Ok(None)),
-        Err(e) => return Ok(Err(Unreadable::Io(e.to_string()))),
+/// The rules file's document. What a damaged one last held is newer than its last good copy `<file>.bak`, which counts only
+/// when the file was never read: it is restored (`readJsonStateSync` with `keepWithoutBackup`: the damaged bytes kept aside as
+/// `<file>.corrupt-<ts>`, the file left in place without a valid copy), or, for a file reached through a link, read where it is,
+/// so nothing there is renamed or written (`crate::permissions` reads a linked policy so).
+fn read_rules<R: LoadReads>(reads: &R, path: &Path, linked: bool) -> Result<Result<Option<Value>, Unreadable>, R::Stop> {
+    let damage = match read_document(path) {
+        Err(Unreadable::Damaged(damage)) => damage,
+        read => return Ok(read),
     };
-    let damage = match parse_document_bytes(&content) {
-        Ok(value) => return Ok(Ok(Some(value))),
-        Err(damage) => damage,
-    };
-    if restore && file_present_or_error(&backup_path(path)) {
-        return Err(NeedsRecovery(path.to_path_buf()));
+    if kept_document(path).is_some() {
+        return Ok(Err(Unreadable::Damaged(damage)));
     }
-    Ok(Err(Unreadable::Damaged(damage)))
+    let good = if linked { Ok(read_document(&backup_path(path)).ok().flatten()) } else { reads.restore(path)? };
+    Ok(Err(match good {
+        Ok(Some(document)) => Unreadable::Recovered { document, damage },
+        Ok(None) => Unreadable::Damaged(damage),
+        Err(error) => Unreadable::Io(error),
+    }))
 }
 
-/// The rules file reached through a link, read where it is: a damaged one is read from its last good copy `<file>.bak`,
-/// which is not restored, so nothing there is renamed or written (`crate::permissions` reads a linked policy so).
-fn read_in_place(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<Option<Value>, Unreadable> {
-    match read_document(lane, path, false) {
-        Err(Unreadable::Damaged(problem)) => match read_document(lane, &backup_path(path), false) {
-            Ok(Some(value)) => Ok(Some(value)),
-            _ => Err(Unreadable::Damaged(problem)),
-        },
-        read => read,
+/// Whether `path` changed within [`RACY_WINDOW`].
+#[allow(clippy::disallowed_methods, reason = "runs on the dedicated hooks I/O pool or maintenance lane")]
+fn changed_just_now(path: &Path) -> bool {
+    is_racy(std::fs::metadata(path).and_then(|meta| meta.modified()).ok(), SystemTime::now())
+}
+
+/// What counts for the hooks file `path` that gave no document of its own: its backup where that was restored, else what it last
+/// held. An editor empties a file before it writes it, so one emptied just now still counts as what it held; one left empty
+/// holds no hooks.
+fn stand_in(path: &Path, unreadable: &Unreadable) -> Option<Value> {
+    match unreadable {
+        Unreadable::Recovered { document, .. } => Some(document.clone()),
+        Unreadable::Empty if !changed_just_now(path) => None,
+        Unreadable::Damaged(_) | Unreadable::Empty | Unreadable::Io(_) => kept_document(path),
     }
 }
 
-fn read_in_place_fast(path: &Path) -> Result<Option<Value>, Unreadable> {
-    match read_document_fast(path, false).expect("restore=false never requires recovery") {
-        Err(Unreadable::Damaged(problem)) => match read_document_fast(&backup_path(path), false).expect("restore=false never requires recovery") {
-            Ok(Some(value)) => Ok(Some(value)),
-            _ => Err(Unreadable::Damaged(problem)),
-        },
-        read => read,
+/// The document a load goes by for the hooks file `path`, its own or what stands in for it, read without writing anything.
+pub fn document_in_force(path: &Path) -> Option<Value> {
+    read_document(path).unwrap_or_else(|unreadable| stand_in(path, &unreadable))
+}
+
+/// [`document_in_force`] of the rules file `path` for an edit of its rules: a damaged one that was never read is restored from
+/// its last good copy first, and one the system refuses to read is an error.
+pub fn rules_in_force(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<Option<Value>, String> {
+    match read_rules(&LaneReads(lane), path, false) {
+        Ok(Ok(document)) => Ok(document),
+        Ok(Err(Unreadable::Io(error))) => Err(error),
+        Ok(Err(unreadable)) => Ok(stand_in(path, &unreadable)),
+        Err(never) => match never {},
     }
 }
 
@@ -481,9 +529,8 @@ trait LoadReads {
     type Stop;
     fn linked(&self, data_dir: &Path, path: &Path) -> bool;
     fn merges(&self, path: &Path) -> Merges;
-    /// The rules file: read where it is when it is reached through a link, else repaired.
-    fn rules(&self, path: &Path, linked: bool) -> Result<Result<Option<Value>, Unreadable>, Self::Stop>;
-    fn document(&self, path: &Path) -> Result<Option<Value>, Unreadable>;
+    /// Restores the damaged rules file from its `.bak`: the document put back, or `None` without a good copy.
+    fn restore(&self, path: &Path) -> Result<Result<Option<Value>, String>, Self::Stop>;
 }
 
 struct PoolReads;
@@ -499,12 +546,8 @@ impl LoadReads for PoolReads {
         read_merges_fast(path)
     }
 
-    fn rules(&self, path: &Path, linked: bool) -> Result<Result<Option<Value>, Unreadable>, NeedsRecovery> {
-        if linked { Ok(read_in_place_fast(path)) } else { read_document_fast(path, true) }
-    }
-
-    fn document(&self, path: &Path) -> Result<Option<Value>, Unreadable> {
-        read_document_fast(path, false).expect("restore=false never requires recovery")
+    fn restore(&self, path: &Path) -> Result<Result<Option<Value>, String>, NeedsRecovery> {
+        if file_present_or_error(&backup_path(path)) { Err(NeedsRecovery(path.to_path_buf())) } else { Ok(Ok(None)) }
     }
 }
 
@@ -521,19 +564,18 @@ impl LoadReads for LaneReads<'_> {
         connector_merges::read_merges(self.0, path)
     }
 
-    fn rules(&self, path: &Path, linked: bool) -> Result<Result<Option<Value>, Unreadable>, Self::Stop> {
-        Ok(if linked { read_in_place(self.0, path) } else { read_document(self.0, path, true) })
-    }
-
-    fn document(&self, path: &Path) -> Result<Option<Value>, Unreadable> {
-        read_document(self.0, path, false)
+    fn restore(&self, path: &Path) -> Result<Result<Option<Value>, String>, Self::Stop> {
+        let opts = mixdog_statefile::Opts { keep_without_backup: true, ..mixdog_statefile::Opts::default() };
+        Ok(mixdog_statefile::read_json(self.0, path, None, &opts).map_err(|error| error.to_string()))
     }
 }
 
-/// The configuration `entries` make, reusing `previous` while no file changed (see [`load_config`]).
+/// The configuration `entries` make, reusing `previous` while no file changed (see [`load_config`]). `problems`: those of the
+/// files that name `entries`.
 fn load_entries<R: LoadReads>(
     reads: &R,
     entries: &[HookConfigEntry],
+    problems: Problems,
     data_dir: &Path,
     env_file: Option<&Path>,
     project_exists: bool,
@@ -549,6 +591,9 @@ fn load_entries<R: LoadReads>(
             Err(()) => cacheable = false,
         }
     }
+    for (path, problem) in &problems {
+        key.push_str(&format!("\n{}|{problem:?}", path.display()));
+    }
     if cacheable && let Some(previous) = previous.filter(|p| p.key == key) {
         // A record that did not read is read again each time, until it does.
         let unread = |merges: &PathBuf| reads.merges(merges) == Merges::Unreadable;
@@ -556,7 +601,7 @@ fn load_entries<R: LoadReads>(
             return Ok(Loaded { config: previous, project_exists, fresh: false });
         }
     }
-    let mut config = HookConfig::default();
+    let mut config = HookConfig { problems, ..HookConfig::default() };
     let renames = match merges.as_ref().map(|merges| (merges, reads.merges(merges))) {
         None => Vec::new(),
         Some((_, Merges::Groups(groups))) => connector_merges::renames(&groups),
@@ -579,21 +624,32 @@ fn load_entries<R: LoadReads>(
     let mut rules_fallback: Option<Vec<Value>> = None;
     for (entry, linked) in entries.iter().zip(&linked) {
         let is_rules = entry.path == rules_path;
-        let read = if is_rules {
-            rules_visited = true;
-            reads.rules(&entry.path, rules_linked)?
-        } else {
-            reads.document(&entry.path)
-        };
-        let mut parsed = match read {
-            Ok(Some(parsed)) => parsed,
-            Ok(None) => continue,
+        rules_visited |= is_rules;
+        let read = if is_rules { read_rules(reads, &entry.path, rules_linked)? } else { read_document(&entry.path) };
+        let document = match read {
+            Ok(document) => document,
             Err(unreadable) => {
-                cacheable &= !matches!(unreadable, Unreadable::Io(_));
-                config.unread(&entry.path, unreadable);
-                continue;
+                let counts = stand_in(&entry.path, &unreadable);
+                match unreadable {
+                    Unreadable::Recovered { damage, .. } => {
+                        config.partial(&entry.path, format!("{}; its backup is used, so what was changed since is missing", damage.shown));
+                    }
+                    Unreadable::Empty if counts.is_none() => config.partial(&entry.path, "the file is empty: it holds no hooks".to_owned()),
+                    Unreadable::Empty => config.unread(&entry.path, "the file is empty".to_owned(), true),
+                    Unreadable::Damaged(damage) => config.unread(&entry.path, damage.shown, counts.is_some()),
+                    Unreadable::Io(error) => {
+                        cacheable = false;
+                        config.unread(&entry.path, format!("could not be read: {error}"), counts.is_some());
+                    }
+                }
+                counts
             }
         };
+        let Some(mut parsed) = document else {
+            last_read().remove(&entry.path);
+            continue;
+        };
+        last_read().insert(entry.path.clone(), parsed.clone());
         if *linked {
             connector_merges::rename_in_hooks(&mut parsed, &renames);
         }
@@ -605,7 +661,8 @@ fn load_entries<R: LoadReads>(
     let fallback = if rules_visited {
         rules_fallback
     } else {
-        reads.rules(&rules_path, rules_linked)?.ok().flatten().map(|mut document| {
+        let document = read_rules(reads, &rules_path, rules_linked)?.unwrap_or_else(|unreadable| stand_in(&rules_path, &unreadable));
+        document.map(|mut document| {
             if env_file.is_none() && rules_linked {
                 connector_merges::rename_in_hooks(&mut document, &renames);
             }
@@ -620,7 +677,7 @@ fn load_entries<R: LoadReads>(
 
 /// Fast, read-only configuration loader for the dedicated hooks I/O pool. Caches `config.json` and
 /// `settings.json` by content hash and `plugins/registry.json` by racy-safe metadata fingerprint,
-/// returning [`FastLoad::NeedsRecovery`] only when a damaged state file actually needs `.bak`
+/// returning [`FastLoad::NeedsRecovery`] only when the damaged rules file actually needs `.bak`
 /// restoration on the maintenance lane.
 pub(crate) fn load_config_fast(
     sources: &Mutex<SourceCache>,
@@ -629,20 +686,16 @@ pub(crate) fn load_config_fast(
     env_file: Option<&Path>,
     previous: Option<Arc<HookConfig>>,
 ) -> FastLoad {
+    let mut problems = Problems::new();
     let (trusted, plugins) = if env_file.is_some() {
         (Arc::new(HashSet::new()), Vec::new())
     } else {
         let mut cache = sources.lock().unwrap_or_else(|e| e.into_inner());
-        let trusted = cache.trusted_projects(data_dir);
-        let plugins = match cache.plugins(data_dir) {
-            Ok(plugins) => plugins,
-            Err(NeedsRecovery(path)) => return FastLoad::NeedsRecovery(path),
-        };
-        (trusted, plugins)
+        (cache.trusted_projects(data_dir, &mut problems), cache.plugins(data_dir, &mut problems))
     };
     let entries = config_entries(&HookSources { env_file, data_dir, project_dir: cwd, trusted_projects: &trusted, plugins: &plugins });
     let project_exists = path_exists(cwd);
-    match load_entries(&PoolReads, &entries, data_dir, env_file, project_exists, previous) {
+    match load_entries(&PoolReads, &entries, problems, data_dir, env_file, project_exists, previous) {
         Ok(loaded) => FastLoad::Ready(loaded),
         Err(NeedsRecovery(path)) => FastLoad::NeedsRecovery(path),
     }
@@ -666,7 +719,8 @@ pub fn inspect_config(data_dir: &Path, cwd: &Path, env_file: Option<&Path>, prev
         (Arc::new(HashSet::new()), Vec::new())
     } else {
         let mut cache = sources.into_inner().unwrap_or_else(|e| e.into_inner());
-        (cache.trusted_projects(data_dir), cache.plugins(data_dir).unwrap_or_default())
+        let told = &mut Problems::new();
+        (cache.trusted_projects(data_dir, told), cache.plugins(data_dir, told))
     };
     let entries = config_entries(&HookSources { env_file, data_dir, project_dir: cwd, trusted_projects: &trusted, plugins: &plugins });
     Inspection { entries, loaded }
@@ -676,14 +730,19 @@ pub fn inspect_config(data_dir: &Path, cwd: &Path, env_file: Option<&Path>, prev
 /// through a link is read through the connector merges recorded for it (`crate::connector_merges`), and every connector
 /// tool call is denied while that record does not read ([`HookConfig::connectors_denied`]); the other files were rewritten
 /// by the migration and the record is not read for them. The rules file is repaired only when it is not reached through a
-/// link; through one, a damaged rules file is read from its backup ([`read_in_place`]).
+/// link ([`read_rules`]).
 pub fn load_config(lane: &InLane<MaintenanceIo>, data_dir: &Path, cwd: &Path, env_file: Option<&Path>, previous: Option<Arc<HookConfig>>) -> Loaded {
-    let (trusted, plugins) =
-        if env_file.is_some() { (HashSet::new(), Vec::new()) } else { (read_trusted_projects(lane, data_dir), read_registry(lane, data_dir)) };
+    let mut problems = Problems::new();
+    let (trusted, plugins) = if env_file.is_some() {
+        (Arc::new(HashSet::new()), Vec::new())
+    } else {
+        let mut cache = SourceCache::default();
+        (cache.trusted_projects(data_dir, &mut problems), cache.plugins(data_dir, &mut problems))
+    };
     let entries = config_entries(&HookSources { env_file, data_dir, project_dir: cwd, trusted_projects: &trusted, plugins: &plugins });
     #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
     let project_exists = cwd.exists();
-    match load_entries(&LaneReads(lane), &entries, data_dir, env_file, project_exists, previous) {
+    match load_entries(&LaneReads(lane), &entries, problems, data_dir, env_file, project_exists, previous) {
         Ok(loaded) => loaded,
         Err(never) => match never {},
     }

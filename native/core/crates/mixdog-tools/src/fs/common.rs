@@ -264,23 +264,25 @@ fn real_target(full: &Path) -> Option<PathBuf> {
 }
 
 /// Node `guardRealTarget`: when the nearest existing ancestor of the target (the target itself when it exists) is not
-/// its own real path (a link lies on the way), the real path meets `guardWritePath`; a special file is refused.
-#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (admit)")]
-fn guard_real_target(roots: &[String], full: &Path) -> Option<String> {
-    if let Some(probe) = existing_probe(full)
+/// its own real path (a link lies on the way), the real path meets `guardWritePath`; a special file is refused. `Ok` says
+/// whether the target exists.
+#[allow(clippy::disallowed_methods, reason = "runs only as an interactive-lane job body (admitted)")]
+fn guard_real_target(roots: &[String], full: &Path) -> Result<bool, String> {
+    let probe = existing_probe(full);
+    if let Some(probe) = probe
         && let Ok(real) = mixdog_workspace::pathguard::node_realpath(probe)
         && real != probe
         && let Some(refusal) = super::path_admit::string_refusal(roots, &real.to_string_lossy(), Access::Write)
     {
-        return Some(format!("{refusal} (symlink target of {})", super::patch_guard::normalize_output_path(&probe.to_string_lossy())));
+        return Err(format!("{refusal} (symlink target of {})", super::patch_guard::normalize_output_path(&probe.to_string_lossy())));
     }
-    let special = std::fs::metadata(full).is_ok_and(|meta| mixdog_js::device_paths::is_special_file(&meta));
-    special.then(|| {
-        format!(
+    if std::fs::metadata(full).is_ok_and(|meta| mixdog_js::device_paths::is_special_file(&meta)) {
+        return Err(format!(
             "Error: cannot write special file (FIFO / character / block device / socket): {}",
             super::patch_guard::normalize_output_path(&full.to_string_lossy())
-        )
-    })
+        ));
+    }
+    Ok(probe == Some(full))
 }
 
 /// The one entry of every file tool's path: `raw`, resolved against `base` (the root the call runs in), is judged before
@@ -289,6 +291,12 @@ fn guard_real_target(roots: &[String], full: &Path) -> Option<String> {
 /// Node's `guardRealTarget`. `Ok(Err(text))` is the refusal.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<AbsPath, String>, ToolError> {
+    Ok(admitted(ctx, base, raw, access).await?.map(|(abs, _)| abs))
+}
+
+/// [`admit`], and whether a write target exists (a read's is not looked at).
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn admitted(ctx: &ToolContext, base: &AbsPath, raw: &str, access: Access) -> Result<Result<(AbsPath, bool), String>, ToolError> {
     let roots = super::path_admit::roots_of(base.as_path());
     let spelled = if access == Access::Write { super::normalize_input_path(raw) } else { raw.to_owned() };
     if let Some(text) = super::path_admit::string_refusal(&roots, &spelled, access) {
@@ -303,14 +311,64 @@ pub(crate) async fn admit(ctx: &ToolContext, base: &AbsPath, raw: &str, access: 
     if let Some(text) = linked {
         return Ok(Err(if access == Access::Write { text.replacen("Error: cannot read ", "Error: cannot write ", 1) } else { text }));
     }
-    if access == Access::Write {
-        assert_reachable(ctx, &abs).await?;
-        let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
-        if let Some(text) = on_interactive(ctx, move || guard_real_target(&super::path_admit::lane_roots(&root), &full)).await? {
-            return Ok(Err(text));
+    if access != Access::Write {
+        return Ok(Ok((abs, false)));
+    }
+    assert_reachable(ctx, &abs).await?;
+    let (full, root) = (abs.as_path().to_path_buf(), base.as_path().to_path_buf());
+    let exists = on_interactive(ctx, move || guard_real_target(&super::path_admit::lane_roots(&root), &full)).await?;
+    Ok(exists.map(|exists| (abs, exists)))
+}
+
+/// The file `raw` names in its other Unicode form, for a `raw` nothing was found at: a name shown composed may be
+/// stored decomposed, and the reverse, whatever form the folders above it are stored in. The part of `raw` that exists as
+/// spelled is kept; `raw` has been admitted, so looking for that part crosses no refused link.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(crate) async fn existing_form(
+    ctx: &ToolContext,
+    tool: &str,
+    base: &AbsPath,
+    raw: &str,
+    access: Access,
+) -> Result<Option<(AbsPath, mixdog_core_api::domain::fs::FileStat)>, ToolError> {
+    use unicode_normalization::UnicodeNormalization;
+    if raw.is_ascii() {
+        return Ok(None);
+    }
+    let named = lexical_path(base, raw)?;
+    let (mut at, mut names) = (named.as_path(), Vec::new());
+    loop {
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else { return Ok(None) };
+        names.push(name.to_string_lossy().into_owned());
+        at = parent;
+        let Some(dir) = AbsPath::new(parent.to_path_buf()) else { return Ok(None) };
+        if guarded(ctx, tool, ctx.files.stat(ctx.io.interactive, dir)).await?.is_ok() {
+            break;
         }
     }
-    Ok(Ok(abs))
+    let (mut at, mut found) = (at.to_path_buf(), None);
+    while let Some(name) = names.pop() {
+        let mut forms: Vec<String> = Vec::new();
+        for form in [name.clone(), name.nfc().collect(), name.nfd().collect()] {
+            // The first name is the one missing as spelled.
+            if (found.is_some() || form != name) && !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+        let mut next = None;
+        for form in forms {
+            if let Ok(abs) = admit(ctx, base, &at.join(form).to_string_lossy(), access).await?
+                && let Ok(stat) = guarded(ctx, tool, ctx.files.stat(ctx.io.interactive, abs.clone())).await?
+            {
+                next = Some((abs, stat));
+                break;
+            }
+        }
+        let Some((abs, stat)) = next else { return Ok(None) };
+        at = abs.as_path().to_path_buf();
+        found = Some((abs, stat));
+    }
+    Ok(found)
 }
 
 /// Whether the OS may be asked to follow `path`, a path the caller did not name (a walked entry, a joined candidate):
@@ -384,13 +442,27 @@ pub(crate) async fn admit_dirs(ctx: &ToolContext, dirs: Vec<PathBuf>) -> Result<
 /// `_isToolArgShapeFailure` does not count it). A blank spelling is the cwd.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_write_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
+    Ok(write_target(ctx, raw).await?.0)
+}
+
+/// [`resolve_write_target`] of the file a call changes: when nothing is at `raw`, the file at its other Unicode form, which
+/// `read` reads by `raw` too.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+pub(crate) async fn resolve_changed_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
+    let (abs, exists) = write_target(ctx, raw).await?;
+    let found = if exists { None } else { existing_form(ctx, "edit", &ctx.cwd, raw, Access::Write).await? };
+    Ok(found.map_or(abs, |(found, _)| found))
+}
+
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn write_target(ctx: &ToolContext, raw: &str) -> Result<(AbsPath, bool), ToolError> {
     let refuse = |text: String| crate::orch::util::refused("write-path-guard", text);
     // `urlAsPathMessage`: a URL is no path, and the guards would word it as a trailing-dot or stream refusal.
     if url_as_path(raw) {
         return Err(refuse(URL_AS_PATH.to_owned()));
     }
     let raw = if mixdog_js::js_trim(raw).is_empty() { "." } else { raw };
-    admit(ctx, &ctx.cwd, raw, Access::Write).await?.map_err(refuse)
+    admitted(ctx, &ctx.cwd, raw, Access::Write).await?.map_err(refuse)
 }
 
 fn link_spelling(target: &Path) -> String {
@@ -649,7 +721,10 @@ pub(super) fn lexical_path(cwd: &AbsPath, raw: &str) -> Result<AbsPath, ToolErro
     if trimmed.is_empty() {
         return Err(invalid("path", "empty", "Error: path must not be empty"));
     }
-    let joined = if Path::new(trimmed).is_absolute() { PathBuf::from(trimmed) } else { cwd.as_path().join(trimmed) };
+    // `join` keeps a path that is absolute once spelled out.
+    let joined = cwd.as_path().join(super::read_paths::path_named(trimmed, super::read_paths::home_dir).ok_or_else(|| {
+        invalid("path", "no home folder", format!("Error: cannot resolve path {trimmed}: the home folder is not known as an absolute path; pass the full path"))
+    })?);
     let mut out = PathBuf::new();
     for comp in joined.components() {
         match comp {

@@ -926,6 +926,68 @@ async fn same_anchor_edits_skip_earlier_replacements() {
     }
 }
 
+/// Denies the call `x1`.
+struct DeniesFirst;
+
+#[async_trait]
+impl ToolGate for DeniesFirst {
+    async fn check_call(&self, call_id: &str, _: &GateCall) -> GateDecision {
+        if call_id == "x1" { GateDecision::Deny("Error: denied".into()) } else { GateDecision::Allow }
+    }
+}
+
+/// The k-th edit of a group takes the k-th occurrence, whatever became of the ones before it, whether the calls start as
+/// they stream or in the batch. An edit that replaces every occurrence is no member of the group.
+#[tokio::test]
+async fn a_same_anchor_edit_behind_a_denied_one_changes_its_own_occurrence() {
+    // Each edit: its id, its text for `x = 1`, and whether it replaces every occurrence.
+    type Edits = &'static [(&'static str, &'static str, bool)];
+    let cases: [(Edits, &str, &str); 5] = [
+        (&[("x1", "x = 2", false), ("x2", "x = 3", false)], "x = 1\ny\nx = 1\n", "x = 1\ny\nx = 3\n"),
+        (&[("x1", "x = 2", false), ("x2", "x = 10", false), ("x3", "x = 4", false)], "x = 1\nx = 1\nx = 1\n", "x = 1\nx = 10\nx = 4\n"),
+        (&[("x0", "x = 10", false), ("x1", "x = 2", false), ("x3", "x = 4", false)], "x = 1\nx = 1\nx = 1\n", "x = 10\nx = 1\nx = 4\n"),
+        (&[("x1", "x = 2", false), ("x2", "x = 3", false)], "x = 1\n", "x = 3\n"),
+        (&[("x1", "x = 9", true), ("x2", "x = 2", false), ("x3", "x = 3", false)], "x = 1\ny\nx = 1\n", "x = 2\ny\nx = 3\n"),
+    ];
+    for limited in [false, true] {
+        for (case, (edits, before, after)) in cases.iter().enumerate() {
+            let file = SkipAwareFile::new(before);
+            let mut steps: Vec<_> = edits
+                .iter()
+                .map(|(id, new, all)| call(id, "edit", json!({ "file_path": "a.txt", "old_string": "x = 1", "new_string": new, "replace_all": all })))
+                .collect();
+            steps.push(done(StopReason::ToolUse));
+            let mut h = Harness::new(vec![turn(steps), turn(vec![text("ok"), done(StopReason::EndTurn)])]);
+            h.gate = Arc::new(DeniesFirst);
+            let mut cfg = config();
+            if limited {
+                cfg.limits = Some(TurnLimits { max_tool_calls: Some(10), ..TurnLimits::default() });
+            }
+            let out = finish(h.run(cfg, vec![file.clone()], vec![AgentMessage::user("go")])).await;
+            assert_eq!(*file.text.lock().unwrap(), *after, "case {case}, limited={limited}: {:?}", dump(&out.transcript));
+        }
+    }
+}
+
+/// An edit the repeat guard answers without a run leaves its occurrence to no other member of its group either.
+#[tokio::test]
+async fn a_same_anchor_edit_behind_one_the_repeat_guard_answers_changes_its_own_occurrence() {
+    let file = SkipAwareFile::new("same\nsame\n");
+    let edit = |id: &str, new: &str| call(id, "edit", json!({ "file_path": "a.txt", "old_string": "same", "new_string": new }));
+    let alone = |id: &str| turn(vec![edit(id, "one"), done(StopReason::ToolUse)]);
+    let h = Harness::new(vec![
+        alone("c1"),
+        alone("c2"),
+        alone("c3"),
+        turn(vec![edit("x1", "one"), edit("x2", "two"), done(StopReason::ToolUse)]),
+        turn(vec![text("ok"), done(StopReason::EndTurn)]),
+    ]);
+    let out = finish(h.run(config(), vec![file.clone()], vec![AgentMessage::user("go")])).await;
+    let refused = out.transcript.iter().find(|m| m.tool_call_id() == Some("x1")).expect("the first edit is answered");
+    assert!(refused.text().starts_with("[repeat-failure-guard]"), "{}", refused.text());
+    assert_eq!(*file.text.lock().unwrap(), "same\ntwo\n");
+}
+
 #[tokio::test]
 async fn overlapping_same_response_edit_miss_names_earlier_edit() {
     let file = SkipAwareFile::new("fn f() {\n    let a = 1;\n    let b = 2;\n}\n");

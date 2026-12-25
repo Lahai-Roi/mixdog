@@ -7,13 +7,16 @@ mod quiet;
 mod recovery;
 #[cfg(test)]
 mod ref_tests;
+mod row;
 
+use super::semantic::secret_key;
 use super::{Host, Res, sleep_ms};
-use crate::a11y::{Element, Stale};
+use crate::a11y::{CANDIDATE_LIMIT, Element, Node, Stale, is_interactive, near};
 use crate::obj;
 use crate::observer::now_ms;
 use crate::platform::{Wid, parse_window_id, window_id};
 use crate::protocol::{Obj, Req, round_half_even};
+use row::Seen;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
@@ -29,6 +32,15 @@ pub(super) struct Point {
     pub x: i32,
     pub y: i32,
     pub target: Wid,
+}
+
+/// The nodes a row can be told by, each as it was read: a thing off screen may lie under another page's rows.
+fn on_screen(nodes: &[Node]) -> (Vec<&Node>, Vec<Seen<'_>>) {
+    nodes
+        .iter()
+        .filter(|node| !node.offscreen && node.width > 0.0 && node.height > 0.0)
+        .map(|node| (node, Seen { role: &node.role, name: &node.name, automation_id: &node.automation_id, bounds: (node.x, node.y, node.width, node.height) }))
+        .unzip()
 }
 
 impl Host {
@@ -57,7 +69,10 @@ impl Host {
         if !current {
             return Err(format!("ref {reference} is stale; take a fresh snapshot/find"));
         }
-        let continuation = self.current_request().bool_true("sequence_continuation");
+        let request = self.current_request();
+        let continuation = request.bool_true("sequence_continuation");
+        // A secret goes into the field its caller was told of, and into none that took its place since.
+        let named = request.str("secret_field");
         let refuse = |element: &Rc<dyn Element>, kind: Stale| {
             let wording = element.stale_message(kind).unwrap_or(match kind {
                 Stale::Target => "is stale or its target changed",
@@ -65,7 +80,7 @@ impl Host {
             });
             format!("ref {reference} {wording}; take a fresh snapshot/find")
         };
-        let same = element.alive() && {
+        let same = named.as_ref().is_none_or(|key| *key == secret_key(&window, &identity)) && element.alive() && {
             let top = element.top_window();
             top != 0 && self.is_window(top) && window_id(top) == window && element.identity() == identity
         };
@@ -74,14 +89,14 @@ impl Host {
             // caller observed must still hold before any input goes to the element.
             // Only the trees Get-RefRecord reads (UIA, MSAA) report them live;
             // AT-SPI and AX elements do not.
-            if self.relabelled(&element, &role, &name) {
+            if self.relabelled(&element, &role, &name) || self.in_another_row(reference, &window, &element) {
                 return Err(refuse(&element, Stale::Identity));
             }
         } else {
             // A later step of a sequence acts on what earlier steps left, so
             // only the step the caller aimed from its observation may stand in
             // a rebuilt twin; an MSAA node has none.
-            let rebound = if !continuation && source != "msaa" { self.rebind_ref(reference, &window) } else { None };
+            let rebound = if !continuation && named.is_none() && source != "msaa" { self.rebind_ref(reference, &window) } else { None };
             match rebound {
                 Some(rebound) => element = rebound,
                 None => return Err(refuse(&element, Stale::Target)),
@@ -99,10 +114,58 @@ impl Host {
         checked && (element.control_type() != role || (element.name() != name && !self.name_is_text(element)))
     }
 
+    /// Whether the control of a ref, which `element` is now, is in another item's row by now: a list may show its next items through
+    /// the elements of the last ones, and changes neither the identity nor the name of a row's button. The window is read again only for
+    /// an element that took the place of the one the capture read, or once anything in its row is called or placed otherwise; a read
+    /// that fails tells of no row.
+    fn in_another_row(&self, reference: &str, window: &str, element: &Rc<dyn Element>) -> bool {
+        self.session(|session| {
+            // The second API's nodes are not in the read the rows are told by.
+            let Some(record) = session.refs.get(reference).filter(|record| record.source != "msaa") else { return false };
+            let (Some(seen), Some(stands)) = (record.bounds, element.bounds()) else { return false };
+            let target = Seen { role: &record.role, name: &record.name, automation_id: &record.automation_id, bounds: seen };
+            let stands = Seen { bounds: stands, ..target };
+            let (nodes, before) = on_screen(&session.tree);
+            let mut own = nodes.iter().zip(&before).filter(|(_, one)| one.is(&target)).peekable();
+            // Nothing is known of what stood around a control the read did not show.
+            if own.peek().is_none() {
+                return false;
+            }
+            // The capture's other elements went with this one when the tree was built again.
+            if own.any(|(node, _)| Rc::ptr_eq(&node.element, element)) {
+                let (rows, around) = row::seen_in(&target, &before);
+                // Its row has an element of its own where every item has one (a WPF list), which goes with the item.
+                if rows.iter().any(|&at| nodes[at].element.bounds().is_none_or(|bounds| !Seen { bounds, ..before[at] }.holds(&stands))) {
+                    return true;
+                }
+                let by = (stands.bounds.0 - seen.0, stands.bounds.1 - seen.1);
+                let as_it_was = |&at: &usize| {
+                    let (element, one) = (&nodes[at].element, before[at].moved(by));
+                    element.bounds().is_some_and(|bounds| near(one.bounds, bounds)) && !self.relabelled(element, one.role, one.name)
+                };
+                if around.iter().all(as_it_was) {
+                    return false;
+                }
+            }
+            // Read as the capture was, so that what it saw can be found again.
+            let everything = nodes.iter().any(|node| !is_interactive(&node.role) && !node.extra.text_surface);
+            let now = self.desktop.accessibility().zip(self.desktop.info(parse_window_id(window)));
+            let Some(Ok(now)) = now.map(|(accessibility, window)| accessibility.snapshot(&window, everything, CANDIDATE_LIMIT)) else { return true };
+            let (_, now) = on_screen(&now);
+            row::another(&target, &stands, &before, &now)
+        })
+    }
+
+    /// The element that took the place of a ref's own when its tree was built again, unless it is another item's.
     fn rebind_ref(&self, reference: &str, window: &str) -> Option<Rc<dyn Element>> {
+        let accessibility = self.desktop.accessibility()?;
+        let handle = self.desktop.info(parse_window_id(window))?.handle;
+        let rebound = self.session(|session| accessibility.rebind(handle, session.refs.get(reference)?))?;
+        if self.in_another_row(reference, window, &rebound) {
+            return None;
+        }
         self.session(|session| {
             let record = session.refs.get_mut(reference)?;
-            let rebound = self.desktop.accessibility()?.rebind(parse_window_id(window), record)?;
             record.identity = rebound.identity();
             record.element = rebound.clone();
             Some(rebound)

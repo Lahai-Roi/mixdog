@@ -99,7 +99,8 @@ export function useBottomPanelState(activePaneId: string, defaultTab = 'problems
     },
     [activePaneId]
   );
-  const setOpenFor = useCallback((paneId: string, open: boolean) => {
+  const setOpenFor = useCallback((paneId: string, open: boolean, nextMotion?: BottomPanelMotion) => {
+    if (nextMotion) setMotion(nextMotion);
     setState((prev) => ({
       ...prev,
       openPaneIds: setBottomPanelPaneOpen(prev.openPaneIds, paneId, open),

@@ -87,8 +87,8 @@ function memoryBackend({ failPut = false, gate } = {}) {
       await gate;
       return [...new Set([...rows.values()].map((row) => row.owner))];
     },
-    async removeOwner(owner) {
-      for (const [id, row] of [...rows]) if (row.owner === owner) rows.delete(id);
+    async removeOwner(owner, kept) {
+      for (const [id, row] of [...rows]) if (row.owner === owner && !kept.has(id)) rows.delete(id);
     },
     // The listing the store had before owners were proved closed by their own lock: kept so the race test runs
     // against either shape.
@@ -608,10 +608,11 @@ test('two windows: a sweep never deletes a window that took its lock while the s
   // C parked something, then closed.
   await holdPayloadOwner(locks, 'window-c');
   const leftByC = await storeOn(backend, 'window-c').write('left by C');
+  const unsentOfC = await storeOn(backend, 'window-c').write('picture of a message C did not get out');
   locks.close('window-c');
   // A starts and sweeps; B starts, takes its lock and stores a draft while A's sweep is under way.
   await holdPayloadOwner(locks, 'window-a');
-  const sweep = sweepClosedOwners(backend, locks, 'window-a');
+  const sweep = sweepClosedOwners(backend, locks, 'window-a', () => new Set([unsentOfC]));
   await setImmediate();
   await holdPayloadOwner(locks, 'window-b');
   const ofB = await storeOn(backend, 'window-b').write('draft of B');
@@ -619,6 +620,7 @@ test('two windows: a sweep never deletes a window that took its lock while the s
   await sweep;
   assert.equal(backend.rows.get(ofB)?.data, 'draft of B', 'the live window keeps its draft');
   assert.equal(backend.rows.has(leftByC), false, 'the closed window’s payload went');
+  assert.ok(backend.rows.has(unsentOfC), 'but not the one a stored message names');
   // A window removes only its own ids.
   const ofA = await storeOn(backend, 'window-a').write('draft of A');
   assert.notEqual(ofA, ofB);
@@ -635,8 +637,9 @@ test('the remote surface persists nothing: no store opens, and parked payloads s
     },
   };
   const locks = sharedLocks();
-  assert.equal(defaultParkedPayloadStore({ remote: true, indexedDB: factory, locks, newOwner: () => 'phone' }), null);
-  assert.equal(defaultParkedPayloadStore({ remote: false, indexedDB: undefined, locks, newOwner: () => 'x' }), null);
+  const storeIn = (env) => defaultParkedPayloadStore(undefined, { locks, newOwner: () => 'phone', ...env });
+  assert.equal(storeIn({ remote: true, indexedDB: factory }), null);
+  assert.equal(storeIn({ remote: false, indexedDB: undefined }), null);
   assert.equal(opened, 0);
 
   setParkedPayloadStore(null);

@@ -13,7 +13,7 @@ import {
   awaitWhileAttached,
   cancelPendingPageCount,
   claimOriginalUploadError,
-} from './composer-attachments';
+} from './composer-attachment-policy';
 import { reportComposerAction } from './composer-diagnostics';
 import { finishComposerComposition } from './use-composer-ime';
 import { scheduleComposerAutoFocus } from './use-composer-focus';
@@ -35,7 +35,7 @@ import {
   visualizeFeedbackFor,
   visualizeFeedbackPending,
   visualizeFeedbackPrompt,
-} from './visualize-feedback-store';
+} from './visualize-feedback-bridge';
 import {
   nextComposerSubmissionId,
   promptRestoreOwner,
@@ -83,7 +83,8 @@ function holdComposerPrompt(
   identity?: string,
   submission?: SubmissionRetry
 ): string {
-  const id = `parked-${++parkedSequence}`;
+  // Unlike any of an earlier page: storage keeps a prompt that waits.
+  const id = `parked-${Date.now()}-${++parkedSequence}`;
   retainComposerSubmissionRecovery({ id, scope, identity, text, attachments, submission });
   return id;
 }
@@ -448,6 +449,8 @@ export function useComposerSubmission({
     },
     [attachmentsRef, chipEdits, draftRef, landedDraft, selectedSkill, sessionId, tagged, textarea]
   );
+  const stillHoldsRef = useRef(pressedStillHolds);
+  stillHoldsRef.current = pressedStillHolds;
   const sendSlash = useCallback(
     async (
       text: string,
@@ -583,10 +586,13 @@ export function useComposerSubmission({
         // A send waits for any in-flight browser original upload or PDF page
         // count (and then chip digests) before committing; a second send of the
         // same draft meanwhile is dropped.
+        const stillAttached = (chip: ComposerAttachment) =>
+          attachmentsRef.current.some((live) => live.id === chip.id && live.data === chip.data);
         const hasPendingAttachments = submittedAttachments.some(
           (attachment) => attachment.pendingOriginal || attachment.pendingPageCount
         );
         if (keyingRef.current) return;
+        const message = pressed ?? pressMessage(slashOverride, way, submitted);
         let resolvedAttachments = submittedAttachments;
         if (hasPendingAttachments) {
           keyingRef.current = true;
@@ -595,18 +601,12 @@ export function useComposerSubmission({
             const originalErrors: string[] = [];
             const settled = await Promise.all(
               submittedAttachments.map((attachment) =>
-                settlePendingChip(
-                  attachment,
-                  () =>
-                    attachmentsRef.current.some((live) => live.id === attachment.id && live.data === attachment.data),
-                  originalErrors
-                )
+                settlePendingChip(attachment, () => stillAttached(attachment), originalErrors)
               )
             );
             if (!mountedRef.current || routeRef.current !== origin || submitted?.cancelled()) return;
             resolvedAttachments = settled.filter(
-              (item): item is ComposerAttachment =>
-                item !== null && attachmentsRef.current.some((live) => live.id === item.id && live.data === item.data)
+              (item): item is ComposerAttachment => item !== null && stillAttached(item)
             );
             if (originalErrors.length) setAttachmentError(originalErrors.join('\n'));
             if (!hasFeedback && !hasSendablePromptContent({ text, attachments: resolvedAttachments })) return;
@@ -617,6 +617,39 @@ export function useComposerSubmission({
             onSendPrepared?.();
           }
         }
+        let prepared: ReturnType<typeof prepareMessageSubmission>;
+        let retryKey: string;
+        for (;;) {
+          prepared = prepareMessageSubmission(submittedDraft, resolvedAttachments, feedback, hasFeedback);
+          const { expandedText, feedbackText, committedAttachments } = prepared;
+          if (expandedText.length + feedbackText.length > MAX_SUBMIT_TEXT_LENGTH) {
+            setAttachmentError(t('This prompt is too large to send. Remove or shorten an inline text attachment.'));
+            return;
+          }
+          // The key waits for any chip digest still being worked out; a second
+          // send of the same draft meanwhile is dropped. Without chips there is
+          // nothing to wait for: the draft clears in the commit the message is sent in.
+          const keyTexts = feedbackText ? [selectedSkill, expandedText, feedbackText] : [selectedSkill, expandedText];
+          if (committedAttachments.length === 0) {
+            retryKey = textRetryKey(keyTexts);
+            break;
+          }
+          keyingRef.current = true;
+          try {
+            retryKey = await submissionRetryKey(keyTexts, committedAttachments);
+          } finally {
+            keyingRef.current = false;
+            onSendPrepared?.();
+          }
+          // The composer moved to another conversation (or went away) while the
+          // key was worked out: this message belongs to the one it was typed in.
+          // Nothing is sent and nothing is cleared — it stays that draft.
+          if (!mountedRef.current || routeRef.current !== origin || submitted?.cancelled()) return;
+          if (committedAttachments.every(stillAttached)) break;
+          // A chip taken off meanwhile leaves the message: what goes out is made again without it.
+          resolvedAttachments = resolvedAttachments.filter(stillAttached);
+          if (!hasFeedback && !hasSendablePromptContent({ text, attachments: resolvedAttachments })) return;
+        }
         const {
           expandedText,
           pastedImages,
@@ -626,31 +659,16 @@ export function useComposerSubmission({
           visualizePrompt,
           feedbackText,
           committedAttachments,
-        } = prepareMessageSubmission(submittedDraft, resolvedAttachments, feedback, hasFeedback);
-        if (expandedText.length + feedbackText.length > MAX_SUBMIT_TEXT_LENGTH) {
-          setAttachmentError(t('This prompt is too large to send. Remove or shorten an inline text attachment.'));
-          return;
-        }
-        // The key waits for any chip digest still being worked out; a second
-        // send of the same draft meanwhile is dropped. Without chips there is
-        // nothing to wait for: the draft clears in the commit the message is sent in.
-        const keyTexts = feedbackText ? [selectedSkill, expandedText, feedbackText] : [selectedSkill, expandedText];
-        let retryKey: string;
-        if (committedAttachments.length === 0) {
-          retryKey = textRetryKey(keyTexts);
-        } else {
-          keyingRef.current = true;
-          try {
-            retryKey = await submissionRetryKey(keyTexts, committedAttachments);
-          } finally {
-            keyingRef.current = false;
-            onSendPrepared?.();
-          }
-        }
-        // The composer moved to another conversation (or went away) while the
-        // key was worked out: this message belongs to the one it was typed in.
-        // Nothing is sent and nothing is cleared — it stays that draft.
-        if (!mountedRef.current || routeRef.current !== origin || submitted?.cancelled()) return;
+        } = prepared;
+        // A message whose words or chips were edited since the press is not sent; a chip taken off meanwhile only leaves it,
+        // and one added stays in the editor.
+        const live = new Set(attachmentsRef.current.map(({ id }) => id));
+        const kept = {
+          ...message,
+          attachments: message.attachments.filter(({ id }) => live.has(id)),
+          chipEdits: chipEdits?.current ?? 0,
+        };
+        if ((textarea.current?.value ?? draftRef.current) !== editorDraft || !stillHoldsRef.current(kept)) return;
         const submittedDisplayText = [
           [selectedSkill ? `[${skillTitle(selectedSkill)}]` : '', expandedText.trim()].filter(Boolean).join(' '),
           visualizePrompt?.display ?? '',
@@ -675,6 +693,11 @@ export function useComposerSubmission({
             // The quotes go back to their blocks on a failed send, never into the text.
             text: typedDraft,
             attachments: committedAttachments,
+            submission: returnedSubmission(submissionId, typedDraft, committedAttachments, {
+              sent: submittedDraft,
+              skill: selectedSkill,
+              feedback: feedbackText,
+            }),
           },
           sessionId
         );
@@ -698,12 +721,7 @@ export function useComposerSubmission({
         submitted?.settle(true);
         leavePromptHistory(historyNavigation, attachmentsRef.current);
         const restoreSubmitted = () => {
-          const returned = returnedSubmission(submissionId, typedDraft, committedAttachments, {
-            sent: submittedDraft,
-            skill: selectedSkill,
-            feedback: feedbackText,
-          });
-          if (!rejectComposerSubmissionRecovery(submissionId, returned)) return;
+          if (!rejectComposerSubmissionRecovery(submissionId)) return;
           if (quotes.length && sessionId) restoreReplyQuotes(sessionId, quotes);
           if (mountedRef.current) setSubmissionRecoveryVersion((current) => current + 1);
         };
@@ -761,6 +779,7 @@ export function useComposerSubmission({
     },
     [
       attachmentsRef,
+      chipEdits,
       clearNotice,
       composingRef,
       draftMode,

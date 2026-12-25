@@ -3595,6 +3595,140 @@ fn unchanged_full_walk_adopts_fresh_snapshot_after_ignored_file_removal_and_giti
     assert!(gs_edit.node("a/b/c/d/c.mjs").unwrap().symbols.iter().any(|s| s.name == "cValUpdated"));
 }
 
+/// A file or a folder that appears once the walk has read its directory is not in that generation; the next call finds it, and the
+/// calls after that walk no more.
+#[test]
+fn what_appears_during_the_walk_is_found_by_the_next_call() {
+    for late in ["a/b/c/d/late.mjs", "a/b/c/d/fresh/late.mjs"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("late-file");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        // Past the depth the manifest walk lists: only the inventory tells of the late file.
+        fs::create_dir_all(root.join("a/b/c/d")).unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.gen.mjs\n").unwrap();
+        fs::write(root.join("a/b/c/d/early.mjs"), "export const early = 1;\n").unwrap();
+        fs::write(root.join("a/b/c/d/ignored.gen.mjs"), "export const ignored = 1;\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let (_dir, cache) = no_cache();
+
+        let file = root.join(late);
+        super::graph::AFTER_WALK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, "export const late = 1;\n").unwrap();
+            }));
+        });
+        let first = cache.graph(&root, &[]).unwrap();
+        super::graph::AFTER_WALK.with(|hook| *hook.borrow_mut() = None);
+        assert!(first.node("a/b/c/d/early.mjs").is_some());
+        assert!(first.node(late).is_none(), "{late}");
+
+        let second = cache.graph(&root, &[]).unwrap();
+        assert!(second.node(late).is_some(), "{late} stays out of the graph");
+        assert!(second.node("a/b/c/d/ignored.gen.mjs").is_none());
+        let walks = super::graph::FULL_WALKS.with(std::cell::Cell::get);
+        let third = cache.graph(&root, &[]).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.graph, &third.graph));
+        assert_eq!(super::graph::FULL_WALKS.with(std::cell::Cell::get), walks, "a settled tree is not walked again");
+    }
+}
+
+/// A file or a folder that is gone while the walk reads its directory is not taken for one the ignore rules hide: once it is back,
+/// before that walk's generation is out or after, the next call finds it.
+#[test]
+fn what_is_gone_during_the_walk_is_found_once_it_is_back() {
+    for (gone, back_at_once) in [("a/b/c/d/gone.mjs", false), ("a/b/c/d/gone.mjs", true), ("a/b/c/d/gone/inner.mjs", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("gone-file");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        // Past the depth the manifest walk lists: only the inventory tells of the file.
+        fs::create_dir_all(root.join(gone).parent().unwrap()).unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.gen.mjs\n").unwrap();
+        fs::write(root.join("a/b/c/d/early.mjs"), "export const early = 1;\n").unwrap();
+        fs::write(root.join("a/b/c/d/ignored.gen.mjs"), "export const ignored = 1;\n").unwrap();
+        fs::write(root.join(gone), "export const gone = 1;\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let (_dir, cache) = no_cache();
+
+        let (file, folder) = (root.join(gone), root.join("a/b/c/d/gone"));
+        let remove = move || if folder.is_dir() { fs::remove_dir_all(&folder).unwrap() } else { fs::remove_file(&file).unwrap() };
+        let listed = root.join("a/b/c/d");
+        super::graph::AFTER_LISTING.lock().unwrap().push((listed.clone(), Box::new(remove)));
+        let file = root.join(gone);
+        let restore = move || {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "export const backAgain = 1;\n").unwrap();
+        };
+        if back_at_once {
+            super::graph::AFTER_WALK.with(|hook| *hook.borrow_mut() = Some(Box::new(restore.clone())));
+        }
+        let first = cache.graph(&root, &[]).unwrap();
+        super::graph::AFTER_WALK.with(|hook| *hook.borrow_mut() = None);
+        assert!(super::graph::AFTER_LISTING.lock().unwrap().iter().all(|hook| hook.0 != listed), "{gone} was not taken away");
+        assert!(first.node("a/b/c/d/early.mjs").is_some());
+        assert!(first.node(gone).is_none(), "{gone}");
+        if !back_at_once {
+            restore();
+        }
+
+        let second = cache.graph(&root, &[]).unwrap();
+        assert!(second.node(gone).is_some(), "{gone} stays out of the graph, back_at_once={back_at_once}");
+        assert!(second.node("a/b/c/d/ignored.gen.mjs").is_none());
+        let walks = super::graph::FULL_WALKS.with(std::cell::Cell::get);
+        let third = cache.graph(&root, &[]).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.graph, &third.graph));
+        assert_eq!(super::graph::FULL_WALKS.with(std::cell::Cell::get), walks, "a settled tree is not walked again");
+    }
+}
+
+/// A file or a folder moved away while the walk reads its directory and moved back keeps its times, and is still not taken for an
+/// ignored one: what was put into the folder meanwhile, or the file itself, is found by the next call.
+#[test]
+fn what_is_moved_away_during_the_walk_and_back_is_found_by_the_next_call() {
+    for (moved, source) in [("a/b/c/d/pkg", "a/b/c/d/pkg/added.mjs"), ("a/b/c/d/kept.mjs", "a/b/c/d/kept.mjs")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("moved-away");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        // Past the depth the manifest walk lists: only the inventory tells of the file.
+        fs::create_dir_all(root.join("a/b/c/d/pkg")).unwrap();
+        fs::create_dir_all(root.join("a/b/c/d/ignored")).unwrap();
+        fs::write(root.join("package.json"), "{}\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        fs::write(root.join("a/b/c/d/ignored/out.mjs"), "export const out = 1;\n").unwrap();
+        fs::write(root.join("a/b/c/d/kept.mjs"), "export const kept = 1;\n").unwrap();
+        fs::write(root.join("a/b/c/d/early.mjs"), "export const early = 1;\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let (_dir, cache) = no_cache();
+
+        let (here, away) = (root.join(moved), tmp.path().join("away"));
+        let (from, to) = (here.clone(), away.clone());
+        let take = move || fs::rename(&from, &to).unwrap();
+        super::graph::AFTER_LISTING.lock().unwrap().push((root.join("a/b/c/d"), Box::new(take)));
+        super::graph::AFTER_WALK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if away.is_dir() {
+                    fs::write(away.join("added.mjs"), "export const added = 1;\n").unwrap();
+                }
+                fs::rename(&away, &here).unwrap();
+            }));
+        });
+        let first = cache.graph(&root, &[]).unwrap();
+        super::graph::AFTER_WALK.with(|hook| *hook.borrow_mut() = None);
+        assert!(first.node("a/b/c/d/early.mjs").is_some());
+        assert!(first.node(source).is_none(), "{source}");
+
+        let second = cache.graph(&root, &[]).unwrap();
+        assert!(second.node(source).is_some(), "{source} stays out of the graph");
+        assert!(second.node("a/b/c/d/ignored/out.mjs").is_none());
+        let walks = super::graph::FULL_WALKS.with(std::cell::Cell::get);
+        let third = cache.graph(&root, &[]).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.graph, &third.graph));
+        assert_eq!(super::graph::FULL_WALKS.with(std::cell::Cell::get), walks, "a settled tree is not walked again");
+    }
+}
+
 #[test]
 fn freshness_window_skips_fast_verify_until_expired_or_invalidated_by_write_notice() {
     use std::sync::Arc;

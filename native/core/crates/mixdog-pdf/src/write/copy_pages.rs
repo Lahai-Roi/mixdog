@@ -6,8 +6,10 @@
 //!   new objects. As `PDFObjectCopier` does: the inheritable entries (`Resources`, `MediaBox`, `CropBox`, `Rotate`)
 //!   the page takes from its page-tree ancestors are written into the copy, `Parent` is dropped (so the donor's
 //!   page tree is not copied), every reference met is copied once per call (the objects pages of one call share stay
-//!   shared) and a reference that leads nowhere stays a reference to a new, empty number. A `Type /Page` reached from
-//!   inside a page (a widget's `P`) is copied as one more page that no tree holds, as pdf-lib does.
+//!   shared) and a reference that leads nowhere stays a reference to a new, empty number.
+//! * A reference to a page (the target of a link, a widget's `P`) leads to the copy of that page when the call copies
+//!   it, and is `null` when it does not: a page nobody asked for is not carried along. A link to a named destination
+//!   gets the destination itself, because the names stay with the source's catalog.
 //! * The copies are not in the page tree: [`PdfDocument::insert_page`] puts them there.
 //! * The form: [`PdfDocument::form_fields`] lists the terminal fields `PDFForm.getFields` lists (type `Btn`, `Ch`,
 //!   `Tx` or `Sig`, in the order of a depth-first walk of `AcroForm /Fields`), each with its fully qualified name as
@@ -19,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::error::Guard;
 use crate::object::{Dict, Obj, Ref};
 use crate::write::pages::{edit_child_array, edit_child_dict, invalid, write_array};
 use crate::write::store::ObjectStore;
@@ -37,10 +40,69 @@ struct Copier<'a> {
     dest: &'a mut ObjectStore,
     mapped: HashMap<Ref, Ref>,
     depth: usize,
+    guard: &'a Guard,
+    /// The named destinations of the source, read when the first link by name is met.
+    destinations: Option<HashMap<Vec<u8>, Obj>>,
 }
 
-fn is_page(dict: &Dict) -> bool {
-    matches!(dict.get_raw("Type"), Some(Obj::Name(name)) if &**name == "Page")
+/// The bytes of a destination's name: a string, or a name object (one byte per character).
+fn destination_name(obj: &Obj) -> Option<Vec<u8>> {
+    match obj {
+        Obj::Str(bytes) => Some(bytes.to_vec()),
+        Obj::Name(name) => Some(name.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect()),
+        _ => None,
+    }
+}
+
+/// The named destinations of a document: the `Dests` dictionary of the catalog and the `Dests` name tree.
+fn named_destinations(store: &ObjectStore) -> HashMap<Vec<u8>, Obj> {
+    let mut found = HashMap::new();
+    let Some(catalog) = store.trailer.root.and_then(|root| store.dict(root)) else {
+        return found;
+    };
+    let mut add = |name: Vec<u8>, value: &Obj| {
+        let explicit = match store.resolve(value) {
+            Some(Obj::Dict(dict)) => store.lookup(dict, "D"),
+            other => other,
+        };
+        if let Some(array @ Obj::Array(_)) = explicit {
+            found.entry(name).or_insert_with(|| array.clone());
+        }
+    };
+    if let Some(Obj::Dict(dests)) = store.lookup(catalog, "Dests") {
+        for (key, value) in dests.iter() {
+            add(destination_name(&Obj::name(key)).unwrap_or_default(), value);
+        }
+    }
+    let tree = match store.lookup(catalog, "Names") {
+        Some(Obj::Dict(names)) => names.get_raw("Dests"),
+        _ => None,
+    };
+    let mut nodes: Vec<&Obj> = tree.into_iter().collect();
+    let mut seen = HashSet::new();
+    while let Some(node) = nodes.pop() {
+        let Some(Obj::Dict(node)) = store.resolve(node) else {
+            continue;
+        };
+        if !seen.insert(Arc::as_ptr(node)) {
+            continue;
+        }
+        if let Some(Obj::Array(pairs)) = store.lookup(node, "Names") {
+            for pair in pairs.chunks_exact(2) {
+                if let Some(name) = store.resolve(&pair[0]).and_then(destination_name) {
+                    add(name, &pair[1]);
+                }
+            }
+        }
+        if let Some(Obj::Array(kids)) = store.lookup(node, "Kids") {
+            nodes.extend(kids.iter());
+        }
+    }
+    found
+}
+
+fn is_page(store: &ObjectStore, dict: &Dict) -> bool {
+    matches!(store.lookup(dict, "Type"), Some(Obj::Name(name)) if &**name == "Page")
 }
 
 impl Copier<'_> {
@@ -48,6 +110,7 @@ impl Copier<'_> {
         if self.depth >= MAX_COPY_DEPTH {
             return Err(invalid("the object nests too deeply to copy"));
         }
+        self.guard.tick()?;
         self.depth += 1;
         let copied = self.copy_value(obj);
         self.depth -= 1;
@@ -56,8 +119,9 @@ impl Copier<'_> {
 
     fn copy_value(&mut self, obj: &Obj) -> Result<Obj, WriteError> {
         match obj {
+            Obj::Ref(r) if !self.mapped.contains_key(r) && matches!(self.source.get(*r), Some(Obj::Dict(dict)) if is_page(self.source, dict)) => Ok(Obj::Null),
             Obj::Ref(r) => Ok(Obj::Ref(self.copy_ref(*r)?)),
-            Obj::Dict(dict) if is_page(dict) => Ok(Obj::Dict(Arc::new(self.copy_page(dict)?))),
+            Obj::Dict(dict) if is_page(self.source, dict) => Ok(Obj::Dict(Arc::new(self.copy_page(dict)?))),
             Obj::Dict(dict) => Ok(Obj::Dict(Arc::new(self.copy_dict(dict)?))),
             Obj::Array(items) => {
                 let mut copied = Vec::with_capacity(items.len());
@@ -76,11 +140,20 @@ impl Copier<'_> {
     }
 
     fn copy_dict(&mut self, dict: &Dict) -> Result<Dict, WriteError> {
+        let go_to = matches!(self.source.lookup(dict, "S"), Some(Obj::Name(kind)) if &**kind == "GoTo");
         let mut copied = Dict::new();
         for (key, value) in dict.iter() {
-            copied.set(key, self.copy(value)?);
+            let explicit = if key == "Dest" || (key == "D" && go_to) { self.named_destination(value) } else { None };
+            copied.set(key, self.copy(explicit.as_ref().unwrap_or(value))?);
         }
         Ok(copied)
+    }
+
+    /// The explicit destination `value` names, `None` when it names none of the source's.
+    fn named_destination(&mut self, value: &Obj) -> Option<Obj> {
+        let source = self.source;
+        let name = destination_name(source.resolve(value)?)?;
+        self.destinations.get_or_insert_with(|| named_destinations(source)).get(&name).cloned()
     }
 
     /// `copyPDFIndirectObject`: a number is taken in the destination before the object is copied (so a reference
@@ -371,16 +444,17 @@ impl PdfDocument {
     }
 
     /// `registerCopiedFields` of `pdf-batch-structure.mjs`: the top fields of the widgets on the copied pages join
-    /// the document's form. A name the form already holds takes a numbered suffix (`name_2`, `name_3`, ...) so two
-    /// copies of one form stay two sets of fields. The number of fields joined is returned.
+    /// the document's form. A name the form already holds, for a field or for a group of fields, takes a numbered suffix
+    /// (`name_2`, `name_3`, ...) so two copies of one form stay two sets of fields. The number of fields joined is
+    /// returned.
     pub fn register_copied_fields(&mut self, pages: &[Ref]) -> Result<usize, WriteError> {
         self.ensure_acro_form()?;
         self.normalize_form_fields()?;
         let mut names: HashSet<String> = self.form_fields().into_iter().map(|field| field.name).collect();
+        names.extend(self.top_field_names());
         let roots = self.widget_field_roots(pages);
         for field_ref in &roots {
-            let title = self.store.dict(*field_ref).and_then(|dict| dict.get_raw("T")).and_then(Obj::as_str).map(decode_text_string);
-            let mut name = title.unwrap_or_default();
+            let mut name = self.store.dict(*field_ref).and_then(|dict| self.partial_name(dict)).unwrap_or_default();
             if !name.is_empty() && names.contains(&name) {
                 let mut suffix = 2;
                 while names.contains(&format!("{name}_{suffix}")) {
@@ -398,6 +472,44 @@ impl PdfDocument {
         Ok(roots.len())
     }
 
+    /// The names of the entries of the form's `Fields`, groups included.
+    fn top_field_names(&self) -> Vec<String> {
+        let fields = self.acro_form_dict().and_then(|form| self.store.lookup(form, "Fields")).and_then(Obj::as_array);
+        fields.into_iter().flat_map(|entries| entries.iter()).filter_map(|entry| self.partial_name(self.store.resolve_dict(entry)?)).collect()
+    }
+
+    /// Every annotation the pages of the page tree list.
+    pub(super) fn placed_annotations(&self) -> HashSet<Ref> {
+        self.pages().into_iter().flat_map(|page| self.page_annotations(page)).filter_map(|entry| entry.as_ref_value()).collect()
+    }
+
+    /// Takes the widgets `gone` out of the fields that list them, and a field or a group of fields that is left without
+    /// kids out of its parent, and deletes what only they used. The copied `pages` need not be in the page tree yet.
+    fn drop_copied_widgets(&mut self, gone: HashSet<Ref>, pages: &[Ref]) {
+        let mut dropped = gone.clone();
+        let mut open = gone;
+        while !open.is_empty() {
+            let mut by_parent: HashMap<Ref, HashSet<Ref>> = HashMap::new();
+            for kid in open.drain() {
+                if let Some(parent) = self.store.dict(kid).and_then(|dict| self.parent_field(dict)) {
+                    by_parent.entry(parent).or_default().insert(kid);
+                }
+            }
+            for (parent, gone) in by_parent {
+                let Some(kids) = self.store.dict(parent).and_then(|dict| self.store.lookup(dict, "Kids")).and_then(Obj::as_array).cloned() else {
+                    continue;
+                };
+                let kept: Vec<Obj> = kids.iter().filter(|kid| kid.as_ref_value().is_none_or(|kid| !gone.contains(&kid))).cloned().collect();
+                if kept.is_empty() && !kids.is_empty() && dropped.insert(parent) {
+                    open.insert(parent);
+                }
+                if kept.len() != kids.len() {
+                    write_array(&mut self.store, parent, "Kids", kept);
+                }
+            }
+        }
+        self.delete_unused(dropped.into_iter().map(Obj::Ref).collect(), pages);
+    }
     /// The topmost ancestor dictionary of every widget annotation on `pages`, each once, in order of appearance.
     fn widget_field_roots(&self, pages: &[Ref]) -> Vec<Ref> {
         let mut roots: Vec<Ref> = Vec::new();
@@ -434,20 +546,22 @@ impl PdfDocument {
         roots
     }
 
-    /// `dropFieldsOffThePages` of `pdf-batch-structure.mjs`: a field whose widgets sat only on removed pages leaves
-    /// the form with them, and a widget on a removed page leaves its field.
-    pub fn drop_fields_off_the_pages(&mut self) -> Result<(), WriteError> {
+    /// `dropFieldsOffThePages` of `pdf-batch-structure.mjs`: a field whose widgets sat only on the pages `removed` from the
+    /// page tree leaves the form with them, and a widget on such a page leaves its field. A field no page shows stays.
+    pub fn drop_fields_off_the_pages(&mut self, removed: &[Ref]) -> Result<(), WriteError> {
         if !self.has_acro_form() {
             return Ok(());
         }
         self.normalize_form_fields()?;
-        let mut placed: HashSet<Ref> = HashSet::new();
-        for page in self.pages() {
-            placed.extend(self.page_annotations(page).iter().filter_map(Obj::as_ref_value));
-        }
+        let placed = self.placed_annotations();
+        let listed: HashSet<Ref> = removed.iter().flat_map(|page| self.page_annotations(*page)).filter_map(|entry| entry.as_ref_value()).collect();
         for field in self.form_fields() {
             let widgets = self.field_widgets(field.reference);
-            let gone: Vec<Ref> = widgets.iter().flatten().filter(|widget| !placed.contains(*widget)).copied().collect();
+            let on_removed = |widget: &Ref| {
+                let page = self.store.dict(*widget).and_then(|dict| dict.get_raw("P")).and_then(Obj::as_ref_value);
+                !placed.contains(widget) && (listed.contains(widget) || page.is_some_and(|page| removed.contains(&page)))
+            };
+            let gone: Vec<Ref> = widgets.iter().flatten().copied().filter(on_removed).collect();
             if gone.is_empty() {
                 continue;
             }
@@ -472,20 +586,47 @@ impl PdfDocument {
     /// `copyPages(srcDoc, indices)`: the pages of `source` named by `indices` (a page may be named twice), copied
     /// into this document as new, parentless page objects, in that order.
     pub fn copy_pages(&mut self, source: &PdfDocument, indices: &[usize]) -> Result<Vec<Ref>, WriteError> {
+        self.copy_pages_beside(source, indices, &[])
+    }
+
+    /// [`PdfDocument::copy_pages`] of a document's own pages (`source` is a clone of this document): a link to one of
+    /// the pages in `present` stays on that page.
+    pub(super) fn copy_pages_beside(&mut self, source: &PdfDocument, indices: &[usize], present: &[Ref]) -> Result<Vec<Ref>, WriteError> {
         let source_pages = source.pages();
         for index in indices {
             if *index >= source_pages.len() {
                 return Err(invalid(format!("PDF page out of range: {}", index + 1)));
             }
         }
-        let mut copier = Copier { source: &source.store, dest: &mut self.store, mapped: HashMap::new(), depth: 0 };
-        let mut copied = Vec::with_capacity(indices.len());
+        let mut mapped: HashMap<Ref, Ref> = present.iter().map(|page| (*page, *page)).collect();
+        let mut targets = Vec::with_capacity(indices.len());
+        let mut named = HashSet::new();
         for index in indices {
-            let Some(page) = source_pages.get(*index).and_then(|page| source.store.dict(*page)) else {
+            let target = self.store.next_ref();
+            if named.insert(*index) {
+                mapped.insert(source_pages[*index], target);
+            }
+            targets.push(target);
+        }
+        let mut copier = Copier { source: &source.store, dest: &mut self.store, mapped, depth: 0, guard: &self.guard, destinations: None };
+        let mut copied = Vec::with_capacity(indices.len());
+        for (index, target) in indices.iter().zip(targets) {
+            let Some(page) = source.store.dict(source_pages[*index]) else {
                 return Err(invalid(format!("PDF page out of range: {}", index + 1)));
             };
             let clone = copier.copy_page(page)?;
-            copied.push(copier.dest.register(Obj::Dict(Arc::new(clone))));
+            copier.dest.assign(target, Obj::Dict(Arc::new(clone)));
+            copied.push(target);
+        }
+        // A field brings its other widgets along, those on pages that are not copied too. A field without a widget stays.
+        let mapped = copier.mapped;
+        let wanted: HashSet<Ref> = indices.iter().map(|index| source_pages[*index]).collect();
+        let annotations = |page: &Ref| source.page_annotations(*page).into_iter().filter_map(|entry| entry.as_ref_value());
+        let placed: HashSet<Ref> = wanted.iter().flat_map(annotations).collect();
+        let elsewhere = source_pages.iter().filter(|page| !wanted.contains(*page)).flat_map(annotations).filter(|widget| !placed.contains(widget));
+        let gone: HashSet<Ref> = elsewhere.filter_map(|widget| mapped.get(&widget).copied()).collect();
+        if !gone.is_empty() {
+            self.drop_copied_widgets(gone, &copied);
         }
         Ok(copied)
     }

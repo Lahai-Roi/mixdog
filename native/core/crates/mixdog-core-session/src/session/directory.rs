@@ -318,7 +318,10 @@ fn fold_opened(lane: &InLane<CpuInteractive>, deps: &SessionDeps, log: OpenedLog
     for (ordinal, run) in log.runs {
         apply(&mut state, &mut next_ordinal, ordinal, Record::Run(run));
     }
-    for (ordinal, approval) in log.approvals {
+    state.damaged = log.damaged;
+    state.damage = log.damage;
+    // Nobody can answer what a dead run asked, and a damaged log takes no record that says so ([`SessionActor::recover`]).
+    for (ordinal, approval) in log.approvals.into_iter().filter(|_| !log.damaged) {
         apply(&mut state, &mut next_ordinal, ordinal, Record::Approval(approval));
     }
     for (ordinal, queue) in log.queue {
@@ -341,7 +344,9 @@ fn fold_opened(lane: &InLane<CpuInteractive>, deps: &SessionDeps, log: OpenedLog
     };
     let mut archived = log.archived;
     archived.sort_unstable();
-    for (index, (ordinal, item)) in log.window.into_iter().enumerate() {
+    // The notice behind a damaged log's rows is shown as one of them, and is none of its records.
+    let stored = log.window.len();
+    for (index, (ordinal, item)) in log.window.into_iter().chain(log.unread).enumerate() {
         show_dividers(&mut state, &mut tail_units, index);
         let started = || item.turn.as_ref().and_then(|turn| state.turn_ends.get(turn.as_str())).copied();
         let end = ends.get(item.iid.as_str()).copied().or_else(started);
@@ -376,7 +381,9 @@ fn fold_opened(lane: &InLane<CpuInteractive>, deps: &SessionDeps, log: OpenedLog
             let texts = super::transcript::transcript_rows::texts_unshown(&item, unit_items.iter().map(Arc::as_ref));
             tail_units.push(super::reads::StoredUnit::unmeasured(ordinal, super::reads::record_position(item.iid.as_str()), unit_items).taking(texts));
         }
-        next_ordinal = next_ordinal.max(ordinal + 1);
+        if index < stored {
+            next_ordinal = next_ordinal.max(ordinal + 1);
+        }
         state.apply_record(&Record::Item(item), &Display::Shared(shared), Some(ordinal));
         if seed_tail {
             for update in &updates {
@@ -442,6 +449,21 @@ mod shutdown_ingest_tests {
         assert_eq!(began.elapsed(), Duration::from_millis(2500), "the wait ends at the deadline");
         release.send(()).expect("the ingest is still waiting for its release");
         assert!(finished.await.is_ok(), "the ingest was cancelled with the wait instead of going on");
+    }
+
+    /// The writer a header patch of an unloaded thread uses is retired only after the patch, however long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_waits_for_a_header_patch_under_way_past_its_ingest_deadline() {
+        let rig = super::super::testing::Rig::new();
+        let directory = super::SessionDirectory::new(rig.deps());
+        let (done, finished) = tokio::sync::watch::channel(());
+        super::lock(&directory.inner.cold_patches).insert("sess_patched".into(), finished);
+        let stopping = directory.shutdown();
+        tokio::pin!(stopping);
+        let held = mixdog_rt::time::timeout(super::SHUTDOWN_INGEST_DEADLINE * 2, &mut stopping).await;
+        assert!(held.is_err(), "the shutdown retired the writers beside a patch under way");
+        drop(done);
+        stopping.await;
     }
 }
 
@@ -716,6 +738,9 @@ pub(crate) struct DirState {
     sealed: std::sync::atomic::AtomicBool,
     /// The close work of each unloaded runtime still running, by thread: the next open of the thread waits for it.
     teardowns: Mutex<HashMap<ThreadId, watch::Receiver<()>>>,
+    /// The header patches of unloaded threads still under way, by thread; each holds its id in [`Self::teardowns`] too. Apart, for the
+    /// shutdown retires the writers they use only once they have ended, however long that takes.
+    cold_patches: Mutex<HashMap<ThreadId, watch::Receiver<()>>>,
     /// The journal writer of each loaded runtime, by thread ([`Journal`]). Locked after the thread's shard.
     journals: Mutex<HashMap<ThreadId, Journal>>,
     /// The retirement of each unloaded runtime's journal writer still under way, by thread: closed once it has settled. The
@@ -1104,6 +1129,11 @@ impl DirInner {
         slot
     }
 
+    /// The op gates of this directory's threads, once built.
+    pub(super) fn op_gates(&self) -> Option<Arc<super::thread_ops::ThreadOps>> {
+        lock(&self.thread_ops).upgrade()
+    }
+
     /// Whether a slot may still be taken for `id`: not once the shutdown drains the slots. Asked under the shard lock
     /// the drain takes after it set the seal, so whoever takes a slot either finds the seal or has the slot drained.
     fn admitting(&self, id: &ThreadId) -> Result<(), CoreError> {
@@ -1358,12 +1388,12 @@ impl DirInner {
     /// `thread/delete`'s `closeSession(id, reason)`: the thread (opened for it when not
     /// loaded) takes no more work and its turn ends; it stays in the directory, closed, until
     /// [`DeleteHold::mark_with`]. `Ok(Err(refusal))`: `missing` (no such thread, or another delete
-    /// holds it), or with `idle` `busy`/`queued`, and nothing changed.
+    /// holds it), or what `spare` leaves alone (`busy`, `queued`, `favorite`), and nothing changed.
     pub(crate) async fn close_for_delete(
         &self,
         id: &ThreadId,
         abort: &mixdog_agent::cancel::Abort,
-        idle: bool,
+        spare: super::control::Spare,
         mut guard: Option<super::control::DeleteGuard>,
     ) -> Result<Result<DeleteHold, &'static str>, CoreError> {
         let Some((handle, opened_cold)) = self.delete_target(id).await? else {
@@ -1382,7 +1412,7 @@ impl DirInner {
         let (closed, closed_rx) = oneshot::channel();
         let (mark, mark_rx) = oneshot::channel();
         let (marked_tx, marked) = oneshot::channel();
-        let delete = Ctl::Delete { abort: abort.clone(), idle, guard, closed, mark: mark_rx, marked: marked_tx };
+        let delete = Ctl::Delete { abort: abort.clone(), spare, guard, closed, mark: mark_rx, marked: marked_tx };
         let closing = || CoreError::ThreadClosing { thread_id: id.clone() };
         handle.cell.ctl_tx.send(delete).await.map_err(|_| closing())?;
         match closed_rx.await.map_err(|_| closing())? {
@@ -1571,7 +1601,7 @@ impl mixdog_core_domains::domains::ai_admin::route_service::LiveControls for Ses
 /// [`super::image_gate::ImageGate`]. Choices that cannot be read cover nothing: the send then says so and offers the new start
 /// that replaces them.
 async fn image_gate_run(deps: Arc<SessionDeps>, id: ThreadId, gate: Arc<super::image_gate::ImageGate>) {
-    let overlay = super::image_overlay_store::load(deps.user_cwd.data_dir(), id.as_str()).unwrap_or_default();
+    let overlay = super::image_choices::current(&deps, &id, &CancellationToken::new()).await.ok().and_then(Result::ok).unwrap_or_default();
     let (sensitive, thread) = (deps.sensitive.clone(), id.clone());
     // Scan the model lineage (including compaction replacements), not the display transcript.
     let scan = super::run::fold_context(&deps.store, &deps.lanes, &id, 0, move |scan: &mut super::image_gate::ImageScan, mut rows| {
@@ -1657,6 +1687,7 @@ impl SessionDirectory {
             closed: Default::default(),
             sealed: Default::default(),
             teardowns: Default::default(),
+            cold_patches: Default::default(),
             journals: Default::default(),
             unloading: Default::default(),
             agent_idle_due: Default::default(),
@@ -1923,6 +1954,12 @@ impl SessionDirectory {
             thread: id.clone(),
             input: mixdog_core_api::ids::ItemId::from(String::new()),
         }
+    }
+
+    /// The image choices a send of the thread goes out under; `Err` when they cannot be read.
+    pub async fn image_choices(&self, id: &ThreadId, cancel: &CancellationToken) -> Result<mixdog_core_api::domain::image_overlay::ImageOverlay, String> {
+        let choices = super::image_choices::current(&self.inner.deps, id, cancel).await.map_err(|error| format!("{error:?}"))?;
+        choices.map_err(|error| format!("{error:?}"))
     }
 
     /// A thread's whole stored history as the transcript shows it, oldest first; a thread need
@@ -2651,8 +2688,8 @@ impl SessionDirectory {
     }
 
     /// Stops every drained thread (a live run is cancelled) and waits, up to [`SHUTDOWN_INGEST_DEADLINE`], for the memory ingest of
-    /// each and for the teardowns of the unloaded. Returns the wait for the retirement of the stopped threads' journal writers,
-    /// which has no bound of its own.
+    /// each and for the teardowns of the unloaded. Returns the wait for the retirement of the stopped threads' journal writers and,
+    /// after the header patches under way, of the writers kept for those, which has no bound of its own.
     async fn stop_loaded(&self, handles: Vec<Arc<SessionHandle>>) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         // Every runtime still loaded is about to stop: its writer is retired once its actor has ended, while the index and
         // its projector are still there. Taken before the actors are told, so none ends with its journal still here; no
@@ -2681,12 +2718,19 @@ impl SessionDirectory {
         // With them, the writers of the runtimes that were already unloading: their retirement is waited for here too,
         // under the same bound, and not inside the wait for the close work below.
         let unloading: Vec<_> = lock(&self.inner.unloading).values().cloned().collect();
+        let patching: Vec<_> = lock(&self.inner.cold_patches).values().cloned().collect();
+        let store_for_retire = self.inner.deps.store.clone();
+        let durability_for_retire = self.inner.deps.lanes.durability;
         let retired = mixdog_rt::spawn("core-session.shutdown-retire", TaskClass::Work, async move {
             let loaded = futures::future::join_all(journals.into_iter().map(|(thread, journal)| journal.retire(thread)));
             let unloaded = futures::future::join_all(unloading.into_iter().map(|mut settling| async move {
                 let _ = settling.changed().await;
             }));
-            futures::join!(loaded, unloaded);
+            let patched = futures::future::join_all(patching.into_iter().map(|mut finished| async move {
+                let _ = finished.changed().await;
+            }));
+            futures::join!(loaded, unloaded, patched);
+            store_for_retire.retire_cold_writer(durability_for_retire, None).await;
         });
         let pending: Vec<_> = lock(&self.inner.teardowns).values().cloned().collect();
         wait_without_cancelling(SHUTDOWN_INGEST_DEADLINE, async move {
@@ -2735,6 +2779,72 @@ impl SessionDirectory {
         }
         let handle = self.inner.open_with(id, ctx, false).await?;
         Ok((handle, true))
+    }
+
+    /// Cold-patches an unloaded thread's `"worker"` header entry directly via a kept append writer without loading a full actor.
+    /// Returns `None` when other keys are touched or the thread is loaded/loading/tearing down or requires a full actor open.
+    pub(crate) async fn try_cold_patch_header(&self, id: &ThreadId, set: &serde_json::Map<String, Value>, unset: &[String]) -> Option<Result<(), CoreError>> {
+        if (set.is_empty() && unset.is_empty()) || !set.keys().chain(unset.iter()).all(|k| k == "worker") {
+            return None;
+        }
+        self.inner.settle_teardowns(id).await;
+        if self.inner.arriving.get().and_then(|arriving| arriving.arriving(id)).is_some() {
+            return None;
+        }
+        struct ColdPatchGuard {
+            directory: std::sync::Weak<DirInner>,
+            thread: ThreadId,
+            _done: watch::Sender<()>,
+        }
+        impl Drop for ColdPatchGuard {
+            fn drop(&mut self) {
+                if let Some(directory) = self.directory.upgrade() {
+                    // The id goes last: the next patch of the thread registers only once it is free.
+                    lock(&directory.cold_patches).remove(&self.thread);
+                    lock(&directory.teardowns).remove(&self.thread);
+                }
+            }
+        }
+        let guard = {
+            let shard = self.inner.lock_shard(id);
+            if self.inner.sealed.load(std::sync::atomic::Ordering::SeqCst) || shard.contains_key(id) {
+                return None;
+            }
+            let mut teardowns = lock(&self.inner.teardowns);
+            if teardowns.contains_key(id) {
+                return None;
+            }
+            let (done, finished) = watch::channel(());
+            lock(&self.inner.cold_patches).insert(id.clone(), finished.clone());
+            teardowns.insert(id.clone(), finished);
+            ColdPatchGuard { directory: self.inner.me.clone(), thread: id.clone(), _done: done }
+        };
+        let store = self.inner.deps.store.clone();
+        let thread = id.clone();
+        let set_owned = set.clone();
+        let unset_owned = unset.to_vec();
+        let token = CancellationToken::new();
+        let durability = self.inner.deps.lanes.durability;
+        let patched = mixdog_core_base::support::on_lane_wait(durability, &token, move |lane| {
+            store.cold_patch_header(lane, durability, &thread, &set_owned, &unset_owned)
+        })
+        .await;
+        let result = match patched {
+            Ok(Ok(Some(()))) => {
+                self.inner.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(self.inner.deps.store.indexed(id).await)
+            }
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => Some(Err(err)),
+            Err(err) => Some(Err(err)),
+        };
+        drop(guard);
+        result
+    }
+
+    /// Retires the writers the store keeps for header patches of unloaded threads: once done, no row is marked dirty for one of them.
+    pub async fn retire_cold_writers(&self) {
+        self.inner.deps.store.retire_cold_writer(self.inner.deps.lanes.durability, None).await;
     }
 
     /// Durably updates stored `TurnEnd.changes` for `checkpoint_id` on thread `id` (opening it if not

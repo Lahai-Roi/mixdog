@@ -39,6 +39,7 @@ use crate::server::McpServer;
 use crate::server::ServerState;
 use crate::server::ToolCatalog;
 use crate::server::ToolEntry;
+use crate::server::connect_order;
 use crate::sign_in_notice::NoticingAuthorizer;
 use crate::sign_in_notice::SignInNotices;
 use crate::tools::McpTool;
@@ -73,6 +74,12 @@ pub struct ScopeReleased;
 struct ScopeLife {
     generation: u64,
     released: bool,
+}
+
+/// A plugin's servers, stopped until this is dropped ([`McpHub::hold_plugin`]).
+pub(crate) struct PluginHold {
+    _gates: Vec<tokio::sync::OwnedSemaphorePermit>,
+    _released: tokio_util::sync::DropGuard,
 }
 
 /// Closes servers a scope gave up ([`McpHub::retire_scope`]).
@@ -159,6 +166,8 @@ pub struct HubState {
     /// `_sharedStdio` (mcp/client.mjs:80-87): the one connection of each stdio server configuration ([`shares_process`]),
     /// which every scope connecting that server with that configuration holds; it closes when no scope holds it.
     shared: Mutex<Vec<Arc<McpServer>>>,
+    /// The plugins whose files change now ([`McpHub::hold_plugin`]), each with what ends when they are in place again.
+    held_plugins: Mutex<Vec<(String, CancellationToken)>>,
     /// Cached `McpTool` wrappers per `(server_ptr, scope)` keyed to the server's current `Arc<ToolCatalog>`,
     /// avoiding repeated deep clones of `ToolEntry::input_schema` across catalog reads and tool lookups.
     tools_cache: Mutex<HashMap<(usize, String), CachedServerTools>>,
@@ -195,6 +204,7 @@ impl McpHub {
             runtime_scope: uuid::Uuid::new_v4().to_string(),
             scope_roots: Mutex::new(HashMap::new()),
             shared: Mutex::new(Vec::new()),
+            held_plugins: Mutex::new(Vec::new()),
             tools_cache: Mutex::new(HashMap::new()),
         })))
     }
@@ -367,7 +377,7 @@ impl McpHub {
     /// [`apply`](Self::apply) for the servers of `scope` (`connectMcpServers(config, { scopeId })`):
     /// the other scopes' servers are untouched.
     pub fn apply_in(self: &Arc<Self>, scope: &str, configs: Vec<McpServerConfig>) {
-        drop(self.apply_retrying(scope, configs, &|_| true, &[]));
+        drop(self.apply_retrying(scope, configs, &|_| true, connect_order(), &[]));
     }
 
     fn make_server(&self, config: &McpServerConfig, env: Option<&OAuthEnv>, oauths: &mut HashMap<String, Arc<McpOAuth>>) -> Arc<McpServer> {
@@ -403,12 +413,20 @@ impl McpHub {
     }
 
     /// [`apply_in`](Self::apply_in) that connects again only the failed servers `retry` names; the
-    /// other failed ones stay as they are (a one-server toggle touches only its own server).
-    fn apply_retrying(self: &Arc<Self>, scope: &str, configs: Vec<McpServerConfig>, retry: &dyn Fn(&str) -> bool, previous: &[Arc<McpServer>]) -> ApplyWork {
+    /// other failed ones stay as they are (a one-server toggle touches only its own server). `asked`: see
+    /// [`apply_at_tracked`](Self::apply_at_tracked).
+    fn apply_retrying(
+        self: &Arc<Self>,
+        scope: &str,
+        configs: Vec<McpServerConfig>,
+        retry: &dyn Fn(&str) -> bool,
+        asked: u64,
+        previous: &[Arc<McpServer>],
+    ) -> ApplyWork {
         let scope = normalize_scope(Some(scope));
         let mut kept: Vec<String> = Vec::new();
         // The servers the scope takes on, in configuration order, and those of them it connects (the others it adopted),
-        // each with whether it is a dead shared connection connected again in place.
+        // each with whether it is a server that had a connection, connected again in place.
         let mut added = Vec::new();
         let mut started: Vec<(Arc<McpServer>, bool)> = Vec::new();
         let mut made: Vec<Arc<McpServer>> = Vec::new();
@@ -420,8 +438,12 @@ impl McpHub {
         let current = self.in_scope(&scope);
         let mut next_oauth: HashMap<String, Arc<McpOAuth>> = HashMap::new();
         for config in configs.into_iter().filter(|c| c.enabled) {
+            // One that failed since this was asked for is not connected again: that failure is the answer.
+            let again = |server: &McpServer| Self::failed(server) && retry(&config.name) && !server.tried_since(asked);
             match current.iter().find(|s| s.name() == config.name) {
-                Some(existing) if *existing.config() == config && !(matches!(&*existing.state(), ServerState::Failed { .. }) && retry(&config.name)) => {
+                // A failed server whose tools are known connects again in place, so they stay offered meanwhile; one that never
+                // connected does so when the scopes share it, and is made anew when not.
+                Some(existing) if *existing.config() == config && (!again(existing) || existing.connection().is_some()) => {
                     kept.push(config.name.clone());
                     if let Some(kept) = previous_oauth.get(&(scope.clone(), config.name.clone())) {
                         next_oauth.insert(config.name.clone(), Arc::clone(kept));
@@ -431,41 +453,41 @@ impl McpHub {
                             next_oauth.insert(account.server.name.clone(), Arc::clone(kept));
                         }
                     }
-                    for child in existing.account_servers() {
-                        if matches!(&*child.state(), ServerState::Failed { .. }) && retry(&config.name) {
-                            let dead = child.is_dead();
-                            started.push((child, dead));
-                        }
+                    // The accounts of a connector before it: its connect waits for theirs.
+                    for child in existing.account_servers().into_iter().filter(|child| again(child)) {
+                        let dead = child.is_dead();
+                        started.push((child, dead));
+                    }
+                    if again(existing) {
+                        started.push((Arc::clone(existing), true));
                     }
                 }
                 _ => {
-                    // `Some(dead)`: it can be adopted, and whether its connection ended by itself (one state read).
+                    // `Some(failed)`: it can be adopted, and whether it is connected again in place, which brings it back for
+                    // every scope that holds it (one state read).
                     let adoptable = |s: &Arc<McpServer>| match &*s.state() {
                         ServerState::Closed => None,
-                        ServerState::Failed { .. } => s.is_dead().then_some(true),
-                        _ => Some(false),
+                        state => Some(matches!(state, ServerState::Failed { .. }) && !s.tried_since(asked)),
                     };
                     let found = shared.iter().filter(|s| *s.config() == config).find_map(|s| adoptable(s).map(|dead| (Arc::clone(s), dead)));
-                    if let Some((live, dead)) = found {
-                        if dead {
+                    if let Some((live, failed)) = found {
+                        if failed {
                             started.push((Arc::clone(&live), true));
                         }
                         added.push(live);
                         continue;
                     }
                     let server = self.make_server(&config, env.as_deref(), &mut next_oauth);
+                    let mut predecessors = self.plugin_holds(&config);
                     if let Some(old) = current.iter().chain(previous).find(|old| old.name() == server.name()) {
-                        let mut predecessors = old.predecessors.get().cloned().unwrap_or_default();
-                        predecessors.retain(|stopped| !stopped.is_cancelled());
+                        predecessors.extend(old.predecessors.get().into_iter().flatten().filter(|stopped| !stopped.is_cancelled()).cloned());
                         // The old instance may still belong to another scope. Only its final holder
                         // can retire it; a replacement cannot take its resources in the meantime.
                         predecessors.push(old.stopped());
-                        let _ = server.predecessors.set(predecessors);
                     }
+                    let _ = server.predecessors.set(predecessors);
                     made.push(Arc::clone(&server));
                     if shares_process(&config) {
-                        // A failed connection of the same configuration is handed on no more (`retireSharedConnection`):
-                        // the scopes holding it keep it until they let it go.
                         shared.retain(|s| *s.config() != config);
                         shared.push(Arc::clone(&server));
                     }
@@ -518,19 +540,80 @@ impl McpHub {
                 mixdog_rt::spawn("mcp.hub.close", TaskClass::Work, async move { server.close_because(why).await })
             })
             .collect();
-        Self::start_connects(started);
+        Self::start_connects(started, true);
         // An adopted (or retained) instance can already have a startup scheduled by another apply.
-        // Only that explicit completion is waitable; a dead connection alone promises no retry.
-        let starting = Self::pending_starts_of(&next);
+        // Only that explicit completion is waitable; a dead connection alone promises no retry. One no limit ends is not
+        // waited for: it would keep the operations behind this one, the one that switches the server off included.
+        let starting = Self::pending_starts_of(&next, |server| server.scheduled_start().filter(|_| server.start_is_bounded()));
         drop(shared);
         ApplyWork { closing, starting, previous: current }
     }
 
-    /// Connects each server in the background, each with whether it is a dead shared connection connected again in place, and
-    /// logs the outcome.
-    fn start_connects(started: Vec<(Arc<McpServer>, bool)>) {
+    fn failed(server: &McpServer) -> bool {
+        matches!(&*server.state(), ServerState::Failed { .. })
+    }
+
+    /// Asks the servers of `scope` that never connected once more, in the background: no call can ask for a server whose
+    /// tools nobody knows. One that needs a sign-in, or that its configuration blocks, would fail the same way.
+    pub(crate) fn retry_unconnected(&self, scope: &str) {
+        let askable = |server: &McpServer| Self::failed(server) && server.config().blocked.is_none() && !server.sign_in_required();
+        let mut started: Vec<(Arc<McpServer>, bool)> = Vec::new();
+        for server in self.in_scope(scope) {
+            let unknown = askable(&server) && server.connection().is_none();
+            // A connector's accounts begin before it, as an apply starts them. It comes up when one of them does, so one whose
+            // tools are known is asked with it.
+            let accounts = server.account_servers().into_iter().filter(|account| askable(account) && (unknown || account.connection().is_none()));
+            started.extend(accounts.map(|account| (Arc::clone(&account), account.is_dead())));
+            if unknown {
+                started.push((server, false));
+            }
+        }
+        Self::start_connects(started, false);
+    }
+
+    /// Ends the processes of `plugin`'s servers in every scope, so that its files can be moved or deleted: none of them, nor one
+    /// made meanwhile, starts until the answer is dropped.
+    pub(crate) async fn hold_plugin(&self, plugin: &str) -> PluginHold {
+        let released = CancellationToken::new();
+        let hold = released.clone().drop_guard();
+        let servers: Vec<Arc<McpServer>> = {
+            // The hold an apply runs under: a server it made is found here, and one made from here on finds the plugin held.
+            let _shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = self.held_plugins.lock().unwrap_or_else(|e| e.into_inner());
+            held.retain(|(_, released)| !released.is_cancelled());
+            held.push((plugin.to_owned(), released));
+            let of_plugin = |server: &Arc<McpServer>| server.config().plugin_id.as_deref() == Some(plugin) && server.runs_a_process();
+            self.held().into_iter().map(|(server, _)| server).filter(of_plugin).collect()
+        };
+        PluginHold { _gates: futures::future::join_all(servers.iter().map(|server| server.stand_aside())).await, _released: hold }
+    }
+
+    /// What a new server of `config` waits for before its first connect because its plugin's files change.
+    fn plugin_holds(&self, config: &McpServerConfig) -> Vec<CancellationToken> {
+        let held = self.held_plugins.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter()
+            .filter(|(plugin, released)| config.plugin_id.as_ref() == Some(plugin) && !released.is_cancelled())
+            .map(|(_, released)| released.clone())
+            .collect()
+    }
+
+    /// Every server a scope holds, once, with how many scopes hold it.
+    pub(crate) fn held(&self) -> Vec<(Arc<McpServer>, usize)> {
+        let mut held: Vec<(Arc<McpServer>, usize)> = Vec::new();
+        for server in self.servers.load().values().flatten() {
+            match held.iter_mut().find(|(seen, _)| Arc::ptr_eq(seen, server)) {
+                Some((_, scopes)) => *scopes += 1,
+                None => held.push((Arc::clone(server), 1)),
+            }
+        }
+        held
+    }
+
+    /// Connects each server in the background, each with whether it takes the reconnect the calls that failed share, and
+    /// logs the outcome. `awaited`: whether the first request of a turn waits for them ([`Self::pending_starts`]).
+    pub(crate) fn start_connects(started: Vec<(Arc<McpServer>, bool)>, awaited: bool) {
         for (server, dead) in started {
-            let Some(start) = server.schedule_start() else { continue };
+            let Some(start) = server.schedule_start(awaited) else { continue };
             let complete = start.clone().drop_guard();
             mixdog_rt::spawn("mcp.hub.connect", TaskClass::Work, async move {
                 let _complete = complete;
@@ -553,17 +636,18 @@ impl McpHub {
         }
     }
 
-    fn pending_starts_of(servers: &[Arc<McpServer>]) -> Vec<CancellationToken> {
+    fn pending_starts_of(servers: &[Arc<McpServer>], start_of: fn(&McpServer) -> Option<CancellationToken>) -> Vec<CancellationToken> {
         servers
             .iter()
             .flat_map(|server| std::iter::once(server.clone()).chain(server.account_servers()))
-            .filter_map(|server| server.scheduled_start().filter(|done| !done.is_cancelled()))
+            .filter_map(|server| start_of(&server).filter(|done| !done.is_cancelled()))
             .collect()
     }
 
+    /// The starts of `scope`'s servers a turn waits for: not those its own beginning asked for ([`Self::retry_unconnected`]).
     pub(crate) fn pending_starts(&self, scope: &str) -> Vec<CancellationToken> {
         let _shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        Self::pending_starts_of(&self.in_scope(scope))
+        Self::pending_starts_of(&self.in_scope(scope), McpServer::awaited_start)
     }
 
     pub fn server(&self, name: &str) -> Option<Arc<McpServer>> {
@@ -791,10 +875,11 @@ impl McpHub {
     /// overtaken nor resurrected by a late operation. Of the failed
     /// servers, those `retry` names connect again. Whether it applied.
     pub fn apply_at(self: &Arc<Self>, scope: &str, generation: u64, configs: Vec<McpServerConfig>, retry: &dyn Fn(&str) -> bool) -> bool {
-        self.apply_at_tracked(scope, generation, configs, retry).is_some()
+        self.apply_at_tracked(scope, generation, configs, retry, connect_order()).is_some()
     }
 
-    /// As [`apply_at`](Self::apply_at), with startup and final-holder teardown completions.
+    /// As [`apply_at`](Self::apply_at), with startup and final-holder teardown completions, for a request made at `asked`
+    /// ([`connect_order`]): a server that failed a connect begun since is not connected again for it.
     /// The scheduled work continues even if the caller stops waiting.
     pub(crate) fn apply_at_tracked(
         self: &Arc<Self>,
@@ -802,8 +887,9 @@ impl McpHub {
         generation: u64,
         configs: Vec<McpServerConfig>,
         retry: &dyn Fn(&str) -> bool,
+        asked: u64,
     ) -> Option<ApplyWork> {
-        self.apply_after_at(scope, generation, configs, retry, &[])
+        self.apply_after_at(scope, generation, configs, retry, asked, &[])
     }
 
     /// Applies the second half of a reset, retaining predecessors from before its empty registry publication.
@@ -813,6 +899,7 @@ impl McpHub {
         generation: u64,
         configs: Vec<McpServerConfig>,
         retry: &dyn Fn(&str) -> bool,
+        asked: u64,
         previous: &[Arc<McpServer>],
     ) -> Option<ApplyWork> {
         let key = normalize_scope(Some(scope));
@@ -824,7 +911,7 @@ impl McpHub {
                 return None;
             }
         }
-        Some(self.apply_retrying(&key, configs, retry, previous))
+        Some(self.apply_retrying(&key, configs, retry, asked, previous))
     }
 
     /// The scope's generation, if it can be read without waiting.

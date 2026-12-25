@@ -1,7 +1,7 @@
 import { type CSSProperties, type RefObject, useLayoutEffect, useRef, useState } from 'react';
 import { registerIdleReclaim } from './idle-reclaim';
 import { onSessionPreviewsDeleted, previewKey } from './image-preview-store';
-import { subscribeMediaSession } from './remote-file-preview';
+import { subscribeMediaSession } from './remote-media-session-state';
 
 const PICTURE_BOX_LIMIT = 512;
 /** What each line last showed: its picture's box, or no picture (`box` null). */

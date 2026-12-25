@@ -171,6 +171,30 @@ async fn settings_refuse_to_edit_a_linked_policy_while_the_merge_record_does_not
     assert_eq!(std::fs::read(&file).unwrap(), LINEAR_2_OFF);
 }
 
+/// "Always allow for this agent" waits for an edit of the agent under way, whose policy was read before it, and then keeps
+/// what the edit stored.
+#[tokio::test]
+async fn an_always_allow_takes_turns_with_an_edit_of_the_agent() {
+    use mixdog_mcp::permissions::Permission;
+    let (_dir, agents) = writable(json!({})).await;
+    let agents = Arc::new(agents);
+    let (file, connectors, dispatch) = ada(&agents, None).await;
+    let turn = lifecycle(&dir_data(&agents), "ada").await;
+    let allow = tokio::spawn({
+        let dispatch = dispatch.clone();
+        async move { dispatch.write_permission("ada", LINEAR_TOOL, Permission::Auto).await }
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), LINEAR_2_OFF, "it waits");
+    drop(turn);
+    assert!(allow.await.unwrap());
+    connectors.set_enabled("ada", &json!("linear"), &json!(false), false).await.unwrap();
+    let stored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored["connectors"], json!({ "off": ["linear", "linear-2"], "tools": { "linear": { "list_issues": "auto" } } }));
+}
+
 #[tokio::test]
 async fn a_connector_installed_while_an_edit_waits_is_not_enabled_by_migrating_a_legacy_policy() {
     let (_dir, agents) = writable(serde_json::json!({})).await;

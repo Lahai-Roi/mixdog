@@ -993,6 +993,8 @@ fn aggregate_preview_files(turns: &[UndoTurnFiles]) -> Vec<UndoTurnFile> {
                         existing.old_path = file.old_path.clone();
                     }
                     existing.force_restorable = existing.force_restorable && file.force_restorable;
+                    existing.mixed_with_tool_edit = existing.mixed_with_tool_edit || file.mixed_with_tool_edit || existing.outside_tools != file.outside_tools;
+                    existing.outside_tools = existing.outside_tools && file.outside_tools;
                 }
             } else {
                 index_by_key.insert(key, out.len());
@@ -1046,6 +1048,8 @@ fn build_preview_response(
                             state: map_file_state(f.state),
                             reason: f.reason.as_ref().map(map_refusal_reason),
                             force_restorable: f.force_restorable,
+                            outside_tools: f.outside_tools,
+                            mixed_with_tool_edit: f.mixed_with_tool_edit,
                         })
                         .collect();
                     let status_reason = match cp.status.as_str() {
@@ -2188,13 +2192,23 @@ fn rollback_detail(outcome: &mixdog_core_api::turn_review::UndoRollbackOutcome) 
 }
 
 /// Commits the conversation cut with its `Committed` receipt, as `durable` stands.
-async fn commit_cut(inbox: &mpsc::Sender<Inbox>, durable: &mut DurablePendingUndo, skip_rewind: bool) -> Result<ThreadUndoResponse, CoreError> {
+async fn commit_cut(
+    thread_id: &ThreadId,
+    deps: &Arc<SessionDeps>,
+    inbox: &mpsc::Sender<Inbox>,
+    durable: &mut DurablePendingUndo,
+    skip_rewind: bool,
+) -> Result<ThreadUndoResponse, CoreError> {
+    if !skip_rewind {
+        super::image_choices::taking_back(deps, thread_id, Some(&ItemId::from(durable.target_iid.as_str()))).await?;
+    }
     let response = committed_response(durable);
     let mut committing = durable.clone();
     committing.conversation_cut = true;
     committing.public.receipt = Some(response.clone());
     commit_cut_and_receipt(inbox, committing.clone(), skip_rewind).await?;
     *durable = committing;
+    super::image_choices::settle(deps, thread_id).await;
     Ok(response)
 }
 
@@ -2207,7 +2221,7 @@ async fn commit_without_manifest(
     op_id: &str,
 ) -> Result<ThreadUndoResponse, DriveFailure> {
     durable.public.phase = PendingUndoPhase::Installing;
-    let response = commit_cut(inbox, durable, true).await?;
+    let response = commit_cut(thread_id, deps, inbox, durable, true).await?;
     match deps.turn_review.reclaim_undo_to_point(thread_id.as_str(), op_id, UndoReclaimTarget::Committed).await {
         Ok(reclaimed) if reclaimed.workspace_verified && reclaimed.preserved_artifacts.is_empty() => Ok(response),
         Ok(reclaimed) => Ok(set_needs_attention(
@@ -2239,7 +2253,8 @@ async fn drive_undo(
     mode: DriveMode,
     cancel: CancellationToken,
 ) -> Result<ThreadUndoResponse, CoreError> {
-    match drive_undo_inner(thread_id, deps, directory, inbox, &mut durable, mode, &cancel).await {
+    let driven = drive_undo_inner(thread_id, deps, directory, inbox, &mut durable, mode, &cancel).await;
+    match driven {
         Ok(resp) => Ok(resp),
         Err(DriveFailure::CancelledByAbandon) => Err(undo_error(UndoErrorCode::UndoCancelled, "Undo operation was cancelled by abandon.")),
         #[cfg(test)]
@@ -2619,7 +2634,7 @@ async fn run_install_and_commit(
     }
     maybe_crash_drive!(thread_id.as_str(), &op_id, AfterFilesInstalledBeforeCut);
 
-    let response = commit_cut(inbox, durable, already_cut).await?;
+    let response = commit_cut(thread_id, deps, inbox, durable, already_cut).await?;
     maybe_crash_drive!(thread_id.as_str(), &op_id, AfterCutBeforeReclaim);
 
     if durable.public.mode == UndoMode::ConversationAndFiles && durable.files_prepared {
@@ -2759,7 +2774,7 @@ async fn recover_from_phase(
         PendingUndoPhase::Installing => {
             let already_cut = target_already_cut(deps, thread_id, durable).await?;
             if durable.public.mode == UndoMode::ConversationOnly || !durable.files_prepared {
-                return Ok(commit_cut(inbox, durable, already_cut).await?);
+                return Ok(commit_cut(thread_id, deps, inbox, durable, already_cut).await?);
             }
             match deps.turn_review.classify_undo_to_point(thread_id.as_str(), &op_id).await {
                 Ok(class) => recover_from_classification(thread_id, deps, inbox, durable, class, true, cancel).await,
@@ -2960,6 +2975,35 @@ pub(crate) fn spawn_recovery(
             tracing::warn!(thread = %thread_id, "pending undo crash recovery ended with error: {err:?}");
         }
     }));
+}
+
+#[cfg(test)]
+mod preview_file_tests {
+    use super::*;
+
+    fn turn(turn_id: &str, state: UndoFileState, outside_tools: bool) -> UndoTurnFiles {
+        let file =
+            UndoTurnFile { path: "a.rs".into(), old_path: None, state, reason: None, force_restorable: false, outside_tools, mixed_with_tool_edit: false };
+        UndoTurnFiles { turn_id: turn_id.into(), ordinal: None, label: None, state: None, reason: None, files: vec![file] }
+    }
+
+    fn origin(turns: &[UndoTurnFiles]) -> (bool, bool) {
+        let files = aggregate_preview_files(turns);
+        assert_eq!(files.len(), 1, "{files:?}");
+        (files[0].outside_tools, files[0].mixed_with_tool_edit)
+    }
+
+    /// The dialog asks once for all turns: work the file tools did not do is not hidden behind a turn where they did.
+    #[test]
+    fn a_path_the_file_tools_and_something_else_changed_in_different_turns_is_mixed() {
+        use UndoFileState::AlreadyReverted;
+        use UndoFileState::Revertable;
+        assert_eq!(origin(&[turn("t1", Revertable, false), turn("t2", Revertable, true)]), (false, true));
+        assert_eq!(origin(&[turn("t1", Revertable, true), turn("t2", Revertable, false)]), (false, true));
+        assert_eq!(origin(&[turn("t1", Revertable, true), turn("t2", Revertable, true)]), (true, false));
+        assert_eq!(origin(&[turn("t1", Revertable, false), turn("t2", Revertable, false)]), (false, false));
+        assert_eq!(origin(&[turn("t1", AlreadyReverted, true), turn("t2", Revertable, false)]), (false, false), "a reverted turn is not undone again");
+    }
 }
 
 #[cfg(test)]

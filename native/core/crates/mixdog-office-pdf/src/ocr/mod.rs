@@ -14,6 +14,7 @@ use mixdog_fonts::registry::Registry;
 use mixdog_js::math::to_fixed;
 use mixdog_js::{json_number, to_number, to_number_of, value_to_string};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_pdf::Guard;
 use mixdog_pdf::codec_glue::CodecFilters;
@@ -316,7 +317,7 @@ impl Call<'_> {
             let saved = document.save(SaveOptions::default());
             let target = self.path.to_path_buf();
             let never = CancellationToken::new();
-            lane_job(self.context.lanes.durability_io, &never, move |lane| mixdog_fsio::write(lane, &target, saved))
+            lane_job(self.context.lanes.durability_io, &never, move |lane| replace_file(lane, &target, &saved))
                 .await
                 .map_err(AnalysisError::plain)?
                 .map_err(|error| AnalysisError::plain(error.to_string()))?;

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -120,7 +120,15 @@ fn webhook_state(e: crate::webhooks::EndpointRecord) -> RoutineState {
 /// app's "Run now" all pass here, and a rename reserves the name against them.
 #[derive(Default)]
 pub struct AutomationRuns {
-    active: Mutex<HashSet<String>>,
+    active: Mutex<HashMap<String, Slot>>,
+    released: tokio::sync::Notify,
+}
+
+/// A name that is held or waited for: a released one goes to who waits before anyone else can take it.
+#[derive(Default)]
+struct Slot {
+    held: bool,
+    waiting: usize,
 }
 
 /// A held `kind:name`; dropping it releases the name.
@@ -131,7 +139,39 @@ pub struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.runs.active.lock().unwrap().remove(&self.key);
+        self.runs.leave(&self.key, |slot| slot.held = false);
+    }
+}
+
+/// A place behind the run that holds a name; dropping it gives the place up.
+pub struct Waiting {
+    runs: Arc<AutomationRuns>,
+    key: String,
+}
+
+impl Waiting {
+    /// Resolves with the name once its run has ended.
+    pub async fn turn(self) -> Reservation {
+        loop {
+            let released = self.runs.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            {
+                let mut active = self.runs.active.lock().unwrap();
+                let slot = active.get_mut(&self.key).expect("a waited name stays");
+                if !slot.held {
+                    slot.held = true;
+                    return Reservation { runs: Arc::clone(&self.runs), key: self.key.clone() };
+                }
+            }
+            released.await;
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.runs.leave(&self.key, |slot| slot.waiting -= 1);
     }
 }
 
@@ -148,8 +188,31 @@ impl AutomationRuns {
     /// and the reservation are one step, and a run that finds the reservation is skipped as an
     /// overlap, so none can start under the name meanwhile.
     pub fn begin(self: &Arc<Self>, kind: RoutineKind, name: &str) -> Option<Reservation> {
-        let key = run_key(kind, name);
-        self.active.lock().unwrap().insert(key.clone()).then(|| Reservation { runs: Arc::clone(self), key })
+        self.begin_or_wait(kind, name).ok()
+    }
+
+    /// [`Self::begin`], or a place behind the run that holds the name.
+    pub fn begin_or_wait(self: &Arc<Self>, kind: RoutineKind, name: &str) -> Result<Reservation, Waiting> {
+        let (runs, key) = (Arc::clone(self), run_key(kind, name));
+        let mut active = self.active.lock().unwrap();
+        if let Some(slot) = active.get_mut(&key) {
+            slot.waiting += 1;
+            return Err(Waiting { runs, key });
+        }
+        active.insert(key.clone(), Slot { held: true, waiting: 0 });
+        Ok(Reservation { runs, key })
+    }
+
+    fn leave(&self, key: &str, change: impl FnOnce(&mut Slot)) {
+        let mut active = self.active.lock().unwrap();
+        if let Some(slot) = active.get_mut(key) {
+            change(slot);
+            if !slot.held && slot.waiting == 0 {
+                active.remove(key);
+            }
+        }
+        drop(active);
+        self.released.notify_waiters();
     }
 }
 

@@ -430,7 +430,7 @@ async fn a_plugin_watched_by_the_catalog_and_a_session_is_updated_and_watched_ag
     let mut roots = Vec::new();
     for source in ["acme/demo", "acme/other"] {
         let adding = Arc::clone(&admin);
-        let plugin = on_lane(Box::new(move |lane| adding.add_plugin(lane, &serde_json::json!(source), None).unwrap())).await;
+        let plugin = on_lane(Box::new(move |lane| adding.add_plugin(lane, &serde_json::json!(source), None, &|_| Box::new(())).unwrap())).await;
         roots.push((plugin["id"].clone(), std::path::PathBuf::from(plugin["root"].as_str().unwrap())));
     }
     let [(id, root), (_, other)] = &roots[..] else { unreachable!() };
@@ -444,7 +444,7 @@ async fn a_plugin_watched_by_the_catalog_and_a_session_is_updated_and_watched_ag
 
     let updating = Arc::clone(&admin);
     let plugin = id.clone();
-    let updated = on_lane(Box::new(move |lane| serde_json::json!(updating.update_plugin(lane, &plugin).map_err(|e| e.0)))).await;
+    let updated = on_lane(Box::new(move |lane| serde_json::json!(updating.update_plugin(lane, &plugin, &|_| Box::new(())).map_err(|e| e.0)))).await;
     assert_eq!(updated["Ok"]["id"], *id, "{updated}");
 
     // A warm catalog: a list that stays cached past the batch window of the update's own writes.

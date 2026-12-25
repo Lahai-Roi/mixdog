@@ -15,6 +15,7 @@ use crate::session::RefRecord;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 const NONINTERACTIVE_ROLES: [&str; 15] = [
     "Text",
@@ -79,7 +80,8 @@ fn element_entry(node: &Node, reference: &str, mark: i64, source: &'static str) 
     let cy = (node.y + node.height / 2.0).round() as i64;
     // Help text that only repeats the name tells nothing.
     let help = node.extra.help.trim();
-    let help = (!help.eq_ignore_ascii_case(node.name.trim())).then_some(help).filter(|help| !help.is_empty());
+    let name = node.extra.hidden_name.as_ref().unwrap_or(&node.name).trim();
+    let help = (!help.eq_ignore_ascii_case(name)).then_some(help).filter(|help| !help.is_empty());
     let details = element_details(node, help);
     let actions = element_actions(node);
     let mut element = obj! {
@@ -191,6 +193,130 @@ struct View<'a> {
     query: &'a str,
 }
 
+/// The most of a name a capture shows, an ancestor's as the trees read it (`Element::structure`).
+const NAME_LIMIT: usize = 200;
+
+/// What a field a secret was typed into shows for its value.
+const SECRET: &str = "[redacted]";
+
+/// The key of the field of `window` with this identity, as `secret_field` answers it and `secret_fields` names it. An MSAA identity
+/// is a role and a name, so the window belongs to it.
+pub(in crate::host) fn secret_key(window: &str, identity: &str) -> String {
+    format!("{window}|{identity}")
+}
+
+/// A field a secret went into.
+struct Field {
+    /// The field as it read.
+    node: Node,
+    /// Its value as it read, else the one it serves when it is asked.
+    value: String,
+    /// What it is known to hold: its value, and the texts it is drawn with when that did not read.
+    held: Vec<String>,
+    /// Its value was not read, and the field does not say that it is empty: its name may be its text as well as its label.
+    silent: bool,
+}
+
+impl Field {
+    fn of(node: &Node) -> Field {
+        let served = if node.value.trim().is_empty() { node.element.value() } else { Some(String::new()) };
+        let silent = served.as_ref().is_none_or(|value| !value.trim().is_empty());
+        let value = served.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| node.value.clone());
+        // A long text is cut at its beginning.
+        let text = value.trim().trim_start_matches('\u{2026}');
+        let held = if text.is_empty() { Vec::new() } else { vec![text.to_string()] };
+        Field { node: node.clone(), value, held, silent }
+    }
+}
+
+/// What the reads of one window hide of the fields a secret went into.
+#[derive(Default)]
+struct Hidden {
+    fields: Vec<Field>,
+    /// The texts hidden, each with the role of the node that showed it.
+    texts: Vec<(String, String)>,
+}
+
+impl Hidden {
+    /// Hides in `nodes`, one API's read of `window`, what shows a secret: the value of each field in `keys`, and what stands in the
+    /// place of one and shows its text. That is the node another API has for it, a box around it or within it with the same text, and
+    /// the text it is drawn with. A field that stands in the same place and holds something else is another field. A name, help or
+    /// description there is hidden once the text is in it, and that of a field which does not tell what it holds in any case.
+    fn hide(&mut self, nodes: &mut [Node], window: &str, keys: &[String]) {
+        if !keys.iter().any(|key| key.starts_with(&secret_key(window, ""))) {
+            return;
+        }
+        let read_before = self.fields.len();
+        let named = nodes.iter().filter(|node| keys.contains(&secret_key(window, &node.element.observed_identity())));
+        self.fields.extend(named.map(Field::of));
+        for field in self.fields.iter_mut().filter(|field| field.node.value.trim().is_empty()) {
+            // Another read of the field may show the value this one missed.
+            if !field.value.trim().is_empty() {
+                self.texts.push((field.node.role.clone(), field.value.clone()));
+            }
+            let drawn = nodes.iter().filter(|node| node.role == "Text" && around(&field.node, node)).map(|node| node.name.trim());
+            field.held.extend(drawn.filter(|text| !text.is_empty()).map(String::from));
+        }
+        for node in nodes {
+            let (mut name, mut value, mut help, mut description) = (false, false, false, false);
+            for (at, field) in self.fields.iter().enumerate() {
+                let drawn = node.role == "Text" && around(&field.node, node);
+                let nested = around(&field.node, node) || around(node, &field.node);
+                let itself = Rc::ptr_eq(&field.node.element, &node.element);
+                let own = node.name.trim();
+                let tells = |text: &str| {
+                    (itself && field.silent)
+                        || (nested && field.held.iter().any(|held| text.contains(held.as_str())))
+                        || (drawn && !own.is_empty() && text.contains(own))
+                };
+                name |= tells(&node.name);
+                help |= tells(&node.extra.help);
+                description |= tells(&node.extra.description);
+                value |= (nested && node.value == field.value) || (at < read_before && within_border(&field.node, node));
+                if itself && !node.range.is_empty() {
+                    node.range = SECRET.into();
+                }
+            }
+            if help && !node.extra.help.is_empty() {
+                node.extra.help = SECRET.into();
+            }
+            if description && !node.extra.description.is_empty() {
+                node.extra.description = SECRET.into();
+            }
+            if name && !node.name.is_empty() {
+                let shown = std::mem::replace(&mut node.name, SECRET.into());
+                self.texts.push((node.role.clone(), shown.clone()));
+                node.extra.hidden_name = Some(shown);
+            }
+            if value && !node.value.is_empty() {
+                self.texts.push((node.role.clone(), std::mem::replace(&mut node.value, SECRET.into())));
+            }
+        }
+    }
+
+    /// Hides in the `ancestors` a structured element names, whose names are read anew, each that is one of the texts hidden or has what
+    /// a field holds in it, and that of a field that is not called what it was: a field named after its own text.
+    fn hide_ancestors(&self, ancestors: &mut Value) {
+        for ancestor in ancestors.as_array_mut().into_iter().flatten() {
+            let name = ancestor["name"].as_str().unwrap_or_default();
+            let called = |text: &str| format_value(text, NAME_LIMIT) == name;
+            // A name at its limit may end within the text.
+            let cut = name.encode_utf16().count() + 1 >= NAME_LIMIT;
+            let tells = |held: &String| {
+                let held = format_value(held, NAME_LIMIT);
+                !held.is_empty() && (name.contains(&held) || (cut && held.char_indices().skip(1).any(|(at, _)| name.ends_with(&held[..at]))))
+            };
+            let field = self.fields.iter().find(|field| ancestor["runtime_id"] == field.node.element.observed_identity());
+            let hidden = self.texts.iter().any(|(_, text)| called(text))
+                || self.fields.iter().flat_map(|field| &field.held).any(tells)
+                || field.is_some_and(|field| !called(&field.node.name));
+            if hidden && !name.is_empty() {
+                ancestor["name"] = json!(SECRET);
+            }
+        }
+    }
+}
+
 struct Page<'a> {
     window: &'a WindowInfo,
     generation: i64,
@@ -198,6 +324,7 @@ struct Page<'a> {
     end: usize,
     bound_key: Option<&'a str>,
     include_structure: bool,
+    hidden: &'a Hidden,
 }
 
 fn select_uia(nodes: Vec<Node>, view: &View) -> (Vec<Node>, HashMap<String, usize>) {
@@ -238,16 +365,19 @@ fn observe_native(node: &mut Node) {
     node.can_set_value = matches!(node.role.as_str(), "Edit" | "ComboBox");
 }
 
+/// Whether `inner` lies within `outer`, give or take a pixel.
+fn around(outer: &Node, inner: &Node) -> bool {
+    inner.x >= outer.x - 1.0
+        && inner.y >= outer.y - 1.0
+        && inner.x + inner.width <= outer.x + outer.width + 1.0
+        && inner.y + inner.height <= outer.y + outer.height + 1.0
+}
+
 /// UIA bounds a native control by its window rect and MSAA by its client
 /// area, a border apart: the same named control inside that border, a few
 /// pixels smaller, is one element.
 fn within_border(uia: &Node, native: &Node) -> bool {
-    native.x >= uia.x - 1.0
-        && native.y >= uia.y - 1.0
-        && native.x + native.width <= uia.x + uia.width + 1.0
-        && native.y + native.height <= uia.y + uia.height + 1.0
-        && uia.width - native.width <= 8.0
-        && uia.height - native.height <= 8.0
+    around(uia, native) && uia.width - native.width <= 8.0 && uia.height - native.height <= 8.0
 }
 
 fn merge_native(found: &mut Vec<Node>, seen: &mut HashMap<String, usize>, native: Vec<Node>, view: &View) {
@@ -321,6 +451,38 @@ impl Host {
         }
     }
 
+    /// The key of the field a secret is about to go into (`secret`, on a read of its caller's before the write). The caller names it in
+    /// `secret_fields` from then on, and as the write's `secret_field`.
+    pub(in crate::host) fn secret_field(&self, req: &Req) -> Res<Option<String>> {
+        if !req.bool_true("secret") {
+            return Ok(None);
+        }
+        let reference = req.text("ref");
+        // A field built again since its capture is named as what it is now.
+        self.ref_record(&reference)?;
+        let field = self.session(|session| {
+            let field = session.refs.get(&reference).filter(|field| !field.identity.is_empty())?;
+            Some(secret_key(&field.window_id, &field.identity))
+        });
+        field.map(Some).ok_or_else(|| format!("ref {reference} is stale or its target changed; take a fresh snapshot/find"))
+    }
+
+    /// The texts, with the role of what shows each, that the fields of the window named in `secret_fields` show now, for a read whose
+    /// texts carry no identity.
+    fn secret_texts(&self, req: &Req, info: &WindowInfo, a11y: &dyn Accessibility) -> Res<Vec<(String, String)>> {
+        let (keys, mut hidden) = (req.strings("secret_fields"), Hidden::default());
+        if keys.iter().any(|key| key.starts_with(&secret_key(&info.id(), ""))) {
+            let mut nodes = a11y.snapshot(info, true, CANDIDATE_LIMIT)?;
+            hidden.hide(&mut nodes, &info.id(), &keys);
+            let (mut native, _, _) = a11y.enrich(info, nodes.len(), false, CANDIDATE_LIMIT, nodes.len())?;
+            hidden.hide(&mut native, &info.id(), &keys);
+            // A text surface is read line by line as it breaks them, and a value shows the end of a long text alone.
+            let surfaces = hidden.fields.iter().map(|field| &field.node).filter(|field| field.extra.text_surface);
+            hidden.texts.extend(surfaces.flat_map(|field| field.element.visible_lines().into_iter().map(move |line| (field.role.clone(), line))));
+        }
+        Ok(hidden.texts)
+    }
+
     fn register_page(&self, found: &[Node], page: &Page) -> (Vec<Value>, Vec<String>) {
         let mut elements = Vec::new();
         let mut lines = Vec::new();
@@ -340,7 +502,10 @@ impl Host {
                 element.insert("is_password".into(), json!(node.element.masked()));
             }
             if page.include_structure {
-                for (key, value) in node.element.structure() {
+                for (key, mut value) in node.element.structure() {
+                    if key == "ancestors" {
+                        page.hidden.hide_ancestors(&mut value);
+                    }
                     element.insert(key, value);
                 }
             }
@@ -403,6 +568,10 @@ impl Host {
             nodes.truncate(CANDIDATE_LIMIT);
             warnings.push(truncation_warning());
         }
+        self.session(|session| session.tree = nodes.clone());
+        // Before the query looks at the values: a search that finds the field would tell what it holds.
+        let (secret_fields, mut hidden) = (req.strings("secret_fields"), Hidden::default());
+        hidden.hide(&mut nodes, &info.id(), &secret_fields);
         let format_started = now_ms();
         let candidate_count = nodes.len();
         let view = View { window: &info, visible_only, include_noninteractive, role: &role_filter, query: &query };
@@ -411,9 +580,10 @@ impl Host {
         // The second tree is read after the first was filtered: a bounded
         // capture skips it when UIA already supplied the page.
         let msaa_started = now_ms();
-        let (native, native_candidates, warning) = a11y.enrich(&info, found.len(), bounded, offset + max, candidate_count)?;
+        let (mut native, native_candidates, warning) = a11y.enrich(&info, found.len(), bounded, offset + max, candidate_count)?;
         let msaa_snapshot_ms = now_ms() - msaa_started;
         let candidate_count = candidate_count + native_candidates;
+        hidden.hide(&mut native, &info.id(), &secret_fields);
         merge_native(&mut found, &mut seen, native, &view);
         if continuation_total.is_some_and(|total| total != found.len()) {
             return Err("continuation is stale because the observed tree changed; capture the first page again".into());
@@ -429,7 +599,7 @@ impl Host {
         }
         let end = found.len().min(offset + max);
         let continuation = (end < found.len()).then(|| format!("{generation}:{end}:{fingerprint}:{}", found.len()));
-        let page = Page { window: &info, generation, offset, end, bound_key: bound_key.as_deref(), include_structure };
+        let page = Page { window: &info, generation, offset, end, bound_key: bound_key.as_deref(), include_structure, hidden: &hidden };
         let (elements, element_lines) = self.register_page(&found, &page);
         lines.extend(element_lines);
         if found.is_empty() {
@@ -497,6 +667,11 @@ mod tests {
         pub expand: Cell<Option<&'static str>>,
         pub pressable: bool,
         pub selectable: bool,
+        /// The identity and the name of each element around it, as a structured capture reads them.
+        pub ancestors: &'static [(&'static str, &'static str)],
+        pub lines: &'static [&'static str],
+        /// The value it serves when it is asked.
+        pub value: Option<&'static str>,
         pub log: Log,
     }
 
@@ -540,7 +715,7 @@ mod tests {
             self.note("expand")
         }
         fn value(&self) -> Option<String> {
-            None
+            self.value.map(String::from)
         }
         fn settable(&self) -> bool {
             false
@@ -558,7 +733,11 @@ mod tests {
             Ok(None)
         }
         fn structure(&self) -> Obj {
-            Obj::new()
+            let ancestors: Vec<Value> = self.ancestors.iter().map(|(id, name)| json!({ "runtime_id": id, "role": "Group", "name": name })).collect();
+            obj! { "runtime_id" => self.identity, "ancestors" => ancestors }
+        }
+        fn visible_lines(&self) -> Vec<String> {
+            self.lines.iter().map(|line| line.to_string()).collect()
         }
         fn masked(&self) -> bool {
             self.masked
@@ -766,6 +945,252 @@ mod tests {
         // A ref no capture of this session handed out.
         let reply = snapshot(&host, json!({ "ref": "s9:e0" }));
         assert!(elements(&reply).iter().all(|element| element.get("bound_ref").is_none()));
+    }
+
+    /// A field a secret goes into is known by its identity, which a read names before the write: it shows the marker in every later
+    /// capture that names it, however short or reformatted its value, and a search for the value does not find it. Another field with
+    /// the same text shows it.
+    #[test]
+    fn a_field_a_secret_went_into_does_not_show_its_value() {
+        let valued = |identity, value: &str| {
+            let mut field = part_node(named("Edit", "Code", identity));
+            field.value = value.into();
+            field
+        };
+        let mut other = valued("b", "48 21");
+        other.y = 60.0;
+        let (host, _) = host(vec![valued("a", "48 21"), other]);
+        snapshot(&host, json!({}));
+        let read = |reference: &str, secret: bool| {
+            let mut request = json!({ "id": 1, "action": "window_predicates", "include_elements": false, "window_id": "hwnd:0x1", "ref": reference });
+            // The helper's own configuration keeps the refs through this read; the test's has none.
+            (request["secret"], request["retain_refs"]) = (json!(secret), json!(true));
+            host.reply(&request.to_string())
+        };
+        assert_eq!(read("s1:e0", false)["result"].get("secret_field"), None, "an ordinary read");
+        let gone = read("s1:e9", true);
+        assert_eq!((&gone["ok"], gone.get("result")), (&json!(false), None), "no field, so its caller writes nothing: {gone}");
+        let reply = read("s1:e0", true);
+        let fields = json!([reply["result"]["secret_field"].as_str().expect("the field's key")]);
+        assert!(!reply.to_string().contains("48 21"), "{reply}");
+
+        let reply = snapshot(&host, json!({ "secret_fields": fields }));
+        let values: Vec<&Value> = elements(&reply).iter().map(|element| &element["value"]).collect();
+        assert_eq!(values, ["[redacted]", "48 21"]);
+        assert_eq!(reply["text"].as_str().unwrap().matches("48 21").count(), 1, "{}", reply["text"]);
+        let found = snapshot(&host, json!({ "secret_fields": fields, "query": "48 2" }));
+        assert_eq!(elements(&found).len(), 1, "only the other field");
+        assert_eq!(elements(&snapshot(&host, json!({}))).len(), 2);
+    }
+
+    /// The MSAA node of the same control, and a name that repeats the value, are the field's too.
+    #[test]
+    fn a_second_reading_of_a_secret_field_does_not_show_its_value() {
+        let mut field = part_node(named("Edit", "hunter 2", "a"));
+        field.value = "hunter 2".into();
+        let mut twin = native("Edit", "", (11.0, 11.0, 18.0, 18.0), "");
+        twin.value = "hunter 2".into();
+        let mut apart = native("Edit", "", (11.0, 90.0, 18.0, 18.0), "");
+        apart.value = "plain".into();
+        let (keys, mut hidden) = ([secret_key("w", "a")], Hidden::default());
+        let mut uia = [field];
+        hidden.hide(&mut uia, "w", &keys);
+        assert_eq!((uia[0].name.as_str(), uia[0].value.as_str()), (SECRET, SECRET));
+        let mut msaa = [twin, apart];
+        hidden.hide(&mut msaa, "w", &keys);
+        assert_eq!([msaa[0].value.as_str(), msaa[1].value.as_str()], [SECRET, "plain"]);
+        let mut elsewhere = [part_node(named("Edit", "x", "a"))];
+        elsewhere[0].value = "shown".into();
+        Hidden::default().hide(&mut elsewhere, "v", &keys);
+        assert_eq!(elsewhere[0].value, "shown", "the key names one window's field");
+    }
+
+    /// In the read the field is in, what repeats its text around it or within it is hidden (an editable combo box, the text a page
+    /// draws in it), and so is a text it is drawn with that its value does not have. Another field in the same place, a button in the
+    /// field, and the same text elsewhere are not.
+    #[test]
+    fn what_shows_a_secret_in_its_fields_place_is_hidden_and_the_rest_is_not() {
+        let at = |role, name, identity, value: &str, (x, y, width, height)| {
+            let mut one = part_node(named(role, name, identity));
+            (one.x, one.y, one.width, one.height, one.value) = (x, y, width, height, value.to_string());
+            one
+        };
+        let (place, within) = ((100.0, 100.0, 80.0, 20.0), (102.0, 102.0, 30.0, 16.0));
+        let mut nodes = [
+            at("Edit", "Code", "a", "48 21", place),
+            at("ComboBox", "Codes", "b", "48 21", (90.0, 95.0, 120.0, 30.0)),
+            at("Text", "48 21", "c", "", within),
+            at("Text", "4 8 2 1", "d", "", within),
+            at("Edit", "Note", "e", "plain", place),
+            at("Button", "Clear", "f", "", (160.0, 102.0, 16.0, 16.0)),
+            at("ComboBox", "48 21", "g", "48 21", (100.0, 300.0, 80.0, 20.0)),
+        ];
+        let mut hidden = Hidden::default();
+        hidden.hide(&mut nodes, "w", &[secret_key("w", "a")]);
+        let shown: Vec<(&str, &str)> = nodes.iter().map(|node| (node.name.as_str(), node.value.as_str())).collect();
+        assert_eq!(shown, [("Code", SECRET), ("Codes", SECRET), (SECRET, ""), (SECRET, ""), ("Note", "plain"), ("Clear", ""), ("48 21", "48 21")]);
+        let texts = |role: &str| hidden.texts.iter().filter(|(shown, _)| shown == role).map(|(_, text)| text.as_str()).collect::<Vec<_>>();
+        assert_eq!((texts("Edit"), texts("Text")), (vec!["48 21"], vec!["48 21", "4 8 2 1"]));
+    }
+
+    /// What else a field says of itself is hidden once its text is in it: help, alone or among other words, and the number of a range.
+    /// Help that only repeats a hidden name is left out as any other, and the help of a control in the field stays.
+    #[test]
+    fn the_help_and_the_range_of_a_secret_field_do_not_show_its_value() {
+        let field = |name, help: &str| {
+            let mut field = part_node(named("Spinner", name, "a"));
+            (field.value, field.range, field.extra.help) = ("4821".into(), "4821".into(), help.into());
+            field
+        };
+        let mut clear = part_node(named("Button", "Clear", "b"));
+        clear.extra.help = "Empties the boxes".into();
+        let read = |nodes: Vec<Node>| elements(&snapshot(&host(nodes).0, json!({ "secret_fields": ["hwnd:0x1|a"] }))).clone();
+        let shown = read(vec![field("Code", "Now 4821"), clear]);
+        assert_eq!([&shown[0]["help"], &shown[0]["value"]], [SECRET, SECRET]);
+        assert_eq!(shown[0]["state"], format!("range={SECRET}"));
+        assert_eq!(shown[1]["help"], "Empties the boxes");
+        assert_eq!(read(vec![field("Code", "Four digits")])[0]["help"], "Four digits");
+        for help in ["4821", " 4821 "] {
+            assert!(!json!(read(vec![field("4821", help)])).to_string().contains("4821"), "{help:?}");
+        }
+        // A text the field is drawn with, which its value has otherwise.
+        let mut drawn = part_node(named("Text", "4 8 2 1", "c"));
+        drawn.extra.help = "4 8 2 1".into();
+        let (host, _) = host(vec![field("Code", ""), drawn]);
+        let reply = snapshot(&host, json!({ "secret_fields": ["hwnd:0x1|a"], "include_noninteractive": true }));
+        assert!(!Value::Object(reply).to_string().contains("4 8 2 1"));
+    }
+
+    /// A field and what is around it may be called by the text among other words, and so may an element's ancestors, a name cut at its
+    /// limit within the text included. A field that says it is empty keeps its label.
+    #[test]
+    fn a_name_with_the_secret_among_other_words_is_hidden() {
+        let field = |name, value: &str| {
+            let mut field = part_node(named("Edit", name, "a"));
+            field.value = value.into();
+            field
+        };
+        let ancestors: &'static [(&str, &str)] = &[("a", "Code: 4821"), ("g", "Step 2, 4821 entered"), ("w", "Sign in")];
+        let clear = part_node(Part { ancestors, ..named("Button", "Clear", "b") });
+        let (host, _) = host(vec![field("Code: 4821", "4821"), clear, part_node(named("Group", "Step 2, 4821 entered", "g"))]);
+        let reply = snapshot(&host, json!({ "secret_fields": ["hwnd:0x1|a"], "include_structure": true, "include_noninteractive": true }));
+        assert_eq!(elements(&reply)[1]["ancestors"][2]["name"], "Sign in");
+        assert!(!Value::Object(reply).to_string().contains("4821"));
+
+        let mut hidden = Hidden::default();
+        hidden.hide(&mut [field("Code", "made-up 4821")], "w", &[secret_key("w", "a")]);
+        let (long, plain) = (format!("{}made-up 48", "x".repeat(190)), "x".repeat(200));
+        let mut ancestors = json!([{ "runtime_id": "g", "name": long }, { "runtime_id": "g", "name": plain }]);
+        hidden.hide_ancestors(&mut ancestors);
+        assert_eq!([&ancestors[0]["name"], &ancestors[1]["name"]], [SECRET, plain.as_str()]);
+
+        let mut empty = [part_node(Part { value: Some(""), ..named("Edit", "Code", "a") })];
+        Hidden::default().hide(&mut empty, "w", &[secret_key("w", "a")]);
+        assert_eq!(empty[0].name, "Code");
+    }
+
+    /// An edit or any other field that serves no value, or serves one the read missed, may be named after its text with nothing else
+    /// that shows it: the name is not shown, in a capture or a predicate read.
+    #[test]
+    fn a_field_named_after_its_text_alone_does_not_show_it() {
+        for role in ["Edit", "ComboBox", "Spinner", "Custom"] {
+            for value in [None, Some("4821")] {
+                let (host, _) = host(vec![part_node(Part { value, ..named(role, "4821", "a") })]);
+                let reply = snapshot(&host, json!({ "secret_fields": ["hwnd:0x1|a"], "include_noninteractive": true }));
+                assert_eq!(elements(&reply)[0]["name"], SECRET, "{role} {value:?}");
+                assert!(!Value::Object(reply).to_string().contains("4821"), "{role} {value:?}");
+                let read = host.window_predicates(&Req(json!({ "window_id": "hwnd:0x1", "secret_fields": ["hwnd:0x1|a"] }))).expect("a read");
+                assert!(!Value::Object(read).to_string().contains("4821"), "{role} {value:?}");
+            }
+        }
+    }
+
+    /// A value the capture missed and the field serves when it is asked is hidden around the field, in a control within it and in a
+    /// predicate read, and so are the texts the field is drawn with.
+    #[test]
+    fn a_value_the_field_serves_alone_is_hidden_around_it() {
+        let ancestors: &'static [(&str, &str)] = &[("g", "Entered: 4821"), ("t", "Shown: 4 8 2 1"), ("w", "Sign in")];
+        let field = part_node(Part { value: Some("4821"), ..named("Edit", "Code", "a") });
+        let mut within = part_node(named("ComboBox", "Digits", "c"));
+        within.value = "4821".into();
+        let clear = part_node(Part { ancestors, ..named("Button", "Clear", "b") });
+        let (host, _) = host(vec![field, within, part_node(named("Text", "4 8 2 1", "d")), clear]);
+        let request = json!({ "window_id": "hwnd:0x1", "secret_fields": ["hwnd:0x1|a"], "include_structure": true, "include_noninteractive": true });
+        let reply = snapshot(&host, request.clone());
+        assert_eq!(elements(&reply).len(), 4);
+        let shown = Value::Object(reply).to_string();
+        assert!(shown.contains("Sign in") && shown.contains("Digits") && !shown.contains("4821") && !shown.contains("4 8 2 1"), "{shown}");
+
+        let info = host.resolve_window(&Req(request.clone())).expect("the window");
+        let texts = host.secret_texts(&Req(request), &info, host.accessibility().expect("a tree")).expect("a read");
+        assert!(texts.contains(&("Edit".to_string(), "4821".to_string())), "{texts:?}");
+    }
+
+    /// A field no tree tells the value of (a page's editable part, a control of its own kind) may be named after its text, and the text
+    /// it is drawn with describes itself: none of that is shown, in the capture or around the elements in it.
+    #[test]
+    fn a_field_that_does_not_tell_its_value_does_not_show_it() {
+        for role in ["Custom", "Document"] {
+            let mut field = part_node(named(role, "4821", "a"));
+            (field.extra.help, field.extra.description) = ("Now 4821".into(), "4821".into());
+            let ancestors: &'static [(&str, &str)] = &[("a", "4821"), ("g", "Entered: 4 8 2 1"), ("w", "Sign in")];
+            let mut drawn = part_node(Part { ancestors, ..named("Text", "4 8 2 1", "c") });
+            (drawn.extra.help, drawn.extra.description) = ("Shows 4 8 2 1".into(), "4 8 2 1".into());
+            let mut nodes = [field.clone(), drawn.clone()];
+            Hidden::default().hide(&mut nodes, "w", &[secret_key("w", "a")]);
+            for node in &nodes {
+                assert_eq!([&node.name, &node.extra.help, &node.extra.description], [SECRET; 3], "{role}");
+            }
+            let (host, _) = host(vec![field, drawn]);
+            let reply = snapshot(&host, json!({ "secret_fields": ["hwnd:0x1|a"], "include_structure": true, "include_noninteractive": true }));
+            assert_eq!(elements(&reply).len(), 2, "{role}");
+            let shown = Value::Object(reply).to_string();
+            assert!(shown.contains("Sign in") && !shown.contains("4821") && !shown.contains("4 8 2 1"), "{role}: {shown}");
+        }
+    }
+
+    /// A structured capture reads the names around an element anew: a text that is hidden stays so there, and so does the name of a
+    /// field that is called after its text and has another one by then. The other names are shown.
+    #[test]
+    fn the_names_around_an_element_do_not_show_a_secret() {
+        let around: &'static [(&str, &str)] = &[("g", "hunter 2"), ("a", "hunter 23"), ("w", "Sign in")];
+        let field = |name| {
+            let mut field = part_node(named("Edit", name, "a"));
+            field.value = "hunter 2".into();
+            field
+        };
+        let names = |field: Node, ancestors: &'static [(&'static str, &'static str)], fields: Value| {
+            let (host, _) = host(vec![field, part_node(Part { ancestors, ..named("Button", "Clear", "b") })]);
+            let reply = snapshot(&host, json!({ "secret_fields": fields, "include_structure": true }));
+            elements(&reply)[1]["ancestors"].as_array().expect("ancestors").iter().map(|one| one["name"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(field("hunter 2"), around, json!(["hwnd:0x1|a"])), [SECRET, SECRET, "Sign in"]);
+        assert_eq!(names(field("Password"), &[("a", "Password"), ("w", "Sign in")], json!(["hwnd:0x1|a"])), ["Password", "Sign in"]);
+        assert_eq!(names(field("hunter 2"), around, json!([])), ["hunter 2", "hunter 23", "Sign in"]);
+    }
+
+    /// A field named after its own text shows the marker for its name; its ref is still checked against the name the field has.
+    #[test]
+    fn a_ref_of_a_hidden_name_is_checked_against_the_name_itself() {
+        let mut field = part_node(named("Edit", "hunter 2", "a"));
+        field.value = "hunter 2".into();
+        let (host, _) = host(vec![field]);
+        let reply = snapshot(&host, json!({ "secret_fields": ["hwnd:0x1|a"] }));
+        assert_eq!([&elements(&reply)[0]["name"], &elements(&reply)[0]["value"]], [SECRET, SECRET]);
+        assert!(!Value::Object(reply).to_string().contains("hunter 2"));
+        host.session(|session| assert_eq!(session.refs["s1:e0"].name, "hunter 2"));
+    }
+
+    /// A search lists the buttons alone; what else the read found, which tells their rows, stays known until the next read.
+    #[test]
+    fn a_search_keeps_what_it_did_not_list() {
+        let (host, _) = host(vec![part_node(named("ListItem", "one", "a")), part_node(named("Button", "Delete", "b"))]);
+        let names = |host: &Host| host.session(|session| session.tree.iter().map(|node| node.name.clone()).collect::<Vec<_>>());
+        let reply = snapshot(&host, json!({ "query": "delete" }));
+        assert_eq!(elements(&reply).len(), 1);
+        assert_eq!(names(&host), ["one", "Delete"]);
+        host.session(|session| session.invalidate_refs());
+        assert!(names(&host).is_empty());
     }
 
     #[test]

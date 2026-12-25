@@ -61,7 +61,7 @@ import {
 // biome-ignore format: @ts-expect-error must precede the specifier
 // @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { isExternalMcpToolName, parseMcpToolName } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
-import { callArgs } from './visualize-card-model';
+import { callArgs } from './visualize-card-bridge';
 import { remoteOutputNotice } from './remote-output-notes';
 import {
   localizeToolFailureReason,

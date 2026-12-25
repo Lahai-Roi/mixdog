@@ -2132,3 +2132,90 @@ fn the_pc_refuses_a_phone_message_in_parts_at_its_first_part_and_reserves_nothin
         assert_eq!(other_log.borrow().effects.iter().filter(|effect| effect["e"] == "deliver").count(), 3, "its messages were delivered");
     }
 }
+
+/// L12: ack, ping, pong and repair control frames are sealed directly from formatted JSON bytes
+/// without parsing back into `serde_json::Value` and re-serializing.
+#[test]
+fn control_messages_seal_bytes_directly_without_value_round_trip() {
+    struct CountingChannel {
+        inner: ChannelFake,
+        value_seals: Rc<Cell<usize>>,
+        byte_seals: Rc<Cell<usize>>,
+    }
+
+    impl StreamChannel for CountingChannel {
+        fn encrypt_binary(&mut self, packed: &[u8]) -> Result<Vec<u8>, SealFault> {
+            self.inner.encrypt_binary(packed)
+        }
+        fn record_format(&self) -> RecordFormat {
+            self.inner.record_format()
+        }
+        fn decrypt_json(&mut self, box_bytes: &[u8]) -> Result<Vec<u8>, ()> {
+            self.inner.decrypt_json(box_bytes)
+        }
+        fn seal_control(&mut self, message: &Value, lane: &ControlLane) -> Result<Vec<u8>, ()> {
+            self.value_seals.set(self.value_seals.get() + 1);
+            self.inner.seal_control(message, lane)
+        }
+        fn seal_control_bytes(&mut self, plaintext: &[u8], lane: &ControlLane) -> Result<Vec<u8>, ()> {
+            self.byte_seals.set(self.byte_seals.get() + 1);
+            let value: Value = serde_json::from_slice(plaintext).map_err(|_| ())?;
+            self.inner.seal_control(&value, lane)
+        }
+        fn open_control(&mut self, raw: &[u8], lane: &ControlLane) -> Result<ControlOpen, ()> {
+            self.inner.open_control(raw, lane)
+        }
+        fn register_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()> {
+            self.inner.register_control_lane(lane)
+        }
+        fn activate_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()> {
+            self.inner.activate_control_lane(lane)
+        }
+        fn retire_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()> {
+            self.inner.retire_control_lane(lane)
+        }
+    }
+
+    let log = gated_log();
+    let now = Rc::new(Cell::new(1_000));
+    let value_seals = Rc::new(Cell::new(0));
+    let byte_seals = Rc::new(Cell::new(0));
+    let channel = CountingChannel {
+        inner: ChannelFake { log: log.clone(), encrypt_sequence: 0, control_sequence: 0, lanes: HashMap::new(), on_seal: None },
+        value_seals: value_seals.clone(),
+        byte_seals: byte_seals.clone(),
+    };
+    let mut pc = Coordinator::new("session-l12", channel, HostFake { log: log.clone(), now: now.clone() }, AssemblyPool::default());
+
+    // 1. Ping on first tick.
+    pc.tick();
+    pc.settle();
+    assert_eq!(sealed(&log, "ping").len(), 1);
+
+    // 2. Pong in response to inbound ping.
+    let in_ping = make_box(CONTROL_MAGIC, 1, mixdog_remote::transport::control::ping_json(9, None));
+    pc.receive("relay", &mixdog_remote::transport::frame::encode_control(&in_ping).expect("control"));
+    pc.settle();
+    assert_eq!(sealed(&log, "pong").len(), 1);
+
+    // 3. Delayed ack on record 1.
+    let rec1 = mixdog_remote::transport::frame::encode_record(&make_box(APP_MAGIC, 1, r#"{"n":1}"#)).expect("record");
+    pc.receive("relay", &rec1[0]);
+    pc.settle();
+    now.set(1_025);
+    pc.tick();
+    pc.settle();
+    assert_eq!(sealed(&log, "ack").len(), 1);
+
+    // 4. Repair on missing record 2 (record 3 arrives).
+    let rec3 = mixdog_remote::transport::frame::encode_record(&make_box(APP_MAGIC, 3, r#"{"n":3}"#)).expect("record");
+    pc.receive("relay", &rec3[0]);
+    pc.settle();
+    now.set(1_500);
+    pc.tick();
+    pc.settle();
+    assert_eq!(sealed(&log, "repair").len(), 1);
+
+    assert_eq!(value_seals.get(), 0, "ack/ping/pong/repair must not go through Value round-trip seal_control");
+    assert_eq!(byte_seals.get(), 4, "all 4 control frames sealed directly as JSON bytes");
+}

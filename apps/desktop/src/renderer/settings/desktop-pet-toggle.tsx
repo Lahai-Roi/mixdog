@@ -14,7 +14,7 @@ import {
 import { t } from '../i18n';
 import { useMixyCreated } from '../mixy-first';
 import { BotHandoffLimitRow } from './bot-handoff-limit-setting';
-import { ActionButton, Group, SelectRow, ToggleRow } from './capability-controls';
+import { ActionButton, Group, SelectRow, ToggleRow, trackSwitchSave } from './capability-controls';
 
 const SCALE_OPTIONS = DESKTOP_PET_SCALES.map((scale) => ({ value: String(scale), label: `${scale}%` }));
 
@@ -44,7 +44,7 @@ function DesktopPetToggle() {
   // change; the stored setting is left as it is.
   const missing = created === false;
   const off = !config.enabled || missing || saving;
-  const option = (name: DesktopPetOption) => (on: boolean) => void save(() => setDesktopPetOption(name, on));
+  const option = (name: DesktopPetOption) => (on: boolean) => void trackSwitchSave(save(() => setDesktopPetOption(name, on)));
   let position = 'free';
   if (config.pinned) position = 'pinned';
   else if (config.pinnedHere) position = 'pinnedHere';
@@ -68,7 +68,7 @@ function DesktopPetToggle() {
         title={t('Show on screen')}
         checked={config.enabled}
         disabled={missing || saving}
-        onChange={(enabled) => void save(() => setDesktopPetEnabled(enabled))}
+        onChange={(enabled) => void trackSwitchSave(save(() => setDesktopPetEnabled(enabled)))}
       />
       <SelectRow
         title={t('Position')}

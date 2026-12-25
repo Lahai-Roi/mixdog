@@ -78,6 +78,7 @@ function rig(hold = false, restored: string[] = []) {
   return { calls, client, status, store, events, manager, held, resuming, asked };
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const pause = (ms: number) => new Promise<string>((resolve) => setTimeout(() => resolve('shut'), ms));
 const settled = (promise: Promise<unknown>): Promise<'open' | 'shut'> =>
   Promise.race([promise.then(() => 'open' as const), tick().then(() => 'shut' as const)]);
 
@@ -645,6 +646,70 @@ test('a shown thread deleted on the PC while the phone was away ends with the re
   assert.equal(calls.filter((call) => call === 'resume:t1').length, 1, 'only the first connection asked for it');
 });
 
+const THREAD_DAMAGED = { kind: 'rpc', code: -32600, message: 'storeDamaged', reason: 'storeDamaged', data: undefined };
+const attached = undefined as unknown as Awaited<ReturnType<ViewClient['resumeThread']>>;
+
+test('a thread the PC refuses for good fails no sync, on the first connection or a reconnect, and is asked for again by the next sync', async (t) => {
+  const { client, calls, status, store, manager, events } = rig(false, ['kept']);
+  t.after(() => manager.stop());
+  let damaged = true;
+  client.resumeThread = async (id: string) => {
+    calls.push(`resume:${id}`);
+    if (id === 't1' && damaged) throw THREAD_DAMAGED;
+    return attached;
+  };
+  const asked = () => calls.filter((call) => call === 'resume:t1').length;
+  assert.equal(await Promise.race([manager.synced().then(() => 'open'), pause(100)]), 'open', 'the first sync completes');
+  assert.equal(events.errors, 0);
+  assert.equal(asked(), 1);
+  await manager.set(['t1', 't2']);
+  assert.equal(asked(), 2, 'it is not taken for deleted: the next sync asks again');
+  damaged = false;
+  await manager.set(['t1', 't2', 't3']);
+  assert.equal(asked(), 3, 'and opens it once the PC can');
+  await manager.set(['t1', 't2']);
+  assert.equal(asked(), 3, 'an open thread is asked for no more');
+
+  damaged = true;
+  status(RECONNECTING);
+  status(READY);
+  store({ type: 'subscription', feedId: 'app', state: 'restored' });
+  store({ type: 'subscription', feedId: 't2', state: 'restored' });
+  store({ type: 'subscription', feedId: 't1', state: 'lost', error: THREAD_DAMAGED });
+  assert.equal(await Promise.race([manager.synced().then(() => 'open'), pause(100)]), 'open', 'the reconnect completes');
+  assert.equal(events.errors, 0);
+  assert.equal(events.recycled, 0);
+});
+
+test('a refusal of one thread that a retry can change still fails the sync', async (t) => {
+  const { client, manager, events } = rig();
+  t.after(() => manager.stop());
+  let refusals = 0;
+  client.resumeThread = async () => {
+    if (refusals++ === 0) throw { ...THREAD_DAMAGED, message: 'internal', reason: 'internal' };
+    return attached;
+  };
+  await manager.synced();
+  assert.equal(events.errors, 1);
+  assert.equal(refusals, 2, 'the retry opened it');
+});
+
+test('a thread the client still follows when its resume is refused for good is let go with its pane, forced or not', async (t) => {
+  const { client, calls, manager, events } = rig();
+  t.after(() => manager.stop());
+  await manager.synced();
+  // t1 the view opened; t2 the client follows by a Retry of its pane.
+  following(client, new Set(['t1', 't2']));
+  client.resumeThread = async (id: string) => {
+    calls.push(`resume:${id}`);
+    throw THREAD_DAMAGED;
+  };
+  await manager.resync();
+  await manager.set(['t1', 't2']);
+  await manager.set([]);
+  assert.deepEqual(calls.slice(-4), ['resume:t1', 'resume:t2', 'drop:t1', 'drop:t2']);
+  assert.equal(events.errors, 0);
+});
 test('a healthy wake costs one question to the core and no re-attach', async () => {
   const { calls, manager, asked, events } = rig();
   await manager.synced();

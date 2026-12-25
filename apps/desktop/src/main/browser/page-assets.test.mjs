@@ -110,6 +110,7 @@ test('payment-evidence asset equals the frame expressions and the ref function',
       __MIXDOG_HOSTS__: JSON.stringify(PAYMENT_PROCESSOR_FRAME_HOSTS),
       __MIXDOG_COMMIT_LABEL__: JSON.stringify(APPROVAL_RULES.commitControlLabel),
       __MIXDOG_CARD_PAGE_PAY_LABEL__: JSON.stringify(APPROVAL_RULES.cardPagePayLabel),
+      __MIXDOG_PAY_BUTTON_LABEL__: JSON.stringify(APPROVAL_RULES.payButtonLabel),
       __MIXDOG_CHECKOUT_ENTRY_LABEL__: JSON.stringify(APPROVAL_RULES.checkoutEntryLabel),
       __MIXDOG_TARGET__: mode,
     });

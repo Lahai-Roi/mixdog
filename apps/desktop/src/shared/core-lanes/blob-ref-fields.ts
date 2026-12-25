@@ -45,4 +45,5 @@ export const BLOB_REF_FIELDS: Readonly<Record<string, readonly string[]>> = {
   'desktop/userFile/write': ['/dataBase64'],
   'projectFs/localPage/virtual': ['/files/*/dataBase64'],
   'host/state/set': ['/value'],
+  'instructions/saveInstructionFile': ['/input/bundle'],
 };

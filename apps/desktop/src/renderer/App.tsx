@@ -52,7 +52,6 @@ export function App() {
   );
 }
 
-export { ApprovalCard } from './ApprovalCard';
 export { DesktopUpdateDialog } from './notifications';
 export { TranscriptRow } from './transcript-row';
 export { ContextUsageIndicator } from './transcript-status';

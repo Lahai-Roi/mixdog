@@ -21,6 +21,7 @@ use mixdog_rt::CancellationToken;
 use mixdog_rt::InLane;
 use mixdog_rt::LaneToken;
 use mixdog_rt::MaintenanceIo;
+use mixdog_services::memory::forget::Forgetting;
 use mixdog_services::memory::session_search::ingest::SessionSearchIngest;
 use mixdog_services::memory::transcript::TranscriptIngest;
 use mixdog_tools::fs::ReadState;
@@ -265,8 +266,9 @@ impl FileHooks {
             // The archive (`deleteCompactionArchive`) and the pending sidecar a 1.4.5 daemon left
             // for jobs it never published (`removePendingSidecar`, `compaction-archive-capture.mjs:738`).
             let sessions = data.join("sessions");
-            let paths = [format!("{id}.compaction-archive.jsonl"), format!("{id}.compaction-archive.pending")].map(|name| sessions.join(name));
-            on_lane(lane, move |lane| remove_all(lane, &paths))
+            let [archive, pending] = [format!("{id}.compaction-archive.jsonl"), format!("{id}.compaction-archive.pending")].map(|name| sessions.join(name));
+            let recovery = super::recovery_mark::dir(&data, id);
+            on_lane(lane, move |lane| remove_all(lane, &[archive, pending, recovery]))
         });
         let scratch_dir = hook(move |id, _| {
             let Some(dir) = mixdog_tools::exec::session_scratch_dir(&data_dir, id) else { return done() };
@@ -347,6 +349,8 @@ pub struct SessionDeletion {
     pub deleted: Arc<super::thread_edges::ThreadDeletions>,
     /// The memory service's session-search writer; `None` when memory is off.
     pub search: Option<Arc<SessionSearchIngest>>,
+    /// What memory forgets with a conversation the user deletes: a process whose memory is off records it for the next one.
+    pub memory: Option<Arc<Forgetting>>,
     pub worktrees: Arc<WorktreeMaintenance>,
     /// The background tasks (`cancelBackgroundTasks`).
     pub board: JobBoard,
@@ -450,15 +454,15 @@ pub trait SessionAgentProcesses: Send + Sync {
 /// `purgeAgentDefinition(agentId)` over the process's agent definitions.
 #[async_trait]
 pub trait RetiredAgents: Send + Sync {
-    async fn purge(&self, agent_id: &str) -> Result<(), String>;
+    async fn purge(&self, agent_id: &str) -> Result<super::delete::RetiredAgent, String>;
 }
 
 #[async_trait]
 impl DeleteSeams for SessionDeletion {
-    async fn purge_retired_agent(&self, agent_id: &str) -> Result<(), String> {
+    async fn purge_retired_agent(&self, agent_id: &str) -> Result<super::delete::RetiredAgent, String> {
         match &self.agents {
             Some(agents) => agents.purge(agent_id).await,
-            None => Ok(()),
+            None => Ok(super::delete::RetiredAgent::Gone),
         }
     }
 
@@ -468,6 +472,10 @@ impl DeleteSeams for SessionDeletion {
 
     fn tombstoned(&self, thread: &ThreadId) {
         self.deleted.tell(thread);
+        // One the user ordered: an automatic delete is not in memory's account.
+        if let Some(memory) = &self.memory {
+            memory.landed(thread.as_str());
+        }
     }
 
     fn release_mcp_scope(&self, session_id: &str) {
@@ -550,6 +558,26 @@ impl DeleteSeams for SessionDeletion {
         let Some(search) = self.search.as_ref() else { return };
         // The memory runtime owns the removal (its stop drains or revokes it, and refuses it once stopping).
         search.forget_session_owned(session_id);
+    }
+
+    async fn user_delete_asked(&self, session_id: &str) {
+        if let Some(memory) = &self.memory {
+            memory.asked(session_id).await;
+        }
+    }
+
+    async fn user_delete_ended(&self, session_id: &str, gone: bool) {
+        match &self.memory {
+            Some(memory) if gone => memory.deleted(session_id).await,
+            Some(memory) => memory.kept(session_id).await,
+            None => {}
+        }
+    }
+
+    fn user_delete_untold(&self, session_id: &str) {
+        if let Some(memory) = &self.memory {
+            memory.unsure(session_id);
+        }
     }
 
     async fn release_deleted_worktree(&self, session_id: &str) {

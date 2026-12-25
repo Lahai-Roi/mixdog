@@ -1,9 +1,13 @@
+import { lazyComponent } from './deferred-module';
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { ComposerRouteChoices } from './composer-route-choices';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { t } from './i18n';
 import { getComposerStyle, subscribeComposerStyle } from './composer-style-preference';
 import { routeMenuTrigger } from './route-menu-trigger';
+
+const LazyComposerRouteChoices = lazyComponent(() =>
+  import('./composer-route-choices').then((module) => module.ComposerRouteChoices)
+);
 
 export type RouteLabelParts = { workflow: string; mode: string };
 
@@ -60,7 +64,7 @@ export function ComposerRouteLabel({ parts, choices }: { parts: RouteLabelParts;
         </span>
       </button>
       {open && choices && (
-        <ComposerRouteChoices
+        <LazyComposerRouteChoices
           anchor={button}
           choices={choices}
           onClose={(restoreFocus) => {

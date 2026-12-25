@@ -20,6 +20,7 @@
 //! A failure restores the project checkout unless new edits intervene and reports `WORKTREE_DIRTY`
 //! (`carry-failed`) with the kept ref. A success returns the ref too: the caller drops it once
 //! the whole session move is committed, and restores from it if anything after the carry fails.
+//! A creation that ended with its process is settled from the ref too ([`Worktrees::settle_carried`]).
 //!
 //! Sessions are kept out by the caller (the project folder is held and must be quiet), but a
 //! process outside Mixdog can still write between the final comparison and the clear; such a
@@ -39,15 +40,28 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ScmFailure;
 use crate::git::RunOptions;
 use crate::git::nul_records;
+use crate::inspect::status::path_text;
+use crate::locks::path_key;
 use crate::repo::on_lane;
 use crate::repo::operation_in_progress;
 use crate::repo::operation_verb;
 use crate::worktree::errors::DirtyDetail;
+use crate::worktree::housekeeping::repo_cwd;
 use crate::worktree::include;
 use crate::worktree::manager::Worktrees;
+use crate::worktree::registry::WorktreeRecord;
+use crate::worktree::removal::INTERRUPTED_CREATION;
+use crate::worktree::removal::snapshot_in_use;
 
 const IDENTITY_PATH: &str = ".mixdog/project.id";
 const RECOVERY_REF_PREFIX: &str = "refs/mixdog/carry/";
+/// In a worktree record: the git dir of the checkout its changes were carried from.
+pub(crate) const PROJECT_GIT_DIR: &str = "projectGitDir";
+/// In a worktree record: how far the settling of its carry came. `restoring`, then `restored`: the changes go back to the
+/// project folder; `left`: it cannot take them and only the recovery ref names them; `told`: the session works with them.
+pub(crate) const CARRY_STATE: &str = "carryState";
+/// The warning of a worktree that holds changes of the project folder its session never followed.
+pub const CARRIED_CHANGES: &str = "carried-changes";
 /// Untracked files beyond these limits are refused rather than snapshotted.
 pub(crate) const UNTRACKED_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const UNTRACKED_MAX_FILES: usize = 10_000;
@@ -60,6 +74,14 @@ pub(crate) const COMMIT_ENV: [(&str, &str); 4] =
 
 pub(crate) fn identity_path(project_subdir: &str) -> String {
     if project_subdir.is_empty() { IDENTITY_PATH.to_owned() } else { format!("{project_subdir}/{IDENTITY_PATH}") }
+}
+
+/// What [`Worktrees::settle_carried`] leaves to do.
+pub(crate) enum Settled {
+    /// The rollback, unless the worktree holds more by then than was carried, which is at this recovery ref.
+    RollBack(Option<String>),
+    /// Nothing: the project folder cannot take the changes, or someone worked in the worktree since. It is kept.
+    Kept,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,10 +414,31 @@ mod tests {
         assert!(!repo.join("draft").exists());
         assert!(repo.join("blocked").is_dir());
         cancel.cancel();
-        let failure = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), cleared, &cancel).await.unwrap_err();
+        let failure = wt.finish_carry(&repo, "", &reference, &checkout, cleared, &cancel).await.unwrap_err();
         assert!(matches!(failure.detail(), Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { restored: Some(true), .. })));
         assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "must come back");
         assert_eq!(wt.checkout_snapshot(&repo, None, &CancellationToken::new()).await.unwrap(), snap);
+    }
+
+    /// The creation ended between the recovery ref and the filled worktree, and the project folder, never cleared, changed after
+    /// that: there is nothing to give back, and no worktree without the changes is handed out.
+    #[tokio::test]
+    async fn a_carry_that_had_not_filled_its_worktree_yet_is_rolled_back() {
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let mut record = wt.create(request, &cancel).await.unwrap();
+        std::fs::write(repo.join("a.txt"), "edited").unwrap();
+        std::fs::write(repo.join("draft"), "untracked").unwrap();
+        let snap = wt.checkout_snapshot(&repo, None, &cancel).await.unwrap();
+        wt.keep_recovery_ref(&repo, &snap, &record.id, &cancel).await.unwrap();
+        record.state = "creating".into();
+        wt.put_record(&cancel, record.clone()).await.unwrap();
+        std::fs::write(repo.join("a.txt"), "newer edit").unwrap();
+        let report = wt.reconcile(&crate::worktree::reconcile::ReconcileOptions::default(), &cancel).await.unwrap();
+        assert_eq!(report.recovered, [record.id.clone()], "{report:?}");
+        assert!(!Path::new(&record.path).exists());
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "newer edit");
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "untracked");
     }
 
     #[tokio::test]
@@ -408,13 +451,32 @@ mod tests {
         let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
         wt.clear_checkout(&repo, &[], &cancel).await.unwrap();
         std::fs::write(repo.join("a.txt"), "editor save").unwrap();
-        let failure = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), Ok(()), &cancel).await.unwrap_err();
+        let failure = wt.finish_carry(&repo, "", &reference, &checkout, Ok(()), &cancel).await.unwrap_err();
         let Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { recovery_ref, restored: Some(false), .. }) = failure.detail() else {
             panic!("{failure}");
         };
         assert_eq!(recovery_ref.as_ref(), Some(&reference));
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "editor save");
         assert_eq!(git(&repo, &["show", &format!("{reference}:a.txt")]), "carried");
+    }
+
+    /// Git writes over an ignored file without a word.
+    #[tokio::test]
+    async fn an_ignored_file_saved_after_the_look_is_not_overwritten_by_the_restore() {
+        let (_dir, repo, wt, _) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let base = std::fs::read_to_string(repo.join("a.txt")).unwrap();
+        std::fs::write(repo.join("a.txt"), "carried").unwrap();
+        std::fs::write(repo.join("draft"), "carried").unwrap();
+        let snap = wt.checkout_snapshot(&repo, None, &cancel).await.unwrap();
+        let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
+        wt.clear_checkout(&repo, &["draft".into()], &cancel).await.unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), "draft\n").unwrap();
+        let (checkout, now, snap) = wt.restorable(&repo, "", &reference, &cancel).await.unwrap();
+        std::fs::write(repo.join("draft"), "later save").unwrap();
+        wt.write_back(&repo, &checkout, (&now, &snap), &reference).await.unwrap_err();
+        assert_eq!(std::fs::read_to_string(repo.join("draft")).unwrap(), "later save");
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), base, "nothing was written");
     }
 
     #[tokio::test]
@@ -428,7 +490,7 @@ mod tests {
         let reference = wt.keep_recovery_ref(&repo, &snap, "topic", &cancel).await.unwrap();
         wt.clear_checkout(&repo, &["draft".into()], &cancel).await.unwrap();
         cancel.cancel();
-        let error = wt.finish_carry(&repo, "", &reference, (&checkout, &snap), Ok(()), &cancel).await.unwrap_err();
+        let error = wt.finish_carry(&repo, "", &reference, &checkout, Ok(()), &cancel).await.unwrap_err();
         assert!(matches!(error.detail(), Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { restored: Some(true), .. })));
         assert_eq!(wt.checkout_snapshot(&repo, None, &CancellationToken::new()).await.unwrap(), snap);
     }
@@ -703,12 +765,7 @@ impl Worktrees {
             (PathBuf::from(format!("{base}-captured")), PathBuf::from(format!("{base}-staged")), PathBuf::from(format!("{base}-tree")));
         let built = async {
             // The live index is read once; working copies come from that capture.
-            let (live, to) = (index_file.clone(), captured.clone());
-            let copied = on_lane(self.scm().lane, cancel, move || if live.exists() { copy_index(&live, &to).map(|()| true) } else { Ok(false) }).await??;
-            if !copied {
-                let options = RunOptions { index_file: Some(captured.clone()), ..RunOptions::default() };
-                self.gtext(cwd, &["read-tree", &head], &options, cancel).await?;
-            }
+            self.capture_index(cwd, index_file, &head, &captured, cancel).await?;
             let exclude = identity.map(|path| format!(":(exclude,literal){path}"));
             let mut add = vec!["add", "--all", "--", "."];
             if let Some(exclude) = &exclude {
@@ -734,15 +791,29 @@ impl Worktrees {
             Ok::<_, ScmFailure>(Snap { head: head.clone(), index, tree })
         }
         .await;
-        let leftovers = [captured, staged, tree_index];
+        self.drop_indexes(vec![captured, staged, tree_index]).await;
+        built
+    }
+
+    /// Copies the `live` index of the checkout at `cwd` to `to`; without one, `head` is read into it.
+    async fn capture_index(&self, cwd: &Path, live: PathBuf, head: &str, to: &Path, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let copy = to.to_path_buf();
+        let copied = on_lane(self.scm().lane, cancel, move || if live.exists() { copy_index(&live, &copy).map(|()| true) } else { Ok(false) }).await??;
+        if !copied {
+            let options = RunOptions { index_file: Some(to.to_path_buf()), ..RunOptions::default() };
+            self.gtext(cwd, &["read-tree", head], &options, cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn drop_indexes(&self, files: Vec<PathBuf>) {
         let _ = on_lane(self.scm().lane, &CancellationToken::new(), move || {
-            for file in leftovers {
+            for file in files {
                 let _ = std::fs::remove_file(&file);
                 let _ = std::fs::remove_file(format!("{}.lock", file.display()));
             }
         })
         .await;
-        built
     }
 
     async fn keep_recovery_ref(&self, cwd: &Path, snap: &Snap, label: &str, cancel: &CancellationToken) -> Result<String, ScmFailure> {
@@ -773,20 +844,11 @@ impl Worktrees {
         Ok(reference)
     }
 
-    /// Makes the checkout at `cwd` (index and files) exactly `snap`; HEAD stays.
-    /// When `reset` is false, `head_tree` (`HEAD^{tree}`) lets a no-op `read-tree -u -m` be skipped.
-    pub(crate) async fn write_snapshot(
-        &self,
-        cwd: &Path,
-        snap: &Snap,
-        head_tree: Option<&str>,
-        reset: bool,
-        cancel: &CancellationToken,
-    ) -> Result<(), ScmFailure> {
+    /// Makes the fresh checkout at `cwd` (index and files) exactly `snap`; HEAD stays.
+    /// `head_tree` (`HEAD^{tree}`) lets a no-op `read-tree -u -m` be skipped.
+    pub(crate) async fn write_snapshot(&self, cwd: &Path, snap: &Snap, head_tree: Option<&str>, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let plain = RunOptions::default();
-        if reset {
-            self.gtext(cwd, &["read-tree", "--reset", "-u", &snap.tree], &plain, cancel).await?;
-        } else if head_tree != Some(snap.tree.as_str()) {
+        if head_tree != Some(snap.tree.as_str()) {
             self.gtext(cwd, &["read-tree", "-u", "-m", &snap.head, &snap.tree], &plain, cancel).await?;
         }
         // The index now equals the working tree; moving it on to the staged state as a two-tree
@@ -798,14 +860,33 @@ impl Worktrees {
         Ok(())
     }
 
-    /// Restores `snap` into the project checkout; `None` once it snapshots exactly as `snap`.
-    async fn restore_snapshot(&self, top: &Path, identity: Option<&str>, snap: &Snap, cancel: &CancellationToken) -> Option<String> {
-        let failure = self.write_snapshot(top, snap, None, true, cancel).await.err();
-        // A clear that failed before changing anything needs no restore at all.
-        if self.checkout_snapshot(top, identity, cancel).await.ok().as_ref() == Some(snap) {
-            return None;
+    /// Puts `snap` over the project checkout at `top`, which was `now` when it was looked at. An index of its own knows every
+    /// file as it is read here: git compares each one it would replace with that, and writes nothing when one was saved since or
+    /// when a file it would add is there already.
+    async fn write_over(&self, top: &Path, identity: Option<&str>, now: &Snap, snap: &Snap, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let plain = RunOptions::default();
+        let live = PathBuf::from(self.gtext(top, &["rev-parse", "--path-format=absolute", "--git-path", "index"], &plain, cancel).await?.trim());
+        let read = PathBuf::from(format!("{}.{}-read", live.display(), temp_suffix()));
+        let written = async {
+            self.capture_index(top, live, &now.head, &read, cancel).await?;
+            let exclude = identity.map(|path| format!(":(exclude,literal){path}"));
+            let mut add = vec!["add", "--all", "--", "."];
+            add.extend(exclude.as_deref());
+            let tree = self.add_all_tree(top, &read, &add, None, cancel).await?;
+            // An ignored file git would write over.
+            if tree != now.tree || !self.scm().ignored_obstructions(top, &snap.tree, cancel).await?.is_empty() {
+                return Err(ScmFailure::git("the project folder changed meanwhile"));
+            }
+            let options = RunOptions { index_file: Some(read.clone()), ..RunOptions::default() };
+            self.gtext(top, &["read-tree", "-m", "-u", &now.tree, &snap.tree], &options, cancel).await?;
+            if now.index != snap.index {
+                self.gtext(top, &["read-tree", "-m", "-i", &now.index, &snap.index], &plain, cancel).await?;
+            }
+            Ok(())
         }
-        Some(failure.map_or_else(|| "the project folder does not match the snapshot after the restore".to_owned(), |f| f.to_string()))
+        .await;
+        self.drop_indexes(vec![read]).await;
+        written
     }
 
     /// Never resolve an old untracked path through a link restored by reset.
@@ -848,12 +929,11 @@ impl Worktrees {
         top: &Path,
         subdir: &str,
         reference: &str,
-        (checkout, snap): (&Checkout, &Snap),
+        checkout: &Checkout,
         cleared: Result<(), ScmFailure>,
         cancel: &CancellationToken,
     ) -> Result<(), ScmFailure> {
-        let cleanup = CancellationToken::new();
-        let (error, restore_error) = match cleared {
+        let error = match cleared {
             Ok(()) => match self.inspect_checkout(top, subdir, cancel).await {
                 Ok(left) if left.files.is_empty() => return Ok(()),
                 Ok(left) => {
@@ -867,10 +947,11 @@ impl Worktrees {
                     }
                     .failure());
                 }
-                Err(error) => (error, self.restore_from_recovery_ref(top, subdir, reference, &cleanup).await.err().map(|e| e.to_string())),
+                Err(error) => error,
             },
-            Err(error) => (error, self.restore_snapshot(top, checkout.identity.as_deref(), snap, &cleanup).await),
+            Err(error) => error,
         };
+        let restore_error = self.restore_from_recovery_ref(top, subdir, reference, &CancellationToken::new()).await.err().map(|e| e.to_string());
         Err(DirtyDetail {
             reason: Some("carry-failed".into()),
             recovery_ref: Some(reference.to_owned()),
@@ -915,7 +996,7 @@ impl Worktrees {
         // The recovery ref is written before anything in the project folder is touched.
         let reference = self.keep_recovery_ref(top, &snap, label, cancel).await?;
         let moved: Result<(), String> = async {
-            self.write_snapshot(worktree_path, &snap, None, false, cancel).await.map_err(|e| e.to_string())?;
+            self.write_snapshot(worktree_path, &snap, None, cancel).await.map_err(|e| e.to_string())?;
             if self.checkout_snapshot(worktree_path, identity.as_deref(), cancel).await.map_err(|e| e.to_string())? != snap {
                 return Err("the worktree does not match the project folder after the changes were applied".into());
             }
@@ -939,7 +1020,7 @@ impl Worktrees {
         }
         // Finish the destructive step even if cancelled, then compensate from a known clean state.
         let cleared = self.clear_checkout(top, &checkout.untracked, &CancellationToken::new()).await;
-        self.finish_carry(top, subdir, &reference, (&checkout, &snap), cleared, cancel).await?;
+        self.finish_carry(top, subdir, &reference, &checkout, cleared, cancel).await?;
         Ok((checkout.files.len(), Some(reference)))
     }
 
@@ -951,45 +1032,108 @@ impl Worktrees {
         }
     }
 
-    /// Puts the changes kept at `reference` back into the project checkout after a carry whose
-    /// session move failed later. Only a checkout still clean and on the ref's base commit is
-    /// restored (nothing there can be overwritten); otherwise `carry-restore-refused` and the
-    /// ref stays.
-    pub async fn restore_from_recovery_ref(&self, top: &Path, subdir: &str, reference: &str, cancel: &CancellationToken) -> Result<String, ScmFailure> {
+    async fn changed_paths(&self, top: &Path, from: &str, to: &str, cancel: &CancellationToken) -> Result<BTreeSet<String>, ScmFailure> {
+        self.diff_paths(top, &[from, to], cancel).await
+    }
+
+    async fn diff_paths(&self, top: &Path, trees: &[&str], cancel: &CancellationToken) -> Result<BTreeSet<String>, ScmFailure> {
+        let args = [&["diff-tree", "-r", "-z", "--name-only", "--no-renames"][..], trees].concat();
+        let listed = self.gtext(top, &args, &RunOptions::read(), cancel).await?;
+        Ok(nul_records(&listed).map(str::to_owned).collect())
+    }
+
+    /// Whether `here` is as `kept`, staged and in the files, on every path `of` (one of the two) changes since `kept`'s commit.
+    async fn agree_on_changes_of(&self, cwd: &Path, of: &Snap, here: &Snap, kept: &Snap, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        for (of, here, kept_as) in [(&of.tree, &here.tree, &kept.tree), (&of.index, &here.index, &kept.index)] {
+            let changed = self.changed_paths(cwd, &kept.head, of, cancel).await?;
+            if !changed.is_disjoint(&self.changed_paths(cwd, here, kept_as, cancel).await?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The snapshot of `checkout` at `top` (on `snap`'s commit) if every change it shows is one `snap` holds as it is there, as
+    /// after a clear that stopped part-way: writing `snap` over it then takes nothing away.
+    async fn part_of(&self, top: &Path, checkout: &Checkout, snap: &Snap, cancel: &CancellationToken) -> Result<Option<Snap>, ScmFailure> {
+        // An edit git was told not to look at shows in no status.
+        let hidden = self.hidden_index_entries(top, cancel).await?;
+        if !hidden.skip_worktree.is_empty() || !hidden.assume_unchanged.is_empty() {
+            return Ok(None);
+        }
+        let carried = self.changed_paths(top, &snap.head, &snap.tree, cancel).await?;
+        if !checkout.untracked.iter().all(|path| carried.contains(path)) {
+            return Ok(None);
+        }
+        let now = self.checkout_snapshot_with_hints(top, checkout.identity.as_deref(), &[], None, Some(checkout.snapshot_status()), cancel).await?;
+        Ok(self.agree_on_changes_of(top, &now, &now, snap, cancel).await?.then_some(now))
+    }
+
+    /// The snapshot a recovery ref keeps.
+    async fn kept_snapshot(&self, cwd: &Path, reference: &str, cancel: &CancellationToken) -> Result<Snap, ScmFailure> {
         Self::assert_recovery_ref(reference)?;
         let rev = |spec: String| async move {
-            Ok::<_, ScmFailure>(self.gtext(top, &["rev-parse", "--verify", &spec], &RunOptions::default(), cancel).await?.trim().to_owned())
+            Ok::<_, ScmFailure>(self.gtext(cwd, &["rev-parse", "--verify", &spec], &RunOptions::default(), cancel).await?.trim().to_owned())
         };
-        let snap = Snap {
+        Ok(Snap {
             head: rev(format!("{reference}^1")).await?,
             index: rev(format!("{reference}^2^{{tree}}")).await?,
             tree: rev(format!("{reference}^{{tree}}")).await?,
-        };
-        let head = rev("HEAD^{commit}".into()).await?;
-        let checkout = self.inspect_checkout(top, subdir, cancel).await?;
-        if head != snap.head || !checkout.files.is_empty() || !self.scm().ignored_obstructions(top, &snap.tree, cancel).await?.is_empty() {
-            return Err(DirtyDetail {
-                reason: Some("carry-restore-refused".into()),
-                recovery_ref: Some(reference.to_owned()),
-                count: Some(checkout.files.len() as u64),
-                cause: Some(format!(
-                    "The carried changes could not be put back: the project folder changed meanwhile. Recover them with {}.",
-                    Self::recovery_hint(reference)
-                )),
-                ..DirtyDetail::default()
-            }
-            .failure());
+        })
+    }
+
+    fn restore_refused(reference: &str, count: Option<u64>, why: &str) -> ScmFailure {
+        DirtyDetail {
+            reason: Some("carry-restore-refused".into()),
+            recovery_ref: Some(reference.to_owned()),
+            count,
+            cause: Some(format!("The carried changes could not be put back: {why}. Recover them with {}.", Self::recovery_hint(reference))),
+            ..DirtyDetail::default()
         }
-        if let Some(failure) = self.restore_snapshot(top, checkout.identity.as_deref(), &snap, &CancellationToken::new()).await {
-            return Err(DirtyDetail {
-                reason: Some("carry-restore-failed".into()),
-                recovery_ref: Some(reference.to_owned()),
-                cause: Some(format!("The carried changes could not be put back ({failure}). Recover them with {}.", Self::recovery_hint(reference))),
-                ..DirtyDetail::default()
-            }
-            .failure());
-        }
+        .failure()
+    }
+
+    /// Puts the changes kept at `reference` back into the project checkout after a carry whose
+    /// session move failed later. Only a checkout on the ref's base commit with no change but the
+    /// ref's own is restored (nothing there can be overwritten); otherwise `carry-restore-refused`
+    /// and the ref stays.
+    pub async fn restore_from_recovery_ref(&self, top: &Path, subdir: &str, reference: &str, cancel: &CancellationToken) -> Result<String, ScmFailure> {
+        let (checkout, now, snap) = self.restorable(top, subdir, reference, cancel).await?;
+        self.write_back(top, &checkout, (&now, &snap), reference).await?;
         Ok(reference.to_owned())
+    }
+
+    /// The checkout at `top` with its snapshot, and the one kept at `reference`, once nothing there stands against that one.
+    async fn restorable(&self, top: &Path, subdir: &str, reference: &str, cancel: &CancellationToken) -> Result<(Checkout, Snap, Snap), ScmFailure> {
+        let snap = self.kept_snapshot(top, reference, cancel).await?;
+        let head = self.gtext(top, &["rev-parse", "--verify", "HEAD^{commit}"], &RunOptions::default(), cancel).await?;
+        let checkout = self.inspect_checkout(top, subdir, cancel).await?;
+        let changed = || Self::restore_refused(reference, Some(checkout.files.len() as u64), "the project folder changed meanwhile");
+        if head.trim() != snap.head {
+            return Err(changed());
+        }
+        let Some(now) = self.part_of(top, &checkout, &snap, cancel).await? else { return Err(changed()) };
+        if !self.scm().ignored_obstructions(top, &snap.tree, cancel).await?.is_empty() {
+            return Err(changed());
+        }
+        Ok((checkout, now, snap))
+    }
+
+    async fn write_back(&self, top: &Path, checkout: &Checkout, (now, snap): (&Snap, &Snap), reference: &str) -> Result<(), ScmFailure> {
+        let (cancel, identity) = (&CancellationToken::new(), checkout.identity.as_deref());
+        let written = self.write_over(top, identity, now, snap, cancel).await;
+        // A clear that failed before changing anything needs no restore at all.
+        if self.checkout_snapshot(top, identity, cancel).await.ok().as_ref() == Some(snap) {
+            return Ok(());
+        }
+        let failure = written.err().map_or_else(|| "the project folder does not match the snapshot after the restore".to_owned(), |f| f.to_string());
+        Err(DirtyDetail {
+            reason: Some("carry-restore-failed".into()),
+            recovery_ref: Some(reference.to_owned()),
+            cause: Some(format!("The carried changes could not be put back ({failure}). Recover them with {}.", Self::recovery_hint(reference))),
+            ..DirtyDetail::default()
+        }
+        .failure())
     }
 
     /// Forgets a carry's recovery ref once the move it protected is committed.
@@ -998,4 +1142,214 @@ impl Worktrees {
         self.scm().git.outcome(cancel, top, &["update-ref", "-d", reference], &RunOptions::default()).await?;
         Ok(())
     }
+
+    /// The recovery ref of the carry the creation of `record` made. One that an earlier worktree of the same name left is
+    /// older than the record.
+    async fn carry_ref_of(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
+        let common = record.repo_common_dir.as_str();
+        let args = ["--git-dir", common, "for-each-ref", "--format=%(refname)", RECOVERY_REF_PREFIX];
+        let listed = self.gtext(Path::new(common), &args, &RunOptions::read(), cancel).await?;
+        let own = format!("{RECOVERY_REF_PREFIX}{}-", record.id);
+        let refs = listed.lines().filter_map(|name| Some((name.strip_prefix(&own)?.parse::<i64>().ok()?, name)));
+        Ok(refs.filter(|(at, _)| *at >= record.created_at).max().map(|(_, name)| name.to_owned()))
+    }
+
+    /// The changes a carry moved into the worktree of `record` for a session that never followed: their count, and their
+    /// recovery ref when the worktree still holds them all, so that nothing needs it once the session is there.
+    pub async fn unfinished_carry(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Option<(u64, Option<String>)>, ScmFailure> {
+        if carry_state(record) == Some("told") || carry_returned(record) {
+            return Ok(None);
+        }
+        let Some(reference) = self.carry_ref_of(record, cancel).await? else { return Ok(None) };
+        let path = Path::new(&record.path);
+        let kept = self.kept_snapshot(path, &reference, cancel).await?;
+        let mut paths = self.changed_paths(path, &kept.head, &kept.tree, cancel).await?;
+        paths.append(&mut self.changed_paths(path, &kept.head, &kept.index, cancel).await?);
+        let whole = self.holds_carried(record, &reference, cancel).await?;
+        Ok(Some((paths.len() as u64, whole.then_some(reference))))
+    }
+
+    /// The session of the worktree `entry_id` works in it now and knows of the changes carried there: they are not told again,
+    /// and `reference`, their recovery ref, goes.
+    pub async fn finish_carry_move(&self, entry_id: &str, reference: Option<&str>, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let Some(found) = self.record(cancel, entry_id).await? else { return Ok(()) };
+        let repo = self.scm().open(&repo_cwd(&found), cancel).await?;
+        let _lock = repo.lock_repository().await?;
+        let Some(mut record) = self.record(cancel, entry_id).await? else { return Ok(()) };
+        if let Some(warnings) = record.extra.get_mut("warnings").and_then(serde_json::Value::as_array_mut) {
+            warnings.retain(|warning| warning != CARRIED_CHANGES);
+        }
+        self.put_carry_state(&mut record, "told", cancel).await?;
+        match reference {
+            Some(reference) => self.drop_recovery_ref(&repo_cwd(&record), reference, cancel).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Drops the recovery ref of the unfinished creation `record`, now rolled back or kept, if the project folder has its changes.
+    /// Until then it tells later work in the worktree from the changes carried there.
+    pub(crate) async fn drop_returned_carry(&self, record: &WorktreeRecord, cancel: &CancellationToken) {
+        if !carry_returned(record) {
+            return;
+        }
+        let dropped = async {
+            match self.carry_ref_of(record, cancel).await? {
+                Some(reference) => self.drop_recovery_ref(&repo_cwd(record), &reference, cancel).await,
+                None => Ok(()),
+            }
+        }
+        .await;
+        if let Err(error) = dropped {
+            tracing::warn!(id = %record.id, "the recovery ref of a carry that was undone stays: {error}");
+        }
+    }
+
+    async fn put_carry_state(&self, record: &mut WorktreeRecord, state: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        record.extra.insert(CARRY_STATE.into(), serde_json::json!(state));
+        self.put_record(cancel, record.clone()).await
+    }
+
+    /// Puts what the interrupted creation of `record` had moved out of the project folder back there. A turn or command
+    /// running in that folder refuses, and so does a folder not known to be the one they came from.
+    async fn give_back_carried(&self, record: &mut WorktreeRecord, reference: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let (project, top, _, repo) = self.open_checkout_repo(Path::new(&record.project_path), cancel).await?;
+        let subdir = record.extra.get("projectSubdir").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+        // Without its own in the record, only the repository's main checkout can be told: its git dir is the common one.
+        let own = record.extra.get(PROJECT_GIT_DIR).and_then(serde_json::Value::as_str).unwrap_or(&record.repo_common_dir);
+        if path_key(Path::new(own)) != path_key(Path::new(&path_text(&repo.identity.git_dir))) || path_key(&top.join(&subdir)) != path_key(&project) {
+            return Err(Self::restore_refused(reference, None, "the folder at its path is not known to be the checkout they came from"));
+        }
+        if carry_state(record) == Some("restoring") {
+            let kept = self.kept_snapshot(&top, reference, cancel).await?;
+            let now = self.checkout_snapshot(&top, None, cancel).await?;
+            if self.agree_on_changes_of(&top, &kept, &now, &kept, cancel).await? {
+                return Ok(());
+            }
+            return Err(Self::restore_refused(reference, None, "the process ended while they were put back, and the project folder does not hold them all"));
+        }
+        let held = match self.activity() {
+            Some(activity) => Some(activity.hold(std::slice::from_ref(&top), record.owner_session_id.as_deref(), false).await?),
+            None => None,
+        };
+        let restored = async {
+            let (checkout, now, snap) = self.restorable(&top, &subdir, reference, cancel).await?;
+            // Written first: what the user takes out of the folder afterwards is not put back by the next start.
+            self.put_carry_state(record, "restoring", cancel).await?;
+            self.write_back(&top, &checkout, (&now, &snap), reference).await
+        }
+        .await;
+        self.release_folder(held).await;
+        restored
+    }
+
+    /// Whether the worktree of `record` holds every change kept at `reference`.
+    async fn holds_carried(&self, record: &WorktreeRecord, reference: &str, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        let path = Path::new(&record.path);
+        let kept = self.kept_snapshot(path, reference, cancel).await?;
+        let here = self.checkout_snapshot(path, None, cancel).await?;
+        self.agree_on_changes_of(path, &kept, &here, &kept, cancel).await
+    }
+
+    /// Whether the worktree of `record` holds something that is neither in its base commit nor at `reference`: work done there
+    /// since, which would go with it. What is saved while this looks counts as such.
+    pub(crate) async fn holds_more(&self, record: &WorktreeRecord, reference: &str, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        let path = Path::new(&record.path);
+        let here = self.checkout_snapshot(path, None, cancel).await?;
+        let held = self.holdings(record, cancel).await?;
+        if !held.ignored.is_empty() || !held.submodules.is_empty() || !held.unreadable.is_empty() {
+            return Ok(true);
+        }
+        let kept = self.kept_snapshot(path, reference, cancel).await?;
+        if here.head != kept.head {
+            return Ok(true);
+        }
+        let (mut changed, mut unknown) = (BTreeSet::new(), BTreeSet::new());
+        for tree in [&here.tree, &here.index] {
+            changed.append(&mut self.changed_paths(path, &kept.head, tree, cancel).await?);
+            // A deletion holds nothing.
+            let mut new = self.diff_paths(path, &["--diff-filter=d", &kept.head, tree], cancel).await?;
+            for known in [&kept.tree, &kept.index] {
+                let other = self.diff_paths(path, &["--diff-filter=d", known, tree], cancel).await?;
+                new.retain(|name| other.contains(name));
+            }
+            unknown.append(&mut new);
+        }
+        // The copy of an include that the creation was at when it ended.
+        let copying: BTreeSet<String> = include::ledger_of(record).into_iter().filter(|item| item.status != "created").map(|item| item.rel).collect();
+        if held.dirty.iter().any(|name| !copying.contains(name) && (unknown.contains(name) || !changed.contains(name))) {
+            return Ok(true);
+        }
+        Ok(self.checkout_snapshot(path, None, cancel).await? != here)
+    }
+
+    /// Before an unfinished creation is rolled back: the project folder's changes it had moved go back there.
+    pub(crate) async fn settle_carried(&self, record: &mut WorktreeRecord, cancel: &CancellationToken) -> Result<Settled, ScmFailure> {
+        // A rollback with another reason is of a creation that failed in its own process, which put them back or named the ref.
+        let rolled_back_for = record.extra.get("recovery").and_then(|recovery| recovery["reason"].as_str());
+        if rolled_back_for.is_some_and(|reason| reason != INTERRUPTED_CREATION) {
+            return Ok(Settled::RollBack(None));
+        }
+        let Some(reference) = self.carry_ref_of(record, cancel).await? else { return Ok(Settled::RollBack(None)) };
+        let there = Path::new(&record.path).join(".git").is_file();
+        if there && self.holds_more(record, &reference, cancel).await? {
+            self.keep_carried(record, cancel).await?;
+            return Ok(Settled::Kept);
+        }
+        if matches!(carry_state(record), Some("restored" | "left")) {
+            return Ok(Settled::RollBack(Some(reference)));
+        }
+        let Err(refused) = self.give_back_carried(record, &reference, cancel).await else {
+            self.put_carry_state(record, "restored", cancel).await?;
+            return Ok(Settled::RollBack(Some(reference)));
+        };
+        if matches!(refused, ScmFailure::Cancelled) || snapshot_in_use(&refused) {
+            return Err(refused);
+        }
+        if there && self.holds_carried(record, &reference, cancel).await? {
+            self.keep_carried(record, cancel).await?;
+            return Ok(Settled::Kept);
+        }
+        // The project folder is cleared only once the worktree holds them all: a worktree no rollback has begun to take apart
+        // that does not had taken nothing yet.
+        let never_left = there && record.state == "creating";
+        if !never_left && !restore_was_refused(&refused) {
+            return Err(refused);
+        }
+        tracing::warn!(id = %record.id, %reference, never_left, "the changes of an interrupted carry stay at their recovery ref: {refused}");
+        self.put_carry_state(record, "left", cancel).await?;
+        // Said once, with the ref; the next attempt rolls back what is left of the worktree.
+        if never_left { Ok(Settled::RollBack(Some(reference))) } else { Err(refused) }
+    }
+
+    /// Makes the worktree of an unfinished creation a kept one, `ready`. Its warnings name the project folder's changes unless
+    /// that folder has them back.
+    pub(crate) async fn keep_carried(&self, record: &mut WorktreeRecord, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let mut warnings: Vec<String> = record.extra.get("warnings").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
+        warnings.retain(|warning| warning != CARRIED_CHANGES);
+        if !carry_returned(record) {
+            warnings.push(CARRIED_CHANGES.to_owned());
+        }
+        record.extra.insert("warnings".into(), serde_json::json!(warnings));
+        record.extra.entry("setup").or_insert_with(|| serde_json::json!({ "pending": true }));
+        record.extra.shift_remove("recovery");
+        record.state = "ready".into();
+        self.put_record(cancel, record.clone()).await?;
+        self.drop_returned_carry(record, cancel).await;
+        Ok(())
+    }
+}
+
+/// Whether the changes once carried into the worktree of `record` went back to the project folder: they may be in both.
+pub fn carry_returned(record: &WorktreeRecord) -> bool {
+    carry_state(record) == Some("restored")
+}
+
+fn carry_state(record: &WorktreeRecord) -> Option<&str> {
+    record.extra.get(CARRY_STATE).and_then(serde_json::Value::as_str)
+}
+
+/// The project folder is there and cannot take the changes, unlike one that is away or a git that failed: asking again changes
+/// nothing.
+fn restore_was_refused(failure: &ScmFailure) -> bool {
+    matches!(failure.detail(), Some(mixdog_protocol::DomainErrorDetail::WorktreeDirty { reason: Some(reason), .. }) if reason == "carry-restore-refused")
 }

@@ -23,9 +23,15 @@
     }
     return false;
   };
-  const deepVisibleText = (node, depth = 0, excludeControls = false, allowHiddenRoot = false) => {
+  // An icon font draws a word ("edit", "arrow_upward") as a picture: nobody reads it as part of the name.
+  const drawsIcons = (el) => {
+    if (!el || typeof getComputedStyle !== 'function') return false;
+    const style = getComputedStyle(el);
+    return /icon|symbol/i.test(String((style && style.fontFamily) || '').split(',')[0]);
+  };
+  const deepVisibleText = (node, depth = 0, excludeControls = false, allowHiddenRoot = false, withIcons = false) => {
     if (!node || depth > 10) return '';
-    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType === 3) return !withIcons && drawsIcons(node.parentElement) ? '' : node.nodeValue || '';
     if (node.nodeType !== 1 && node.nodeType !== 11) return '';
     if (node.nodeType === 1) {
       const tag = (node.tagName || '').toUpperCase();
@@ -53,17 +59,17 @@
       if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
         const assigned = node.assignedNodes({ flattened: true });
         if (assigned && assigned.length) {
-          return assigned.map((child) => deepVisibleText(child, depth + 1, excludeControls)).filter(Boolean).join(' ');
+          return assigned.map((child) => deepVisibleText(child, depth + 1, excludeControls, false, withIcons)).filter(Boolean).join(' ');
         }
       }
       if (node.shadowRoot) {
-        const fromShadow = deepVisibleText(node.shadowRoot, depth + 1, excludeControls);
+        const fromShadow = deepVisibleText(node.shadowRoot, depth + 1, excludeControls, false, withIcons);
         if (fromShadow.trim()) return fromShadow;
       }
     }
     const parts = [];
     for (const child of node.childNodes || []) {
-      const piece = deepVisibleText(child, depth + 1, excludeControls);
+      const piece = deepVisibleText(child, depth + 1, excludeControls, false, withIcons);
       if (piece) parts.push(piece);
     }
     return parts.join(' ');
@@ -123,11 +129,12 @@
       if (type === 'submit' || type === 'button' || type === 'reset') return compactName(el.value || attr(el, 'value') || '', 80);
       if (type === 'image') return compactName(attr(el, 'alt') || attr(el, 'title') || attr(el, 'value'), 80);
     }
+    // A sign ("➤") names nothing either: its title does, and the picture itself only when there is no other word.
     const deep = compactName(deepVisibleText(el), 80);
-    if (deep) return deep;
+    if (/[\p{L}\p{N}]/u.test(deep)) return deep;
     const desc = descendantAccessibleName(el);
     if (desc) return desc;
     const title = compactName(attr(el, 'title') || attr(el, 'aria-description'), 80);
     if (title) return title;
-    return '';
+    return deep || compactName(deepVisibleText(el, 0, false, false, true), 80);
   };

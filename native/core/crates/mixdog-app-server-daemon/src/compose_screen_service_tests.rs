@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -51,7 +52,8 @@ async fn a_grant_cannot_outlive_revocation_or_disconnect_during_display_lookup()
             sink: sink.clone(),
             log: Arc::new(|_| {}),
         });
-        let service = ScreenService { sources: Arc::new(sources), registry, granted: Mutex::default(), stops: Arc::default(), sink };
+        let host = Desktop::refusing();
+        let service = ScreenService { sources: Arc::new(sources), registry, granted: Mutex::default(), host, stops: Arc::default(), sink };
         let connection = ConnectionId(7);
         let mut grant = service.grant(connection);
         assert!(futures::poll!(&mut grant).is_pending());
@@ -74,17 +76,29 @@ async fn a_grant_cannot_outlive_revocation_or_disconnect_during_display_lookup()
 struct Desktop {
     seen: Mutex<Vec<(String, Value)>>,
     reply: Mutex<Result<Value, ()>>,
+    /// A permit for each answer it gives about a screen; none here: it answers at once.
+    answers: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// The claim it serves by; 0: none.
+    claim: AtomicU64,
 }
 
 #[async_trait]
 impl HostChannel for Desktop {
     async fn request(&self, _capability: HostCapability, method: Method, params: Value) -> Result<Value, HostError> {
+        let answers = params["screenId"].as_str().and_then(|screen| lock(&self.answers).get(screen).cloned());
         lock(&self.seen).push((method.as_str().to_owned(), params));
+        if let Some(answers) = answers {
+            answers.acquire().await.expect("the permits stay open").forget();
+        }
         lock(&self.reply).clone().map_err(|()| HostError::Core(CoreError::Cancelled { by: "test".into() }))
     }
 
     fn notify(&self, _capability: HostCapability, _method: Method, _params: Value) -> Result<(), CoreError> {
         Ok(())
+    }
+
+    fn claim_generation(&self, _: HostCapability, _: Method) -> Option<u64> {
+        Some(self.claim.load(Ordering::SeqCst)).filter(|claim| *claim != 0)
     }
 }
 
@@ -114,23 +128,124 @@ fn shown(screen_id: &str, on_stop: Arc<dyn Fn() + Send + Sync>) -> IndicatorStat
 
 /// The pill's Stop ends the session of the display it names, only while that session is shown; a later session of the display keeps its
 /// Stop when an earlier one hides.
-#[test]
-fn the_pills_stop_ends_the_session_of_its_display() {
-    let stops = IndicatorStops::default();
+#[tokio::test]
+async fn the_pills_stop_ends_the_session_of_its_display() {
+    // The pill's requests go out on a task of their own (mixdog_rt::spawn).
+    let _ = mixdog_rt::testing::tokens();
+    let desktop = Desktop::answering(json!({}));
+    let stops = Arc::new(IndicatorStops::default());
+    let (earlier, later) = (DesktopIndicator::new(desktop.clone(), stops.clone()), DesktopIndicator::new(desktop, stops.clone()));
     let (first, first_count) = stop_counter();
     let (second, second_count) = stop_counter();
     stops.stopped("1");
-    stops.set("1", first.clone());
+    earlier.show(shown("1", first));
     stops.stopped("1");
     stops.stopped("2");
     assert_eq!((first_count.load(Ordering::SeqCst), second_count.load(Ordering::SeqCst)), (1, 0));
-    stops.set("1", second.clone());
-    stops.clear("1", &first);
+    later.show(shown("1", second));
+    earlier.hide();
     stops.stopped("1");
     assert_eq!((first_count.load(Ordering::SeqCst), second_count.load(Ordering::SeqCst)), (1, 1), "an older session's hide leaves the newer Stop");
-    stops.clear("1", &second);
+    later.hide();
     stops.stopped("1");
     assert_eq!(second_count.load(Ordering::SeqCst), 1);
+}
+
+/// The desktop knows a place by its display only. Whatever the order in which a session ends and the next takes its display, while the
+/// first `show` is still unanswered: nothing of the earlier session reaches the desktop after the later one's `show`.
+#[tokio::test]
+async fn a_session_that_ends_does_not_take_the_next_ones_pill_away() {
+    // The pill's requests go out on a task of their own (mixdog_rt::spawn).
+    let _ = mixdog_rt::testing::tokens();
+    for ends_first in [true, false] {
+        let desktop = Desktop::answering(json!({}));
+        let answers = desktop.silent("1");
+        let stops = Arc::new(IndicatorStops::default());
+        let (earlier, later) = (DesktopIndicator::new(desktop.clone(), stops.clone()), DesktopIndicator::new(desktop.clone(), stops));
+        let (on_stop, count) = stop_counter();
+        earlier.show(shown("1", stop_counter().0));
+        desktop.until(1).await;
+        if ends_first {
+            earlier.hide();
+        }
+        later.show(shown("1", on_stop));
+        earlier.update(true);
+        earlier.hide();
+        let expected: &[&str] = if ends_first { &["show", "hide", "show"] } else { &["show", "show"] };
+        desktop.until(expected.len()).await;
+        answers.add_permits(10);
+        settle().await;
+        assert_eq!(desktop.states(), expected);
+        assert_eq!(count.load(Ordering::SeqCst), 0, "the later session is shown and goes on");
+    }
+}
+
+/// A desktop that is connected and says nothing to a `show`: the session ends as for a refusal when the time is over and not before,
+/// and its `hide` follows, which takes down a pill that still comes. An answer after that changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_show_the_desktop_does_not_answer_in_time_ends_its_session() {
+    let _ = mixdog_rt::testing::tokens();
+    let desktop = Desktop::answering(json!({}));
+    let answers = desktop.silent("1");
+    let indicator = Arc::new(DesktopIndicator::new(desktop.clone(), Arc::default()));
+    let (counted, count) = stop_counter();
+    let ended = Arc::downgrade(&indicator);
+    indicator.show(shown(
+        "1",
+        Arc::new(move || {
+            counted();
+            if let Some(indicator) = ended.upgrade() {
+                indicator.hide();
+            }
+        }),
+    ));
+    settle().await;
+    tokio::time::advance(SHOW_ANSWER_LIMIT - Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!((count.load(Ordering::SeqCst), desktop.states()), (0, vec!["show".to_owned()]));
+    tokio::time::advance(Duration::from_millis(10)).await;
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 1, "a silent desktop shows nothing");
+    answers.add_permits(10);
+    tokio::time::advance(SHOW_ANSWER_LIMIT * 2).await;
+    settle().await;
+    assert_eq!((count.load(Ordering::SeqCst), desktop.states()), (1, vec!["show".to_owned(), "hide".to_owned()]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_show_the_desktop_answers_just_in_time_keeps_its_session() {
+    let _ = mixdog_rt::testing::tokens();
+    let desktop = Desktop::answering(json!({}));
+    let answers = desktop.silent("1");
+    let indicator = DesktopIndicator::new(desktop.clone(), Arc::default());
+    let (on_stop, count) = stop_counter();
+    indicator.show(shown("1", on_stop));
+    settle().await;
+    tokio::time::advance(SHOW_ANSWER_LIMIT - Duration::from_millis(1)).await;
+    answers.add_permits(1);
+    settle().await;
+    tokio::time::advance(SHOW_ANSWER_LIMIT * 2).await;
+    settle().await;
+    assert_eq!((count.load(Ordering::SeqCst), desktop.states()), (0, vec!["show".to_owned()]));
+}
+
+/// A second session's pill does not wait for the answer to the first one's, and outlives it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_show_does_not_hold_up_the_next_sessions_pill() {
+    let _ = mixdog_rt::testing::tokens();
+    let desktop = Desktop::answering(json!({}));
+    let _answers = desktop.silent("1");
+    let stops = Arc::new(IndicatorStops::default());
+    let (first, second) = (DesktopIndicator::new(desktop.clone(), stops.clone()), DesktopIndicator::new(desktop.clone(), stops.clone()));
+    let ((first_stop, first_count), (second_stop, second_count)) = (stop_counter(), stop_counter());
+    first.show(shown("1", first_stop));
+    second.show(shown("2", second_stop));
+    settle().await;
+    let claimed = |screen: &str| lock(&stops.stops).get(screen).is_some_and(|place| place.claim.is_some());
+    assert_eq!((claimed("1"), claimed("2")), (false, true), "the second is shown at once");
+    tokio::time::advance(SHOW_ANSWER_LIMIT + Duration::from_millis(10)).await;
+    settle().await;
+    assert_eq!((first_count.load(Ordering::SeqCst), second_count.load(Ordering::SeqCst)), (1, 0));
 }
 
 #[test]
@@ -260,11 +375,22 @@ fn the_desktops_screen_reports_wait_for_the_composition() {
 
 impl Desktop {
     fn answering(reply: Value) -> Arc<Self> {
-        Arc::new(Self { seen: Mutex::default(), reply: Mutex::new(Ok(reply)) })
+        Arc::new(Self { seen: Mutex::default(), reply: Mutex::new(Ok(reply)), answers: Mutex::default(), claim: AtomicU64::new(1) })
     }
 
     fn refusing() -> Arc<Self> {
-        Arc::new(Self { seen: Mutex::default(), reply: Mutex::new(Err(())) })
+        Arc::new(Self { seen: Mutex::default(), reply: Mutex::new(Err(())), answers: Mutex::default(), claim: AtomicU64::new(1) })
+    }
+
+    /// Leaves every request about `screen` unanswered until it gets a permit.
+    fn silent(&self, screen: &str) -> Arc<tokio::sync::Semaphore> {
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        lock(&self.answers).insert(screen.to_owned(), answers.clone());
+        answers
+    }
+
+    fn states(&self) -> Vec<String> {
+        self.seen().iter().map(|(_, params)| params["state"].as_str().unwrap_or_default().to_owned()).collect()
     }
 
     fn seen(&self) -> Vec<(String, Value)> {
@@ -300,21 +426,194 @@ async fn the_pill_is_driven_in_the_order_the_session_made_its_calls() {
         ]
     );
 }
-/// An update or a hide of a session that showed nothing asks nothing of the desktop, and a desktop that refuses the pill does not
-/// stop the session's later calls.
+/// Turns of the runtime enough for the pill's own task to act on an answer it has.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// An update or a hide of a session that showed nothing asks nothing of the desktop. A desktop that does not show the pill leaves the
+/// person at this PC without a sign and a Stop: the session ends, and its later calls are still sent.
 #[tokio::test]
-async fn a_pill_that_was_never_shown_asks_nothing_and_a_refusing_desktop_is_not_a_failure() {
+async fn a_pill_that_was_never_shown_asks_nothing_and_a_refusing_desktop_ends_the_session() {
     // The pill's requests go out on a task of their own (mixdog_rt::spawn).
     let _ = mixdog_rt::testing::tokens();
     let desktop = Desktop::refusing();
     let indicator = DesktopIndicator::new(desktop.clone(), Arc::default());
     indicator.update(true);
     indicator.hide();
-    indicator.show(shown("2", stop_counter().0));
+    let (on_stop, count) = stop_counter();
+    indicator.show(shown("2", on_stop));
+    desktop.until(1).await;
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 1, "nothing shows the session: it ends");
     indicator.hide();
     let states: Vec<Value> = desktop.until(2).await.into_iter().map(|(_, params)| params["state"].clone()).collect();
     assert_eq!(states, ["show", "hide"], "the show and the hide were both sent although the first was refused, and nothing before them");
 }
+
+/// The desktop's connection ends and with it the pill: the session it showed ends too, also when the desktop is already back under a
+/// new claim, which shows nothing of it. Another connection's end changes nothing.
+#[tokio::test]
+async fn a_session_ends_with_the_desktop_that_showed_it() {
+    // The pill's requests go out on a task of their own (mixdog_rt::spawn).
+    let _ = mixdog_rt::testing::tokens();
+    for back_under in [0, 2] {
+        let desktop = Desktop::answering(json!({}));
+        let stops = Arc::new(IndicatorStops::default());
+        let indicator = DesktopIndicator::new(desktop.clone(), stops.clone());
+        let (on_stop, count) = stop_counter();
+        indicator.show(shown("4", on_stop));
+        desktop.until(1).await;
+        settle().await;
+        let serving = || desktop.claim_generation(HostCapability::Browser, INDICATOR);
+        stops.detached(serving());
+        assert_eq!(count.load(Ordering::SeqCst), 0, "the desktop still shows it");
+        desktop.claim.store(back_under, Ordering::SeqCst);
+        stops.detached(serving());
+        assert_eq!(count.load(Ordering::SeqCst), 1, "claim {back_under}");
+    }
+}
+/// The core of a server that only passes a connection's end on, as the composed one does.
+struct Closing {
+    mock: mixdog_core_api::mock::MockCore,
+    owners: crate::connection_close::ConnectionOwners,
+}
+
+impl mixdog_core_api::CoreHandle for Closing {
+    fn threads(&self) -> &dyn mixdog_core_api::ThreadDirectory {
+        self.mock.threads()
+    }
+
+    fn app_feed(&self) -> Arc<dyn mixdog_core_api::FeedSource> {
+        self.mock.app_feed()
+    }
+
+    fn scoped_feed(&self, id: &mixdog_core_api::ids::FeedId) -> Option<Arc<dyn mixdog_core_api::FeedSource>> {
+        self.mock.scoped_feed(id)
+    }
+
+    fn ops(&self) -> &dyn mixdog_core_api::OpIndex {
+        self.mock.ops()
+    }
+
+    fn domain_for(&self, method: &str) -> Option<&dyn mixdog_core_api::DomainService> {
+        self.mock.domain_for(method)
+    }
+
+    fn host_media(&self) -> &dyn mixdog_core_api::HostMediaSink {
+        self.mock.host_media()
+    }
+
+    fn lifecycle(&self) -> tokio::sync::watch::Receiver<mixdog_core_api::CoreState> {
+        self.mock.lifecycle()
+    }
+
+    fn connection_closed(&self, connection: ConnectionId) {
+        self.owners.connection_closed(connection);
+    }
+
+    fn connection_opened(&self, connection: ConnectionId, origin: mixdog_protocol::Origin, device: &str, kind: mixdog_protocol::ConnectionKind) -> String {
+        self.mock.connection_opened(connection, origin, device, kind)
+    }
+
+    fn request_started(&self, method: &str, params: &Value) -> mixdog_core_api::handle::RequestGuard {
+        self.mock.request_started(method, params)
+    }
+}
+
+/// One client of the real server.
+struct Wire {
+    handle: mixdog_app_server::ConnectionHandle,
+    sink: Arc<mixdog_core_api::mock::MockConnection>,
+}
+
+impl Wire {
+    fn send(&self, message: Value) {
+        let _ = self.handle.on_message(serde_json::from_value(message).expect("a message"));
+    }
+
+    /// The next frame the server wrote for which `wanted` holds; the others are passed over.
+    async fn frame(&self, wanted: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..5_000 {
+            let frames = self.sink.drain().into_iter().map(|written| serde_json::from_slice(&written.frame).unwrap_or(Value::Null));
+            if let Some(frame) = frames.into_iter().find(|frame| wanted(frame)) {
+                return frame;
+            }
+            tokio::task::yield_now().await;
+            mixdog_rt::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("the frame did not come");
+    }
+}
+
+/// The desktop's own connection to the server ends, over the composed way from there to the screen service: the session its pill showed
+/// ends, and not when another client's connection does.
+#[tokio::test]
+async fn the_end_of_the_desktops_connection_ends_the_session_its_pill_shows() {
+    use mixdog_core_api::mock::MockConnection;
+    use mixdog_core_api::mock::MockCore;
+    use mixdog_core_api::mock::MockLimits;
+
+    mixdog_rt::testing::tokens();
+    let outgoing = mixdog_app_server::Outgoing::new();
+    let (stops, sink) = (Arc::new(IndicatorStops::default()), Arc::new(SinkCell::default()));
+    let sources = ScreenSources::new(ScreenSourcesDeps {
+        backend: Arc::new(mixdog_core_api::domain::mock::MockComputerBackend::default()),
+        displays: None,
+        installer: Arc::new(mixdog_tools::desktop::pc_access_helper::PcAccessHelper::new(std::env::temp_dir().join("screen-test-no-helper.exe"))),
+        input_host: Arc::new(|| panic!("no input host may start")),
+        indicator: Arc::new(|| panic!("no indicator may start")),
+        pc_access: None,
+        pixels: None,
+        sink: sink.clone(),
+        log: Arc::new(|_| {}),
+    });
+    let service = Arc::new(ScreenService {
+        sources: Arc::new(sources),
+        registry: Arc::new(DeviceRegistry::default()),
+        granted: Mutex::default(),
+        host: outgoing.clone(),
+        stops: stops.clone(),
+        sink,
+    });
+    let owner = crate::compose_screen::Screens { service: Some(service) }.connection_owner().expect("the screens are composed");
+    let core = Closing { mock: MockCore::new(&[], MockLimits::default()), owners: crate::connection_close::ConnectionOwners::of(vec![owner]) };
+    let server = mixdog_app_server::AppServer::new(
+        Arc::new(core),
+        outgoing.clone(),
+        Arc::new(|_| Some(mixdog_protocol::Origin::Local)),
+        crate::server::server_config(mixdog_app_protocol::limits::Limits::default(), Default::default()),
+    )
+    .expect("the default limits are valid");
+    let connect = |id: u64, capabilities: Value| {
+        let sink = Arc::new(MockConnection::new(ConnectionId(id), MockLimits::default()));
+        let wire = Wire { handle: server.open(ConnectionId(id), sink.clone()), sink };
+        let client = json!({ "name": "test", "version": mixdog_rt::app_version(), "kind": "desktop" });
+        wire.send(json!({ "id": 0, "method": "initialize", "params": { "clientInfo": client, "capabilities": capabilities } }));
+        wire
+    };
+    let desktop = connect(1, json!({ "host": { "browser": true } }));
+    desktop.frame(|frame| frame["id"] == json!(0) && frame.get("result").is_some()).await;
+    desktop.send(json!({ "id": 1, "method": "host/claim", "params": { "hostId": "pc" } }));
+    desktop.frame(|frame| frame["id"] == json!(1) && frame.get("result").is_some()).await;
+    let other = connect(2, json!({}));
+    other.frame(|frame| frame["id"] == json!(0) && frame.get("result").is_some()).await;
+
+    let indicator = DesktopIndicator::new(outgoing, stops);
+    let (on_stop, count) = stop_counter();
+    indicator.show(shown("4", on_stop));
+    let asked = desktop.frame(|frame| frame["method"] == json!("host/screen/indicator")).await;
+    desktop.send(json!({ "id": asked["id"], "result": {} }));
+    settle().await;
+    drop(other);
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 0, "the desktop still shows it");
+    drop(desktop);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
 /// The desktop's Stop reaches the session through the same port the session showed its place by.
 #[tokio::test]
 async fn a_stop_reported_by_the_desktop_ends_the_shown_session() {

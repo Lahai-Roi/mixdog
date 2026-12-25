@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::lane::{in_lane, on_lane};
+use crate::tidy::apply::WriteHost;
 use crate::tidy::process::{ProcessResult, Processes, RunOptions};
 
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -165,6 +166,8 @@ pub struct RunRequest {
     pub files_per_spawn: usize,
     /// The lane a runner's own file work (a report it reads, a scratch directory) runs on.
     pub lane: DurabilityIo,
+    /// Writes the text a runner puts back itself (`stdin.rs`); an engine that rewrites in place needs none.
+    pub host: Option<Arc<dyn WriteHost>>,
 }
 
 impl RunRequest {
@@ -180,6 +183,7 @@ impl RunRequest {
             spawn,
             files_per_spawn: FILES_PER_SPAWN,
             lane,
+            host: None,
         }
     }
 }

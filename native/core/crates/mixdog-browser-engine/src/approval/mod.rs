@@ -14,9 +14,13 @@ pub mod requester;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRules {
-    pub post_control_name: String,
+    pub publish_control_name: String,
+    pub send_control_name: String,
+    pub submit_control_name: String,
+    pub sign_in_control_name: String,
     pub commit_control_label: String,
     pub card_page_pay_label: String,
+    pub pay_button_label: String,
     pub checkout_entry_label: String,
     pub sensitive_field_name: String,
     pub card_number_value: String,

@@ -7,7 +7,6 @@ import { type ScreenNotice, WordedError } from './ErrorNotice';
 import { fileDownloadFailureNotice } from './file-download-transfer';
 import { confirmAction } from './app-confirm';
 import { isSshConnectionWindow } from './desktop-connection';
-import { openConfirmedFile } from './file-launch-confirmation';
 import { t } from './i18n';
 import type { DockAction, DockExternalOpen } from './pane-dock-chrome';
 import { downloadBlob, visualizePaneHasSource, visualizeSourceFileName } from './visualize-source';
@@ -308,10 +307,12 @@ export function useVisualizePanelExtras(
           label: t('Open in default app'),
           onOpen: () =>
             void run(
-              openConfirmedFile((confirmedPath) =>
-                confirmedPath
-                  ? openFile(sessionId, tabId, shownIndex, confirmedPath)
-                  : openFile(sessionId, tabId, shownIndex)
+              import('./file-launch-confirmation').then(({ openConfirmedFile }) =>
+                openConfirmedFile((confirmedPath) =>
+                  confirmedPath
+                    ? openFile(sessionId, tabId, shownIndex, confirmedPath)
+                    : openFile(sessionId, tabId, shownIndex)
+                )
               ),
               t('Unable to open file')
             ),

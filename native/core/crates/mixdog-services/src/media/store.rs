@@ -104,10 +104,14 @@ pub struct MediaStore {
     /// `readIndex`): a screen of thumbnails reads it once. Held across a disk read, so a burst of
     /// readers finds one read.
     index: Mutex<IndexCache>,
+    /// Saved assets may be waiting for the catalog (`unindexed_dir`): looked at before the next read of it.
+    unindexed: std::sync::atomic::AtomicBool,
     /// Runs in a catalog mutation while it holds `index.json.lock`, after its read of the
     /// catalog and before its write: a test does another process's save there.
     #[cfg(test)]
     holding_index: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 /// `indexSignature` (`store.mjs:61-65`): `mtimeMs:ctimeMs:size` of `index.json`. The ctime is the
@@ -331,8 +335,11 @@ impl MediaStore {
             marks,
             layout_checked: std::sync::atomic::AtomicBool::new(false),
             index: Mutex::new(IndexCache::default()),
+            unindexed: std::sync::atomic::AtomicBool::new(true),
             #[cfg(test)]
             holding_index: Mutex::new(None),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -409,6 +416,10 @@ impl MediaStore {
     fn index_path(&self) -> PathBuf {
         self.dir.join("index.json")
     }
+    /// The entries of assets saved while the catalog could not be written, one file each.
+    fn unindexed_dir(&self) -> PathBuf {
+        self.dir.join("unindexed")
+    }
     fn boards_path(&self) -> PathBuf {
         self.dir.join("boards.json")
     }
@@ -462,24 +473,99 @@ impl MediaStore {
         }
     }
 
-    /// `readIndex`: the cached catalog while `index.json` is unchanged, else a read of it.
+    /// `readIndex`: the cached catalog while `index.json` is unchanged, else a read of it. When
+    /// waiting `unindexed/*.json` entries cannot be adopted yet, they are merged into the returned
+    /// view without caching it as a clean `index_signature` hit.
     fn read_index(&self) -> Result<Arc<Vec<Value>>, MediaError> {
-        let mut cache = self.index.lock().unwrap();
-        let signature = self.index_signature()?;
-        if cache.signature.as_ref() == Some(&signature) {
-            cache.hits += 1;
-            return Ok(cache.assets.clone());
+        use std::sync::atomic::Ordering;
+        let mut pending = false;
+        if self.unindexed.swap(false, Ordering::AcqRel) && self.adopt_unindexed().is_err() {
+            self.unindexed.store(true, Ordering::Release);
+            pending = true;
         }
-        let assets = Arc::new(self.read_assets()?);
-        if signature != IndexSignature::Missing {
-            cache.disk_reads += 1;
+        let base = {
+            let mut cache = self.index.lock().unwrap();
+            let signature = self.index_signature()?;
+            if !pending && cache.signature.as_ref() == Some(&signature) {
+                cache.hits += 1;
+                return Ok(cache.assets.clone());
+            }
+            let assets = if cache.signature.as_ref() == Some(&signature) {
+                cache.assets.clone()
+            } else {
+                let assets = Arc::new(self.read_assets()?);
+                if signature != IndexSignature::Missing {
+                    cache.disk_reads += 1;
+                }
+                cache.assets = assets.clone();
+                assets
+            };
+            cache.signature = (!pending).then_some(signature);
+            assets
+        };
+        if !pending {
+            return Ok(base);
         }
-        cache.signature = Some(signature);
-        cache.assets = assets.clone();
-        Ok(assets)
+        let Ok((_, waiting)) = self.read_waiting_unindexed() else {
+            return Ok(base);
+        };
+        let (merged, changed) = Self::merge_unindexed((*base).clone(), waiting);
+        if changed { Ok(Arc::new(merged)) } else { Ok(base) }
+    }
+
+    /// Reads `unindexed/*.json` entries whose asset file still exists on disk.
+    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
+    fn read_waiting_unindexed(&self) -> Result<(Vec<PathBuf>, Vec<Value>), MediaError> {
+        let waiting: Vec<PathBuf> = match fs::read_dir(self.unindexed_dir()) {
+            Ok(listed) => listed.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            Err(error) => return Err(error.into()),
+        };
+        let mut parsed = Vec::new();
+        let mut entries = Vec::new();
+        for path in waiting {
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(entry) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            parsed.push(path);
+            if self.stored_asset_path(str_field(&entry, "file")).is_some_and(|file| file.is_file()) {
+                entries.push(entry);
+            }
+        }
+        Ok((parsed, entries))
+    }
+
+    fn merge_unindexed(mut assets: Vec<Value>, mut entries: Vec<Value>) -> (Vec<Value>, bool) {
+        entries.retain(|entry| !assets.iter().any(|listed| listed["id"] == entry["id"]));
+        let changed = !entries.is_empty();
+        for entry in entries {
+            let at = assets.iter().position(|listed| listed["createdAt"].as_i64() <= entry["createdAt"].as_i64()).unwrap_or(assets.len());
+            assets.insert(at, entry);
+        }
+        (assets, changed)
+    }
+
+    /// Lists the assets whose entries wait in `unindexed_dir`, by their age; one whose file is gone is not listed.
+    #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
+    fn adopt_unindexed(&self) -> Result<(), MediaError> {
+        let (waiting, entries) = self.read_waiting_unindexed()?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        self.mutate_assets(|assets| {
+            let (next, changed) = Self::merge_unindexed(assets, entries);
+            (changed.then_some(next), ())
+        })?;
+        for path in waiting {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
     }
 
     fn write_assets(&self, assets: &[Value]) -> Result<(), MediaError> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(MediaError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected catalog write failure")));
+        }
         write_atomic_stepped(&self.index_path(), &serde_json::to_vec(&json!({"version": 2, "assets": assets}))?, true).map_err(MediaError::Fs)
     }
 
@@ -504,7 +590,8 @@ impl MediaStore {
         if let Some(next) = next {
             self.write_assets(&next)?;
             let mut cache = self.index.lock().unwrap();
-            cache.signature = Some(self.index_signature()?);
+            // Written: a stamp that cannot be read back only has the next read take the catalog from disk.
+            cache.signature = self.index_signature().ok();
             cache.assets = Arc::new(next);
         }
         Ok(out)
@@ -540,7 +627,8 @@ impl MediaStore {
         meta: Map<String, Value>,
     ) -> Result<Value, MediaError> {
         self.ensure_dirs()?;
-        self.migrate_asset_layout()?;
+        // Older assets left where they are for now lose nothing; what was just generated would be.
+        let _ = self.migrate_asset_layout();
         let now = self.now();
         let mut entry = json!({
             "id": (self.marks.id)(),
@@ -558,10 +646,18 @@ impl MediaStore {
         mixdog_workspace::killpoint::hit("media-save:before-index");
         entry["file"] = json!(file);
         let saved = entry.clone();
-        self.mutate_assets(|mut assets| {
+        let listed = self.mutate_assets(|mut assets| {
             assets.insert(0, entry);
             (Some(assets), ())
-        })?;
+        });
+        if let Err(error) = listed {
+            // The file is whole on disk: its entry waits beside the catalog for the next time it can be written.
+            let waiting = self.unindexed_dir().join(format!("{}.json", folder_segment(str_field(&saved, "id"), "asset")));
+            if write_atomic(&waiting, &serde_json::to_vec(&saved)?, false).is_err() {
+                return Err(error);
+            }
+            self.unindexed.store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(saved)
     }
 
@@ -1005,6 +1101,51 @@ mod tests {
         store.save_asset(kind, "gemini", "m/1", "p", json!({}), if kind == "video" { "video/mp4" } else { "image/png" }, b"bytes", Map::new()).unwrap()
     }
 
+    /// The catalog is a folder here, so no write of it succeeds until it is moved away.
+    #[test]
+    fn an_asset_saved_while_the_catalog_cannot_be_written_is_saved_and_listed_once_it_can() {
+        let (_d, s) = store();
+        let first = save(&s, "image");
+        let kept = s.dir.join("kept.json");
+        fs::rename(s.index_path(), &kept).unwrap();
+        fs::create_dir(s.index_path()).unwrap();
+        let second = save(&s, "video");
+        assert!(s.stored_asset_path(str_field(&second, "file")).unwrap().is_file());
+
+        fs::remove_dir_all(s.index_path()).unwrap();
+        fs::rename(&kept, s.index_path()).unwrap();
+        let next = MediaStore::new(s.dir.parent().unwrap(), mixdog_rt::testing::tokens().durability_io);
+        for store in [&s, &next] {
+            let page = store.list_assets(None, None, None, "").unwrap();
+            assert_eq!(page["assets"], json!([second, first]));
+        }
+        assert_eq!(fs::read_dir(s.unindexed_dir()).unwrap().count(), 0, "nothing waits any more");
+        s.delete_asset(str_field(&second, "id")).unwrap();
+        assert_eq!(next.list_assets(None, None, None, "").unwrap()["assets"], json!([first]), "a deleted asset does not come back");
+    }
+
+    #[test]
+    fn an_unindexed_asset_stays_visible_while_the_catalog_is_unwritable_and_after_restart() {
+        use std::sync::atomic::Ordering;
+        let (_d, s) = store();
+        let first = save(&s, "image");
+        s.fail_writes.store(true, Ordering::Release);
+
+        let second = save(&s, "video");
+        assert!(s.stored_asset_path(str_field(&second, "file")).unwrap().is_file());
+        assert_eq!(fs::read_dir(s.unindexed_dir()).unwrap().count(), 1, "waiting entry persisted while writes fail");
+        // Still unwritable: the done asset must appear immediately and on repeated reads.
+        assert_eq!(s.list_assets(None, None, None, "").unwrap()["assets"], json!([second, first]));
+        assert_eq!(s.list_assets(None, None, None, "").unwrap()["assets"], json!([second, first]));
+        // Restart while still unwritable: the waiting entry is merged into the listing too.
+        let restarted = MediaStore::new(s.dir.parent().unwrap(), mixdog_rt::testing::tokens().durability_io);
+        restarted.fail_writes.store(true, Ordering::Release);
+        assert_eq!(restarted.list_assets(None, None, None, "").unwrap()["assets"], json!([second, first]));
+
+        restarted.fail_writes.store(false, Ordering::Release);
+        assert_eq!(restarted.list_assets(None, None, None, "").unwrap()["assets"], json!([second, first]));
+        assert_eq!(fs::read_dir(s.unindexed_dir()).unwrap().count(), 0, "adopted once writable");
+    }
     #[test]
     fn assets_are_organized_listed_newest_first_and_deleted_with_their_file() {
         let (_d, s) = store();
@@ -1301,27 +1442,35 @@ mod tests {
 
     /// A save in another process while this one holds `index.json.lock` between its read of the
     /// catalog and its write: told to try the lock once (`MIXDOG_LOCK_TIMEOUT_MS=0`), it is
-    /// refused, so it never writes a catalog this one then overwrites (a save answered done and
-    /// lost). With the lock free, the same save waits its turn, and all three are in the catalog.
+    /// refused the catalog, so it never writes one this process then overwrites (a save answered
+    /// done and lost). Its entry waits beside the catalog. With the lock free, the next save lists
+    /// it, and all four are in the catalog.
     #[test]
     fn a_save_in_another_process_cannot_write_the_index_this_one_is_changing() {
         let (dir, s) = store();
         let first = save(&s, "image");
         let during = Arc::new(Mutex::new(None));
         *s.holding_index.lock().unwrap() = Some(Arc::new({
-            let (during, dir) = (during.clone(), dir.path().to_owned());
+            let (during, dir, index, unindexed) = (during.clone(), dir.path().to_owned(), s.index_path(), s.unindexed_dir());
             move || {
-                *during.lock().unwrap() = Some(save_in_another_process(&dir, Some("0")));
+                let before = fs::read(&index).unwrap();
+                let saved = save_in_another_process(&dir, Some("0"));
+                assert_eq!(fs::read(&index).unwrap(), before, "the catalog is this process's while it holds the lock");
+                let waiting: Vec<PathBuf> = files_under(&unindexed);
+                assert_eq!(waiting.len(), 1, "the other process's save: {saved}");
+                let entry: Value = serde_json::from_slice(&fs::read(&waiting[0]).unwrap()).unwrap();
+                assert_eq!(entry["id"], saved["id"]);
+                *during.lock().unwrap() = Some(saved);
             }
         }));
         let second = save(&s, "video");
         *s.holding_index.lock().unwrap() = None;
         let during = during.lock().unwrap().take().expect("the other process saved while the lock was held");
-        assert!(during["error"].as_str().is_some_and(|error| error.contains("atomic lock contended")), "the other process's save: {during}");
         let after = save_in_another_process(dir.path(), None);
         let id = |entry: &Value| str_field(entry, "id").to_owned();
         let listed: Vec<String> = s.list_assets(None, None, None, "").unwrap()["assets"].as_array().unwrap().iter().map(id).collect();
-        assert_eq!(listed, [id(&after), id(&second), id(&first)]);
+        assert_eq!(listed, [id(&after), id(&during), id(&second), id(&first)]);
+        assert!(files_under(&s.unindexed_dir()).is_empty(), "nothing waits any more");
     }
 
     /// Two stores over one folder (the daemon has two, `compose_domains/local.rs:209` and

@@ -151,6 +151,8 @@ async function goLive(host, n) {
 const readies = (host) => host.signals.filter((signal) => signal.type === 'ready').length;
 const departures = (host) =>
   host.signals.filter((signal) => signal.type === 'close' && signal.reason === 'viewer-left');
+const refusalAcks = (host) =>
+  host.signals.filter((signal) => signal.type === 'close' && signal.reason === 'unauthorized');
 
 /** A lost connection is retried silently (as RemoteConnectionBanner does):
  *  no state card, no text; the picture's place stays shown. */
@@ -548,6 +550,133 @@ test('regression: a late offer to a replacement a deliberate stop left unstarted
     await act(async () => root.unmount());
     element.remove();
   }
+});
+
+test('regression: a stop at the PC while the phone still connects stands until the phone’s user asks again', async () => {
+  setRemoteConnectionState('connected');
+  const host = shimApi();
+  const element = document.createElement('main');
+  document.body.append(element);
+  const root = createRoot(element);
+  try {
+    await act(async () =>
+      root.render(React.createElement(RemoteScreenPane, { display, onClose() {}, onPickAgain() {} }))
+    );
+    await waitFor(() => readies(host) === 1);
+    // No channel is up to carry the stopped status: the close says it, under an id the phone never saw.
+    await act(async () =>
+      host.listener(
+        desktop({ type: 'close', connectionId: 'conn0000000000000030', generation: 1, reason: 'unauthorized' })
+      )
+    );
+    await flush();
+    assert.ok(
+      [...element.querySelectorAll('button')].some((button) => button.textContent === 'View again'),
+      'the stopped card is shown'
+    );
+    const { viewerAttempt } = host.signals.findLast((signal) => signal.type === 'ready');
+    assert.deepEqual(
+      departures(host).map((signal) => signal.viewerAttempt),
+      [viewerAttempt],
+      'a ready that was still on its way when the PC stopped is taken back'
+    );
+    await setVisibility('hidden');
+    await setVisibility('visible');
+    await act(async () => window.dispatchEvent(new window.Event(REMOTE_CONNECTION_READY_EVENT)));
+    await flush();
+    assert.equal(readies(host), 1, 'nothing asks again by itself');
+    const again = [...element.querySelectorAll('button')].find((button) => button.textContent === 'View again');
+    await act(async () => again.click());
+    await waitFor(() => readies(host) === 2);
+    await goLive(host, 31);
+    assert.equal(element.querySelector('.remote-screen-picture')?.style.opacity, '1', 'live after View again');
+  } finally {
+    delete document.visibilityState;
+    await act(async () => root.unmount());
+    element.remove();
+  }
+});
+
+/** Mounts the pane; `refuse` is the PC's refusal of `attempt`, `ask` a press of View again. */
+async function mounted(t) {
+  setRemoteConnectionState('connected');
+  const host = shimApi();
+  const element = document.createElement('main');
+  document.body.append(element);
+  const root = createRoot(element);
+  t.after(async () => {
+    delete document.visibilityState;
+    await act(async () => root.unmount());
+    element.remove();
+  });
+  await act(async () =>
+    root.render(React.createElement(RemoteScreenPane, { display, onClose() {}, onPickAgain() {} }))
+  );
+  await waitFor(() => readies(host) === 1);
+  let refusals = 40;
+  return {
+    host,
+    element,
+    attempt: () => host.signals.findLast((signal) => signal.type === 'ready').viewerAttempt,
+    refuse: (viewerAttempt) =>
+      act(async () => {
+        refusals += 1;
+        const connectionId = `conn${String(refusals).padStart(16, '0')}`;
+        host.listener(desktop({ type: 'close', connectionId, generation: 1, reason: 'unauthorized', viewerAttempt }));
+      }),
+    ask: () =>
+      act(async () =>
+        [...element.querySelectorAll('button')].find((button) => button.textContent === 'View again').click()
+      ),
+  };
+}
+
+test('regression: a stop at the PC that arrives while the page is hidden stands when it is shown again', async (t) => {
+  const { host, element, attempt, refuse, ask } = await mounted(t);
+  await setVisibility('hidden');
+  assert.equal(departures(host).at(-1).viewerAttempt, attempt(), 'hiding sends an ordinary departure');
+  assert.equal(refusalAcks(host).length, 0, 'hiding never confirms a refusal');
+  await refuse(attempt());
+  await setVisibility('visible');
+  await flush();
+  assert.equal(readies(host), 1, 'the shown page does not ask by itself');
+  assert.equal(refusalAcks(host).at(-1)?.viewerAttempt, attempt(), 'the PC is told that the refusal arrived');
+  await ask();
+  await waitFor(() => readies(host) === 2);
+  await goLive(host, 32);
+  assert.equal(element.querySelector('.remote-screen-picture')?.style.opacity, '1');
+});
+
+test('regression: a late refusal of an earlier attempt does not cancel the one the user has just started', async (t) => {
+  const { host, element, attempt, refuse, ask } = await mounted(t);
+  const first = attempt();
+  await refuse(first);
+  assert.equal(refusalAcks(host).at(-1)?.viewerAttempt, first, 'refusal is confirmed with unauthorized');
+  await ask();
+  await waitFor(() => readies(host) === 2);
+  const second = attempt();
+  assert.notEqual(second, first);
+  await refuse(first);
+  await flush();
+  assert.equal(departures(host).filter((signal) => signal.viewerAttempt === second).length, 0);
+  await goLive(host, 33);
+  assert.equal(element.querySelector('.remote-screen-picture')?.style.opacity, '1', 'live');
+});
+
+test('regression: a refusal of the attempt before a reconnect ends the one the phone made by itself', async (t) => {
+  const { host, attempt, refuse } = await mounted(t);
+  const first = attempt();
+  await act(async () => window.dispatchEvent(new window.Event(REMOTE_CONNECTION_READY_EVENT)));
+  await waitFor(() => readies(host) === 2);
+  const second = attempt();
+  await refuse(first);
+  await flush();
+  assert.ok(refusalAcks(host).some((signal) => signal.viewerAttempt === first));
+  assert.ok(departures(host).some((signal) => signal.viewerAttempt === second));
+  await setVisibility('hidden');
+  await setVisibility('visible');
+  await flush();
+  assert.equal(readies(host), 2);
 });
 
 test('an unrelated render error during an outage is a render failure, not a connection one', async () => {

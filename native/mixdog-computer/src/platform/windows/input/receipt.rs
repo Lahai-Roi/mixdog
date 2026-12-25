@@ -75,6 +75,13 @@ impl Event {
         }
     }
 
+    fn is_press(&self) -> bool {
+        match *self {
+            Event::Key { flags, .. } => flags & KEY_UP == 0,
+            Event::Mouse { flags, .. } => BUTTON_DOWNS.iter().any(|down| flags & down != 0),
+        }
+    }
+
     /// ReleasedKey: the virtual key a single release lets go of, the mouse
     /// buttons numbered as `GetAsyncKeyState` numbers them; 0 for anything else.
     fn released_key(&self) -> u16 {
@@ -290,6 +297,18 @@ impl<'a, L: Lock> Receipt<'a, L> {
         self.bytes[PERSON_HELD + vk as usize].store(held as u8, Ordering::Relaxed);
     }
 
+    /// Drops the person's hold on what is up by now: the hook sees no release made on the secure desktop (Win+L, Ctrl+Alt+Del) or
+    /// one its callback timed out on. Asked before a press, since what this host presses reads as down from then on.
+    fn forget_let_go(&self, keys: &KeyState<'_>) {
+        for vk in (1..256).filter(|&vk| self.person_holds(vk)) {
+            // With the mouse buttons swapped, the state of each is read under the other's number.
+            let down = keys(vk) || (matches!(vk, 1 | 2) && keys(3 - vk));
+            if !down {
+                self.set_person_holds(vk, false);
+            }
+        }
+    }
+
     /// DeliverTracked: sends `events` and records what they leave held. A
     /// release of a key the person holds is refused with nothing sent.
     pub fn deliver_tracked(&self, events: &[Event], transmit: &mut Transmit<'_>, keys: &KeyState<'_>) -> Result<u32, String> {
@@ -299,6 +318,9 @@ impl<'a, L: Lock> Receipt<'a, L> {
 
     fn track(&self, events: &[Event], transmit: &mut Transmit<'_>, keys: &KeyState<'_>) -> Result<u32, String> {
         let previous = self.read_owned(keys)?;
+        if events.iter().any(Event::is_press) {
+            self.forget_let_go(keys);
+        }
         if events.iter().any(|event| self.person_holds(event.released_key())) {
             return Ok(0);
         }
@@ -474,6 +496,48 @@ mod tests {
             NOTHING_HELD,
         );
         assert_eq!((sent, conflicting), (Ok(0), 0), "released a key now held by the person");
+    }
+
+    /// The person's Win, Ctrl, D and left button went down before the secure desktop came up and were let go of there, unseen. The
+    /// host's own press of each later comes up again; one the person does hold is left alone.
+    #[test]
+    fn a_key_let_go_of_unseen_does_not_keep_a_later_press_down() {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        let desktop = RefCell::new(BTreeSet::<u16>::new());
+        let keys = |vk: u16| desktop.borrow().contains(&vk);
+        let mut transmit = |events: &[Event]| -> Result<u32, String> {
+            for event in events {
+                if event.is_release() {
+                    desktop.borrow_mut().remove(&event.released_key());
+                } else {
+                    let release = outstanding(std::slice::from_ref(event));
+                    desktop.borrow_mut().insert(release[0].released_key());
+                }
+            }
+            Ok(events.len() as u32)
+        };
+        let fixture = Fixture::new();
+        let receipt = fixture.receipt();
+        for vk in [0x5B, 0xA2, 0x44, 1] {
+            receipt.note_person(vk, true);
+        }
+        let (left_down, left_up) = (Event::mouse(MOUSEEVENTF_LEFTDOWN.0), Event::mouse(MOUSEEVENTF_LEFTUP.0));
+        for (press, release) in [(down(0x5B), up(0x5B)), (down(0x11), up(0x11)), (down(0x44), up(0x44)), (left_down, left_up)] {
+            assert_eq!(receipt.deliver_tracked(&[press], &mut transmit, &keys), Ok(1));
+            assert_eq!(receipt.deliver_tracked(&[release], &mut transmit, &keys), Ok(1), "{release:?} was refused");
+        }
+        assert_eq!(receipt.deliver_tracked(&[down(0x44), up(0x44)], &mut transmit, &keys), Ok(2));
+        assert!(desktop.borrow().is_empty() && fixture.owned().is_empty(), "nothing stays down: {:?}", desktop.borrow());
+
+        // The person holds Win, and the left button of a mouse whose buttons are swapped.
+        receipt.note_person(0x5B, true);
+        receipt.note_person(1, true);
+        desktop.borrow_mut().extend([0x5B, 2]);
+        assert_eq!(receipt.deliver_tracked(&[down(0x41)], &mut transmit, &keys), Ok(1));
+        for release in [up(0x5B), left_up] {
+            assert_eq!(receipt.deliver_tracked(&[release], &mut transmit, &keys), Ok(0), "{release:?} is the person's to let go of");
+        }
     }
 
     // Everything this host holds reads as down when observation begins,

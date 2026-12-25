@@ -16,7 +16,10 @@ registerHooks({
       : next(specifier, context);
   },
 });
+const { CredentialVault } = await import('./credential-vault.ts');
+const { LinkedSignInStore } = await import('./linked-sign-in-store.ts');
 const { importBrowserCookies } = await import('./profile-import-cookies.ts');
+const { signInsMadeHere } = await import('./profile-import-own-cookies.ts');
 const { BrowserProfileImportService } = await import('./profile-import.ts');
 
 const NO_FAILURES = { decryption: 0, domainMismatch: 0, invalidEncoding: 0, invalidPartition: 0 };
@@ -55,13 +58,23 @@ function fakeJar(refuse = () => false) {
 const cookie = (domain, name, value, httpOnly = true) => ({ domain, name, value, path: '/', secure: true, httpOnly });
 
 /** Chrome's cookies at each run, imported into one jar with the marks carried
- *  along; `during.backup` runs while an import takes its backup. */
-function browserPair() {
+ *  along; `during.backup` runs while an import takes its backup, and the app knows
+ *  of a sign-in made here on each of the `signedInHere` sites. */
+function browserPair(...signedInHere) {
   const jar = fakeJar();
   const marks = new Set();
   const during = { backup: () => {} };
   const run = (source, stillSelected) =>
-    importBrowserCookies({ cookies: jar }, source, async () => during.backup(), NO_FAILURES, stillSelected, marks);
+    importBrowserCookies(
+      { cookies: jar },
+      source,
+      async () => during.backup(),
+      NO_FAILURES,
+      stillSelected,
+      marks,
+      [],
+      new Set(signedInHere)
+    );
   return { jar, during, automatic: (...source) => run(source, () => true), manual: (...source) => run(source) };
 }
 
@@ -108,6 +121,38 @@ test('a tracking cookie from a visit here does not keep the sign-in Chrome has o
   assert.equal(jar.value('.site.test', 'session'), 'chrome');
   assert.equal(jar.value('account.site.test', 'csrf'), 'chrome');
   assert.equal(jar.value('.site.test', 'visitor'), 'mixdog', 'and is itself kept');
+});
+
+test('a site the app was signed in on here is never mixed with the account Chrome has', async () => {
+  const chrome = [
+    cookie('.site.test', 'session', 'chrome'),
+    cookie('.site.test', 'remember', 'chrome'),
+    cookie('account.site.test', 'user', 'chrome', false),
+    cookie('other.test', 'session', 'chrome'),
+  ];
+  const { jar, automatic, manual } = browserPair('site.test');
+  jar.put(cookie('.site.test', 'session', 'mixdog'));
+  assert.equal((await automatic(...chrome)).imported, 1);
+  // Chrome dropped its own session cookie and still remembers its account.
+  assert.equal((await automatic(...chrome.slice(1))).imported, 1);
+  assert.deepEqual(
+    [jar.value('.site.test', 'session'), jar.value('.site.test', 'remember'), jar.value('account.site.test', 'user')],
+    ['mixdog', undefined, undefined]
+  );
+  assert.equal(jar.value('other.test', 'session'), 'chrome', 'every other site comes in');
+
+  assert.equal((await manual(...chrome)).imported, 4);
+  assert.equal(jar.value('.site.test', 'session'), 'chrome', 'an import the user asks for takes Chrome over');
+  const renewed = chrome.map((row) => ({ ...row, value: 'chrome-2' }));
+  assert.equal((await automatic(...renewed)).imported, 4);
+  assert.equal(jar.value('.site.test', 'remember'), 'chrome-2', 'and is followed again');
+});
+
+test('a site the app was signed in on here gets the sign-in of Chrome once its own is gone', async () => {
+  const { jar, automatic } = browserPair('site.test');
+  jar.put(cookie('.site.test', 'theme', 'mixdog', false));
+  assert.equal((await automatic(cookie('.site.test', 'session', 'chrome'))).imported, 1);
+  assert.equal(jar.value('.site.test', 'session'), 'chrome');
 });
 
 test('an imported sign-in follows Chrome until the site renews it here', async () => {
@@ -240,6 +285,8 @@ function service(t, jar, source) {
     })
   );
   const brought = [];
+  const vault = new CredentialVault({ userDataDirectory: data });
+  const linkedSignIns = new LinkedSignInStore({ userDataDirectory: data });
   const importer = new BrowserProfileImportService({
     userDataDirectory: data,
     temporaryDirectory: root,
@@ -264,6 +311,7 @@ function service(t, jar, source) {
         : {}),
     }),
     onSignInsImported: (imported) => brought.push(imported),
+    signInsMadeHere: () => signInsMadeHere(vault, linkedSignIns),
   });
   const progress = [];
   const manual = () =>
@@ -277,7 +325,7 @@ function service(t, jar, source) {
       },
       (update) => progress.push(update)
     );
-  return { importer, manual, progress, data, brought };
+  return { importer, manual, progress, data, brought, vault, linkedSignIns };
 }
 
 test('one cookie the browser refuses leaves the import successful, recorded and ready for automatic runs', {
@@ -318,6 +366,30 @@ test('what an import wrote is remembered, sealed, across runs of the service and
 
   await importer.clearImportedData();
   assert.throws(() => readFileSync(marksFile), { code: 'ENOENT' });
+});
+
+test('an automatic import leaves out the sites a saved login or a linked account signed in on here', {
+  skip: !isWindows,
+}, async (t) => {
+  const jar = fakeJar();
+  const source = { cookies: [] };
+  const { importer, vault, linkedSignIns } = service(t, jar, source);
+  const saved = (site) =>
+    vault.upsert({ origin: `https://${site}`, username: 'user', password: 'sample', source: 'manual' });
+  await saved('accounts.used.test');
+  await vault.markUsed((await vault.list())[0].id);
+  await saved('unused.test');
+  await linkedSignIns.record({ site: 'app.linked.test', redirectHost: '', provider: 'google.com', identity: '' });
+  const sites = ['used.test', 'linked.test', 'google.com', 'unused.test'];
+  for (const site of sites) jar.put(cookie(`.${site}`, 'session', 'mixdog'));
+  source.cookies = sites.map((site) => cookie(`.${site}`, 'remember', 'chrome'));
+
+  assert.deepEqual(await importer.runAutomaticCookieImport('Default'), { state: 'imported', count: 2 });
+  assert.deepEqual(
+    sites.map((site) => jar.value(`.${site}`, 'remember')),
+    [undefined, undefined, 'chrome', 'chrome'],
+    'a login that was only saved, and the provider itself, are no sign-in on the site'
+  );
 });
 
 test('an automatic import that left a changed site alone runs again on the same Chrome data', {

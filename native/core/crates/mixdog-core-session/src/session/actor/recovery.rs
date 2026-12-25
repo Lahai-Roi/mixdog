@@ -2,6 +2,8 @@
 
 use super::*;
 
+const RECOVERY_LEFT_OUT: &str = "Restoring the unfinished answer kept stopping the app, so it was set aside and is not shown here.";
+
 /// The end a crashed turn that stores its end as a record is closed with: the end its messages state, newest first
 /// (what it left, then its own stored messages `own`), which no reader shows from a message of such a turn. `None`
 /// when none states one.
@@ -55,8 +57,12 @@ impl SessionActor {
     }
 
     /// Open-time recovery: a run without a terminal record is interrupted, and so are its
-    /// approvals (P §5.2, §8.2; Codex daemon recovery).
+    /// approvals (P §5.2, §8.2; Codex daemon recovery). A damaged log takes none of it: its runs and their drafts, those of runs
+    /// its lost records name among them, are what its repair closes them with.
     pub(super) fn recover(&mut self) {
+        if self.acked.damaged {
+            return;
+        }
         let at = self.deps.clock.now_ms();
         let approvals: Vec<(String, String)> = self.acked.approvals.iter().map(|(aid, row)| (aid.clone(), row.rid.clone())).collect();
         for (aid, rid) in approvals {
@@ -64,10 +70,13 @@ impl SessionActor {
                 self.resolve(ApprovalId(aid), &TurnId::from(rid), ApprovalResolution::Interrupted { at });
             }
         }
-        let runs: Vec<(String, super::super::turn_draft::RunDraft)> = self.acked.runs.iter().map(|(rid, draft)| (rid.clone(), draft.clone())).collect();
+        // A turn that is starting while the log is repaired is this process's own.
+        let runs: Vec<(String, super::super::turn_draft::RunDraft)> =
+            self.acked.runs.iter().filter(|(rid, _)| !self.active(&TurnId::from((*rid).clone()))).map(|(rid, draft)| (rid.clone(), draft.clone())).collect();
         // A draft whose run ended (a kill between the end record and the draft's removal) goes.
-        self.draft_push(super::super::turn_draft::DraftWrite::Sweep { open: runs.iter().map(|(rid, _)| rid.clone()).collect() }, None);
-        if runs.is_empty() {
+        self.draft_push(super::super::turn_draft::DraftWrite::Sweep { open: self.acked.runs.keys().cloned().collect() }, None);
+        // Runs left out are closed as they stand ([`Self::recovery_ended`]).
+        if runs.is_empty() || matches!(self.recovery, Recovery::LeftOut(_)) {
             return;
         }
         // What each run leaves is read from the model context (`replayCheckpoint`); no turn starts before it is
@@ -118,10 +127,10 @@ impl SessionActor {
                 }
                 let readable = match &context {
                     Ok(context) => Some(context.clone()),
-                    // No later open reads a damaged context either, and a sealed reply is stored without it.
-                    Err(CoreError::StoreDamaged { .. }) if sealed => Some(Vec::new()),
+                    // No later open reads a damaged context either: what the run left is stored without it.
+                    Err(CoreError::StoreDamaged { .. }) => Some(Vec::new()),
                     Err(error) => {
-                        tracing::error!("session {}: the crashed turn {rid} was not finalized, its model context is unreadable: {error:?}", thread.as_str());
+                        tracing::error!("session {}: the model context the crashed turn {rid} is finalized on was not read: {error:?}", thread.as_str());
                         None
                     }
                 };
@@ -130,10 +139,15 @@ impl SessionActor {
                     let host = runs_host.clone();
                     lanes.cpu.submit(&CancellationToken::new(), move |_| host.crashed(run)).ok()
                 });
-                // An unreadable partial stream closes before new work. A seal is a finished answer, not a partial stream.
                 match crashed {
                     Some(job) => match job.await {
-                        Ok(rows) => ended.push(ended_with(rows)),
+                        Ok(mut rows) => {
+                            // A context that was not read is not replaced by the end of it.
+                            if context.is_err() {
+                                rows.context = None;
+                            }
+                            ended.push(ended_with(rows))
+                        }
                         Err(error) => {
                             tracing::error!("session {}: finalizing the crashed turn {rid} failed: {error:?}", thread.as_str());
                             if started || sealed {
@@ -142,7 +156,8 @@ impl SessionActor {
                             }
                         }
                     },
-                    None if sealed || (started && context.is_ok()) => {
+                    // The draft holds output of the run: it is left as it is for an open that can finalize it.
+                    None if sealed || started => {
                         tracing::error!("session {}: the crashed turn {rid} needs another open to recover its draft", thread.as_str());
                         let _ = jobs.send(JobDone::RecoveryUnavailable);
                         return;
@@ -152,6 +167,109 @@ impl SessionActor {
             }
             let _ = jobs.send(JobDone::Recovered(ended));
         }));
+    }
+
+    /// Has the damaged log of the thread repaired for a person who sends to it, and answers `tx` once it takes writes: the
+    /// notice behind its rows says that a message does this.
+    pub(super) fn repair(&mut self, tx: oneshot::Sender<Result<(), CoreError>>) {
+        if self.acked.damage.is_none() {
+            let _ = tx.send(Ok(()));
+            return;
+        }
+        self.repairing = Some(Repairing { tx, records: None });
+    }
+
+    /// Hands the repair a message waits for to the durability task once every record accepted before it was refused by the damaged
+    /// log: one still on its way would be written to the repaired log ahead of the recovery.
+    pub(super) fn ask_repair(&mut self) {
+        let waits = self.repairing.as_ref().is_some_and(|repairing| repairing.records.is_none());
+        let Some(damage) = self.acked.damage.filter(|_| waits && self.outbox.settled()) else { return };
+        // What the provider's continuation and an external agent's session hold of the damaged turns goes with them.
+        let kept = [PROVIDER_STATE, crate::session::turn_ops::AGENT_SESSION];
+        let change = HeaderChange {
+            set: [("repairedAt".to_owned(), json!(self.deps.clock.now_ms())), ("repairCutOrdinal".to_owned(), json!(damage.ordinal))].into_iter().collect(),
+            unset: kept.into_iter().filter(|key| self.projected.header.contains_key(*key)).map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        // The rewind says to every reader that keeps rows by the history's revision that those from the damage on are gone.
+        let records = vec![
+            Record::Meta(MetaRecord { op: None, change: Slot::Inline(change) }),
+            Record::Rewind(RewindRecord { to_ordinal: damage.ordinal, reason: RewindReason::Rewind, op: None }),
+        ];
+        if self.ch.dur_tx.try_send(ToDurability::Repair { damage, records: records.clone() }).is_err() {
+            self.repaired(Err(CoreError::BarrierFailed { scope: "thread".into(), io_kind: "queueFull".into() }));
+            return;
+        }
+        if let Some(repairing) = &mut self.repairing {
+            repairing.records = Some(records);
+        }
+    }
+
+    pub(super) fn repaired(&mut self, result: Result<super::super::seams::Repaired, CoreError>) {
+        let Some(Repairing { tx, records }) = self.repairing.take() else { return };
+        let answer = result.map(|repaired| self.take_repair(repaired, records.unwrap_or_default()));
+        if let Err(error) = &answer {
+            tracing::warn!("session {}: its damaged log was not repaired: {error:?}", self.id.as_str());
+        }
+        let _ = tx.send(answer);
+    }
+
+    /// The log ends before its damage and holds `records` behind that: the thread stands where the log does, and the turns the
+    /// damage cut off are recovered as an open recovers them, before the next request is taken.
+    fn take_repair(&mut self, repaired: super::super::seams::Repaired, records: Vec<Record>) {
+        let Some(damage) = self.acked.damage.take() else { return };
+        let cut = damage.ordinal;
+        self.acked.damaged = false;
+        self.cell.repairable.store(false, SeqCst);
+        // Records the damaged log refused go again now that it takes them.
+        self.save_failure = Arc::from("");
+        self.retry_due |= self.outbox.awaits_retry();
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+        self.transcript_rewritten = true;
+        self.forget_transcript();
+
+        let gone = |row: &super::super::state::WindowItem| row.ordinal.is_some_and(|ordinal| ordinal >= cut);
+        let first = self.acked.window.iter().position(gone).unwrap_or(self.acked.window.len());
+        let mut notes = vec![self.history_reset(HistoryResetReason::Rewind, self.before_rewind(first))];
+        // Rows held unsaved stay: a client drops them with the damaged ones, and is told them again.
+        notes.extend(self.acked.window.iter().skip(first).filter(|row| !gone(row)).map(|row| {
+            let item = (*row.item).clone();
+            Note::new(
+                "item/completed",
+                &ItemNotificationParams { thread_id: self.id.clone(), turn_id: TurnId::from(""), item, room_view: None, texts: Vec::new() },
+            )
+        }));
+        self.acked.window.retain(|row| !gone(row));
+        self.acked.hidden_prompt.take_if(|(_, ordinal)| *ordinal >= cut);
+        self.acked.history_rev += 1;
+        self.rebase_cut = Some(self.rebase_cut.map_or(cut, |held| held.min(cut)));
+        self.tail.retain(|unit| unit.ordinal < cut);
+        self.unit_jobs.retain(|job| !matches!(job, units::UnitJob::Unit(unit) if unit.ordinal >= cut));
+
+        // The ordinals from the damage on are given again, to these records first.
+        let end = repaired.ordinals.last().map_or(cut, |last| last + 1);
+        (self.acked_end, self.tail_next) = (end, end);
+        for (record, ordinal) in records.into_iter().zip(repaired.ordinals) {
+            let change = Change::Record { record: Arc::new(record), display: Display::None };
+            if matches!(&change, Change::Record { record, .. } if matches!(&**record, Record::Meta(_))) {
+                self.acked.apply(&change, Some(ordinal));
+            }
+            self.stored(&change, Vec::new(), ordinal);
+        }
+        for (ordinal, approval) in repaired.approvals {
+            self.acked.apply(&Change::Record { record: Arc::new(Record::Approval(approval)), display: Display::None }, Some(ordinal));
+        }
+        for (rid, draft) in repaired.drafts {
+            if let Some(run) = self.acked.runs.get_mut(&rid) {
+                run.restore(draft);
+            }
+        }
+        self.rebuild_projected();
+        self.publish_live_header();
+        self.refresh_surface();
+        self.publish(notes);
+        self.recompute_prompts(true);
+        self.recover();
     }
 
     /// The crashed runs end: what each left is committed, then its end (`recoverTurnCheckpoint`: the record names
@@ -285,8 +403,23 @@ impl SessionActor {
             if !self.projected.runs.is_empty() {
                 self.turn_loop = super::super::turn_loop::kept(&self.projected.header, self.projected.window.iter().map(|row| row.item.as_ref()));
             }
+            let left_out = match std::mem::take(&mut self.recovery) {
+                Recovery::LeftOut(mark) => Some((mark, self.projected.runs.keys().cloned().collect::<Vec<_>>().join(" "))),
+                Recovery::Run { .. } => None,
+            };
             self.close_unfinalized();
             self.write_closing_stored();
+            if let Some((mark, runs)) = left_out {
+                self.notice_coded_once(&runs, RECOVERY_LEFT_OUT, "warn", mixdog_agent::env::NoticePayload::new("recovery-left-out"));
+                let (written, durable) = oneshot::channel();
+                let jobs = self.jobs_tx.clone();
+                tokio::spawn(async move {
+                    if matches!(durable.await, Ok(Ok(()))) {
+                        let _ = jobs.send(JobDone::LeftOutEnded(mark));
+                    }
+                });
+                self.outbox.push(None, Change::Barrier, Vec::new(), vec![Effect::ItemAck(written)]);
+            }
             // The crashed runs are finalized: an owed Stop outcome is finished, never its work run.
             self.recover_stops();
             // Resume or abandon any durable in-flight undo from disk evidence before normal work resumes.
@@ -322,6 +455,9 @@ impl SessionActor {
             if !hold_uncertain.is_empty() {
                 self.write_queue_updates(hold_uncertain, false);
             }
+        } else {
+            // The recovery behind a repair of the log ([`Self::take_repair`]): what it did not finalize ends here.
+            self.close_unfinalized();
         }
         self.receipts_due();
     }
@@ -380,10 +516,14 @@ impl SessionActor {
     /// The crashed runs this open did not finalize (their context unreadable, their finalization or the recovery's save failed)
     /// end where the log stands, their drafts given up: no run of this process is any of them, and no later open finalizes
     /// them behind what the session writes after. Each close is accepted ahead of anything the session takes next; one a
-    /// failed save holds is written again before it. A sealed reply is never given up: its run is still open here only where
-    /// the log takes no write, and the open after its repair stores it.
+    /// failed save holds is written again before it. A log that takes no write until its repair keeps its runs open and their
+    /// drafts: the open after the repair finalizes them. A sealed reply is never given up.
     fn close_unfinalized(&mut self) {
-        let open: Vec<String> = self.projected.runs.iter().filter(|(_, draft)| draft.sealed.is_none()).map(|(rid, _)| rid.clone()).collect();
+        if self.acked.damaged || &*self.save_failure == super::super::seams::BarrierError::STORE_DAMAGED {
+            return;
+        }
+        let given_up = |(rid, draft): &(&String, &super::super::turn_draft::RunDraft)| draft.sealed.is_none() && !self.active(&TurnId::from((*rid).clone()));
+        let open: Vec<String> = self.projected.runs.iter().filter(given_up).map(|(rid, _)| rid.clone()).collect();
         // What a run given up saved of the provider continuation may cover output only its draft held.
         if !open.is_empty()
             && let Some(reset) = self.provider_state_change(None)

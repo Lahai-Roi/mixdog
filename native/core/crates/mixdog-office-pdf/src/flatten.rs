@@ -10,7 +10,7 @@ use mixdog_pdf::{Obj, Ref};
 
 use crate::content_ops::{PageInk, Wrapped, form_error, plain};
 use crate::document::AnalysisError;
-use crate::forms::{Field, FieldKind, PdfForm, Widget, button_value, field_name, widget_rectangle, widgets_of};
+use crate::forms::{Field, FieldKind, PdfForm, Widget, button_value, field_name, inherited, widget_rectangle, widgets_of};
 
 /// The page a widget is on: the one its `P` names, else the one whose annotations list it.
 fn widget_page(document: &PdfDocument, widget: &Widget) -> Result<Ref, AnalysisError> {
@@ -30,8 +30,8 @@ fn widget_page(document: &PdfDocument, widget: &Widget) -> Result<Ref, AnalysisE
 }
 
 /// The appearance stream a widget shows now: its normal appearance, and for a check box or a radio button the stream of
-/// the state the field is in (`Off` when it has none).
-fn widget_appearance(store: &ObjectStore, field: &Field, widget: &Widget) -> Result<Ref, AnalysisError> {
+/// the state the field is in (`Off` when it has none). A signature field nobody signed may have none.
+fn widget_appearance(store: &ObjectStore, field: &Field, widget: &Widget) -> Result<Option<Ref>, AnalysisError> {
     let normal = match store.lookup(&widget.dict, "AP") {
         Some(Obj::Dict(ap)) => ap.get_raw("N").cloned(),
         _ => None,
@@ -45,9 +45,15 @@ fn widget_appearance(store: &ObjectStore, field: &Field, widget: &Widget) -> Res
         None => None,
     };
     match chosen {
-        Some(Obj::Ref(reference)) => Ok(reference),
+        Some(Obj::Ref(reference)) => Ok(Some(reference)),
+        None | Some(Obj::Null) if field.kind == FieldKind::Signature => Ok(None),
         _ => Err(plain(format!("Failed to extract appearance ref for: {}", field_name(store, field.reference)))),
     }
+}
+
+/// Whether somebody signed the signature field `field`.
+fn is_signed(store: &ObjectStore, field: &Field) -> bool {
+    field.kind == FieldKind::Signature && inherited(store, field.reference, "V").is_some_and(|value| !matches!(store.resolve(&value), None | Some(Obj::Null)))
 }
 
 /// Takes `target` out of the array under `key` of `owner` (the array object itself when the entry is a reference to
@@ -126,15 +132,35 @@ pub(crate) fn flatten_form(form: &mut PdfForm, document: &mut PdfDocument, wrapp
     let mut rng = mixdog_pdf::embed::SuffixRng::default();
     for field in form.fields(document).map_err(form_error)? {
         let widgets = widgets_of(document.store(), field.reference).map_err(form_error)?;
+        if is_signed(document.store(), &field) {
+            let mut visible = false;
+            for widget in &widgets {
+                let has_area = widget_rectangle(document.store(), widget).is_ok_and(|rectangle| rectangle.width != 0.0 && rectangle.height != 0.0);
+                visible |= has_area && widget_appearance(document.store(), &field, widget)?.is_some();
+            }
+            if !visible {
+                return Err(plain(format!(
+                    "The document is signed and the signature {} shows nothing on a page, so flattening would remove it without a trace; the document was left as it is",
+                    field_name(document.store(), field.reference)
+                )));
+            }
+        }
         let mut pages: Vec<Ref> = Vec::new();
         let mut appearances: Vec<(Ref, Ref)> = Vec::new();
         for widget in &widgets {
-            let page = widget_page(document, widget)?;
             let appearance = widget_appearance(document.store(), &field, widget)?;
-            appearances.push((page, appearance));
+            let page = match (widget_page(document, widget), appearance) {
+                (Ok(page), _) => page,
+                (Err(_), None) => continue,
+                (Err(error), Some(_)) => return Err(error),
+            };
             if !pages.contains(&page) {
                 pages.push(page);
             }
+            let Some(appearance) = appearance else {
+                continue;
+            };
+            appearances.push((page, appearance));
             let rectangle = widget_rectangle(document.store(), widget).map_err(form_error)?;
             let mut ink = PageInk::new(document, page);
             let name = ink.xobject(&mut rng, "FlatWidget", appearance);

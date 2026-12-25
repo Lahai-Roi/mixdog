@@ -277,6 +277,13 @@ function ClaimBody({ claim, error }: { claim: ReturnType<typeof useClaimQueue>[n
       <p className="conn-note">
         {t('If you allow it, this device can use everything on this PC, including files, terminals and agents.')}
       </p>
+      {claim.approvalUnconfirmed && (
+        <p className="conn-note">
+          {t(
+            'This device may already be connected. If you deny it, it loses access to this PC, even if it was connected before.'
+          )}
+        </p>
+      )}
       {error && <ErrorNotice error={error} />}
     </div>
   );
@@ -297,6 +304,8 @@ export function ConnectDeviceDialog({
   const [allowed, setAllowed] = useState<{ name: string; type: string } | null>(null);
   const [answering, setAnswering] = useState(false);
   const [answerError, setAnswerError] = useState<{ claimId: string; reason: string } | null>(null);
+  /** The device whose request the host no longer held when it was answered here. */
+  const [closedName, setClosedName] = useState('');
   const answeringRef = useRef(false);
   const claim = useClaimQueue()[0];
 
@@ -313,10 +322,12 @@ export function ConnectDeviceDialog({
     answeringRef.current = true;
     setAnswering(true);
     setAnswerError(null);
+    setClosedName('');
     try {
       const handled = await resolveClaim(claim, approved);
       const shown = claimDisplay(claim);
       setAllowed(handled && approved ? { name: shown.name, type: shown.kindText } : null);
+      if (!handled) setClosedName(shown.name);
     } catch (reason) {
       setAnswerError({ claimId: claim.claimId, reason: errorMessage(reason) });
     } finally {
@@ -325,6 +336,14 @@ export function ConnectDeviceDialog({
     }
   };
 
+  const closedNote = closedName && (
+    <p className="conn-note" role="status">
+      {t(
+        'The request from {{name}} was already closed, so your answer had no effect. Check the device list to see whether it is connected.',
+        { name: closedName }
+      )}
+    </p>
+  );
   const close = (
     <button type="button" className="conn-btn" onClick={onClose}>
       {t('Close')}
@@ -337,7 +356,12 @@ export function ConnectDeviceDialog({
         description={t('Allow only if you made the request.')}
         role="alertdialog"
         viewKey="claim"
-        onEscape={() => void answer(false)}
+        // After an Allow whose fate is open, a no would take back access the device may have: that is Deny's alone.
+        onEscape={() => {
+          if (answering) return;
+          if (claim.approvalUnconfirmed || answerError?.claimId === claim.claimId) onClose();
+          else void answer(false);
+        }}
         scrimCloses={false}
         footer={
           <>
@@ -356,6 +380,7 @@ export function ConnectDeviceDialog({
           </>
         }
       >
+        {closedNote}
         <ClaimBody claim={claim} error={answerError?.claimId === claim.claimId ? answerError.reason : ''} />
       </ConnDialog>
     );
@@ -403,6 +428,7 @@ export function ConnectDeviceDialog({
         </>
       }
     >
+      {closedNote}
       <ConnectBody api={api} info={info} segment={segment} setSegment={setSegment} pair={pair} />
     </ConnDialog>
   );

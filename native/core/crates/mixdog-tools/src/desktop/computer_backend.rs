@@ -36,7 +36,6 @@ use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::computer_abort::RestorePoints;
 use super::computer_authority;
 pub use super::computer_authority::Authority;
 use super::computer_budget::CommandBudget;
@@ -136,6 +135,8 @@ pub struct ComputerShared {
     pub delta: Arc<DeltaStore>,
     /// The pointer holds of the sessions' foreground commands; `None` where no overlay shows the agent's arrow.
     pub pointer_hold: Option<Arc<PointerHold>>,
+    /// The fields a secret was typed into, whose value the helpers show to no session.
+    pub secret_fields: Arc<SecretFields>,
     /// The core's blob store, which the pixels of a display are read from; `None` where none is attached, and a capture of a screen
     /// answers that it is unavailable.
     pub blobs: Option<Arc<dyn ComputerBlobs>>,
@@ -153,7 +154,34 @@ impl Default for ComputerShared {
             in_flight: Arc::default(),
             delta: Arc::default(),
             pointer_hold: None,
+            secret_fields: Arc::default(),
             blobs: None,
+        }
+    }
+}
+
+/// The fields a secret was typed into, by the key the helper gave each; the secret itself is not in them. They are the pool's: every
+/// session can look at the window, and a session's helpers come and go while the field goes on holding the secret. A field is never
+/// taken out, since nothing it shows later tells that the secret is gone from it (an undo brings it back).
+#[derive(Default)]
+pub struct SecretFields(Mutex<Vec<String>>);
+
+impl SecretFields {
+    /// Keeps the key of the field a secret is about to go into, from the reply that names it (`secret_field`).
+    pub(super) fn learn(&self, reply: &Map<String, Value>) -> Option<String> {
+        let field = reply.get("secret_field").and_then(Value::as_str)?;
+        let mut fields = locked(&self.0);
+        if !fields.iter().any(|known| known == field) {
+            fields.push(field.to_owned());
+        }
+        Some(field.to_owned())
+    }
+
+    /// Names the fields to the helper that serves `command`, which shows none of their values.
+    pub(super) fn hide_from(&self, command: &mut Map<String, Value>) {
+        let fields = locked(&self.0);
+        if !fields.is_empty() {
+            command.insert("secret_fields".into(), json!(*fields));
         }
     }
 }
@@ -234,8 +262,6 @@ pub struct ProcessComputerBackend {
     pub(super) shared: ComputerShared,
     /// The frames this backend's captures issued, which frame-bound coordinates are mapped through.
     pub(super) frames: FrameStore,
-    /// What an `--abort-cleanup` run restores the pointer and focus to.
-    restore_points: Mutex<RestorePoints>,
     /// Wakes `watch_for_death`: a helper's output ended, or the backend is dropped.
     gone: Arc<tokio::sync::Notify>,
     /// Consecutive helper replies that said the input observer does not answer (`monitor_unresponsive`).
@@ -356,7 +382,6 @@ impl ProcessComputerBackend {
             marker: computer_env::new_marker(),
             shared: ComputerShared::default(),
             frames: FrameStore::default(),
-            restore_points: Mutex::default(),
             gone: Arc::default(),
             unresponsive: AtomicU32::new(0),
             cleaning: Arc::default(),

@@ -299,6 +299,8 @@ pub struct TurnOutcome {
     pub stalled: bool,
     /// The turn ended in [`crate::run::AgentError::CompactFailed`].
     pub compact_failed: bool,
+    /// Why a turn that is not `done` ended, as the caller of a turn it runs itself reads it ([`TurnError::message`]).
+    pub error: Option<String>,
     /// A later turn starts from the session's queue unasked: a follow-up queued behind this turn that it did not take as
     /// steering runs next. A queue left with only what waits for a decision (a slash command, a held prompt) starts none.
     pub queued: bool,

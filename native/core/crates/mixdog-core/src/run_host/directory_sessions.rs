@@ -136,8 +136,8 @@ impl DirectorySessions {
                 Mark::Restore
             };
             let changed = self.directory.mark_archived(session_id, &header, mark).await.map_err(port)?;
-            if changed && !on && !mixdog_store::agent_mode::agent_id_of_home_session(session_id).is_empty() {
-                self.directory.publish_restored_row(&ThreadId::from(session_id)).await;
+            if changed && !on {
+                self.home_restored(session_id).await;
             }
             return Ok(());
         }
@@ -148,7 +148,17 @@ impl DirectorySessions {
             let now = self.directory.deps().clock.now_ms();
             self.patch(session_id, Map::from_iter([(key.to_owned(), json!(now))])).await
         } else {
-            self.patch_unset(session_id, Map::new(), vec![key.to_owned()]).await
+            self.patch_unset(session_id, Map::new(), vec![key.to_owned()]).await?;
+            self.home_restored(session_id).await;
+            Ok(())
+        }
+    }
+
+    /// A mark of a bot's home was cleared: its row as it is now is on the app feed before the call answers. A restore clears two, the
+    /// archive's first, so the row sent for that one still names the bot deleted.
+    async fn home_restored(&self, session_id: &str) {
+        if !mixdog_store::agent_mode::agent_id_of_home_session(session_id).is_empty() {
+            self.directory.publish_restored_row(&ThreadId::from(session_id)).await;
         }
     }
 }

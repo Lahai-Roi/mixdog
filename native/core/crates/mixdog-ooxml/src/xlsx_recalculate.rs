@@ -105,8 +105,10 @@ fn formula_of(record: &CellRecord) -> Option<&str> {
     record.formula.as_ref().map(|info| info.formula.as_str()).filter(|formula| !formula.is_empty())
 }
 
-fn literal_of(value: &CellValue) -> Cell {
-    match value {
+fn literal_of(record: &CellRecord) -> Cell {
+    match &record.value {
+        // A cell without a value is there for its format: it is empty, not an empty text.
+        CellValue::Text(text) if text.is_empty() && !record.text_type => Cell::Null,
         CellValue::Text(text) => Cell::Text(text.clone()),
         CellValue::Number(number) => Cell::Number(*number),
         CellValue::Bool(flag) => Cell::Bool(*flag),
@@ -126,7 +128,7 @@ fn load_workbook_grid(zip: &Package) -> Result<(Vec<SheetPart>, HashMap<String, 
         let shared_failures = expand_shared_formulas(&xml, &mut records)?;
         let cells = records
             .iter()
-            .map(|record| (record.reference.clone(), GridCell { value: literal_of(&record.value), formula: formula_of(record).map(str::to_owned) }))
+            .map(|record| (record.reference.clone(), GridCell { value: literal_of(record), formula: formula_of(record).map(str::to_owned) }))
             .collect();
         grid.insert(js_to_lowercase(&sheet.name), cells);
         formula_count += records.iter().filter(|record| formula_of(record).is_some()).count();
@@ -440,8 +442,8 @@ pub fn recalculate_portable_workbook<P: WriteProof>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_cell_is_null_so_counta_and_isblank_distinguish_empty_text() {
+    /// A workbook of one sheet with these rows.
+    fn package_of(rows: &str) -> Package {
         let mut package = Package::new();
         package.set(
             "xl/workbook.xml",
@@ -451,18 +453,35 @@ mod tests {
             "xl/_rels/workbook.xml.rels",
             r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         );
-        package.set(
-            "xl/worksheets/sheet1.xml",
-            concat!(
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-                r#"<row r="1"><c r="B1"><f>""</f><v></v></c><c r="C1"><f>COUNTA(B1)</f><v></v></c></row>"#,
-                r#"<row r="2"><c r="C2"><f>COUNTA(A1)</f><v></v></c></row>"#,
-                r#"<row r="3"><c r="C3"><f>COUNTBLANK(B1)</f><v></v></c></row>"#,
-                r#"<row r="4"><c r="C4"><f>ISBLANK(A1)</f><v></v></c></row>"#,
-                r#"<row r="5"><c r="C5"><f>ISBLANK(B1)</f><v></v></c></row>"#,
-                r#"</sheetData></worksheet>"#,
-            ),
-        );
+        let sheet = format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#);
+        package.set("xl/worksheets/sheet1.xml", sheet);
+        package
+    }
+
+    #[test]
+    fn a_cell_there_for_its_format_alone_is_empty() {
+        let mut package = package_of(concat!(
+            r#"<row r="1"><c r="A1" s="1"/><c r="C1"><f>A1=0</f></c><c r="D1"><f>A1&gt;0</f></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>A1=""</f></c><c r="D2"><f>COUNTIF(A1:A2,"&lt;&gt;")</f></c></row>"#,
+            r#"<row r="3"><c r="C3"><f>IF(0="",1,2)</f></c><c r="D3"><f>A1</f></c></row>"#,
+        ));
+        let report = recalculate_engine_package(&mut package).expect("recalculate");
+        assert_eq!(report["status"], "success", "{report}");
+        let records = cell_records(&package.text("xl/worksheets/sheet1.xml"), &[], None);
+        let value_of = |cell: &str| records.iter().find(|r| r.reference == cell).expect(cell).value.clone();
+        assert_eq!(["C1", "C2", "D1"].map(value_of), [CellValue::Bool(true), CellValue::Bool(true), CellValue::Bool(false)]);
+        assert_eq!(["C3", "D2", "D3"].map(value_of), [CellValue::Number(2.0), CellValue::Number(0.0), CellValue::Number(0.0)]);
+    }
+
+    #[test]
+    fn missing_cell_is_null_so_counta_and_isblank_distinguish_empty_text() {
+        let mut package = package_of(concat!(
+            r#"<row r="1"><c r="B1"><f>""</f><v></v></c><c r="C1"><f>COUNTA(B1)</f><v></v></c></row>"#,
+            r#"<row r="2"><c r="C2"><f>COUNTA(A1)</f><v></v></c></row>"#,
+            r#"<row r="3"><c r="C3"><f>COUNTBLANK(B1)</f><v></v></c></row>"#,
+            r#"<row r="4"><c r="C4"><f>ISBLANK(A1)</f><v></v></c></row>"#,
+            r#"<row r="5"><c r="C5"><f>ISBLANK(B1)</f><v></v></c></row>"#,
+        ));
         let report = recalculate_engine_package(&mut package).expect("recalculate");
         assert_eq!(report["status"], "success", "{report}");
         let records = cell_records(&package.text("xl/worksheets/sheet1.xml"), &[], None);

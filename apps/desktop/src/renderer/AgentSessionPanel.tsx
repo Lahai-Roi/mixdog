@@ -2,7 +2,7 @@
 // beside its chat from the Agents window (streaming, tool rows, its question
 // cards and composer), under the dock's shared header row.
 import type React from 'react';
-import { useRef } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { PanelTop } from 'lucide-react';
 import { composerScopeHasContent } from './composer-draft';
 import { t } from './i18n';
@@ -11,7 +11,7 @@ import { sessionTabGlyph } from './WorkspaceTabStrip';
 import { DockHeaderRow } from './pane-dock-chrome';
 import { DesktopLoadingSurface } from './RendererRecovery';
 import { PanePresentationContext, useShownPresentation } from './pane-presentation';
-import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
+import { defaultSessionLaneStore, type useSessionLane } from './session-lane-store';
 import type { AgentSessionPanelTarget } from './session-side-surface-policy';
 import { SurfaceActiveContext, useSurfaceActive } from './surface-activity';
 import { ReaderPlaceScope } from './transcript-list-reader-place';
@@ -31,11 +31,29 @@ export function useHeldSessionLane(
   store = defaultSessionLaneStore,
   retained?: Map<string, HeldLane>
 ): HeldLane | null {
-  const lane = useSessionLane(sessionId, store);
   const own = useRef(new Map<string, HeldLane>());
   const kept = retained ?? own.current;
-  if (lane) kept.set(sessionId, lane);
-  return !lane && sessionId ? (kept.get(sessionId) ?? null) : null;
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!sessionId) return () => {};
+      return store.subscribe(sessionId, () => {
+        const lane = store.get(sessionId);
+        if (lane) kept.set(sessionId, lane);
+        listener();
+      });
+    },
+    [kept, sessionId, store]
+  );
+  const getSnapshot = useCallback((): HeldLane | null => {
+    if (!sessionId) return null;
+    const lane = store.get(sessionId);
+    if (lane) {
+      kept.set(sessionId, lane);
+      return null;
+    }
+    return kept.get(sessionId) ?? null;
+  }, [kept, sessionId, store]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function AgentSessionPanel({

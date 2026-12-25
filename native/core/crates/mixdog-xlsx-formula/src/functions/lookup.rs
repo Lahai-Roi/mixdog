@@ -204,8 +204,11 @@ fn eval_lookup(a: &[V]) -> Result<V, Failure> {
     let values = flatten(&[y]);
     let targets = if is_truthy(&z) { flatten(&[z]) } else { values.clone() };
     let mut result = V::Error(E::Na);
+    if matches!(x, V::Null) {
+        return Ok(result);
+    }
     let numeric = matches!(x, V::Number(_));
-    for (i, v) in values.iter().enumerate() {
+    for (i, v) in values.iter().enumerate().filter(|(_, v)| is_defined(v)) {
         if js_strict_equals(v, &x) {
             return Ok(targets.get(i).cloned().unwrap_or(V::Undefined));
         } else if (numeric && less_equal(v, &x)) || (v.is_text() && locale_less(v, &x)) {
@@ -221,7 +224,7 @@ fn eval_vlookup_hlookup(name: &str, a: &[V]) -> Result<V, Failure> {
     let y = arg(a, 1);
     let z = arg(a, 2);
     let table = if name == "HLOOKUP" { transpose(&y)? } else { y };
-    if !is_truthy(&table) || !is_truthy(&z) {
+    if matches!(x, V::Null) || !is_truthy(&table) || !is_truthy(&z) {
         return err(E::Na);
     }
     let range = arg(a, 3);
@@ -238,6 +241,11 @@ fn eval_vlookup_hlookup(name: &str, a: &[V]) -> Result<V, Failure> {
             return Err(Failure::thrown(format!("Cannot read properties of {} (reading '0')", to_js_string(&row))));
         }
         let row_key = lower(cell(&row, 0.0));
+        i += 1.0;
+        // An empty cell is no key, not the number 0 in the order of the keys.
+        if !is_defined(&row_key) {
+            continue;
+        }
         let value = || {
             if to_js_number(&z) < len(&row) + 1.0 { cell(&row, to_js_number(&z) - 1.0) } else { V::Error(E::Ref) }
         };
@@ -250,7 +258,6 @@ fn eval_vlookup_hlookup(name: &str, a: &[V]) -> Result<V, Failure> {
         if numeric && less(&x, &row_key) {
             exact = true
         }
-        i += 1.0;
     }
     Ok(result)
 }
@@ -271,7 +278,7 @@ fn eval_match_lookup(a: &[V]) -> Result<V, Failure> {
     let values = flatten(&[y]);
     let mut best = V::Undefined;
     let mut found = None;
-    for (i, v) in values.iter().enumerate() {
+    for (i, v) in values.iter().enumerate().filter(|(_, v)| is_defined(v)) {
         if k == 0.0 {
             if (x.is_text() && v.is_text()) && (matches!(x, V::Utf16(_)) || matches!(v, V::Utf16(_))) {
                 if raw_match(&x.text_units().unwrap(), &v.text_units().unwrap())? {
@@ -529,12 +536,16 @@ fn eval_sort(a: &[V]) -> Result<V, Failure> {
     };
     let matrix = fill_matrix(&x)?;
     let matrix = if col { transpose(&matrix)? } else { matrix };
-    let V::Array(mut rows) = matrix else {
+    let V::Array(rows) = matrix else {
         return Ok(matrix);
     };
     if !(i >= 1.0 && rows.first().is_some_and(|r| i <= len(r))) {
         return err(E::Value);
     }
+    // Excel puts the empty keys last in either order.
+    let empty_key = |at: usize| matches!(if col { cell(&cell(&x, i - 1.0), at as f64) } else { cell(&cell(&x, at as f64), i - 1.0) }, V::Null);
+    let (last, rows): (Vec<_>, Vec<_>) = rows.into_iter().enumerate().partition(|(at, _)| empty_key(*at));
+    let mut rows: Vec<V> = rows.into_iter().map(|(_, row)| row).collect();
     // The source returns +1 for equal/incomparable keys, never 0.
     // Preserve that comparator and V8's comparison order (including ties)
     // instead of requiring Rust sort's strict weak ordering.
@@ -544,6 +555,7 @@ fn eval_sort(a: &[V]) -> Result<V, Failure> {
         let before = if order == 1.0 { less(&a, &b) } else { less(&b, &a) };
         if before { -1.0 } else { 1.0 }
     });
+    rows.extend(last.into_iter().map(|(_, row)| row));
     if col { transpose(&V::Array(rows)) } else { Ok(V::Array(rows)) }
 }
 fn run(name: &str, a: &[V]) -> Result<V, Failure> {

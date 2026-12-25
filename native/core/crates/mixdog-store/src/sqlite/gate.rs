@@ -859,6 +859,14 @@ impl Gate {
         (self.pool.clone(), self.sender.clone())
     }
 
+    pub(super) fn read_lane(&self) -> InteractiveIo {
+        self.pool.lane
+    }
+
+    pub(super) fn send_raw(&self, cmd: Command) -> Result<(), DbError> {
+        self.sender.send(cmd).map_err(|_| DbError::Stopped)
+    }
+
     /// The repairs' turn order, for the writer.
     pub(super) fn ranks(&self) -> Ranks {
         Ranks(self.recovery.clone())

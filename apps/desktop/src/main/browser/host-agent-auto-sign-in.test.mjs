@@ -66,6 +66,22 @@ test('a saved login auto sign-in filled is the agent’s edit of the page; a fil
   }
 });
 
+test("auto sign-in's Enter makes the page the agent's, and only once the page is still the one it was checked on", async () => {
+  const guest = {};
+  const record = { actor: 'person' };
+  const left = [];
+  const base = { state: { for: () => record }, leave: { agentActs: (page) => left.push(page) } };
+  const input = { pressKey: async (_guest, _key, _signal, beforeDispatch) => beforeDispatch() };
+  const deps = browserAutoSignInDeps(base, { credentialFill: {}, input }, () => true);
+  const changed = () => {
+    throw new Error('the page changed');
+  };
+  await assert.rejects(deps.submit(guest, undefined, changed), /the page changed/);
+  assert.deepEqual([record.actor, left], ['person', []]);
+  await deps.submit(guest, undefined, () => {});
+  assert.deepEqual([record.actor, left], ['agent', [guest]]);
+});
+
 test("auto sign-in's Enter goes through the bot's browser approval as a submit; a denial throws", async () => {
   const allowed = fixture();
   await allowed.deps.approveSubmit(allowed.guest);

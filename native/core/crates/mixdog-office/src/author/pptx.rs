@@ -9,12 +9,14 @@ use mixdog_rt::CancellationToken;
 use serde_json::{Map, Value, json};
 
 use super::pptx_session::{
-    AuthorError, land_staged_deck, release_existing_session, release_staging_target, reusable_authored_session, staging_target, swap_authored_document,
-    throw_if_authoring_cancelled,
+    AuthorError, Landing, land_staged_deck, release_existing_session, release_staging_target, reusable_authored_session, staging_target,
+    swap_authored_document, throw_if_authoring_cancelled,
 };
+use super::sidecars::Sidecars;
 use super::{
     AuthorCall, AuthorHost, HTML_FAILED_NEXT_ACTION, audit_failed, audit_next_action, failed_audit_after_render, flag_is, mark_authored_from_html,
-    opens_with_markup, pick, render_args, render_images, replaced_edits_of, requested_path, script_of, script_source, session_result, target_exists, with_mode,
+    opens_with_markup, pick, render_args, render_images, replaced_edits_of, requested_path, script_of, script_source, session_result, target_to_replace,
+    with_mode,
 };
 use crate::session::SessionHandle;
 use crate::session::mode::validate_author_mode;
@@ -231,21 +233,31 @@ async fn land_authored_deck<H: AuthorHost>(
     reusable: Option<&SessionHandle>,
     staging: &Path,
     target: &Path,
+    landing: &mut Landing,
     signal: Option<&CancellationToken>,
 ) -> Result<Landed, AuthorError> {
     let target_text = target.to_string_lossy().into_owned();
     if let Some(reusable) = reusable {
         let opened_at = host.now_iso();
-        let swapped = swap_authored_document(reusable, staging, signal, &opened_at, |request| async move { host.office_call(&request, signal).await }).await?;
-        if swapped {
+        let (staged, before) = (host.fingerprint(staging).await, landing.before.clone());
+        let swapped = swap_authored_document(reusable, staging, signal, &opened_at, |mut request| async move {
+            request["replaces"] = json!(before);
+            host.office_call(&request, signal).await
+        })
+        .await;
+        if landing.look(host, target, staged.as_deref()).await {
+            // Also when the call was cancelled meanwhile: what the session wrote last is then the deck that has to go again.
+            lock(reusable).written = staged;
+        }
+        if swapped? {
             return Ok(Landed { session: Some(reusable.clone()), reused_session: true, replaced_session: None });
         }
         release_existing_session(host, &target_text, signal).await?;
-        land_staged_deck(host, staging, target, signal).await?;
+        land_staged_deck(host, staging, target, landing, signal).await?;
         return Ok(Landed { session: None, reused_session: false, replaced_session: None });
     }
     let replaced_session = release_existing_session(host, &target_text, signal).await?;
-    land_staged_deck(host, staging, target, signal).await?;
+    land_staged_deck(host, staging, target, landing, signal).await?;
     Ok(Landed { session: None, reused_session: false, replaced_session })
 }
 
@@ -407,13 +419,10 @@ async fn authoring_session_state<H: AuthorHost>(
     target: &str,
     mode: &str,
     args: &Value,
-    from_source: bool,
 ) -> Result<(Option<SessionHandle>, Option<Value>), AuthorError> {
     let reusable = reusable_authored_session(host, target, mode);
     let existing = host.session_for_document(target);
-    if reusable.is_none() && existing.is_none() && !from_source && host.exists(Path::new(target)).await && !flag_is(args, "overwrite", true) {
-        return Err(target_exists(target));
-    }
+    target_to_replace(host, args, target).await?;
     let prior_audit = match (&reusable, &existing) {
         (None, Some(existing)) => lock(existing).caches.inline_audit.clone().filter(truthy),
         _ => None,
@@ -443,14 +452,16 @@ async fn stage_and_land<H: AuthorHost>(
     target: &str,
     staging: &Path,
     pictures: &Path,
+    sidecars: &Sidecars,
     reusable: Option<&SessionHandle>,
     keep_staging: &mut bool,
+    landing: &mut Landing,
 ) -> Result<Staged, AuthorError> {
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     let target_path = Path::new(target);
     let run = if html {
-        host.run_pptx_html(script, staging, target_path, pictures, signal, false).await?
+        host.run_pptx_html(script, staging, target_path, pictures, sidecars, signal, false).await?
     } else {
         host.run_pptx_script(script, staging, target_path.parent().unwrap_or_else(|| Path::new(""))).await?
     };
@@ -467,9 +478,12 @@ async fn stage_and_land<H: AuthorHost>(
         let refused = if gate == "plan" { plan_gate_result(target, &answer, &run) } else { facts_gate_result(target, brief, &answer, &run) };
         return Ok(Staged::Refused(refused));
     }
+    let replace = target_to_replace(host, args, target).await?;
     // Keep the valid staged deck recoverable if replacement fails for a non-cancellation reason.
     *keep_staging = true;
-    let mut landed = land_authored_deck(host, reusable, staging, target_path, signal).await?;
+    sidecars.land(host, args, landing).await?;
+    landing.keep(host, target_path, &replace).await?;
+    let mut landed = land_authored_deck(host, reusable, staging, target_path, landing, signal).await?;
     throw_if_authoring_cancelled(signal, None)?;
     if landed.session.is_none() {
         landed.session = Some(host.create_authored_session(&with_mode(args, mode), target, signal).await?);
@@ -479,7 +493,7 @@ async fn stage_and_land<H: AuthorHost>(
 }
 
 /// The `author` action for a `.pptx` target (`authorPptx`).
-pub async fn author_pptx<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, pictures: &Path) -> Result<Value, AuthorError> {
+pub async fn author_pptx<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, pictures: &Path, landing: &mut Landing) -> Result<Value, AuthorError> {
     let (target, mode) = resolve_author_target(args, call.cwd)?;
     // Without a script the deck is authored again from the HTML kept beside it, as a PDF or Word document is: a fix is an edit
     // to that file, not the whole deck sent again.
@@ -491,20 +505,30 @@ pub async fn author_pptx<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCal
     let script = if from_source { host.read_text(&source_path).await? } else { script_source(args) };
     throw_if_authoring_cancelled(call.signal, None)?;
     let replaced_edits = replaced_edits_of(host.session_for_document(&target).as_ref());
-    let (reusable, prior_audit) = authoring_session_state(host, &target, &mode, args, from_source).await?;
+    let (reusable, prior_audit) = authoring_session_state(host, &target, &mode, args).await?;
+    let html = opens_with_markup(&script);
+    let sidecars = Sidecars::new(&target, &script);
+    if html {
+        sidecars.assert_replaceable(host, args, false).await?;
+    }
     // The script always writes beside the target: a failed script or a refused deck leaves the file on disk and the session
     // holding the previous deck untouched.
     let staging: PathBuf = staging_target(host, Path::new(&target)).await?;
-    let html = opens_with_markup(&script);
     let brief = parse_authoring_brief(&if html { html_brief_script(&script) } else { script.clone() });
     let mut keep_staging = false;
-    let outcome = stage_and_land(host, call, args, &script, html, &brief, &mode, &target, &staging, pictures, reusable.as_ref(), &mut keep_staging).await;
+    let outcome =
+        stage_and_land(host, call, args, &script, html, &brief, &mode, &target, &staging, pictures, &sidecars, reusable.as_ref(), &mut keep_staging, landing)
+            .await;
     // A refused or cancelled call discards the stage; a failed replacement that is not a cancellation leaves the valid deck
     // recoverable.
     let keep = keep_staging && !call.signal.is_some_and(CancellationToken::is_cancelled) && matches!(&outcome, Err(error) if !error.is_abort());
-    if !keep {
+    if !keep || !host.exists(&staging).await {
         release_staging_target(host, &staging).await;
     }
+    if html && matches!(outcome, Ok(Staged::Refused(_))) {
+        sidecars.keep_source(host).await;
+    }
+    sidecars.release(host).await;
     let (run, landed) = match outcome? {
         Staged::Refused(answer) => return Ok(answer),
         Staged::Landed { run, landed } => (run, landed),

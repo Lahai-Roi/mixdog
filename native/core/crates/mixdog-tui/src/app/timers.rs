@@ -84,6 +84,8 @@ impl AppState {
         }
         self.zoom_restore_due();
         self.finish_paste_jobs();
+        self.restore_failed_submits();
+        self.flush_pending_restores();
         self.finish_btw_asks();
         self.poll_oauth_watches(now);
         if self.extensions.as_ref().and_then(|extensions| extensions.login.poll_due_at()).is_some_and(|due| now >= due) {
@@ -164,6 +166,7 @@ impl AppState {
     /// `/btw` panel's session sync). The store's [`super::store::AppStore::tick`] published it.
     pub fn on_state_published(&mut self) {
         let state = self.store.state();
+        self.prune_own_submits(&state);
         self.sync_welcome_hint();
         let setup = state.get("setupChanged").cloned().unwrap_or(Value::Null);
         if setup != self.setup_changed_seen {
@@ -211,7 +214,12 @@ impl AppState {
             StoreEvent::State(_) => self.on_state_published(),
             StoreEvent::UiOpenRequest { command, seq } => self.on_ui_open_request(command, *seq),
             StoreEvent::SessionLost { reason } => self.notice(&format!("session lost: {reason}"), Tone::Error),
-            StoreEvent::Notice { .. } | StoreEvent::Toast(_) | StoreEvent::ConnectionStatus(_) | StoreEvent::PromptRestore(_) => {}
+            StoreEvent::Notice { text, level } => {
+                self.restore_failed_submits();
+                self.show_notice(text, level);
+            }
+            StoreEvent::PromptRestore(value) => self.on_prompt_restore(value),
+            StoreEvent::Toast(_) | StoreEvent::ConnectionStatus(_) => {}
         }
     }
 

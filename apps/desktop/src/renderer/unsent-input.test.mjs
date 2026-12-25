@@ -180,6 +180,21 @@ test('a message the PC has not taken yet is held with its attachments', async ()
   assert.equal(hasUnsentInput(), false);
 });
 
+test('a message not sent holds a pasted text the phone does not store', async () => {
+  const { keepUnsentPrompt, releaseUnsentPrompt } = await import('./composer-draft.ts');
+  const failed = (id, options) => {
+    const retry = { content: 'look', options: { id, ...options } };
+    keepUnsentPrompt('s-failed', { id, kind: 'user', text: 'look', submittedAt: 1, steer: 'failed', retry });
+  };
+  failed('words', {});
+  assert.equal(hasUnsentInput(), false, 'words come back after a reload');
+  failed('paste', { pastedTexts: { 1: { id: 1, text: 'lines' } } });
+  assert.equal(hasUnsentInput(), true);
+  releaseUnsentPrompt('paste');
+  releaseUnsentPrompt('words');
+  assert.equal(hasUnsentInput(), false);
+});
+
 test('text parked by a composer that is closed is stored as the page goes, not held', async () => {
   const { stashComposerDraft } = await import('./composer-draft.ts');
   stashComposerDraft('s-closed', 'for later');
@@ -195,8 +210,14 @@ test('a prompt waiting to come back is stored as parked text is; one of a delete
   parkComposerRecovery('s-waits', 'read [File #1: a.txt]', [chip], 's-waits');
   assert.equal(hasUnsentInput(), true, 'its chip is in memory alone');
   fire(window, 'pagehide');
-  const stored = () => Object.fromEntries(JSON.parse(localStorage.getItem('mixdog.composer-drafts')));
-  assert.equal(stored()['s-waits'], 'read');
+  const entries = () => JSON.parse(localStorage.getItem('mixdog.composer-drafts'));
+  const stored = () => Object.fromEntries(entries());
+  const [, , sends] = entries().find(([scope]) => scope === 's-waits');
+  assert.deepEqual(
+    sends.map(({ text, attachments }) => [text, attachments.map(({ name, data }) => [name, data])]),
+    [['read [File #1: a.txt]', [['a.txt', '']]]],
+    'its file by name alone: the phone keeps no attachment'
+  );
   takeRejectedComposerSubmissionRecoveries('s-waits', 's-waits');
   parkComposerRecovery('s-waits', 'words alone', [], 's-waits');
   assert.equal(hasUnsentInput(), false);

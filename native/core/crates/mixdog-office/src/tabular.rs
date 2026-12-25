@@ -4,22 +4,28 @@
 //! The file is parsed and written here, not by the `csv` crate: its quoting and byte-order-mark behaviour differ from
 //! what the files the tool already wrote look like. A parse follows RFC 4180 as far as the old one did (a quote opens
 //! a quoted field only at the start of a field; `CRLF`, `LF` and `CR` end a row; a missing final newline is fine); a
-//! write ends every row with `CRLF` and quotes a field holding a quote, a line break or the delimiter. An edit keeps
-//! the byte-order mark the file arrived with, and an empty file whose first edit leaves ASCII gets one (Korean Excel
-//! reads a UTF-8 file without it as CP949).
+//! write quotes a field holding a quote, a line break or the delimiter. An edit keeps how the file was written: its
+//! encoding (UTF-8, UTF-16 with its byte-order mark, or the CP949 of Korean Excel), the mark, the line end of every row (a new
+//! row takes the file's most common one) and whether the last row has one. A file that is none of these encodings, or may as
+//! well be another, is neither read nor written. A new file ends its rows with `CRLF`, and takes a mark when its first edit
+//! leaves ASCII (Korean Excel reads a UTF-8 file without it as CP949).
 //!
 //! Operations, options and results are JSON values: they are the tool's arguments and answers, and the JavaScript
 //! coercions of their fields (`String(value)`, `Number(count ?? 1)`, `splice`'s clamping) are kept, including the
 //! messages of the errors a malformed operation made. Every write goes through the [`WriteNote`] first.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::io;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use encoding_rs::{EUC_JP, EUC_KR, GBK};
 use mixdog_fsio::{ReadProof, WriteProof};
 use mixdog_js::{js_to_lowercase, js_trim, json_number, string_to_number, to_number_of, value_to_string};
 use mixdog_office_base::a1::{XLSX_MAX_COLUMNS, XLSX_MAX_RANGE_CELLS, XlsxCell, XlsxRange, column_label, parse_xlsx_cell, parse_xlsx_range};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::{replace_file, working_copy_stem};
 use mixdog_office_base::write_note::WriteNote;
 use serde_json::{Value, json};
 
@@ -90,25 +96,56 @@ fn sheet_name(path: &Path, format: Format) -> String {
         Some(dot) => &base[dot..],
     };
     let stem = if !extension.is_empty() && base != extension { &base[..base.len() - extension.len()] } else { base };
-    const EDIT: &str = ".mixdog-edit";
-    let stem = match stem.len().checked_sub(EDIT.len()) {
-        Some(at) if stem.is_char_boundary(at) && stem[at..].eq_ignore_ascii_case(EDIT) => &stem[..at],
-        _ => stem,
-    };
+    let stem = working_copy_stem(stem).unwrap_or(stem);
     if stem.is_empty() { format.upper().to_owned() } else { stem.to_owned() }
+}
+
+/// How the rows of a file end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowEnds {
+    /// The line end of each row, `None` for a row that has none of its own.
+    own: Vec<Option<&'static str>>,
+    /// What such a row ends with: the most common line end of the file.
+    separator: &'static str,
+    /// The last row has its line end too.
+    last: bool,
+}
+
+impl RowEnds {
+    /// The ends of a new file.
+    const NEW: Self = Self { own: Vec::new(), separator: "\r\n", last: true };
+
+    /// Takes the ends along with their rows through `operation`, which left `rows` of them.
+    fn follow(&mut self, operation: &Value, rows: usize) {
+        let own = &mut self.own;
+        let start = splice_start(own.len(), to_number_of(operation.get("row")) - 1.0);
+        match operation.get("op").and_then(Value::as_str) {
+            Some("insert_rows") => drop(own.splice(start..start, std::iter::repeat_n(None, rows - own.len()))),
+            Some("delete_rows") => drop(own.drain(start..start + own.len() - rows)),
+            _ => own.resize(rows, None),
+        }
+    }
 }
 
 /// `parseDelimited`: the rows of a delimited text, its byte-order mark dropped.
 fn parse_delimited(text: &str, delimiter: char) -> Rows {
+    parse_rows(text, delimiter).0
+}
+
+/// The rows of a delimited text and how they end.
+fn parse_rows(text: &str, delimiter: char) -> (Rows, RowEnds) {
     let source: Vec<char> = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).chars().collect();
     if source.is_empty() {
-        return Vec::new();
+        return (Vec::new(), RowEnds::NEW);
     }
     let mut rows: Rows = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
     let mut index = 0;
+    let mut own: Vec<Option<&'static str>> = Vec::new();
+    // How often each line end closes a row, in the order they are met.
+    let mut ends: Vec<(&'static str, usize)> = Vec::new();
     while index < source.len() {
         let character = source[index];
         if quoted {
@@ -127,8 +164,18 @@ fn parse_delimited(text: &str, delimiter: char) -> Rows {
         } else if character == '\r' || character == '\n' {
             row.push(std::mem::take(&mut field));
             rows.push(std::mem::take(&mut row));
-            if character == '\r' && source.get(index + 1) == Some(&'\n') {
+            let end = if character == '\n' {
+                "\n"
+            } else if source.get(index + 1) == Some(&'\n') {
                 index += 1;
+                "\r\n"
+            } else {
+                "\r"
+            };
+            own.push(Some(end));
+            match ends.iter_mut().find(|(seen, _)| *seen == end) {
+                Some((_, count)) => *count += 1,
+                None => ends.push((end, 1)),
             }
         } else {
             field.push(character);
@@ -136,25 +183,35 @@ fn parse_delimited(text: &str, delimiter: char) -> Rows {
         index += 1;
     }
     let ends_with_break = matches!(source.last(), Some('\r' | '\n'));
-    if !field.is_empty() || !row.is_empty() || !ends_with_break {
+    let unended = !field.is_empty() || !row.is_empty() || !ends_with_break;
+    if unended {
         row.push(field);
         rows.push(row);
+        own.push(None);
     }
-    rows
+    // Of two that are as common, the one met first (`max_by_key` answers the last).
+    let separator = ends.iter().rev().max_by_key(|(_, count)| *count).map_or(RowEnds::NEW.separator, |(end, _)| *end);
+    (rows, RowEnds { own, separator, last: !unended })
 }
 
 fn serialize_field(value: &str, delimiter: char) -> String {
     if value.contains(['"', '\r', '\n']) || value.contains(delimiter) { format!("\"{}\"", value.replace('"', "\"\"")) } else { value.to_owned() }
 }
 
-/// `serializeDelimited`: every row ends with `CRLF`; no rows is an empty text.
-fn serialize_delimited(rows: &[Vec<String>], delimiter: char) -> String {
-    if rows.is_empty() {
-        return String::new();
-    }
+/// `serializeDelimited`: the rows with their line ends; no rows is an empty text. A last row without text takes a line end
+/// whatever the file did: nothing else would tell that it is there.
+fn serialize_delimited(rows: &[Vec<String>], delimiter: char, ends: &RowEnds) -> String {
     let separator = delimiter.to_string();
-    let lines: Vec<String> = rows.iter().map(|row| row.iter().map(|value| serialize_field(value, delimiter)).collect::<Vec<_>>().join(&separator)).collect();
-    format!("{}\r\n", lines.join("\r\n"))
+    let mut text = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let line = row.iter().map(|value| serialize_field(value, delimiter)).collect::<Vec<_>>().join(&separator);
+        text.push_str(&line);
+        let own = ends.own.get(index).copied().flatten();
+        if index + 1 < rows.len() || ends.last || own.is_some() || line.is_empty() {
+            text.push_str(own.unwrap_or(ends.separator));
+        }
+    }
+    text
 }
 
 /// `csvCell`: a value as one field of a comma-separated line (RFC 4180 quoting).
@@ -173,24 +230,180 @@ fn io_message(error: &io::Error, syscall: &str, path: &Path) -> String {
     }
 }
 
-/// The file's text, decoded as UTF-8 (an invalid sequence becomes U+FFFD, as `readFile(path, 'utf8')` does).
+/// The encoding of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Charset {
+    Utf8,
+    /// Windows' Korean code page, what Korean Excel saves a plain CSV in.
+    Cp949,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// A file's text without its byte-order mark, and how the file writes it.
+struct Decoded {
+    text: String,
+    charset: Charset,
+    byte_order_mark: bool,
+}
+
+/// The syllables ordinary Korean is written with: the 700 most frequent ones of the app's Korean texts and of those of Windows, and the
+/// ones of everyday words. 99.5% of the syllables of those texts are among them; Chinese or Japanese read as CP949 is made of all 2350.
+static COMMON_SYLLABLES: LazyLock<HashSet<char>> = LazyLock::new(|| characters_of(include_str!("../data/common-hangul.txt")));
+/// The characters ordinary Chinese and ordinary Japanese are written with: those of the app's own texts in the two languages.
+static COMMON_HANZI: LazyLock<HashSet<char>> = LazyLock::new(|| characters_of(include_str!("../data/common-hanzi.txt")));
+static COMMON_KANJI: LazyLock<HashSet<char>> = LazyLock::new(|| characters_of(include_str!("../data/common-kanji.txt")));
+
+fn characters_of(list: &str) -> HashSet<char> {
+    list.chars().filter(|character| !character.is_whitespace()).collect()
+}
+
+/// Whether `text`, read as CP949, is ordinary Korean. The bytes of another encoding make few of the common syllables, and in a text too
+/// short to tell by them, Hanja beside one or two.
+fn reads_as_korean(text: &str) -> bool {
+    let (mut common, mut odd, mut hanja) = (0_usize, 0_usize, 0_usize);
+    for character in text.chars() {
+        match character {
+            // The list mark and the middle dot of Korean documents.
+            'ㅇ' | 'ㆍ' => {}
+            '가'..='힣' if COMMON_SYLLABLES.contains(&character) => common += 1,
+            '가'..='힣' | 'ㄱ'..='ㆎ' | '\u{3040}'..='\u{30ff}' => odd += 1,
+            '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => hanja += 1,
+            _ => {}
+        }
+    }
+    common > odd * 9 && (hanja == 0 || common >= 10 || (common >= 4 && hanja <= common))
+}
+
+/// Whether the bytes of a text that reads as Korean read as ordinary Chinese (GBK) or Japanese (EUC-JP) just as well: a few syllables
+/// may be everyday words in both, and no longer look at them tells which was meant.
+fn reads_as_another(bytes: &[u8]) -> bool {
+    [(GBK, &COMMON_HANZI), (EUC_JP, &COMMON_KANJI)].into_iter().any(|(encoding, everyday)| {
+        let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(bytes) else { return false };
+        let (mut common, mut odd) = (0_usize, 0_usize);
+        for character in text.chars() {
+            match character {
+                // ASCII and the punctuation the encodings share.
+                '\0'..='\u{7f}' | '\u{2000}'..='\u{206f}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}' => {}
+                '\u{3040}'..='\u{30ff}' => common += 1,
+                _ if everyday.contains(&character) => common += 1,
+                _ => odd += 1,
+            }
+        }
+        common > odd * 9
+    })
+}
+
+/// Whether `bytes` may be UTF-16 text whose mark is missing: they hold a zero byte, as every ASCII character of it does, and read as
+/// UTF-16 without a fault. A text in another encoding has no zero byte, but for a stray one.
+fn may_be_unmarked_utf16(bytes: &[u8]) -> bool {
+    let (units, rest) = bytes.as_chunks::<2>();
+    rest.is_empty()
+        && bytes.contains(&0)
+        && [u16::from_le_bytes, u16::from_be_bytes].into_iter().any(|unit: fn([u8; 2]) -> u16| {
+            char::decode_utf16(units.iter().map(|pair| unit(*pair))).all(|character| character.is_ok_and(|character| character != '\0'))
+        })
+}
+
+/// Why a file is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unreadable {
+    /// It has the mark of this encoding and is not valid in it.
+    Broken(&'static str),
+    UnmarkedUtf16,
+    /// Neither UTF-8 nor clearly Korean.
+    Unknown,
+}
+
+impl Unreadable {
+    fn told(self, path: &Path) -> String {
+        let reason = match self {
+            Self::Broken(encoding) => format!("has the mark of {encoding} text but is damaged: it is not valid {encoding}"),
+            Self::UnmarkedUtf16 => "holds zero bytes as UTF-16 text does, without the byte-order mark that says so".to_owned(),
+            Self::Unknown => "is not UTF-8 text, and its bytes do not clearly read as Korean (CP949): it may be in another encoding".to_owned(),
+        };
+        format!(
+            "{} {reason}. It is not opened, since its characters would be lost. Save it as UTF-8 (in Excel: \"CSV UTF-8\") and open that file.",
+            path.display()
+        )
+    }
+}
+
+/// The text of `bytes` when they are, without one fault, an encoding this module writes.
+fn decode(bytes: &[u8]) -> Result<Decoded, Unreadable> {
+    let utf16 = |body: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (units, rest) = body.as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        char::decode_utf16(units.iter().map(|pair| unit(*pair))).collect::<Result<String, _>>().ok()
+    };
+    let (text, charset, byte_order_mark) = if let Some(body) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        (std::str::from_utf8(body).map_err(|_| Unreadable::Broken("UTF-8"))?.to_owned(), Charset::Utf8, true)
+    } else if let Some(body) = bytes.strip_prefix(b"\xFF\xFE") {
+        (utf16(body, u16::from_le_bytes).ok_or(Unreadable::Broken("UTF-16"))?, Charset::Utf16Le, true)
+    } else if let Some(body) = bytes.strip_prefix(b"\xFE\xFF") {
+        (utf16(body, u16::from_be_bytes).ok_or(Unreadable::Broken("UTF-16"))?, Charset::Utf16Be, true)
+    } else if may_be_unmarked_utf16(bytes) {
+        return Err(Unreadable::UnmarkedUtf16);
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        (text.to_owned(), Charset::Utf8, false)
+    } else {
+        let korean = EUC_KR.decode_without_bom_handling_and_without_replacement(bytes).filter(|text| reads_as_korean(text) && !reads_as_another(bytes));
+        (korean.ok_or(Unreadable::Unknown)?.into_owned(), Charset::Cp949, false)
+    };
+    Ok(Decoded { text, charset, byte_order_mark })
+}
+
+/// `text` as the bytes of a file of that encoding.
+fn encode(text: &str, charset: Charset, byte_order_mark: bool) -> Result<Vec<u8>, String> {
+    let marked = if byte_order_mark { format!("{BYTE_ORDER_MARK}{text}") } else { text.to_owned() };
+    Ok(match charset {
+        Charset::Utf8 => marked.into_bytes(),
+        Charset::Utf16Le => marked.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        Charset::Utf16Be => marked.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        Charset::Cp949 => {
+            let (bytes, _, unmappable) = EUC_KR.encode(text);
+            if unmappable {
+                let missing = text.chars().find(|c| EUC_KR.encode(c.encode_utf8(&mut [0; 4])).2).unwrap_or(char::REPLACEMENT_CHARACTER);
+                return Err(format!("The file is Korean CP949 text, which has no '{missing}'. Leave that character out, or save the file as UTF-8 first."));
+            }
+            bytes.into_owned()
+        }
+    })
+}
+
+fn read_bytes<P: ReadProof>(proof: &P, path: &Path) -> Result<Vec<u8>, String> {
+    mixdog_fsio::read(proof, path).map_err(|error| io_message(&error, "open", path))
+}
+
+/// The file's text for a check of it: where the file is no encoding [`decode`] knows, its invalid bytes read as U+FFFD, which the
+/// check reports.
 fn read_text<P: ReadProof>(proof: &P, path: &Path) -> Result<String, String> {
-    let bytes = mixdog_fsio::read(proof, path).map_err(|error| io_message(&error, "open", path))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = read_bytes(proof, path)?;
+    Ok(decode(&bytes).map_or_else(|_| String::from_utf8_lossy(&bytes).into_owned(), |decoded| decoded.text))
 }
 
 /// A delimited file as read for an edit.
 struct Delimited {
     rows: Rows,
-    /// The file began with a byte-order mark.
+    ends: RowEnds,
+    charset: Charset,
     byte_order_mark: bool,
-    /// The file had no text at all.
+    /// The file had no byte at all.
     empty: bool,
 }
 
 fn read_delimited<P: ReadProof>(proof: &P, path: &Path, format: Format) -> Result<Delimited, String> {
-    let text = read_text(proof, path)?;
-    Ok(Delimited { rows: parse_delimited(&text, format.delimiter()), byte_order_mark: text.starts_with(BYTE_ORDER_MARK), empty: text.is_empty() })
+    let bytes = read_bytes(proof, path)?;
+    let Decoded { text, charset, byte_order_mark } = decode(&bytes).map_err(|reason| reason.told(path))?;
+    let (rows, ends) = parse_rows(&text, format.delimiter());
+    Ok(Delimited { rows, ends, charset, byte_order_mark, empty: bytes.is_empty() })
+}
+
+/// Refuses, under its name and with the reason, a file an edit could not keep as it is.
+pub(crate) fn assert_readable<P: ReadProof>(proof: &P, path: &Path, format: Format) -> Result<(), String> {
+    read_delimited(proof, path, format).map(drop)
 }
 
 /// A new file whose text leaves ASCII takes the mark; an all-ASCII one stays plain for the tools that trip on it.
@@ -198,11 +411,11 @@ fn leaves_ascii(rows: &[Vec<String>]) -> bool {
     rows.iter().any(|row| row.iter().any(|value| !value.is_ascii()))
 }
 
-fn save_rows<P: WriteProof>(proof: &P, note: &dyn WriteNote, path: &Path, format: Format, rows: &[Vec<String>], byte_order_mark: bool) -> Result<(), String> {
-    let body = serialize_delimited(rows, format.delimiter());
-    let text = if byte_order_mark { format!("{BYTE_ORDER_MARK}{body}") } else { body };
+fn save_rows<P: WriteProof>(proof: &P, note: &dyn WriteNote, path: &Path, format: Format, file: &Delimited) -> Result<(), String> {
+    let body = serialize_delimited(&file.rows, format.delimiter(), &file.ends);
+    let bytes = encode(&body, file.charset, file.byte_order_mark || (file.empty && leaves_ascii(&file.rows)))?;
     note.note_write(path);
-    mixdog_fsio::write(proof, path, text.as_bytes()).map_err(|error| io_message(&error, "open", path))
+    replace_file(proof, path, &bytes).map_err(|error| io_message(&error, "open", path))
 }
 
 /// `createTabular`: an empty file.
@@ -434,12 +647,13 @@ fn snapshot_rows(path: &Path, format: Format, rows: &Rows, options: &Value) -> R
 /// `applyTabularBatch`: the operations in order on the file's rows, then one write. An operation that fails stops the
 /// batch before anything is written. Each operation's answer is in the result, in order.
 pub fn apply_batch<P: WriteProof>(proof: &P, note: &dyn WriteNote, path: &Path, format: Format, operations: &[Value]) -> Result<Vec<Value>, String> {
-    let Delimited { mut rows, byte_order_mark, empty } = read_delimited(proof, path, format)?;
+    let mut file = read_delimited(proof, path, format)?;
     let mut results = Vec::with_capacity(operations.len());
     for operation in operations {
-        results.push(apply_operation(&mut rows, format, operation)?);
+        results.push(apply_operation(&mut file.rows, format, operation)?);
+        file.ends.follow(operation, file.rows.len());
     }
-    save_rows(proof, note, path, format, &rows, byte_order_mark || (empty && leaves_ascii(&rows)))?;
+    save_rows(proof, note, path, format, &file)?;
     Ok(results)
 }
 
@@ -552,7 +766,7 @@ fn delimited_structure(text: &str, rows: &Rows) -> Structure {
     Structure { ok: !invalid_encoding && nul_bytes == 0 && columns <= MAX_COLUMNS, rows: rows.len(), columns, invalid_encoding, nul_bytes }
 }
 
-/// `validateTabular`: whether the file is valid UTF-8 without NUL characters and no wider than a sheet.
+/// `validateTabular`: whether the file is text in an encoding an edit keeps, without NUL characters and no wider than a sheet.
 pub fn validate<P: ReadProof>(proof: &P, path: &Path, format: Format) -> Result<Value, String> {
     let text = read_text(proof, path)?;
     let structure = delimited_structure(&text, &parse_delimited(&text, format.delimiter()));
@@ -591,7 +805,7 @@ fn expected_columns(widths: &[usize]) -> usize {
     tally.first().map_or(0, |(width, _)| *width)
 }
 
-/// `issuesTabular`: ragged rows, values a spreadsheet would run as a formula, invalid UTF-8 and NUL characters.
+/// `issuesTabular`: ragged rows, values a spreadsheet would run as a formula, bytes of no known encoding and NUL characters.
 /// `options.range` limits the formula-like check to an A1 range.
 pub fn issues<P: ReadProof>(proof: &P, path: &Path, format: Format, options: &Value) -> Result<Value, String> {
     let text = read_text(proof, path)?;
@@ -707,12 +921,30 @@ mod tests {
     }
 
     #[test]
-    fn a_write_quotes_and_ends_rows_with_crlf() {
+    fn a_write_quotes_and_ends_rows_as_the_file_does() {
         let table = strings(&[&["a", "b,c"], &["say \"hi\"", "x\ny"]]);
-        assert_eq!(serialize_delimited(&table, ','), "a,\"b,c\"\r\n\"say \"\"hi\"\"\",\"x\ny\"\r\n");
-        assert_eq!(serialize_delimited(&strings(&[&["a\tb", "c,d"]]), '\t'), "\"a\tb\"\tc,d\r\n");
-        assert_eq!(serialize_delimited(&Rows::new(), ','), "");
-        assert_eq!(serialize_delimited(&strings(&[&[]]), ','), "\r\n");
+        assert_eq!(serialize_delimited(&table, ',', &RowEnds::NEW), "a,\"b,c\"\r\n\"say \"\"hi\"\"\",\"x\ny\"\r\n");
+        assert_eq!(serialize_delimited(&strings(&[&["a\tb", "c,d"]]), '\t', &RowEnds::NEW), "\"a\tb\"\tc,d\r\n");
+        assert_eq!(serialize_delimited(&Rows::new(), ',', &RowEnds::NEW), "");
+        assert_eq!(serialize_delimited(&strings(&[&[]]), ',', &RowEnds::NEW), "\r\n");
+        let open = RowEnds { own: Vec::new(), separator: "\n", last: false };
+        assert_eq!(serialize_delimited(&strings(&[&["a"], &["b"]]), ',', &open), "a\nb");
+        assert_eq!(serialize_delimited(&strings(&[&["a"], &[""]]), ',', &open), "a\n\n", "a last row without text is still a row");
+    }
+
+    #[test]
+    fn a_row_without_a_line_end_takes_the_most_common_one() {
+        let ends = |text: &str| {
+            let ends = parse_rows(text, ',').1;
+            (ends.separator, ends.last)
+        };
+        assert_eq!(ends("a\r\nb\r\n"), ("\r\n", true));
+        assert_eq!(ends("a\nb"), ("\n", false));
+        assert_eq!(ends("a\rb\r"), ("\r", true));
+        assert_eq!(ends("a\r\nb\nc\nd"), ("\n", false));
+        assert_eq!(ends("a\nb\r\nc"), ("\n", false));
+        assert_eq!(ends("\"a\nb\",c\r\n"), ("\r\n", true), "a line break inside a field ends no row");
+        assert_eq!(ends(""), ("\r\n", true));
     }
 
     #[test]
@@ -728,6 +960,7 @@ mod tests {
         let name = |path: &str, format| sheet_name(Path::new(path), format);
         assert_eq!(name("dir/sales.csv", Format::Csv), "sales");
         assert_eq!(name("dir/sales.mixdog-edit.csv", Format::Csv), "sales");
+        assert_eq!(name("dir/sales.mixdog-edit-12.csv", Format::Csv), "sales");
         assert_eq!(name("dir/Sales.MIXDOG-EDIT.tsv", Format::Tsv), "Sales");
         assert_eq!(name("dir/.csv", Format::Csv), ".csv");
         assert_eq!(name("dir/.mixdog-edit.csv", Format::Csv), "CSV");
@@ -779,12 +1012,87 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_keeps_the_byte_order_mark_and_ends_rows_with_crlf() {
+    fn an_edit_keeps_the_byte_order_mark_and_the_line_ends() {
         let dir = dir();
         let path = file(&dir, "a.csv", b"\xEF\xBB\xBFname,qty\nfoo,1\n");
         let results = apply(&path, json!([{ "op": "set_cell", "cell": "b2", "value": 7 }])).expect("applies");
         assert_eq!(results, [json!({ "op": "set_cell", "changed": true, "cell": "B2" })]);
-        assert_eq!(bytes(&path), b"\xEF\xBB\xBFname,qty\r\nfoo,7\r\n");
+        assert_eq!(bytes(&path), b"\xEF\xBB\xBFname,qty\nfoo,7\n");
+    }
+
+    #[test]
+    fn a_row_an_edit_does_not_touch_keeps_its_own_line_end() {
+        let dir = dir();
+        let mixed = b"a,1\r\nb,2\nc,3\rd,4\r\ne,5";
+        for (operations, after) in [
+            (json!([{ "op": "set_cell", "cell": "B2", "value": 9 }]), &b"a,1\r\nb,9\nc,3\rd,4\r\ne,5"[..]),
+            (json!([{ "op": "insert_rows", "row": 2 }, { "op": "set_cell", "cell": "A2", "value": "new" }]), b"a,1\r\nnew\r\nb,2\nc,3\rd,4\r\ne,5"),
+            (json!([{ "op": "delete_rows", "row": 1 }]), b"b,2\nc,3\rd,4\r\ne,5"),
+            (json!([{ "op": "append_row", "values": ["f", 6] }]), b"a,1\r\nb,2\nc,3\rd,4\r\ne,5\r\nf,6"),
+            (json!([{ "op": "delete_rows", "row": 5 }, { "op": "set_cell", "cell": "A6", "value": "f" }]), b"a,1\r\nb,2\nc,3\rd,4\r\n\r\nf"),
+        ] {
+            let path = file(&dir, "mixed.csv", mixed);
+            apply(&path, operations.clone()).expect("applies");
+            assert_eq!(String::from_utf8_lossy(&bytes(&path)), String::from_utf8_lossy(after), "{operations}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_read_in_the_one_encoding_it_is_without_a_fault_or_not_at_all() {
+        let read = |bytes: &[u8]| decode(bytes).map(|decoded| (decoded.text, decoded.charset, decoded.byte_order_mark));
+        assert_eq!(read("가,1".as_bytes()), Ok(("가,1".to_owned(), Charset::Utf8, false)));
+        assert_eq!(read(b"\xB0\xA1,1"), Ok(("가,1".to_owned(), Charset::Cp949, false)));
+        assert_eq!(read(b"\xFF\xFE\x00\xAC"), Ok(("가".to_owned(), Charset::Utf16Le, true)));
+        assert_eq!(read(b"\xFE\xFF\xAC\x00"), Ok(("가".to_owned(), Charset::Utf16Be, true)));
+    }
+
+    #[test]
+    fn a_file_that_may_be_in_another_encoding_is_refused_with_the_reason() {
+        let refused = |bytes: &[u8]| decode(bytes).err();
+        // A CP949 character cut in half, Latin-1, and what CP949 reads without a fault: "中国", "预览" and "产品" in GBK, "模型的" in
+        // Big5, "テスト" and "東京" in Shift-JIS and in EUC-JP. The last three are everyday Korean syllables too: "客户,价格" in GBK
+        // ("와빵,송목"), "会議" in EUC-JP ("뀜돨") and "中倍" in EUC-JP ("충햄").
+        for foreign in [
+            &b"\xB0\xA1,\xB3"[..],
+            b"caf\xE9,1",
+            b"\xD6\xD0\xB9\xFA",
+            b"\xD4\xA4\xC0\xC0,1",
+            b"\xB2\xFA\xC6\xB7,1",
+            b"\xBC\xD2\xAB\xAC\xAA\xBA,1",
+            b"\x83\x65\x83\x58\x83\x67,1",
+            b"\x93\x8C\x8B\x9E,1",
+            b"\xA5\xC6\xA5\xB9\xA5\xC8,1",
+            b"\xC5\xEC\xB5\xFE,1",
+            b"\xBF\xCD\xBB\xA7,\xBC\xDB\xB8\xF1",
+            b"\xB2\xF1\xB5\xC4,1",
+            b"\xC3\xE6\xC7\xDC,1",
+        ] {
+            assert_eq!(refused(foreign), Some(Unreadable::Unknown), "{foreign:?}");
+        }
+        // An odd byte of UTF-16, half a surrogate pair, and a mark before no UTF-8.
+        for (damaged, encoding) in [(&b"\xFF\xFEa"[..], "UTF-16"), (b"\xFF\xFE\x00\xD8", "UTF-16"), (b"\xEF\xBB\xBF\xB0\xA1", "UTF-8")] {
+            assert_eq!(refused(damaged), Some(Unreadable::Broken(encoding)), "{damaged:?}");
+        }
+        let utf16 = |text: &str, unit: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(unit).collect::<Vec<u8>>();
+        for text in ["a,b\r\n1,2\r\n", "이름\t수량\n쌀\t3\n", "不,上\n一,二\n", "三,1", "abc"] {
+            for unit in [u16::to_le_bytes as fn(u16) -> [u8; 2], u16::to_be_bytes] {
+                assert_eq!(refused(&utf16(text, unit)), Some(Unreadable::UnmarkedUtf16), "{text}");
+            }
+        }
+        assert_eq!(refused(b"a\0b,c\r\nd,ee\r\n"), None, "a stray zero in a text of an odd length is no UTF-16");
+        let told = Unreadable::UnmarkedUtf16.told(Path::new("a.csv"));
+        assert!(told.starts_with("a.csv holds zero bytes as UTF-16 text does, without the byte-order mark") && told.contains("Save it as UTF-8"), "{told}");
+    }
+
+    #[test]
+    fn ordinary_korean_text_is_read_with_its_symbols_and_its_hanja() {
+        for text in ["면적(㎡),온도(℃)\r\n84.9,21\r\n", "성명,漢字\r\n김철수,金哲洙\r\n", "ㅇ 품목ㆍ수량,1\n", "대한민국(大韓民國),①\n", "쌀,1\n콩,2\n"]
+        {
+            let (encoded, _, missing) = EUC_KR.encode(text);
+            assert!(!missing, "{text}");
+            let decoded = decode(&encoded).unwrap_or_else(|reason| panic!("{text}: {reason:?}"));
+            assert_eq!((decoded.text.as_str(), decoded.charset), (text, Charset::Cp949));
+        }
     }
 
     #[test]

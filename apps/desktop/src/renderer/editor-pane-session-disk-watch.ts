@@ -4,8 +4,8 @@ import { startEditorDiskWatch } from './editor-disk-watch';
 import { fileAccessError } from './editor-pane-session-errors';
 import type { ScreenNotice } from './ErrorNotice';
 
-/** While the tab is active, a newer mtime on disk reloads a clean buffer and
- *  flags a dirty one as changed on disk. Binary and oversized files are
+/** While the tab is active, another mtime on disk (an older one too: a file put
+ *  back) reloads a clean buffer and flags a dirty one as changed on disk. Binary and oversized files are
  *  skipped. Changes are pushed by the core's file watch; the file is also
  *  checked once when the watch starts, for a change made while the tab was
  *  inactive. */
@@ -71,10 +71,16 @@ export function useEditorDiskWatch({
         return;
       }
       deferredDuringDrag = false;
+      const known = savedMtime.current;
       void api
         ?.statProjectFile?.(projectPath, relPath, accessToken)
         .then((info) => {
-          if (!live || !info || info.mtimeMs <= savedMtime.current) return;
+          if (!live || !info || info.mtimeMs === savedMtime.current) return;
+          // Loaded or saved while this was asked: the answer may be of the file before that.
+          if (savedMtime.current !== known) {
+            check();
+            return;
+          }
           const model = readModel();
           const isDirty = Boolean(held?.current) || (model ? model.getValue() !== savedText.current : false);
           if (isDirty) setDiskChanged(true);

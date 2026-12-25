@@ -100,7 +100,10 @@ test('outside a reply row a project file downloads by its project path', async (
   await f.click(f.doc.querySelector('a'));
   await tick();
   assert.deepEqual(host.requests, [
-    { source: { kind: 'project', sessionId: 's1', relPath: 'dist/app.zip' }, purpose: 'save' },
+    {
+      source: { kind: 'project', sessionId: 's1', projectPath: 'C:/work', relPath: 'dist/app.zip' },
+      purpose: 'save',
+    },
   ]);
   await dismissAll(f);
 });

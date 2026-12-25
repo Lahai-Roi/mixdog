@@ -181,13 +181,22 @@ export function originOfUrl(url: string): string {
 }
 
 /** Accessible names of non-native controls that send or publish (word match,
- *  any case). Conservative: keeps `reply` and `comment`; nothing about the
+ *  any case; a Korean word counts where it ends the phrase, so `게시판` and `전송 내역`
+ *  do not). Conservative: keeps `reply` and `comment`; nothing about the
  *  control exempts a send word. */
-const POST_CONTROL_NAME = new RegExp(APPROVAL_RULES.postControlName, 'i');
+const POST_CONTROL_NAME = new RegExp(
+  `${APPROVAL_RULES.publishControlName}|${APPROVAL_RULES.sendControlName}|${APPROVAL_RULES.submitControlName}`,
+  'i'
+);
 
-/** Publishing/posting words that classify even a native form submit control
- *  (`<button type="submit">Post comment</button>`) as `post` rather than `submit`. */
-const SUBMIT_POST_CONTROL_NAME = /\b(?:post|publish|tweet|reply|comment)\b/i;
+/** Publishing and sending words that classify even a native form submit control
+ *  (`<button type="submit">Post comment</button>`) as `post` rather than `submit`; `Submit` alone stays one. */
+const SUBMIT_POST_CONTROL_NAME = new RegExp(
+  `${APPROVAL_RULES.publishControlName}|${APPROVAL_RULES.sendControlName}`,
+  'i'
+);
+
+const SIGN_IN_CONTROL_NAME = new RegExp(APPROVAL_RULES.signInControlName, 'i');
 
 const SENSITIVE_FIELD_NAME = new RegExp(APPROVAL_RULES.sensitiveFieldName, 'i');
 const CARD_NUMBER_VALUE = new RegExp(APPROVAL_RULES.cardNumberValue);
@@ -517,41 +526,43 @@ function isRightClick(step: ApprovalStepInput): boolean {
   return button === 'right' || button === 'middle';
 }
 
+/** What pressing the control asks: by a key it holds the focus for, or by a click. */
+function controlKind(candidates: string[], dom: StepDomFacts | null | undefined): 'submit' | 'post' | null {
+  const named = (name: RegExp) => candidates.some((text) => text.trim() && name.test(text));
+  if (dom?.resolved === true && dom.isSubmitControl === true) {
+    return named(SUBMIT_POST_CONTROL_NAME) ? 'post' : 'submit';
+  }
+  if (named(POST_CONTROL_NAME)) return 'post';
+  // A page's own sign-in button hands over the password like a form's.
+  if (dom?.resolved === true && dom.isButtonLike === true && dom.hasCredentialField === true) {
+    return named(SIGN_IN_CONTROL_NAME) ? 'submit' : null;
+  }
+  return null;
+}
+
+/** Enter presses the button that holds the focus, or the one that submits the form of the field. */
+function implicitSubmitKind(step: ApprovalStepInput & { fields?: ApprovalStepInput[] }): 'submit' | 'post' {
+  for (const dom of [step.dom, ...(step.fields || []).map((field) => field.dom)]) {
+    if (dom?.resolved !== true) continue;
+    const pressed = dom.isButtonLike === true ? controlKind([dom.text || '', dom.label || ''], dom) : null;
+    if (pressed === 'post' || SUBMIT_POST_CONTROL_NAME.test(dom.submitterName || '')) return 'post';
+  }
+  return 'submit';
+}
+
 function stepKind(step: ApprovalStepInput): 'submit' | 'post' | null {
   const action = normalizedAction(step.action);
-  if (stepIsImplicitSubmit(step, action)) return 'submit';
+  if (stepIsImplicitSubmit(step, action)) return implicitSubmitKind(step);
   if (action === 'press' && isSpaceKey(step.key)) {
     const dom = step.dom;
-    if (!dom) return null;
-    const candidates = [dom.text || '', dom.label || ''];
-    if (dom.resolved === true && dom.isSubmitControl === true) {
-      if (candidates.some((text) => text.trim() && SUBMIT_POST_CONTROL_NAME.test(text))) {
-        return 'post';
-      }
-      return 'submit';
-    }
-    if (
-      dom.resolved === true &&
-      (dom.isButtonLike === true || (dom.role || '').toLowerCase() === 'button') &&
-      candidates.some((text) => text.trim() && POST_CONTROL_NAME.test(text))
-    ) {
-      return 'post';
-    }
-    return null;
+    if (dom?.resolved !== true) return null;
+    if (dom.isSubmitControl !== true && dom.isButtonLike !== true && (dom.role || '').toLowerCase() !== 'button')
+      return null;
+    return controlKind([dom.text || '', dom.label || ''], dom);
   }
   if (action === 'click') {
     if (isRightClick(step)) return null;
-    const dom = step.dom;
-    const candidates = [step.target?.name || '', dom?.text || '', dom?.label || ''];
-    if (dom?.resolved === true && dom.isSubmitControl === true) {
-      if (candidates.some((text) => text.trim() && SUBMIT_POST_CONTROL_NAME.test(text))) {
-        return 'post';
-      }
-      return 'submit';
-    }
-    if (candidates.some((text) => text.trim() && POST_CONTROL_NAME.test(text))) {
-      return 'post';
-    }
+    return controlKind([step.target?.name || '', step.dom?.text || '', step.dom?.label || ''], step.dom);
   }
   return null;
 }

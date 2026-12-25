@@ -907,11 +907,13 @@ async fn serve_with_refusal(
     let caller_owns_defer = context.defer_final.is_some();
     let defer_slot = context.defer_final.clone().unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
     let mut prompt_permit = context.prompt_permit.take();
+    let mut answered: Option<crate::session::LateAnswer> = None;
     let end = loop {
         let reports = session.reported_context_reports();
-        let compaction =
-            (!compaction_failed && !context.compaction_guard.is_stopped()).then(|| mid_turn_compaction_for(&conversation, after_rollover, &left_behind));
-        let took_model_notice = !context.cancel.is_cancelled()
+        let compaction = (answered.is_none() && !compaction_failed && !context.compaction_guard.is_stopped())
+            .then(|| mid_turn_compaction_for(&conversation, after_rollover, &left_behind));
+        let took_model_notice = answered.is_none()
+            && !context.cancel.is_cancelled()
             && match context.compaction_guard.take_model_notice() {
                 Some(model_notice) => {
                     append_prompt_notice(&mut prompt, model_notice);
@@ -923,8 +925,11 @@ async fn serve_with_refusal(
         segment_context.defer_final = Some(defer_slot.clone());
         segment_context.defer_cut_short_notice = true;
         segment_context.prompt_permit = prompt_permit.take();
-        let segment_end =
-            crate::turn::run_segment(&session, surface.clone(), Ask::Prompt(prompt), segment_context, agents.cancel_close_grace(), &left_behind).await;
+        let ask = match answered.take() {
+            Some(late) => Ask::Answered(late),
+            None => Ask::Prompt(prompt),
+        };
+        let segment_end = crate::turn::run_segment(&session, surface.clone(), ask, segment_context, agents.cancel_close_grace(), &left_behind).await;
         // Only a window the agent reported in this turn is the turn's model's.
         if let Some(reported) = session.context_use().filter(|_| session.reported_context_reports() > reports) {
             let capped = preset.quirks.effective_context_window_for(&model, session.models().current.as_deref(), reported.size);
@@ -977,9 +982,6 @@ async fn serve_with_refusal(
                 if context.cancel.is_cancelled() {
                     left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
                     break TurnEnd::Interrupted;
-                }
-                if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
-                    break Refusal::Fault(session.closed()).to_turn_end(preset);
                 }
                 prompt = withdrawn_compaction_continuation_prompt(withheld_tool_results);
                 continue;
@@ -1098,8 +1100,9 @@ async fn serve_with_refusal(
                 emit_compaction_limit_notice(&context.compaction_guard, &surface).await;
                 match rollover {
                     Rollover::Threshold { withheld_tool_results, .. } => {
-                        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
-                            break Refusal::Fault(session.closed()).to_turn_end(preset);
+                        if let Err(end) = goes_on_unsummarized(agents, preset, &session, &context.cancel, "there was nothing to summarize").await {
+                            left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break end;
                         }
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) with nothing to compact; continuing on agent session {}",
@@ -1109,6 +1112,11 @@ async fn serve_with_refusal(
                             session.session_id
                         );
                         compaction_failed = true;
+                        answered = session.take_late_answer();
+                        if answered.is_some() {
+                            prompt = Vec::new();
+                            continue;
+                        }
                         prompt = failed_compaction_continuation_prompt(withheld_tool_results);
                         continue;
                     }
@@ -1130,8 +1138,15 @@ async fn serve_with_refusal(
                 emit_compaction_limit_notice(&context.compaction_guard, &surface).await;
                 match rollover {
                     Rollover::Threshold { withheld_tool_results, .. } => {
-                        if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
-                            break Refusal::Fault(session.closed()).to_turn_end(preset);
+                        if let Err(end) = goes_on_unsummarized(agents, preset, &session, &context.cancel, &why).await {
+                            left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break end;
+                        }
+                        compaction_failed = true;
+                        answered = session.take_late_answer();
+                        if answered.is_some() {
+                            prompt = Vec::new();
+                            continue;
                         }
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) and was not summarized: {why}; continuing on agent session {}",
@@ -1153,7 +1168,6 @@ async fn serve_with_refusal(
                             .param("reason", reason)
                             .detail(why);
                         let _ = surface.coded_notice(text, true, payload).await;
-                        compaction_failed = true;
                         prompt = failed_compaction_continuation_prompt(withheld_tool_results);
                         continue;
                     }
@@ -1181,10 +1195,18 @@ async fn serve_with_refusal(
             }
         };
         left_behind.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The agent finished its answer while the summary was made: the turn ends with it, and the next one goes on from the
+        // summary in a fresh session.
+        answered = session.take_late_answer();
+        if answered.is_some() {
+            prompt = Vec::new();
+            continue;
+        }
         after_rollover = true;
         calls_since_open = 0;
         attachment_blocks.extend(session.take_steered_attachments());
-        let held = session.hold_server();
+        // A server left with a prompt the agent never closed is not kept for the new session.
+        let held = if session.holds_cancelled_prompt() { None } else { session.hold_server() };
         drop(session_use.take());
         release_session(agents, preset, &thread, &session.session_id);
         let (rules, cwd) = match after_summary(conversation.as_ref(), session.rules.clone(), session.cwd.clone()) {
@@ -1361,6 +1383,35 @@ fn release_session(agents: &Agents, preset: &AgentPreset, thread: &ThreadId, ses
         agents.abandon_shared(preset, session_id);
     }
     agents.end_process(thread);
+}
+
+/// A turn whose rollover made no summary (`why`) goes on in the agent's `session` once the agent closed the prompt cancelled
+/// for it: `Err` is the turn's end where it leaves that open past the cancel's grace, or the turn is stopped.
+async fn goes_on_unsummarized(
+    agents: &Agents,
+    preset: &AgentPreset,
+    session: &crate::session::AgentSession,
+    cancel: &CancellationToken,
+    why: &str,
+) -> Result<(), TurnEnd> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(TurnEnd::Interrupted),
+        closed = mixdog_rt::time::timeout(agents.cancel_close_grace(), session.cancelled_prompt_closed()) => {
+            closed.map_err(|_| summary_failed(preset, why))
+        }
+    }
+}
+
+/// The end of a turn the agent can take no further without a summary of the conversation, which was not made (`why`).
+fn summary_failed(preset: &AgentPreset, why: &str) -> TurnEnd {
+    let reason = mixdog_core_session::session::failure_record::classify_notice_reason(why);
+    TurnEnd::Failed {
+        message: format!("The conversation could not be summarized for {}: {why}", preset.label),
+        code: None,
+        reported: false,
+        notice: Some(mixdog_agent::env::NoticePayload::new("acp-summary-failed").param("agent", preset.label.as_str()).param("reason", reason).detail(why)),
+    }
 }
 
 /// The end of a turn none of whose message could be sent to the agent.
@@ -1782,18 +1833,7 @@ async fn begin(
             Err(why) => {
                 drop(session_use);
                 agents.end_process(&thread);
-                let reason = mixdog_core_session::session::failure_record::classify_notice_reason(&why);
-                let payload =
-                    mixdog_agent::env::NoticePayload::new("acp-summary-failed").param("agent", preset.label.as_str()).param("reason", reason).detail(&why);
-                return Err((
-                    TurnEnd::Failed {
-                        message: format!("The conversation could not be summarized for {}: {why}", preset.label),
-                        code: None,
-                        reported: false,
-                        notice: Some(payload),
-                    },
-                    false,
-                ));
+                return Err((summary_failed(preset, &why), false));
             }
         }
     }

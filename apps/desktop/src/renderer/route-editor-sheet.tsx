@@ -1,13 +1,12 @@
-import { ChevronDown, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { CSSProperties, MutableRefObject, ReactNode, RefObject } from 'react';
 import type { DesktopModelOption } from '../shared/contract';
 import { t } from './i18n';
-import { commitImmediateOverlay, useImmediateOverlayClickGuard } from './immediate-overlay';
 import { usePhoneSurfaceMarked } from './mobile-surface';
 import type { RouteSpeed } from './model-route-utils';
 import { PersistentLabel } from './persistent-effort';
 import { PhoneSheetHead } from './phone-sheet';
-import { DAYBREAK_PARAMETER_ID, ModelRouteLabel } from './provider-display';
+import { DAYBREAK_PARAMETER_ID } from './provider-display';
 import { RouteDaybreakToggle } from './route-editor-auto-effort';
 import { type RoutePanelBox, type RouteSheetPane, routePanelStyle } from './route-editor-logic';
 import {
@@ -19,7 +18,10 @@ import {
   type RouteSessionChoice,
   routeSpeedClassName,
 } from './route-editor-panes';
+import { RouteTrigger } from './route-editor-trigger';
 import type { Submenu, SubmenuItemProps } from './submenu';
+
+export { RouteTrigger };
 
 /** One row of the route sheet; it opens its pane as a submenu (useSubmenu). */
 export function RouteRow({
@@ -58,91 +60,6 @@ export function RouteRow({
       <span className="route-sheet-label">{label}</span>
       <span className="route-sheet-value">{value}</span>
       <ChevronRight size={14} aria-hidden="true" />
-    </button>
-  );
-}
-
-/** The pill that opens the sheet; arrows open it focused on the first/last row. */
-export function RouteTrigger({
-  triggerRef,
-  disabled,
-  tooltip,
-  visible,
-  sheetId,
-  triggerModel,
-  triggerProvider = '',
-  effort,
-  fast,
-  ultra,
-  blue,
-  effortLabel,
-  rowLabel = '',
-  onShow,
-  onToggle,
-}: {
-  /** The session panel's Model row: the trigger is that row, behind the model's mark. */
-  rowLabel?: string;
-  triggerRef: RefObject<HTMLButtonElement | null>;
-  disabled: boolean;
-  tooltip: string;
-  visible: boolean;
-  sheetId: string;
-  triggerModel: string;
-  /** ModelRouteLabel `provider`; set by route chain rows only. */
-  triggerProvider?: string;
-  effort: string;
-  fast: boolean;
-  ultra: boolean;
-  blue: boolean;
-  effortLabel: string;
-  onShow(focusRow: 'first' | 'last'): void;
-  onToggle(): void;
-}) {
-  const clickGuard = useImmediateOverlayClickGuard();
-  return (
-    <button
-      ref={triggerRef}
-      type="button"
-      className={rowLabel ? 'session-rail-row session-rail-pick' : 'model-trigger'}
-      disabled={disabled}
-      // The aria-label hides the visible text; with a sign-in label the name
-      // must carry it, or two rows of one model sound the same.
-      aria-label={triggerProvider ? `${tooltip}, ${triggerModel}, ${triggerProvider}` : tooltip}
-      aria-haspopup="menu"
-      aria-expanded={visible}
-      aria-controls={visible ? `route-sheet-${sheetId}` : undefined}
-      data-tooltip={tooltip}
-      data-tooltip-side="top"
-      onKeyDown={(event) => {
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-        event.preventDefault();
-        onShow(event.key === 'ArrowDown' ? 'first' : 'last');
-      }}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return;
-        clickGuard.markPointerActivation();
-        commitImmediateOverlay(onToggle);
-      }}
-      onClick={(event) => {
-        if (clickGuard.consumePointerClick()) return;
-        if (event.detail !== 0) return;
-        commitImmediateOverlay(onToggle);
-      }}
-      onPointerCancel={clickGuard.clearPointerActivation}
-    >
-      {rowLabel && <Sparkles size={14} className="session-rail-ic" aria-hidden="true" />}
-      <span className="route-trigger-copy">
-        <ModelRouteLabel
-          model={triggerModel}
-          provider={triggerProvider}
-          effort={effort}
-          fast={fast}
-          ultra={ultra}
-          blue={blue}
-          effortLabel={effortLabel}
-        />
-      </span>
-      <ChevronDown size={rowLabel ? 12 : 14} className={rowLabel ? 'session-rail-pk' : undefined} aria-hidden="true" />
     </button>
   );
 }

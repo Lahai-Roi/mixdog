@@ -1,9 +1,15 @@
 import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 
+import { rememberParkedText } from './conversation-find-highlight';
 import type { MarkdownAstRoot } from './markdown-ast';
 import { useMarkdownAst } from './MarkdownAstBody';
-import { MarkdownBlock } from './markdown-block';
-import { type BlockParking, MarkdownBlockParkingContext, UNIT_ATTRIBUTE } from './markdown-block-parking';
+import { useParkedBlock } from './markdown-block';
+import {
+  type BlockParking,
+  MarkdownBlockParkingContext,
+  PARKED_ATTRIBUTE,
+  UNIT_ATTRIBUTE,
+} from './markdown-block-parking';
 import type { MarkdownCopyControl } from './markdown-components';
 import {
   isMarkdownPage,
@@ -57,16 +63,6 @@ function useUnitParking(
   );
 }
 
-function UnitBody({ unit, node, scope }: { unit: MarkdownUnit; node: MarkdownAstChild; scope: DocumentScope }) {
-  const root = useMemo(() => ({ type: 'root', children: [node] }) as MarkdownAstRoot, [node]);
-  return useMarkdownAst(
-    root,
-    scope.copyControl,
-    { timeline: scope.fadeTimeline, offset: unit.base, from: unit.from, end: unit.end },
-    scope.parking ? unit.key : null
-  );
-}
-
 /** Text whose parse is still to land: fenced code shows as source and prose
  *  shows as a height-preserving plain-text fallback while the async parse settles. The code it renders is published for
  *  `unit` (renderedFallbackCode). `replaced`: the replacements of the reply's text so far; while they and where the unit
@@ -107,7 +103,7 @@ function UnitWaiting({
 
 const MarkdownDocumentUnit = memo(function MarkdownDocumentUnit({ unit }: { unit: MarkdownUnit }) {
   const scope = useContext(DocumentScopeContext) as DocumentScope;
-  const { replaced } = scope;
+  const { replaced, parking, fadeTimeline, copyControl } = scope;
   // The last parse this slot showed, and the replacements of the reply's text by then.
   const lastBody = useRef<{ unit: MarkdownUnit; replaced: number } | null>(null);
   const lastWaitingText = useRef('');
@@ -125,8 +121,10 @@ const MarkdownDocumentUnit = memo(function MarkdownDocumentUnit({ unit }: { unit
   if (!bodyUnit && text.trim()) lastWaitingText.current = text;
   let shownText = text;
   if (!text.trim() && unit.pending) shownText = lastWaitingText.current;
-  const { parking, fadeTimeline } = scope;
+  const isElementBody = !bodyNode || bodyNode.type === 'element';
   const parkingId = bodyUnit ? bodyUnit.key : null;
+  const parkKey = parking && isElementBody ? (parkingId ?? unit.key) : null;
+  const parked = useParkedBlock(parkKey, parking);
   useUnitParking(parking, parkingId, bodyNode, bodyUnit?.held ?? false);
   // Text shown as its fallback is on screen: its parse, landing, does not fade it in again.
   const fallbackShown = !bodyNode && Boolean(text.trim());
@@ -134,22 +132,52 @@ const MarkdownDocumentUnit = memo(function MarkdownDocumentUnit({ unit }: { unit
     if (fadeTimeline && fallbackShown)
       fadeTimeline.appear({ from: unit.from, to: unit.end, stretches: [] }, performance.now());
   }, [fadeTimeline, fallbackShown, unit.from, unit.end]);
+  const astRoot = useMemo(
+    () => (bodyNode && !parked ? ({ type: 'root', children: [bodyNode] } as MarkdownAstRoot) : null),
+    [bodyNode, parked]
+  );
+  const renderedBody = useMarkdownAst(
+    astRoot,
+    copyControl,
+    {
+      timeline: fadeTimeline,
+      offset: bodyUnit?.base ?? 0,
+      from: bodyUnit?.from ?? 0,
+      end: bodyUnit?.end,
+    },
+    parking && bodyUnit ? bodyUnit.key : null
+  );
   // The line breaks a whole parse keeps between blocks are no block: no element of their own, as in a reply read whole,
   // and no box beside a block that parks.
   if (bodyUnit && bodyNode && bodyNode.type !== 'element') {
-    return <UnitBody unit={bodyUnit} node={bodyNode} scope={scope} />;
+    return renderedBody;
+  }
+  if (parked && parkKey) {
+    // Keyed apart from the mounted div so a returning block is always a fresh element for IntersectionObserver.
+    return (
+      <div
+        key="parked"
+        ref={(box) => {
+          if (box) rememberParkedText(box, parked.text);
+        }}
+        {...{ [PARKED_ATTRIBUTE]: parkKey }}
+        aria-hidden="true"
+        style={{ height: parked.height, marginTop: parked.before, marginBottom: parked.after }}
+      />
+    );
   }
   const empty = !bodyNode && !shownText.trim();
   const pendingAfterBody = !unit.node && unit.pending ? <span hidden data-transcript-pending /> : null;
-  const outer = (
+  return (
     <div
+      key="mounted"
       className="markdown-unit"
       hidden={empty || undefined}
       {...(parking && parkingId ? { [UNIT_ATTRIBUTE]: parkingId } : undefined)}
     >
       {bodyUnit && bodyNode ? (
         <>
-          <UnitBody unit={bodyUnit} node={bodyNode} scope={scope} />
+          {renderedBody}
           {pendingAfterBody}
         </>
       ) : (
@@ -157,18 +185,11 @@ const MarkdownDocumentUnit = memo(function MarkdownDocumentUnit({ unit }: { unit
           unit={unit}
           text={shownText}
           pending={unit.pending ?? false}
-          copyControl={scope.copyControl}
+          copyControl={copyControl}
           replaced={replaced.count}
         />
       )}
     </div>
-  );
-  if (!parking) return outer;
-  // A block far from the reader can leave the DOM (markdown-block-parking).
-  return (
-    <MarkdownBlock id={parkingId ?? unit.key} parking={parking}>
-      {outer}
-    </MarkdownBlock>
   );
 });
 

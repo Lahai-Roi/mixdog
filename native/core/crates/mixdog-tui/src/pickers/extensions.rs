@@ -119,6 +119,7 @@ impl Extensions {
                 }
             }
             Handler::PluginDetail(plugin) => self.plugin_detail_select(host, plugin, item),
+            Handler::PluginUninstallConfirm(plugin) => self.plugin_uninstall_confirm_select(host, plugin, item),
             Handler::MemoryRoot => match &item.action {
                 Action::AddCore => core_memory::begin_add(host),
                 Action::CoreList(rows) => self.open_core_list(host, Some(rows.clone())),
@@ -182,6 +183,10 @@ impl Extensions {
             Handler::PluginDetail(_) => {
                 panel::close_now(host);
                 self.open_installed_plugins(host);
+            }
+            Handler::PluginUninstallConfirm(plugin) => {
+                panel::close_now(host);
+                self.open_plugin_detail(host, plugin);
             }
             Handler::MemoryRoot => self.close_memory_core(host),
             Handler::MemoryList => self.open_memory_core(host, core_memory::ReturnTo::Inherit),

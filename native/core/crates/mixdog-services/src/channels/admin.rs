@@ -12,10 +12,11 @@ use super::runtime::ChannelRuntime;
 use crate::bots::attachments::normalize_attachments;
 use crate::bots::ids::{MIXY_AGENT_ID, agent_home_session_id};
 use crate::bots::owned::never_cancelled;
-use crate::bots::{OwnedOutcome, OwnerProblem, RoutineKind, RoutineRuntime, ScheduleRunOpts, Skip, WebhookRun};
+use crate::bots::runner::{stored_event, webhook_run};
+use crate::bots::{OwnedOutcome, OwnerProblem, RoutineKind, RoutineRuntime, ScheduleRunOpts, Skip};
 use crate::scheduler::cron::CronExpr;
 use crate::scheduler::{Clock, Schedule, ScheduleError, ScheduleRecords};
-use crate::webhooks::prompt::{webhook_event_summary, webhook_run_prompt};
+use crate::webhooks::prompt::webhook_event_summary;
 use crate::webhooks::signature::hmac_hex;
 use crate::webhooks::{EndpointRecord, EndpointRecords};
 
@@ -271,6 +272,10 @@ pub fn schedule_to_display(s: &Schedule, owner_problem: Option<OwnerProblem>) ->
     put(&mut out, "lastSuccessAt", iso_or_none(s.last_success_at));
     put(&mut out, "lastFailedAt", iso_or_none(s.last_failed_at));
     put(&mut out, "lastSkippedAt", iso_or_none(s.last_skipped_at));
+    if let Some(at) = s.last_missed_at {
+        out.insert("lastMissedAt".into(), iso(at).into());
+        out.insert("missedCount".into(), s.missed_count.into());
+    }
     out.extend(routine_health(s.consecutive_failures, s.result_delivery.as_ref()));
     Value::Object(out)
 }
@@ -774,28 +779,9 @@ impl ChannelAdmin {
         let id = mixdog_js::js_trim(name).to_string();
         let endpoint = self.d.webhooks.load(&id).await?.ok_or_else(|| format!("webhook \"{id}\" does not exist"))?;
         let payload = self.d.webhooks.last_payload(&id).await?.ok_or_else(|| format!("webhook \"{id}\" has not received a payload yet"))?;
-        let headers: indexmap::IndexMap<String, String> =
-            payload["headers"].as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
-        let body = if payload["body"].is_null() { json!({}) } else { payload["body"].clone() };
-        let run = webhook_run_prompt(&endpoint.instructions, &body, &headers);
-        let outcome = self
-            .d
-            .routines
-            .run_webhook(
-                WebhookRun {
-                    name: endpoint.name.clone(),
-                    owner_agent_id: Some(endpoint.owner_agent_id.clone()).filter(|o| !o.is_empty()),
-                    executor_agent_id: endpoint.executor_agent_id.clone().filter(|e| !e.is_empty()),
-                    cwd: endpoint.cwd.clone().filter(|c| !c.is_empty()),
-                    attachments: endpoint.attachments.clone(),
-                    event: webhook_event_summary(|n| headers.get(n), &body),
-                    prompt: run.prompt,
-                    skill_selection: run.skill_selection,
-                },
-                true,
-                never_cancelled(),
-            )
-            .await?;
+        let (body, headers) = stored_event(&payload);
+        let run = webhook_run(&endpoint, &body, &headers, webhook_event_summary(|n| headers.get(n), &body));
+        let outcome = self.d.routines.run_webhook(run, true, never_cancelled()).await?;
         match outcome {
             OwnedOutcome::Skipped(skip) => Err(skipped_run_message(&endpoint.name, skip).into()),
             OwnedOutcome::Ran(run) => Ok(json!({"name": endpoint.name, "ok": true, "sessionId": run.session_id, "result": run.result})),
@@ -902,6 +888,15 @@ fn percent_encode(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_schedule_names_the_slots_it_missed_and_only_those() {
+        let row = Schedule { name: "daily".into(), when_cron: Some("0 9 * * *".into()), ..Schedule::default() };
+        let quiet = schedule_to_display(&row, None);
+        assert!(quiet.get("lastMissedAt").is_none() && quiet.get("missedCount").is_none());
+        let shown = schedule_to_display(&Schedule { last_missed_at: "2025-01-03T09:00:00Z".parse().ok(), missed_count: 3, ..row }, None);
+        assert_eq!((shown["lastMissedAt"].as_str(), shown["missedCount"].as_u64()), (Some("2025-01-03T09:00:00.000Z"), Some(3)));
+    }
 
     #[test]
     fn schedule_name_counts_supplementary_letters_as_single_characters() {

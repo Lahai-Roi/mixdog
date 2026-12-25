@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::memory::error::Result;
+use crate::memory::fts_query::build_fts_prefix_query;
 use crate::memory::pg::db::Db;
-use crate::memory::query_terms::{build_fts_prefix_query, build_fts_query, tokenize_recall_query};
+use crate::memory::query_terms::{build_fts_query, tokenize_recall_query};
 use crate::memory::recall::filters::{ScopeOptions, project_scope_predicate, scope_filter, valid_categories};
 use crate::memory::recall::ranking::{Ranked, collapse_history_duplicates, lane_ranks, rank_candidates, rrf_score};
 use crate::memory::recall::row::{P, Row};

@@ -43,6 +43,7 @@ const { connectorById } = await import('../../shared/core-src/runtime/shared/con
 const { CategoryPanel } = await import('./capability-panels.tsx');
 const { ConnectorStep } = await import('../connector-step.tsx');
 const { McpEditorDialog } = await import('./mcp-editor-dialog.tsx');
+const { MCP_SERVER_OUTDATED } = await import('../../shared/mcp-error-codes.ts');
 
 const SKILL = 'secret-skill-name';
 const servers = [
@@ -549,6 +550,37 @@ test('the server id is immutable in the editor; a plugin config is read-only', a
   assert.equal(button(document.body, 'Save'), undefined);
   assert.equal(document.body.querySelector('input[name="mcp-command"]').disabled, true);
   await owned.unmount();
+});
+
+test('a saved edit names the config it shows, and the refusal of an outdated one is told in the editor', async () => {
+  const sent = [];
+  const pane = await render(
+    React.createElement(McpEditorDialog, {
+      busy: false,
+      server: {
+        name: 'demo',
+        revision: 'r1',
+        config: { type: 'stdio', command: 'npx', env: { TOKEN: 'secret', MODE: 'x' } },
+      },
+      onClose() {},
+      async onSave(payload) {
+        sent.push(payload);
+        throw Object.assign(new Error('MCP server "demo" was changed elsewhere'), { code: MCP_SERVER_OUTDATED });
+      },
+    })
+  );
+  globalThis.FormData = window.FormData;
+  await click(document.querySelector('.extensions-mcp-pair-row button'));
+  await act(async () => {
+    document.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  });
+  assert.deepEqual(sent[0].env, { MODE: 'x' });
+  assert.equal(sent[0].expectedRevision, 'r1');
+  assert.match(
+    document.querySelector('form').textContent,
+    /This server was changed elsewhere\. Close it and open it again/
+  );
+  await pane.unmount();
 });
 
 const gmailPair = () => [

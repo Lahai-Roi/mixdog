@@ -182,6 +182,8 @@ struct Turns {
     stops_summary: Option<CancellationToken>,
     /// The turn is stopped with this token while `compact_mid_turn` is running, which then never comes.
     stops_mid_turn_summary: Option<CancellationToken>,
+    /// Gate that holds `compact_mid_turn` until notified.
+    hold_mid_turn_summary: Option<Arc<Notify>>,
     /// The turn is stopped with this token as the attachment `stop` is read for the prompt, before the prompt is sent.
     stops_sending: Option<CancellationToken>,
     /// Hook invoked while resolving an attachment reference (e.g. to simulate a concurrent `stop_submissions`).
@@ -262,6 +264,9 @@ impl Conversation for Turns {
         if let Some(stop) = &self.stops_mid_turn_summary {
             stop.cancel();
             std::future::pending::<()>().await;
+        }
+        if let Some(gate) = &self.hold_mid_turn_summary {
+            gate.notified().await;
         }
         if let Some(handoff) = self.mid_turn_handoff.as_ref().or(self.handoff.as_ref()) {
             self.summarized();
@@ -1713,6 +1718,7 @@ fn task_tool(logs: &std::path::Path, board: &JobBoard) -> TaskTool {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 0_u64),
     });
     TaskTool::new(runtime).with_agent_tasks(Arc::new(board.clone()))

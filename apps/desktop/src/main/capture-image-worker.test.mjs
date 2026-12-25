@@ -608,6 +608,30 @@ test('capture image worker terminates after idle timeout and transparently respa
   assert.notEqual(stateAfterRespawn.threadId, stateAfterFirst.threadId);
 });
 
+test('without an override the idle worker is kept on Windows, where unloading sharp leaks TLS slots, and retired elsewhere', async (t) => {
+  await shutdownCaptureImageWorker();
+  const timers = createControlledTimers();
+  const restore = configureCaptureImageWorkerForTesting({
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  t.after(async () => {
+    restore();
+    await shutdownCaptureImageWorker();
+  });
+  const kept = process.platform === 'win32';
+
+  const job = { bitmap: Buffer.alloc(4 * 4 * 4, 0xff), width: 4, height: 4, format: 'png' };
+  assert.ok(await encodeBitmapOffThread(job));
+  const { threadId } = getCaptureImageWorkerStateForTesting();
+  assert.equal(timers.scheduled.size, kept ? 0 : 1);
+  timers.fireAll();
+  assert.equal(getCaptureImageWorkerStateForTesting().active, kept);
+
+  assert.ok(await encodeBitmapOffThread(job));
+  assert.equal(getCaptureImageWorkerStateForTesting().threadId === threadId, kept);
+});
+
 test('aborting the last job does not retire the worker while its native operation is still in flight', async (t) => {
   await shutdownCaptureImageWorker();
   const timers = createControlledTimers();

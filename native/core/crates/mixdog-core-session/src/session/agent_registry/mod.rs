@@ -462,10 +462,8 @@ struct State {
     releases: HashMap<String, Unstored>,
     /// Set through a cleanup's refresh: each session a map is written for has its signals held here from before the write.
     holding: Option<Holding>,
-    /// The list rows of the sessions live agents stand for, as the index last listed them: each session with a worker row
-    /// or a bound tag ([`State::wanted`]), `None` when the index lists no agent-only session of that id. Any other agent-only
-    /// session is read from the index by the operation that asks for it ([`Reads`]).
-    held: HashMap<String, Option<Arc<Row>>>,
+    /// The list rows of the sessions live agents stand for, stored compactly in shared zstd slabs.
+    held: HeldRows,
     /// What the operation under way read of the index besides; empty between operations ([`Operation`]).
     reads: Reads,
     /// The sessions a dispatch runs a turn on, each with the count of dispatches holding it ([`AgentRegistry::pin`]).
@@ -490,6 +488,61 @@ struct State {
     epoch: u64,
     /// The reads of the index as shared views, following each write (views.rs).
     views: RefCell<Views>,
+}
+
+/// Compact storage for `State::held`: bulk-loaded cold agent-only summaries are packed into
+/// shared 128 KiB zstd pages (~50 B/session instead of ~6 KB `Arc<Row>`).
+#[derive(Default)]
+struct HeldRows {
+    entries: HashMap<String, Option<mixdog_store::compact_json::CompactRow>>,
+}
+
+impl HeldRows {
+    fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn get(&self, id: &str) -> Option<Option<Arc<Row>>> {
+        self.entries.get(id).map(|opt| opt.as_ref().map(mixdog_store::compact_json::CompactRow::to_arc))
+    }
+
+    fn get_compact(&self, id: &str) -> Option<Option<mixdog_store::compact_json::CompactRow>> {
+        self.entries.get(id).cloned()
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&String, &mut Option<mixdog_store::compact_json::CompactRow>) -> bool) {
+        self.entries.retain(|k, v| f(k, v));
+    }
+
+    fn values_arc(&self) -> Vec<Arc<Row>> {
+        let mut reader = mixdog_store::compact_json::SlabReader::default();
+        self.entries
+            .values()
+            .filter_map(|opt| {
+                opt.as_ref().map(|c| match c {
+                    mixdog_store::compact_json::CompactRow::Hot(arc) => arc.clone(),
+                    mixdog_store::compact_json::CompactRow::Cold(slab) => Arc::new(slab.decode_with(&mut reader)),
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by this crate's unit tests"))]
+    fn iter(&self) -> std::vec::IntoIter<(String, Option<Arc<Row>>)> {
+        let mut reader = mixdog_store::compact_json::SlabReader::default();
+        self.entries
+            .iter()
+            .map(|(id, opt)| {
+                let row = opt.as_ref().map(|c| match c {
+                    mixdog_store::compact_json::CompactRow::Hot(arc) => arc.clone(),
+                    mixdog_store::compact_json::CompactRow::Cold(slab) => Arc::new(slab.decode_with(&mut reader)),
+                });
+                (id.clone(), row)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
 }
 
 /// The agent-only sessions as one read of the index lists them, in its order.
@@ -607,7 +660,7 @@ impl State {
     fn window_at(&self, now: f64) -> Window {
         let mut w = Window { from: f64::NEG_INFINITY, after: f64::NEG_INFINITY, upto: f64::INFINITY };
         for (_, map) in self.maps.iter() {
-            views::constrain(&mut w, map, now);
+            views::constrain(&mut w, &map, now);
         }
         w
     }
@@ -619,7 +672,7 @@ impl State {
 
     /// The sessions live agents stand for: each with a worker row in the index, a bound tag, or a dispatch running a turn.
     fn wanted(&self) -> HashSet<String> {
-        let mut ids: HashSet<String> = self.maps.iter().filter(|(_, map)| !clean(map.get("sessionId")).is_empty()).map(|(id, _)| id.clone()).collect();
+        let mut ids: HashSet<String> = self.maps.wanted_ids().cloned().collect();
         ids.extend(self.tags.iter().map(|(_, id)| id.clone()));
         ids.extend(self.pins.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned());
         ids
@@ -627,10 +680,17 @@ impl State {
 
     /// Holds `rows`; each tag whose session's row changed is read again.
     fn hold(&mut self, rows: impl IntoIterator<Item = (String, Option<Arc<Row>>)>) {
+        let compact = rows
+            .into_iter()
+            .map(|(id, row)| (id, row.map(|r| mixdog_store::compact_json::CompactRow::cold(mixdog_store::compact_json::SlabRow::pack_one(&r)))));
+        self.hold_compact(compact);
+    }
+
+    fn hold_compact(&mut self, rows: impl IntoIterator<Item = (String, Option<mixdog_store::compact_json::CompactRow>)>) {
         let mut changed = Vec::new();
         for (id, row) in rows {
-            if self.held.get(&id) != Some(&row) {
-                self.held.insert(id.clone(), row);
+            if self.held.entries.get(&id) != Some(&row) {
+                self.held.entries.insert(id.clone(), row);
                 changed.push(id);
             }
         }
@@ -687,8 +747,8 @@ impl State {
         }
     }
 
-    fn map(&self, session: &str) -> Option<&Row> {
-        self.maps.get(session)
+    fn map(&self, session: &str) -> views::MapOpt<'_> {
+        views::MapOpt::from_cow(self.maps.get(session))
     }
 
     fn count_write(&mut self, session: &str) -> u64 {
@@ -706,8 +766,8 @@ impl State {
     }
 
     /// The session's row as readers see it.
-    fn row(&self, session: &str, map: &Row, now: f64) -> Option<Row> {
-        read_map(session, map, now).0
+    fn row(&self, session: &str, map: impl std::borrow::Borrow<Row>, now: f64) -> Option<Row> {
+        read_map(session, map.borrow(), now).0
     }
 }
 
@@ -902,24 +962,7 @@ impl AgentRegistry {
     pub fn next_stale_row_deadline(&self, since: f64) -> f64 {
         let st = self.lock();
         let reap = self.reap_ms();
-        let mut next = f64::INFINITY;
-        for row in st.rows(&Scope::default(), self.now()) {
-            if is_lead_pool_agent(row.get("agent")) {
-                continue;
-            }
-            let due = if is_terminal_row(&row) {
-                if is_unnotified_restart_failure(&row) {
-                    continue;
-                }
-                settled_retention_deadline(&reap, &row)
-            } else {
-                nonterminal_reap_deadline(&reap, &row)
-            };
-            if due > since && due < next {
-                next = due;
-            }
-        }
-        next
+        st.next_stale_row_deadline(&reap, since, self.now())
     }
 
     /// The deadline timer of the agent maintenance pass: a pass (`refresh_tags_from_sessions` over every owner's rows) runs at
@@ -1116,7 +1159,7 @@ impl AgentRegistry {
         if self.live.shared_header(&id).is_some() {
             return true;
         }
-        let held = self.lock().held.get(&id).map(Option::is_some);
+        let held = self.lock().held.entries.get(&id).map(Option::is_some);
         if let Some(known) = held {
             return known;
         }
@@ -1208,7 +1251,7 @@ impl AgentRegistry {
     /// The `releasedAt` stamp the session's map holds now: the release its owner's last close made, until a turn or a
     /// send takes the session up again.
     pub(crate) fn released_stamp(&self, session: &str) -> Option<String> {
-        self.lock().map(session).and_then(|map| map.get("releasedAt")).and_then(Value::as_str).map(str::to_owned)
+        self.lock().map(session).and_then(|map| map.get("releasedAt").and_then(Value::as_str).map(str::to_owned))
     }
 
     /// The session is used again: its owner's release ends, as a turn's start ends it.
@@ -1308,7 +1351,8 @@ impl AgentRegistry {
         let known: HashSet<String> = {
             let st = self.lock();
             let loaded: Vec<Arc<Row>> = self.live.loaded().iter().filter_map(|id| self.loaded_session(id)).collect();
-            let tree = Tree::of(loaded.iter().map(|s| &**s).chain(st.held.values().flatten().map(|s| &**s)));
+            let held = st.held.values_arc();
+            let tree = Tree::of(loaded.iter().map(|s| &**s).chain(held.iter().map(|s| &**s)));
             std::iter::once(root.clone()).chain(tree.below(&root)).collect()
         };
         let mut guard = self.begin_cancellation(&known.iter().cloned().collect::<Vec<_>>());
@@ -1787,7 +1831,7 @@ impl Registry for AgentRegistry {
         for id in due {
             let Some(receipt) = st.releases.get(&id).map(|held| held.receipt.clone()) else { continue };
             let Some(bound) = self.store.bound(&id) else { continue };
-            if st.map(&id) != Some(&receipt.released) || bound.target != receipt.target || bound.incarnation != receipt.incarnation {
+            if !st.map(&id).eq_row(Some(&receipt.released)) || bound.target != receipt.target || bound.incarnation != receipt.incarnation {
                 st.releases.remove(&id);
                 continue;
             }

@@ -320,7 +320,24 @@ export interface DesktopBrowserPageFrame extends DesktopRemoteBrowserFrame {
   agentPage?: { tabId: string; turn: number; paused: boolean };
   dialog?: DesktopBrowserPageDialog;
   fileChooser?: { id: string; multiple: boolean };
+  /** What the person's own browsing in this session downloads, newest first. */
+  downloads?: DesktopBrowserDownload[];
 }
+
+export interface DesktopBrowserDownload {
+  id: string;
+  name: string;
+  /** Where the file is saved. */
+  folder: string;
+  /** `stopped`: the transfer broke off and can be resumed. */
+  state: 'running' | 'stopped' | 'done' | 'failed';
+  received: number;
+  /** 0 while the site has not said how large the file is. */
+  total: number;
+}
+
+/** `dismiss` puts a finished one away; `cancel` ends a running or stopped one. */
+export type DesktopBrowserDownloadAct = 'cancel' | 'resume' | 'dismiss';
 
 /** A page dialog waiting for a person: alert, confirm, prompt, or a leave
  *  confirmation (`beforeunload`, which carries no page text). An
@@ -343,6 +360,9 @@ export interface DesktopBrowserPageDialog {
     /** A device chooser (`hid`): the devices a person may pick one of. */
     devices?: Array<{ id: string; name: string }>;
   };
+  /** A `sign-in` dialog: the server that asks for a name and password over HTTP itself; whether it refused the ones
+   *  given before, whether they cross the network readable, and whether it is the proxy instead of the site. */
+  signIn?: { host: string; refused?: boolean; plain?: boolean; proxy?: boolean };
 }
 
 export type DesktopBrowserPageAction =
@@ -359,8 +379,12 @@ export type DesktopBrowserPageAction =
       /** A permission prompt answer kept beyond this run: for this site, or
        *  as the default for every site. */
       remember?: 'site' | 'all';
+      /** What a person entered in a `sign-in` dialog. */
+      username?: string;
+      password?: string;
     }
   | { type: 'choose-files'; requestId: string; cancel?: boolean }
+  | { type: 'download'; downloadId: string; act: DesktopBrowserDownloadAct }
   /** `requestId`: the agent's open this tab is for; absent for a user's "+". */
   | { type: 'new-tab'; requestId?: string }
   | { type: 'select-tab'; tabId: string; follow?: 'agent' | 'resume' | 'view' }

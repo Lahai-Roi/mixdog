@@ -885,7 +885,8 @@ impl McpServerConfig {
     }
 
     /// Header values, URL query values and, for a stdio server, the values of its environment variables named as
-    /// credentials: what must never reach a model-visible message or a log.
+    /// credentials and the credentials in its arguments ([`argument_secrets`]): what must never reach a model-visible
+    /// message or a log.
     pub fn secret_values(&self) -> Vec<String> {
         static CREDENTIAL_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)auth|cookie|token|secret|pass(word|wd)?|api[-_]?key|private[-_]?key|signature|credential|session|(^|[-_])key$")
@@ -898,12 +899,193 @@ impl McpServerConfig {
                 out.extend(url.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| utf16_len(v) >= 4));
             }
             // Every value of a credential-named variable, however short: it is the server's own secret, not a URL part.
-            TransportConfig::Stdio { env, .. } => {
+            TransportConfig::Stdio { command, args, env, .. } => {
                 out.extend(env.iter().filter(|(name, value)| CREDENTIAL_NAME.is_match(name) && !value.is_empty()).map(|(_, value)| value.clone()));
+                out.extend(argument_secrets(command, args));
             }
             TransportConfig::AutoDetect(_) => {}
         }
         out
+    }
+}
+
+/// The credentials written into the arguments of `command`: the value of a flag, assignment, header, JSON field or URL parameter
+/// named as one, the password of a URL, and any known token shape. An argument that is none of them stays readable.
+fn argument_secrets(command: &str, args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut attached = takes_attached_password(command);
+    let mut named: Option<&str> = None;
+    for arg in args {
+        if let Some(flag) = named.take().filter(|_| !arg.starts_with('-')) {
+            named_secret(flag, arg, &mut out);
+            if matches!(flag, "u" | "U" | "user" | "proxy-user") {
+                out.extend(login_password(arg));
+            }
+        }
+        if attached && !arg.starts_with("--") {
+            out.extend(arg.strip_prefix("-p").filter(|password| !password.is_empty()).map(str::to_owned));
+        }
+        attached |= takes_attached_password(arg);
+        let flag = arg.trim_start_matches('-');
+        if flag.len() < arg.len() && !arg.contains('=') {
+            named = Some(flag);
+        }
+        embedded_secrets(flag, flag.len() < arg.len(), &mut out);
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|secret| seen.insert(secret.clone()));
+    out
+}
+
+/// Whether `program` reads `-pSecret` as a password; for most others `-p8080` is a port or `-prod` a word.
+fn takes_attached_password(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    ["mariadb", "mariadb-admin", "mariadb-dump", "mysql", "mysqladmin", "mysqldump", "mysqlimport", "mysqlshow", "sshpass"].contains(&name)
+}
+
+/// The password of `curl -u name:password`; not a user and group (`docker -u 1000:1000`, `root:root`).
+fn login_password(login: &str) -> Option<String> {
+    let (name, password) = login.split_once(':')?;
+    let ids = [name, password].iter().all(|part| part.bytes().all(|b| b.is_ascii_digit()));
+    (!password.is_empty() && !ids && name != password && !password.starts_with("//")).then(|| password.to_owned())
+}
+
+/// `text` cut at every `at` outside quotes. A quote that never closes is an ordinary character (`don't`): the text is cut at
+/// every `at` then.
+fn split_unquoted(text: &str, at: fn(char) -> bool) -> Vec<&str> {
+    let (mut out, mut start, mut open) = (Vec::new(), 0, None);
+    for (i, c) in text.char_indices() {
+        match open {
+            Some(quote) if c == quote => open = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => open = Some(c),
+            None if at(c) => {
+                out.push(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    if open.is_some() {
+        return text.split(at).filter(|part| !part.is_empty()).collect();
+    }
+    out.push(&text[start..]);
+    out.retain(|part| !part.is_empty());
+    out
+}
+
+/// Adds `value` when `name` names a credential. A name that also stands for a file (`--private-key ./k.pem`) keeps its path.
+fn named_secret(name: &str, value: &str, out: &mut Vec<String>) {
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(token|secret|pass(word|wd|phrase)|pwd|api[-_]?key|authorization|cookie|signature)$|(^|[-_])pass$").expect("a valid pattern")
+    });
+    static SECRET_OR_FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^key$|(access|account|auth|encryption|license|private|secret|service)[-_]?key$|credentials?$|(^|[-_])(auth|bearer|pat)$")
+            .expect("a valid pattern")
+    });
+    // `--no-auth` takes no value, and only known sign-in modes stay readable after `--auth`.
+    static NO_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?i:no)[-_]|^(?:.*[-_])?(?i:auth) (?i:none|anon|anonymous|basic|digest|ntlm|kerberos|negotiate|oauth(?:[0-9](?:\.[0-9])?)?|oidc|openid|pkce|saml(?:[0-9](?:\.[0-9])?)?|sso|mtls|tls|iam|sigv4|adc|interactive|browser|device(?:[-_]code)?|headless|default|auto|local|login|prompt|keychain|system|os|env|cli|stdin|netrc|azure[-_]cli|az[-_]cli|gcloud|aws[-_]sso|aws[-_]cli|gh[-_]cli|github[-_]cli|managed[-_]identity|workload[-_]identity|service[-_]account|service[-_]principal|client[-_]credentials|cert|certificate|ssh|gpg|cookie|cookies|session|passkey|webauthn)$")
+            .expect("a valid pattern")
+    });
+    static FILE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(\.{0,2}[/\\]|~|[a-z]:[/\\])|\.(crt|json|key|pem|txt|ya?ml)$").expect("a valid pattern"));
+    let value = value.trim_matches(['"', '\'']);
+    if value.is_empty() || matches!(value, "true" | "false") || NO_SECRET.is_match(&format!("{name} {value}")) {
+        return;
+    }
+    if SECRET.is_match(name) || (SECRET_OR_FILE.is_match(name) && !FILE.is_match(value)) {
+        // The credential of `Bearer <token>` may be shown without its scheme.
+        if let Some((scheme, rest)) = value.split_once(' ')
+            && ["basic", "bearer", "token"].contains(&scheme.to_ascii_lowercase().as_str())
+        {
+            out.push(rest.trim().to_owned());
+        }
+        out.push(value.to_owned());
+    }
+}
+
+/// Adds the credentials inside `text`. `whole`: a value in it runs to its end, spaces included (`--password=two words`); otherwise
+/// an unquoted space ends it (`password=x dbname=app`).
+fn embedded_secrets(text: &str, whole: bool, out: &mut Vec<String>) {
+    static ASSIGNED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)^\s*(?:\$env:)?([A-Za-z_][\w. -]*?)\s*([=:])\s*(.+)$").expect("a valid pattern"));
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|(?:rk|pk)-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})",
+        )
+        .expect("a valid pattern")
+    });
+    out.extend(TOKEN.find_iter(text).map(|found| found.as_str().to_owned()));
+    if let Some(json) = Some(text).filter(|t| t.trim_start().starts_with(['{', '['])).and_then(|t| serde_json::from_str::<Value>(t).ok()) {
+        return json_secrets(&json, out);
+    }
+    if let Some(url) = Url::parse(text).ok().filter(|url| url.has_host() && !text.contains(char::is_whitespace)) {
+        if let Some(password) = url.password().filter(|p| !p.is_empty()) {
+            out.push(password.to_owned());
+            out.push(percent_decoded(password));
+        }
+        for (name, value) in url.query_pairs() {
+            named_secret(&name, &value, out);
+        }
+        return;
+    }
+    if let Some(parts) = ASSIGNED.captures(text) {
+        let (name, value) = (&parts[1], &parts[3]);
+        let one_value = whole || split_unquoted(value, char::is_whitespace).len() < 2;
+        if (one_value || &parts[2] == ":") && (whole || !name.contains(char::is_whitespace)) {
+            named_secret(name, value, out);
+        }
+        // The words of a value that is several are read below, once.
+        if one_value {
+            embedded_secrets(value, false, out);
+        }
+    }
+    // A connection string (`Server=db;Password=x`, `host=db password=x`) or a command line in one argument (`sh -c`).
+    let fields = split_unquoted(text, |c| c == ';');
+    if fields.len() > 1 {
+        let connection = fields.iter().all(|field| field.trim().is_empty() || ASSIGNED.is_match(field));
+        fields.into_iter().for_each(|field| embedded_secrets(field.trim(), connection, out));
+        return;
+    }
+    let words = split_unquoted(text, char::is_whitespace);
+    if words.len() > 1 {
+        let words: Vec<String> = words.into_iter().map(|word| unquoted(word).to_owned()).collect();
+        out.extend(argument_secrets("", &words));
+    }
+}
+
+/// `word` without the quotes around the whole of it.
+fn unquoted(word: &str) -> &str {
+    ['"', '\''].into_iter().find_map(|quote| word.strip_prefix(quote)?.strip_suffix(quote)).unwrap_or(word)
+}
+
+fn percent_decoded(text: &str) -> String {
+    let one_name = text.replace('+', "%2B").replace('&', "%26").replace('=', "%3D");
+    url::form_urlencoded::parse(one_name.as_bytes()).next().map(|(name, _)| name.into_owned()).unwrap_or_default()
+}
+
+fn json_secrets(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                match field {
+                    Value::String(text) => {
+                        named_secret(name, text, out);
+                        embedded_secrets(text, true, out);
+                    }
+                    other => json_secrets(other, out),
+                }
+            }
+        }
+        Value::Array(items) => {
+            // A list of texts may be a command's arguments.
+            let texts: Vec<String> = items.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            out.extend(argument_secrets("", &texts));
+            items.iter().for_each(|item| json_secrets(item, out));
+        }
+        _ => {}
     }
 }
 
@@ -928,7 +1110,7 @@ pub(crate) fn secret_ranges(text: &str, secrets: &[String]) -> Vec<std::ops::Ran
     static USERINFO: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://([^/\s@]+)@").expect("a valid pattern"));
     static QUERY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)[?&](?:access_token|api[_-]?key|auth|secret|signature|token)=([^&\s'"]+)"#).expect("a valid pattern")
+        regex::Regex::new(r#"(?i)[?&](?:[\w-]*(?:token|secret|password|passwd|signature|api[_-]?key)|auth|key|sig)=([^&\s'"]+)"#).expect("a valid pattern")
     });
     let mut ranges = Vec::new();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
@@ -1261,6 +1443,134 @@ mod tests {
             assert!(secrets.contains(&secret.to_owned()), "{secret:?} of every length is a secret: {secrets:?}");
         }
         assert!(!secrets.contains(&"production".to_owned()), "{secrets:?}");
+    }
+
+    /// The credentials a stdio server is given as arguments, in the forms commands take them; its other arguments stay readable.
+    #[test]
+    fn the_credentials_in_a_stdio_servers_arguments_are_its_secrets() {
+        let args = [
+            "-y",
+            "@scope/server",
+            "--token",
+            "tok-1234567",
+            "--api-key=key-1234567",
+            "--key",
+            "uuid-1234567",
+            "-e",
+            "GITHUB_TOKEN=env-1234567",
+            "--header",
+            "Authorization: Bearer bearer-1234567",
+            "--header=X-Api-Key: header-1234567",
+            "--config",
+            r#"{"apiKey":"json-1234567","region":"eu-west-1"}"#,
+            "postgres://user:p%40ss-1234567@db.example/app?sslmode=require",
+            "https://api.example/mcp?access_token=query-1234567&team=blue",
+            "ghp_abcdefghijklmnopqrst",
+            "--private-key",
+            "./certs/server.pem",
+            "--max-tokens",
+            "4000",
+            "--token-file",
+            "/run/token",
+            "--port",
+            "8080",
+        ];
+        let entry = json!({"command": "npx", "env_vars": [], "args": args});
+        let secrets = McpServerConfig::from_entry("s", &entry, &env(&[])).unwrap().secret_values();
+        let shown = scrub(&args.join(" "), &secrets);
+        for secret in ["tok-1", "key-1", "uuid-1", "env-1", "bearer-1", "header-1", "json-1", "p%40ss", "query-1", "ghp_"] {
+            assert!(!shown.contains(secret), "{secret} is shown: {shown}");
+        }
+        assert_eq!(scrub("login with p@ss-1234567 refused", &secrets), "login with [redacted] refused");
+        for kept in [
+            "-y @scope/server --token ",
+            "eu-west-1",
+            "@db.example/app?sslmode=require",
+            "https://api.example/mcp?access_token=[redacted]&team=blue",
+            "--private-key ./certs/server.pem --max-tokens 4000 --token-file /run/token --port 8080",
+        ] {
+            assert!(shown.contains(kept), "{kept} is hidden: {shown}");
+        }
+    }
+
+    /// Flags that carry a credential without saying `token`, connection strings of several assignments and a whole command line
+    /// in one argument.
+    #[test]
+    fn a_credential_in_a_connection_string_a_command_line_or_a_sign_in_flag_is_a_secret_too() {
+        let cases: [(&[&str], &[&str], &str); 17] = [
+            (&["--auth", "opaque-1234567"], &["opaque-1"], "--auth [redacted]"),
+            (&["--bearer=opaque-1234567"], &["opaque-1"], "--bearer=[redacted]"),
+            (&["--pat", "opaque-1234567"], &["opaque-1"], "--pat [redacted]"),
+            (&["--auth", "oauth", "--no-auth", "./folder"], &[], "--auth oauth --no-auth ./folder"),
+            (&["--auth", "interactive", "--auth=azure-cli"], &[], "--auth interactive --auth=azure-cli"),
+            (&["-c", "curl -u bob:pw-1234567 https://h.example"], &["pw-1"], "-c curl -u bob:[redacted] https://h.example"),
+            (&["run", "-u", "1000:1000", "-p8080:80", "-prod"], &[], "run -u 1000:1000 -p8080:80 -prod"),
+            (&["-c", "/usr/bin/mysql -uroot -ppw-1234567 app"], &["pw-1"], "-c /usr/bin/mysql -uroot -p[redacted] app"),
+            (&[r#"{"args":["--token","abc12345"]}"#], &["abc1"], r#"{"args":["--token","[redacted]"]}"#),
+            (&[r#"{"servers":[{"args":["--port","8080"]}]}"#], &[], r#"{"servers":[{"args":["--port","8080"]}]}"#),
+            (&["Server=db;User Id=sa;Password=pw-1234567;Encrypt=yes"], &["pw-1"], "Server=db;User Id=sa;Password=[redacted];Encrypt=yes"),
+            (&["host=db user=u password=pw-1234567 dbname=app"], &["pw-1"], "host=db user=u password=[redacted] dbname=app"),
+            (&["--dsn", "host=db password='pw 1234567' port=5432"], &["pw 1"], "--dsn host=db password='[redacted]' port=5432"),
+            (
+                &["-c", "API_TOKEN=env-1234567 npx server --token tok-1234567 --header 'Authorization: Bearer bear-1234567' --port 8080"],
+                &["env-1", "tok-1", "bear-1"],
+                "-c API_TOKEN=[redacted] npx server --token [redacted] --header 'Authorization: [redacted]' --port 8080",
+            ),
+            (&["-Command", "$env:TOKEN='env-1234567'; npx server"], &["env-1"], "-Command $env:TOKEN='[redacted]'; npx server"),
+            (&["/c", "npx mcp-remote https://u:pw-1234567@h.example/x --debug"], &["pw-1"], "/c npx mcp-remote https://[redacted]@h.example/x --debug"),
+            (&["--prompt", "don't stop; use the db", "-v"], &[], "--prompt don't stop; use the db -v"),
+        ];
+        for (args, hidden, want) in cases {
+            let entry = json!({"command": "npx", "env_vars": [], "args": args});
+            let secrets = McpServerConfig::from_entry("s", &entry, &env(&[])).unwrap().secret_values();
+            assert_eq!(scrub(&args.join(" "), &secrets), want);
+            for secret in hidden {
+                assert!(secrets.iter().any(|known| known.starts_with(secret)), "{secret}: {secrets:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_opaque_or_quoted_value_after_auth_is_a_secret_and_known_modes_stay_readable() {
+        let cases: &[(&[&str], &[&str], &str)] = &[
+            (&["--auth", "hunter"], &["hunter"], "--auth [redacted]"),
+            (&["--auth", "my-secret-phrase"], &["my-secret-phrase"], "--auth [redacted]"),
+            (&["--AUTH", "hunter"], &["hunter"], "--AUTH [redacted]"),
+            (&["--AUTH=my-secret-phrase"], &["my-secret-phrase"], "--AUTH=[redacted]"),
+            (&["--auth", "Bearer tok-1234567"], &["tok-1", "Bearer tok-1"], "--auth [redacted]"),
+            (&["-c", "npx server --auth \"Bearer tok-1234567\" --port 80"], &["tok-1"], "-c npx server --auth \"[redacted]\" --port 80"),
+            (
+                &["--auth", "basic", "--auth", "oauth", "--auth=oauth2.0", "--AUTH", "azure-cli"],
+                &[],
+                "--auth basic --auth oauth --auth=oauth2.0 --AUTH azure-cli",
+            ),
+            (&["--auth", "oauth", "--auth=interactive", "--NO-AUTH", "./folder"], &[], "--auth oauth --auth=interactive --NO-AUTH ./folder"),
+        ];
+        for (args, hidden, want) in cases {
+            let entry = json!({"command": "npx", "env_vars": [], "args": args});
+            let secrets = McpServerConfig::from_entry("s", &entry, &env(&[])).unwrap().secret_values();
+            assert_eq!(scrub(&args.join(" "), &secrets), *want);
+            for secret in *hidden {
+                assert!(secrets.iter().any(|known| known.starts_with(secret)), "{secret}: {secrets:?}");
+            }
+        }
+    }
+
+    /// Reading an argument again for each of its assignments would take minutes here.
+    #[test]
+    fn an_argument_of_many_assignments_is_read_in_linear_time() {
+        for part in ["a=b ", "a: b ", "a=b;", "TOKEN=abc ", "--token abc ", "'a b' "] {
+            argument_secrets("sh", &["-c".to_owned(), part.repeat(20_000)]);
+        }
+    }
+
+    #[test]
+    fn every_credential_named_parameter_of_an_address_is_scrubbed_and_the_others_are_kept() {
+        let text = "GET https://h.example/p?client_secret=a1&refresh_token=b2&password=c3&key=d4&page=2&q=keyboard failed";
+        assert_eq!(
+            scrub(text, &[]),
+            "GET https://h.example/p?client_secret=[redacted]&refresh_token=[redacted]&password=[redacted]&key=[redacted]&page=2&q=keyboard failed"
+        );
     }
 
     #[test]

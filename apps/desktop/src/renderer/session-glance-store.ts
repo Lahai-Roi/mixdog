@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import type { DesktopSessionSummary } from '../shared/contract';
 import { sessionDisplayTitle } from './session-display-title';
 
@@ -14,11 +14,13 @@ export interface ObservedCompactMeasurement {
   updatedAt?: number | null;
 }
 
-let glances: ReadonlyMap<string, SessionGlance> = new Map();
-const listeners = new Set<() => void>();
-let compactEpochs: ReadonlyMap<string, number> = new Map();
+const glances = new Map<string, SessionGlance>();
+const glanceListenersBySession = new Map<string, Set<() => void>>();
+let glanceSubscriberCount = 0;
+const compactEpochs = new Map<string, number>();
 const observedCompactEpochs = new Map<string, number>();
-const compactEpochListeners = new Set<() => void>();
+const compactEpochListenersBySession = new Map<string, Set<() => void>>();
+let compactEpochSubscriberCount = 0;
 const compactEpochAdvanceListeners = new Set<
   (sessionId: string, epoch: number, source: 'catalog' | 'observed', observed?: ObservedCompactMeasurement) => void
 >();
@@ -32,47 +34,70 @@ function explicitCompactEpoch(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function notifySessionListeners(bySession: Map<string, Set<() => void>>, sessionIds: Iterable<string>): void {
+  for (const sessionId of sessionIds) {
+    const bucket = bySession.get(sessionId);
+    if (!bucket) continue;
+    for (const listener of [...bucket]) listener();
+  }
+}
+
 function applySessionGlances(sessions: readonly SessionGlanceInput[], liveCatalog: boolean): void {
-  const next = new Map<string, SessionGlance>();
-  let changed = false;
-  const nextEpochs = new Map<string, number>();
-  let epochsChanged = false;
+  const seenGlances = new Set<string>();
+  const seenEpochs = new Set<string>();
+  const changedGlanceIds: string[] = [];
+  const changedEpochIds: string[] = [];
   const advanced: Array<[string, number]> = [];
   for (const session of sessions) {
+    const id = session.id;
+    seenGlances.add(id);
     const title = session.title || '';
     const preview = session.preview || '';
     const working = session.working === true;
-    const previous = glances.get(session.id);
-    if (previous && previous.title === title && previous.preview === preview && previous.working === working) {
-      next.set(session.id, previous);
-    } else {
-      next.set(session.id, { title, preview, working });
-      changed = true;
+    const previous = glances.get(id);
+    if (!previous || previous.title !== title || previous.preview !== preview || previous.working !== working) {
+      glances.set(id, { title, preview, working });
+      changedGlanceIds.push(id);
     }
     const explicit = explicitCompactEpoch(session.compactCount);
     // Durable localStorage seed omits compactCount, so only live catalogs or explicit counts record an epoch.
     const epoch = explicit ?? (liveCatalog ? 0 : null);
     if (epoch !== null) {
-      nextEpochs.set(session.id, epoch);
-      const previousEpoch = compactEpochs.get(session.id);
+      seenEpochs.add(id);
+      const previousEpoch = compactEpochs.get(id);
       if (previousEpoch !== epoch) {
-        epochsChanged = true;
+        compactEpochs.set(id, epoch);
+        changedEpochIds.push(id);
         if ((previousEpoch !== undefined && epoch > previousEpoch) || (previousEpoch === undefined && epoch > 0)) {
-          advanced.push([session.id, epoch]);
+          advanced.push([id, epoch]);
         }
       }
     }
   }
-  if (changed || next.size !== glances.size) {
-    glances = next;
-    for (const listener of [...listeners]) listener();
+  if (glances.size > seenGlances.size) {
+    for (const id of [...glances.keys()]) {
+      if (!seenGlances.has(id)) {
+        glances.delete(id);
+        changedGlanceIds.push(id);
+      }
+    }
   }
-  if (epochsChanged || nextEpochs.size !== compactEpochs.size) {
-    compactEpochs = nextEpochs;
+  if (compactEpochs.size > seenEpochs.size) {
+    for (const id of [...compactEpochs.keys()]) {
+      if (!seenEpochs.has(id)) {
+        compactEpochs.delete(id);
+        changedEpochIds.push(id);
+      }
+    }
+  }
+  if (changedGlanceIds.length > 0) {
+    notifySessionListeners(glanceListenersBySession, changedGlanceIds);
+  }
+  if (changedEpochIds.length > 0) {
     for (const [sessionId, epoch] of advanced) {
       for (const notify of [...compactEpochAdvanceListeners]) notify(sessionId, epoch, 'catalog');
     }
-    for (const listener of [...compactEpochListeners]) listener();
+    notifySessionListeners(compactEpochListenersBySession, changedEpochIds);
   }
 }
 
@@ -84,17 +109,41 @@ export function publishSessionGlances(sessions: readonly SessionGlanceInput[]): 
 /** The durable cache's glances for the first paint, taken only while nothing
  *  reads the store (seedAgentRooms in agent-room-store.ts says why). */
 export function seedSessionGlances(sessions: readonly SessionGlanceInput[]): void {
-  if (listeners.size === 0 && compactEpochListeners.size === 0) applySessionGlances(sessions, false);
+  if (glanceSubscriberCount === 0 && compactEpochSubscriberCount === 0) applySessionGlances(sessions, false);
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+function subscribeGlance(sessionId: string, listener: () => void): () => void {
+  if (!sessionId) return () => {};
+  let bucket = glanceListenersBySession.get(sessionId);
+  if (!bucket) {
+    bucket = new Set();
+    glanceListenersBySession.set(sessionId, bucket);
+  }
+  bucket.add(listener);
+  glanceSubscriberCount += 1;
+  return () => {
+    if (bucket.delete(listener)) {
+      glanceSubscriberCount = Math.max(0, glanceSubscriberCount - 1);
+      if (bucket.size === 0) glanceListenersBySession.delete(sessionId);
+    }
+  };
 }
 
-function subscribeCompactEpochs(listener: () => void): () => void {
-  compactEpochListeners.add(listener);
-  return () => compactEpochListeners.delete(listener);
+function subscribeCompactEpoch(sessionId: string, listener: () => void): () => void {
+  if (!sessionId) return () => {};
+  let bucket = compactEpochListenersBySession.get(sessionId);
+  if (!bucket) {
+    bucket = new Set();
+    compactEpochListenersBySession.set(sessionId, bucket);
+  }
+  bucket.add(listener);
+  compactEpochSubscriberCount += 1;
+  return () => {
+    if (bucket.delete(listener)) {
+      compactEpochSubscriberCount = Math.max(0, compactEpochSubscriberCount - 1);
+      if (bucket.size === 0) compactEpochListenersBySession.delete(sessionId);
+    }
+  };
 }
 
 function isObservedEpochPinned(sessionId: string): boolean {
@@ -135,7 +184,7 @@ export function notifyObservedSessionCompactEpoch(
 ): void {
   if (!sessionId) return;
   for (const notify of [...compactEpochAdvanceListeners]) notify(sessionId, epoch, 'observed', observed);
-  for (const listener of [...compactEpochListeners]) listener();
+  notifySessionListeners(compactEpochListenersBySession, [sessionId]);
 }
 
 /** Latest catalog compaction count for `sessionId`, or null when absent from the catalog. */
@@ -169,17 +218,21 @@ export function onSessionCompactEpochAdvance(
 
 /** Reactive effective compaction epoch (max of catalog and observed) for `sessionId`. */
 export function useEffectiveSessionCompactEpoch(sessionId: string): number | null {
+  const subscribe = useCallback((listener: () => void) => subscribeCompactEpoch(sessionId, listener), [sessionId]);
   const read = () => (sessionId ? effectiveSessionCompactEpoch(sessionId) : null);
-  return useSyncExternalStore(subscribeCompactEpochs, read, read);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /** `sessionId`'s title and run state; null when the catalog does not hold it. */
 export function useSessionGlance(sessionId: string): SessionGlance | null {
-  const read = () => glances.get(sessionId) ?? null;
+  const subscribe = useCallback((listener: () => void) => subscribeGlance(sessionId, listener), [sessionId]);
+  const read = () => (sessionId ? (glances.get(sessionId) ?? null) : null);
   return useSyncExternalStore(subscribe, read, read);
 }
 
 /** The title to show for `sessionId` (its current one, else `fallback`). */
 export function useSessionTitle(sessionId: string, fallback: string): string {
-  return sessionDisplayTitle(useSessionGlance(sessionId), fallback);
+  const subscribe = useCallback((listener: () => void) => subscribeGlance(sessionId, listener), [sessionId]);
+  const read = () => sessionDisplayTitle(sessionId ? (glances.get(sessionId) ?? null) : null, fallback);
+  return useSyncExternalStore(subscribe, read, read);
 }

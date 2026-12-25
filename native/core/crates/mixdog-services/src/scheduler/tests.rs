@@ -81,6 +81,16 @@ struct OneShotStore {
     fail_success: bool,
 }
 
+impl OneShotStore {
+    async fn ack(&self) {
+        if let Some(gate) = &self.next_fire_ack {
+            gate.pending.notify_one();
+            gate.release.notified().await;
+            gate.released.notify_one();
+        }
+    }
+}
+
 #[async_trait]
 impl ScheduleStore for OneShotStore {
     async fn get(&self, name: &str) -> Result<Option<Schedule>, ScheduleError> {
@@ -89,16 +99,9 @@ impl ScheduleStore for OneShotStore {
     async fn list(&self) -> Result<Vec<Schedule>, ScheduleError> {
         self.inner.list().await
     }
-    async fn mark_fired(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
-        self.inner.mark_fired(name, at).await
-    }
     async fn set_next_fire(&self, name: &str, next: Option<Ts>) -> Result<(), ScheduleError> {
         self.inner.set_next_fire(name, next).await?;
-        if let Some(gate) = &self.next_fire_ack {
-            gate.pending.notify_one();
-            gate.release.notified().await;
-            gate.released.notify_one();
-        }
+        self.ack().await;
         Ok(())
     }
     async fn advance_cursor(&self, name: &str, scheduled_at: Ts, next: Option<Ts>) -> Result<bool, ScheduleError> {
@@ -108,9 +111,6 @@ impl ScheduleStore for OneShotStore {
         self.inner.claim_run(name, scheduled_at, started_at, next).await
     }
     async fn mark_success(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
-        if self.fail_success {
-            return Err(ScheduleError::Store("success timestamp write failed".into()));
-        }
         self.inner.mark_success(name, at).await
     }
     async fn mark_failure(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
@@ -119,8 +119,19 @@ impl ScheduleStore for OneShotStore {
     async fn mark_skipped(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
         self.inner.mark_skipped(name, at).await
     }
-    async fn mark_done(&self, name: &str) -> Result<(), ScheduleError> {
-        self.inner.mark_done(name).await
+    async fn claim_one_shot(&self, name: &str, when_at: Ts, started_at: Option<Ts>) -> Result<Option<Schedule>, ScheduleError> {
+        self.inner.claim_one_shot(name, when_at, started_at).await
+    }
+    async fn settle_one_shot(&self, name: &str, started_at: Ts, at: Ts, ok: bool) -> Result<(), ScheduleError> {
+        if self.fail_success {
+            return Err(ScheduleError::Store("success timestamp write failed".into()));
+        }
+        self.inner.settle_one_shot(name, started_at, at, ok).await
+    }
+    async fn record_missed(&self, name: &str, at: Ts, count: u32, next: Option<Ts>) -> Result<(), ScheduleError> {
+        self.inner.record_missed(name, at, count, next).await?;
+        self.ack().await;
+        Ok(())
     }
     async fn set_deferred(&self, name: &str, until: Option<Ts>) -> Result<(), ScheduleError> {
         self.inner.set_deferred(name, until).await
@@ -237,15 +248,165 @@ async fn one_shot_completes_despite_a_failed_success_stamp() {
     assert_eq!(runner.runs.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn failed_one_shot_stays_pending() {
-    let f = fixture(vec![one_shot_row("once", "2025-01-01T08:00:00Z")], Script::default());
+#[tokio::test(start_paused = true)]
+async fn a_failed_one_shot_is_not_run_again_by_a_later_reload() {
+    let f = fixture(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script::default());
     *f.runner.fail.lock().unwrap() = true;
     f.sched.fire_one_shot("once").await;
     let row = f.store.get("once").await.unwrap().unwrap();
-    assert_eq!(row.status, ScheduleStatus::Active);
-    assert!(row.last_fired_at.is_none());
-    assert_eq!(row.consecutive_failures, 1);
+    assert_eq!((row.status, row.consecutive_failures), (ScheduleStatus::Done, 1));
+    assert!(row.last_failed_at.is_some());
+    f.sched.reload_config(vec![row], true);
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_cut_off_by_a_restart_is_not_run_again() {
+    let runner = Script { gate: Some(Arc::new(Notify::new())), ..Default::default() };
+    let f = fixture(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], runner);
+    let run = tokio::spawn({
+        let s = f.sched.clone();
+        async move { s.fire_one_shot("once").await }
+    });
+    f.runner.started.notified().await;
+    assert!(!f.work.is_idle(), "the run keeps the core up though its row is finished");
+    run.abort();
+    let _ = run.await;
+
+    let rows = f.store.list().await.unwrap();
+    let clock = Arc::new(FixedClock(Mutex::new(at("2025-01-01T09:00:01Z"))));
+    let restarted = Scheduler::new(f.store.clone(), f.runner.clone(), clock, RunningWork::new(), Tz::UTC, rows);
+    restarted.start();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+    restarted.stop();
+}
+
+#[tokio::test]
+async fn a_one_shot_saved_again_while_it_runs_keeps_its_new_time_whatever_the_run_ends_with() {
+    for fail in [false, true] {
+        let gate = Arc::new(Notify::new());
+        let f = fixture(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script { gate: Some(gate.clone()), ..Default::default() });
+        *f.runner.fail.lock().unwrap() = fail;
+        let run = tokio::spawn({
+            let s = f.sched.clone();
+            async move { s.fire_one_shot("once").await }
+        });
+        f.runner.started.notified().await;
+        let next = one_shot_row("once", "2025-01-01T10:00:00Z");
+        f.store.upsert(&next).await.unwrap();
+        gate.notify_one();
+        run.await.unwrap();
+
+        let row = f.store.get("once").await.unwrap().unwrap();
+        assert_eq!((row.status, row.when_at, row.consecutive_failures), (ScheduleStatus::Active, next.when_at, 0));
+        f.sched.reload_config(vec![row], false);
+        gate.notify_one();
+        f.sched.fire_one_shot("once").await;
+        assert_eq!(f.runner.runs.load(Ordering::SeqCst), 2);
+        assert_eq!(f.store.get("once").await.unwrap().unwrap().status, ScheduleStatus::Done);
+    }
+}
+
+#[tokio::test]
+async fn a_one_shot_due_while_its_earlier_run_goes_on_is_missed() {
+    let gate = Arc::new(Notify::new());
+    let f = fixture(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script { gate: Some(gate.clone()), ..Default::default() });
+    let run = tokio::spawn({
+        let s = f.sched.clone();
+        async move { s.fire_one_shot("once").await }
+    });
+    f.runner.started.notified().await;
+    f.store.upsert(&one_shot_row("once", "2025-01-01T09:01:00Z")).await.unwrap();
+    f.sched.reload_config(vec![f.store.get("once").await.unwrap().unwrap()], false);
+    f.sched.fire_one_shot("once").await;
+    gate.notify_one();
+    run.await.unwrap();
+    let row = f.store.get("once").await.unwrap().unwrap();
+    assert_eq!((row.status, row.last_missed_at, row.missed_count), (ScheduleStatus::Done, Some(at("2025-01-01T09:01:00Z")), 1));
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_whose_time_passed_unwatched_is_missed_and_not_run_later() {
+    // The PC slept through it.
+    let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) });
+    let f = fixture_clock(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script::default(), clock.clone());
+    f.sched.start();
+    tokio::task::yield_now().await;
+    *clock.jump.lock().unwrap() = Duration::hours(3);
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(120)).await;
+    let missed = (ScheduleStatus::Done, Some(at("2025-01-01T09:00:00Z")), 1);
+    let row = f.store.get("once").await.unwrap().unwrap();
+    assert_eq!((row.status, row.last_missed_at, row.missed_count), missed);
+    f.sched.stop();
+
+    // No core was up.
+    let off = fixture(vec![one_shot_row("once", "2025-01-01T08:00:00Z")], Script::default());
+    off.sched.start();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(1)).await;
+    let row = off.store.get("once").await.unwrap().unwrap();
+    assert_eq!((row.status, row.last_missed_at), (ScheduleStatus::Done, Some(at("2025-01-01T08:00:00Z"))));
+    off.sched.stop();
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst) + off.runner.runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_one_shot_runs_at_the_end_of_the_deferral_over_a_restart_too() {
+    let clock = Arc::new(TokioClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now() });
+    let f = fixture_clock(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script::default(), clock.clone());
+    f.sched.start();
+    f.sched.defer("once", 30.0).await.unwrap();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+    assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-01T09:29:00.000Z"));
+    f.sched.stop();
+
+    let restarted = Scheduler::new(f.store.clone(), f.runner.clone(), clock, RunningWork::new(), Tz::UTC, f.store.list().await.unwrap());
+    restarted.start();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(19 * 60)).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(61)).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+    restarted.stop();
+}
+
+/// The time a deferral took a one-shot off is no time to miss: a sleep over it leaves the one-shot waiting for the new one, which is
+/// missed only when that is slept through too.
+#[tokio::test(start_paused = true)]
+async fn a_sleep_over_the_time_a_one_shot_was_deferred_from_is_not_a_miss() {
+    for (slept, runs, missed) in [(Duration::minutes(10), 1, None), (Duration::minutes(40), 0, Some(at("2025-01-01T09:29:00Z")))] {
+        let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) });
+        let f = fixture_clock(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script::default(), clock.clone());
+        f.sched.start();
+        tokio::task::yield_now().await;
+        f.sched.defer("once", 30.0).await.unwrap();
+        assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-01T09:29:00.000Z"), "shown at once");
+        *clock.jump.lock().unwrap() = slept;
+        mixdog_rt::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+        mixdog_rt::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
+        let row = f.store.get("once").await.unwrap().unwrap();
+        assert_eq!((f.runner.runs.load(Ordering::SeqCst), row.last_missed_at, row.status), (runs, missed, ScheduleStatus::Done), "slept {slept}");
+        f.sched.stop();
+    }
+}
+
+/// A deferral cut short while the one-shot already waits for its end: the one-shot runs at the new time.
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_deferred_again_to_an_earlier_time_runs_at_it() {
+    let clock = Arc::new(TokioClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now() });
+    let f = fixture_clock(vec![one_shot_row("once", "2025-01-01T09:00:00Z")], Script::default(), clock);
+    f.sched.start();
+    f.sched.defer("once", 60.0).await.unwrap();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(90)).await;
+    f.sched.defer("once", 5.5).await.unwrap();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(5 * 60 + 29)).await;
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(2)).await;
+    let row = f.store.get("once").await.unwrap().unwrap();
+    assert_eq!((f.runner.runs.load(Ordering::SeqCst), row.last_missed_at), (1, None));
+    f.sched.stop();
 }
 
 #[tokio::test]
@@ -375,13 +536,39 @@ async fn slots_missed_by_a_clock_jump_are_not_replayed() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-    // Three slots (Jan 1, 2, 3 at 09:00) elapsed unseen: none of them runs.
+    // Three slots (Jan 1, 2, 3 at 09:00) elapsed unseen: none of them runs, and the row names them as one record.
     assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
+    let row = f.store.get("daily").await.unwrap().unwrap();
+    assert_eq!((row.last_missed_at, row.missed_count), (Some(at("2025-01-03T09:00:00Z")), 3));
     assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-04T09:00:00.000Z"), "the shown next fire left the missed slots");
     // The next slot is computed from now and fires once, on time.
     mixdog_rt::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
     f.runner.started.notified().await;
     assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
+    f.sched.stop();
+}
+async fn missed_of(f: &Fixture, name: &str) -> (Option<Ts>, u32, Option<Ts>) {
+    let row = f.store.get(name).await.unwrap().unwrap();
+    (row.last_missed_at, row.missed_count, row.next_fire_at)
+}
+/// The core was not up for two slots, a reload that follows changes nothing about the record, and a slot the user had skipped is
+/// not a missed one.
+#[tokio::test(start_paused = true)]
+async fn slots_that_passed_while_no_core_was_up_are_recorded_once_at_start() {
+    let stale = Schedule { next_fire_at: Some(at("2024-12-31T09:00:00Z")), ..cron_row("daily") };
+    let skipped = Schedule { skipped_until: Some(at("2025-01-01T00:00:00Z")), name: "skipped".into(), ..stale.clone() };
+    let clock = Arc::new(TokioClock { base: at("2025-01-01T12:00:00Z"), start: tokio::time::Instant::now() });
+    let f = fixture_clock(vec![stale.clone(), skipped.clone()], Script::default(), clock);
+    let tomorrow = Some(at("2025-01-02T09:00:00Z"));
+    f.sched.start();
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(missed_of(&f, "daily").await, (Some(at("2025-01-01T09:00:00Z")), 2, tomorrow));
+    assert_eq!(missed_of(&f, "skipped").await, (Some(at("2025-01-01T09:00:00Z")), 1, tomorrow));
+    // A reload that read the rows before that record was written.
+    f.sched.reload_config(vec![stale, skipped], true);
+    mixdog_rt::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(missed_of(&f, "daily").await, (Some(at("2025-01-01T09:00:00Z")), 2, tomorrow));
+    assert_eq!(f.runner.runs.load(Ordering::SeqCst), 0);
     f.sched.stop();
 }
 /// A daily time sync moves the system clock a few seconds during the day's wait: the slot still fires, at its wall-clock
@@ -434,8 +621,8 @@ async fn armed_one_shot_fires_and_completes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn overdue_one_shot_fires_while_next_fire_write_is_pending() {
-    let row = one_shot_row("once", "2025-01-01T08:00:00Z");
+async fn a_one_shot_saved_after_its_time_fires_while_next_fire_write_is_pending() {
+    let row = Schedule { saved_at: Some(at("2025-01-01T08:00:30Z")), ..one_shot_row("once", "2025-01-01T08:00:00Z") };
     let store = Arc::new(OneShotStore { inner: MemoryScheduleStore::with([row.clone()]), next_fire_ack: Some(StampGate::default()), fail_success: false });
     let runner = Arc::new(Script::default());
     let clock = Arc::new(FixedClock(Mutex::new(at("2025-01-01T09:00:00Z"))));

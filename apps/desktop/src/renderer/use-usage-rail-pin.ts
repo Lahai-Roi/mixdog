@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { DesktopSettingKey } from '../shared/contract-settings';
-import { beginBootSurface, reportBootSurfaceReady } from './boot-metrics';
+import { holdBootSurface, reportBootSurfaceReady } from './boot-metrics';
+import { useMobileRemoteSurface } from './mobile-surface';
 import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
 import { usagePinRowHeight, usagePinVisibleCount } from './rail-usage-pin-room';
 import { useUsageAccountPools } from './usage-account-pools';
@@ -16,6 +17,7 @@ import {
   type UsageRailSlots,
 } from './usage-pin-entries';
 import { readGlobalCapabilities } from './global-capability-reads';
+import { useRemoteBootWaitExpired } from './use-remote-boot-wait';
 import { subscribeSetupChanges } from './setup-change-refresh';
 
 const USAGE_RAIL_PIN_KEY = 'mixdog.desktop.usage-rail-pin.v1';
@@ -379,10 +381,14 @@ export function useUsageRailPin(
     wanted.length === 0 &&
     (!settingsReady ||
       (usagePinned && (snapshot.status === 'loading' || (snapshot.status === 'idle' && rosterUnknown))));
-  if (enabled) beginBootSurface('usage-controls', 'pin');
+  // Only the phone layout hides the rail in a closed drawer; wide remote hosts keep the hold bounded to DESKTOP_BOOT_COVER_MAX_MS of live connected time.
+  const phoneLayout = useMobileRemoteSurface();
+  const bootWaitExpired = useRemoteBootWaitExpired(enabled && !phoneLayout && loading);
+  const blocksBoot = enabled && !phoneLayout && !bootWaitExpired;
+  useLayoutEffect(() => (blocksBoot ? holdBootSurface('usage-controls', 'pin') : undefined), [blocksBoot]);
   useEffect(() => {
-    if (enabled && !loading) reportBootSurfaceReady('usage-controls', 'pin');
-  }, [enabled, loading]);
+    if (blocksBoot && !loading) reportBootSurfaceReady('usage-controls', 'pin');
+  }, [blocksBoot, loading]);
   return {
     usagePinned,
     toggleUsagePin,

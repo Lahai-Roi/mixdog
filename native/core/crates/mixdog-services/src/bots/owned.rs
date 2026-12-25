@@ -1,5 +1,5 @@
 //! A run whose owner bot does not exist is skipped as paused, never run elsewhere. A second run
-//! of the same automation while one is in flight is skipped. Unattended runs (timed fires,
+//! of the same automation while one is in flight is skipped; a received webhook waits for it (`runner`). Unattended runs (timed fires,
 //! received webhooks; not "Run now") also back off after consecutive failures and skip a
 //! switched-off routine. Runs have no concurrency cap and no deadline.
 
@@ -53,6 +53,8 @@ pub struct RunOpts {
     pub attended: bool,
     /// The caller already holds `kind:name` (`AutomationRuns::begin`) and releases it itself.
     pub reserved: bool,
+    /// It was accepted earlier and waited for the run before it: that run's failure does not back it off.
+    pub waited: bool,
     /// The caller's cancellation, with the reason it was given (`signal` of the Node run).
     pub cancel: CancelView,
 }
@@ -64,7 +66,7 @@ pub fn never_cancelled() -> CancelView {
 
 impl Default for RunOpts {
     fn default() -> Self {
-        Self { attended: false, reserved: false, cancel: never_cancelled() }
+        Self { attended: false, reserved: false, waited: false, cancel: never_cancelled() }
     }
 }
 
@@ -113,7 +115,7 @@ impl RoutineRuntime {
                 mixdog_rt::node_stderr!("mixdog routines: {} \"{name}\": skipped, switched off", kind.word());
                 return skip(Skip::Paused).await;
             }
-            if let Some(state) = &state {
+            if let Some(state) = state.as_ref().filter(|_| !opts.waited) {
                 let wait = backoff_remaining_ms(state.consecutive_failures, state.last_failed_at, self.clock.now());
                 if wait > 0 {
                     mixdog_rt::node_stderr!(

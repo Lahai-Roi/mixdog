@@ -460,7 +460,7 @@ fn resolve_local<Z: TimeZone>(tz: &Z, local: NaiveDateTime) -> Option<i64> {
 /// What one heartbeat of node-cron decides (`planBeat`, node-cron `_shared.cjs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeatPlan {
-    /// Slots that passed unrun: only logged, never run.
+    /// Slots that passed unrun: recorded, never run.
     pub missed: Vec<DateTime<Utc>>,
     /// The slot to run now: the one the beat is at most `tolerance_ms` late for.
     pub run: Option<DateTime<Utc>>,

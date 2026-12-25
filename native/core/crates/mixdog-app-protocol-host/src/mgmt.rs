@@ -260,6 +260,10 @@ pub struct StatusReply {
     /// How long RT-C (the control runtime) has left a probe unanswered; `0` when it answers.
     #[serde(default)]
     pub control_stalled_ms: u64,
+    /// The programs the user started from terminals that end with this core; `None` when it cannot say. No unit of `running`: a stop does not
+    /// wait for them.
+    #[serde(default)]
+    pub terminal_programs: Option<Vec<String>>,
 }
 
 /// A refusal: any non-2xx reply of `/mgmt/*` has exactly this body. `code` is a state refusal

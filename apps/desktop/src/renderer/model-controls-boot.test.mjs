@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { refuseImports } from './test-support/lazy-import.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const { dom, restore } = installTestDom(null, {
@@ -128,6 +129,30 @@ async function openModelPicker(host) {
 }
 
 const pickerRows = () => [...document.querySelectorAll('.model-option-row')].map((row) => row.textContent);
+
+test('a press after the route editor failed to load asks for it again and opens it', async (t) => {
+  const editor = refuseImports(t, 'RouteEditor.tsx');
+  const toasts = [];
+  const onToast = (event) => toasts.push(event.detail);
+  window.addEventListener('mixdog:desktop-toast', onToast);
+  t.after(() => window.removeEventListener('mixdog:desktop-toast', onToast));
+  freshCatalog(t, [route]);
+  const host = await renderSelector(t);
+  const press = () => act(async () => host.querySelector('.model-trigger').click());
+  await press();
+  await until(() => toasts.length > 0, 'the press that opened nothing is answered');
+  assert.ok(editor.refused() > 0);
+  assert.deepEqual(
+    toasts.map((toast) => [toast.tone, toast.text, toast.action.label]),
+    [['error', "Couldn't open Model.", 'Reload interface']]
+  );
+  assert.equal(document.querySelector('.route-sheet-row'), null);
+  assert.match(host.querySelector('.model-trigger').textContent, /Boot route/, 'the trigger stays');
+  editor.allow();
+  await press();
+  await until(() => document.querySelector('.route-sheet-row'), 'the next press opens it');
+  assert.equal(editor.imported(), 1);
+});
 
 test('a cached route renders its model and effort with no catalog read; the model picker reads the catalog', async (t) => {
   // A full cached catalog: the route's row among many others.

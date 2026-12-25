@@ -67,6 +67,7 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
   ) {
     const pane = paneSurface(guest, surface);
     const agent = host.agentPage?.(sessionId);
+    const downloads = host.downloads?.list(sessionId);
     return {
       ...(agent
         ? { agentPage: { tabId: host.state.pageId(agent.guest), turn: agent.turn, paused: agent.paused } }
@@ -82,6 +83,7 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
       surfaceHeight: pane.height,
       ...(texture ? { textureId: texture.id } : {}),
       ...(host.tabs ? { tabs: host.tabs.list(sessionId) } : {}),
+      ...(downloads?.length ? { downloads } : {}),
       ...host.prompts?.describe(guest),
     };
   }

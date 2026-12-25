@@ -65,8 +65,8 @@ impl Default for RemoteSectionValue {
     }
 }
 
-/// A pending claim as the section lists it.
-pub fn claim_value(claim: &ClaimRequest) -> Value {
+/// A pending claim as the section lists it; `approval_unconfirmed`: an approval went out and nothing says whether it arrived.
+pub fn claim_value(claim: &ClaimRequest, approval_unconfirmed: bool) -> Value {
     json!({
         "claimId": claim.claim_id,
         "clientId": claim.client_id,
@@ -80,6 +80,7 @@ pub fn claim_value(claim: &ClaimRequest) -> Value {
         },
         "requestedAt": claim.requested_at,
         "expiresAt": claim.expires_at,
+        "approvalUnconfirmed": approval_unconfirmed,
     })
 }
 

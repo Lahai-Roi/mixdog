@@ -24,6 +24,10 @@ pub enum OAuthError {
     /// sign-in: not "reauthentication required", and never a reason to erase it.
     #[error("MCP OAuth credential store: its lane did not run the call")]
     Unavailable,
+    /// The sign-in service did not renew the sign-in, and did not refuse it: the stored one stands, and a later request
+    /// asks again.
+    #[error("the sign-in service did not answer, so the sign-in could not be renewed; try again")]
+    NotRenewed,
 }
 
 impl From<OAuthError> for TransportError {

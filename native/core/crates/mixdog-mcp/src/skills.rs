@@ -221,6 +221,15 @@ pub struct Skill {
     pub user_only: bool,
 }
 
+/// A `SKILL.md` that is no skill as it stands.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InvalidSkill {
+    pub file_path: PathBuf,
+    pub source: SkillSource,
+    pub plugin: Option<String>,
+    pub reason: String,
+}
+
 /// The source part of a disabled-list entry: `global`, `plugin:<id>` or `builtin`.
 pub fn source_key(source: SkillSource, plugin: Option<&str>) -> String {
     match source {
@@ -301,21 +310,37 @@ fn walk_skill_dir(dir: &Path, out: &mut Vec<PathBuf>, ancestors: &mut Vec<PathBu
 /// Collects skills from `roots` in order (global, plugins, bundled), every source's skill of a
 /// name included; within one source the first skill of a name wins. Which one of a name is in
 /// use is [`SkillGate::states`]. A non-plugin skill's folder name must equal its name; plugins
-/// ship nested layouts and load by their declared name. Unparseable documents are skipped.
+/// ship nested layouts and load by their declared name. The documents left out for what is wrong with them come beside the skills.
 #[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[SkillRoot]) -> Vec<Skill> {
+pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[SkillRoot]) -> (Vec<Skill>, Vec<InvalidSkill>) {
     let mut seen = HashSet::new();
     let mut skills = Vec::new();
+    let mut invalid = Vec::new();
     for root in roots {
         let mut files = Vec::new();
         skill_files(&root.dir, &mut files);
         for file in files {
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            let Ok(document) = parse_document(js_trim(&text)) else { continue };
+            let document = match std::fs::read_to_string(&file) {
+                Ok(text) => parse_document(js_trim(&text)).map_err(|error| error.to_string()),
+                // Removed since its folder was listed.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => Err(error.to_string()),
+            };
             let folder = file.parent().and_then(Path::file_name).and_then(|n| n.to_str());
-            if root.source != SkillSource::Plugin && folder != Some(document.name.as_str()) {
-                continue;
-            }
+            let document = document.and_then(|document| {
+                if root.source == SkillSource::Plugin || folder == Some(document.name.as_str()) {
+                    Ok(document)
+                } else {
+                    Err(format!("The skill is named \"{}\", and its folder must have that name.", document.name))
+                }
+            });
+            let document = match document {
+                Ok(document) => document,
+                Err(reason) => {
+                    invalid.push(InvalidSkill { file_path: file, source: root.source, plugin: root.plugin.clone(), reason });
+                    continue;
+                }
+            };
             if !seen.insert((source_key(root.source, root.plugin.as_deref()), document.name.clone())) {
                 continue;
             }
@@ -332,7 +357,7 @@ pub fn collect_skills(lane: &InLane<MaintenanceIo>, data_dir: &Path, roots: &[Sk
             });
         }
     }
-    skills
+    (skills, invalid)
 }
 
 /// Where a skill stands among the skills of its name.

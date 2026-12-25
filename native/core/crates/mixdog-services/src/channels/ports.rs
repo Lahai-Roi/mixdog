@@ -180,8 +180,13 @@ impl WebhookAutomation {
         // The config-file endpoints are part of what is registered: the service holds them before it is asked.
         self.service.set_config(self.settings.webhook_config().await?);
         // A reload re-reads the rules; so does the first sync after a stop, whose rules may have changed meanwhile.
-        if self.cold.swap(false, std::sync::atomic::Ordering::SeqCst) || reload {
+        let cold = self.cold.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if cold || reload {
             self.settings.reload_events().await;
+        }
+        // Ahead of the listener, so a delivery that comes in stands behind the ones that waited already.
+        if cold {
+            self.service.resume().await;
         }
         // A stored value wins; nothing stored means "on while something is registered", asked afresh by every sync
         // (a save, a delete or an enable of an endpoint reloads the runtime, which syncs).

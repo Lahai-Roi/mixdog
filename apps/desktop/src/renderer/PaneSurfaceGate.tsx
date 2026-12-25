@@ -1,9 +1,11 @@
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
 import {
   conversationPaintAwaited,
   createBootSurfaceBarrier,
+  DESKTOP_BOOT_COVER_MAX_MS,
+  holdBootBarrier,
   markBootStage,
   onFirstConversationPaint,
 } from './boot-metrics';
@@ -12,16 +14,16 @@ import { isSshConnectionWindow } from './desktop-connection';
 import { useLocalCoreLink, useLocalCoreLinkFailure } from './local-core-link';
 import { ownScrollWrites } from './own-scroll-writes';
 import { noteScrollJumpEvent } from './transcript-scroll-jump-log';
+import { RemoteUnreachableCover, useRemoteUnreachable } from './RemoteLinkRetry';
 import { DesktopBootFailure, DesktopLoadingSurface } from './RendererRecovery';
 import { t } from './i18n';
-import { currentRemoteConnectionState, subscribeRemoteConnectionState } from './remote-connection-state';
+import { isRemoteConnectionReady, subscribeRemoteConnectionState } from './remote-connection-state';
 import { connectionTimeline } from './remote-connection-timeline';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { releaseStartupReads } from './startup-reads';
 
 const SURFACE_FONT_WAIT_MAX_MS = 300;
 const STARTUP_SURFACE_FALLBACK_MS = 1_200;
-const DESKTOP_BOOT_COVER_MAX_MS = 4_000;
 const DESKTOP_BOOT_BRAND_FADE_MS = 100;
 
 type StartupHost = typeof window & { __mixdogWindowShown?: boolean; __mixdogDesktopRevealed?: boolean };
@@ -274,18 +276,19 @@ export function DesktopBootGate({
   children: ReactNode;
 }) {
   const remote = isRemoteHostRenderer();
-  const connectionState = useSyncExternalStore(
+  const remoteLinkReady = useSyncExternalStore(
     subscribeRemoteConnectionState,
-    currentRemoteConnectionState,
-    () => null
+    isRemoteConnectionReady,
+    () => false
   );
   const coreLink = useLocalCoreLink();
   const linkFailure = useLocalCoreLinkFailure();
   const bootProgress = useBootProgress();
   const bootFailure = useBootFailure();
   const bootUpdating = useBootUpdating();
+  const unreachable = useRemoteUnreachable();
   // A window with a local core waits for its link to open; one whose first open failed keeps the cover, which says why.
-  const connectionReady = remote ? connectionState === 'connected' : coreLink === 'open' || coreLink === 'none';
+  const connectionReady = remote ? remoteLinkReady : coreLink === 'open' || coreLink === 'none';
   const barrierRef = useRef<ReturnType<typeof createBootSurfaceBarrier> | null>(null);
   barrierRef.current ||= createBootSurfaceBarrier();
   const barrier = barrierRef.current;
@@ -295,10 +298,10 @@ export function DesktopBootGate({
   const [timedOut, setTimedOut] = useState(false);
   const [handoffComplete, setHandoffComplete] = useState(!enabled && !remote);
   const [coverLeaving, setCoverLeaving] = useState(false);
+  const canRevealWithoutSurfaces = (!enabled && !remote) || (!remote && timedOut);
   const revealRequested =
     connectionReady &&
-    ((!enabled && !remote) ||
-      (!remote && timedOut) ||
+    (canRevealWithoutSurfaces ||
       // Surface barriers resolve after their first real paint. The opaque cover
       // can begin fading immediately; main's later two-visible-frame signal still
       // owns deferred prewarms, but does not serialize the visual handoff.
@@ -307,13 +310,32 @@ export function DesktopBootGate({
   // boot surface has already crossed the paint barrier above, and the cover
   // itself still fades out, so repeating that sequence only extends the splash.
   const [revealed, setRevealed] = useState(!enabled && !remote);
+  const [recheckNonce, setRecheckNonce] = useState(0);
 
   useLayoutEffect(() => {
     if ((enabled || remote) && !armed) setArmed(true);
   }, [armed, enabled, remote]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: recheckNonce asks for another look at the live barrier
   useEffect(() => {
-    if (revealRequested && !revealed) setRevealed(true);
-  }, [revealRequested, revealed]);
+    if (!revealRequested || revealed) return undefined;
+    if (!canRevealWithoutSurfaces) {
+      // A portal mounted in the same commit attaches its children in a layout effect; re-check the live barrier.
+      const live = barrier.getSnapshot();
+      if (live.pending > 0 || live.revision !== surfaces.revision) return undefined;
+      if (barrier.hasPending()) {
+        // A registration still queued may turn out painted or released, which publishes nothing: look again after it ran.
+        let cancelled = false;
+        queueMicrotask(() => {
+          if (!cancelled) setRecheckNonce((nonce) => nonce + 1);
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+    setRevealed(true);
+    return undefined;
+  }, [barrier, canRevealWithoutSurfaces, recheckNonce, revealRequested, revealed, surfaces.revision]);
   useEffect(() => {
     if (remote || !enabled || !windowShown || revealed || coreLink === 'opening' || coreLink === 'failed')
       return undefined;
@@ -394,6 +416,8 @@ export function DesktopBootGate({
       bootCoverBody = <DesktopBootFailure failure={bootFailure} />;
     } else if (coreLink === 'failed') {
       bootCoverBody = <DesktopBootFailure failure={{ message: linkFailure, stderrPath: null, blocked: null }} />;
+    } else if (remote && !remoteLinkReady && unreachable) {
+      bootCoverBody = <RemoteUnreachableCover />;
     } else {
       bootCoverBody = <DesktopLoadingSurface label={label} brand progress={bootProgress} />;
     }
@@ -662,6 +686,8 @@ export function PersistentPanePortal({
     applyPersistentHostState(host, retained, preparing, outgoing);
   }, [host, retained, preparing, outgoing]);
   const [attached, setAttached] = useState(false);
+  const attachHoldKey = useId();
+  const attachHoldRef = useRef<(() => void) | null>(null);
   const [scrollOffsets] = useState(() => new PersistentScrollOffsets());
   const settleScrollOffsets = useRef<() => void>(() => {});
   useLayoutEffect(() => {
@@ -722,7 +748,11 @@ export function PersistentPanePortal({
       // effect. Keep a fresh surface unmounted until its host is physically in
       // the pane, otherwise Conversation can measure the detached intrinsic box
       // and temporarily collapse its transcript above the composer.
-      if (!attached && host.parentElement === target) setAttached(true);
+      if (!attached && host.parentElement === target) {
+        // Hold the boot barrier across the commit that mounts portal children so DesktopBootGate cannot seal early.
+        if (!retained) attachHoldRef.current ||= holdBootBarrier(attachHoldKey);
+        setAttached(true);
+      }
       return host.parentElement === target;
     };
     if (attachToTarget()) return undefined;
@@ -737,6 +767,19 @@ export function PersistentPanePortal({
     observer.observe(document.documentElement, { childList: true, subtree: true });
     return () => observer?.disconnect();
   });
+  useLayoutEffect(() => {
+    if (!attached && !retained) return undefined;
+    attachHoldRef.current?.();
+    attachHoldRef.current = null;
+    return undefined;
+  }, [attached, retained]);
+  useLayoutEffect(
+    () => () => {
+      attachHoldRef.current?.();
+      attachHoldRef.current = null;
+    },
+    []
+  );
   // React portal events follow the owner tree, not this host's physical DOM
   // ancestry. Listen on the host itself so clicking Studio/xterm/diff inside
   // an unfocused pane still routes focus to the pane that visibly contains it.

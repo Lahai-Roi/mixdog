@@ -1,5 +1,5 @@
 import { LogOut, Minus, Plus, RotateCcw, Trash2, X } from 'lucide-react';
-import { type ReactNode, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ROOM_LIMITS,
   ROOM_MAX_MEMBERS,
@@ -15,7 +15,7 @@ import type { DockAction } from './pane-dock-chrome';
 import { showLocalizedErrorToast } from './desktop-toasts';
 import { t } from './i18n';
 import { InitialSurface } from './InitialSurface';
-import { CompactSwitch } from './settings/capability-controls';
+import { CompactSwitch, trackSwitchSave } from './settings/capability-controls';
 import './settings/settings.css';
 import './routines.css';
 
@@ -76,7 +76,24 @@ function useRoomPanelActions(room: DesktopAgentRoomSummary, leafId: string | und
       setBusy(false);
     }
   };
-  const update = (patch: Record<string, unknown>) => void act('update', [room.id, patch]);
+  // The saved room arrives with the session list, after the answer.
+  const arrivals = useRef<(() => void)[]>([]);
+  const roomRev = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new room value is the arrival.
+  useEffect(() => {
+    roomRev.current += 1;
+    for (const arrived of arrivals.current.splice(0)) arrived();
+  }, [room]);
+  const update = (patch: Record<string, unknown>) => {
+    const rev = roomRev.current;
+    void trackSwitchSave(
+      act('update', [room.id, patch]).then((saved) =>
+        saved && roomRev.current === rev
+          ? new Promise<void>((resolve) => arrivals.current.push(resolve))
+          : undefined
+      )
+    );
+  };
   const closeRoom = async (action: 'leave' | 'remove') => {
     if (await act(action, [room.id])) closeRoomTabs(room.id);
   };

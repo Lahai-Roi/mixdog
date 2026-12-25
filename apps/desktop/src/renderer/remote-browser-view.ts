@@ -69,30 +69,69 @@ function editableFocused(): boolean {
   );
 }
 
+const frameTransform = (pan: { x: number; y: number }, zoom: number): string =>
+  zoom !== 1 || pan.x || pan.y ? `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` : '';
+
 /** The desktop pane's client-side zoom and pan of the picture (frame image or video), about the fitted picture's centre. */
 export function useRemoteFrameZoom(sessionId: string, ownerSessionId: string, imageRef: RefObject<HTMLElement | null>) {
   const [zoomLevel, setZoomLevel] = useState(() => readBrowserZoom(window.localStorage, sessionId));
   const zoomRef = useRef(zoomLevel);
-  zoomRef.current = zoomLevel;
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panRef = useRef(pan);
-  panRef.current = pan;
+  const dirtyZoomRef = useRef(false);
+  const dirtyPanRef = useRef(false);
+  /** The page that owns the unsaved pinch zoom, captured before any switch updates `ownerRef`. */
+  const dirtyOwnerRef = useRef<string | null>(null);
+  const ownerRef = useRef(ownerSessionId);
+  ownerRef.current = ownerSessionId;
+  const zoomListenersRef = useRef(new Set<() => void>());
+  const notifyZoom = useCallback(() => {
+    for (const listener of zoomListenersRef.current) listener();
+  }, []);
+  const subscribeZoom = useCallback((listener: () => void) => {
+    zoomListenersRef.current.add(listener);
+    return () => {
+      zoomListenersRef.current.delete(listener);
+    };
+  }, []);
+  const getZoomLevel = useCallback(() => zoomRef.current, []);
+  const settle = useCallback(() => {
+    if (!dirtyZoomRef.current && !dirtyPanRef.current) return;
+    if (dirtyZoomRef.current) {
+      dirtyZoomRef.current = false;
+      const target = dirtyOwnerRef.current ?? ownerRef.current;
+      dirtyOwnerRef.current = null;
+      writeBrowserZoom(window.localStorage, target, zoomRef.current);
+      setZoomLevel(zoomRef.current);
+      notifyZoom();
+    }
+    if (dirtyPanRef.current) {
+      dirtyPanRef.current = false;
+      setPan(panRef.current);
+    }
+  }, [notifyZoom]);
+  useEffect(() => settle, [settle]);
   const changeZoomLevel = useCallback(
     (level: number) => {
+      dirtyZoomRef.current = false;
+      dirtyPanRef.current = false;
+      dirtyOwnerRef.current = null;
       const next = writeBrowserZoom(window.localStorage, ownerSessionId, level);
       zoomRef.current = next;
       setZoomLevel(next);
       const image = imageRef.current;
-      setPan((current) =>
+      const nextPan =
         next <= 1 || !image
           ? { x: 0, y: 0 }
           : {
-              x: clampPan(current.x, image.clientWidth, next),
-              y: clampPan(current.y, image.clientHeight, next),
-            }
-      );
+              x: clampPan(panRef.current.x, image.clientWidth, next),
+              y: clampPan(panRef.current.y, image.clientHeight, next),
+            };
+      panRef.current = nextPan;
+      setPan(nextPan);
+      notifyZoom();
     },
-    [ownerSessionId, imageRef]
+    [ownerSessionId, imageRef, notifyZoom]
   );
   /** Pinch: zoom about the fingers, up to `max`; presentation only. The
    *  stored level is the menu's range; a deeper pinch lasts for the view. */
@@ -112,36 +151,57 @@ export function useRemoteFrameZoom(sessionId: string, ownerSessionId: string, im
       });
       zoomRef.current = next.zoom;
       panRef.current = next.pan;
-      writeBrowserZoom(window.localStorage, ownerSessionId, next.zoom);
-      setZoomLevel(next.zoom);
-      setPan(next.pan);
+      dirtyZoomRef.current = true;
+      dirtyPanRef.current = true;
+      dirtyOwnerRef.current ??= ownerRef.current;
+      image.style.transform = frameTransform(next.pan, next.zoom);
+      notifyZoom();
     },
-    [ownerSessionId, imageRef]
+    [imageRef, notifyZoom]
   );
   /** One-finger pan of a zoomed picture, its edges kept inside the box. */
-  const panBy = (dx: number, dy: number) => {
-    const image = imageRef.current;
-    if (!image) return;
-    setPan((current) => ({
-      x: clampPan(current.x + dx, image.clientWidth, zoomRef.current),
-      y: clampPan(current.y + dy, image.clientHeight, zoomRef.current),
-    }));
-  };
+  const panBy = useCallback(
+    (dx: number, dy: number) => {
+      const image = imageRef.current;
+      if (!image) return;
+      const nextPan = {
+        x: clampPan(panRef.current.x + dx, image.clientWidth, zoomRef.current),
+        y: clampPan(panRef.current.y + dy, image.clientHeight, zoomRef.current),
+      };
+      panRef.current = nextPan;
+      dirtyPanRef.current = true;
+      image.style.transform = frameTransform(nextPan, zoomRef.current);
+    },
+    [imageRef]
+  );
   const zoom: RemoteZoom = {
     level: zoomLevel,
     range: BROWSER_ZOOM_RANGE,
     initial: zoomLevel === 1,
     set: changeZoomLevel,
     reset: () => changeZoomLevel(1),
+    subscribe: subscribeZoom,
+    getLevel: getZoomLevel,
   };
-  const pictureStyle: CSSProperties | null =
-    zoomLevel !== 1 || pan.x || pan.y ? { transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoomLevel})` } : null;
-  /** Another page: its own stored level, no pan. */
+  const liveTransform = frameTransform(panRef.current, zoomRef.current);
+  const pictureStyle: CSSProperties | null = liveTransform ? { transform: liveTransform } : null;
+  /** Another page: save any in-progress pinch to its own page first, then load the next page's stored level. */
   const forget = (streamId: string) => {
+    if (dirtyZoomRef.current) {
+      writeBrowserZoom(window.localStorage, dirtyOwnerRef.current ?? ownerRef.current, zoomRef.current);
+    }
+    dirtyZoomRef.current = false;
+    dirtyPanRef.current = false;
+    dirtyOwnerRef.current = null;
+    const stored = readBrowserZoom(window.localStorage, streamId);
+    zoomRef.current = stored;
+    panRef.current = { x: 0, y: 0 };
+    if (imageRef.current) imageRef.current.style.transform = frameTransform({ x: 0, y: 0 }, stored);
     setPan({ x: 0, y: 0 });
-    setZoomLevel(readBrowserZoom(window.localStorage, streamId));
+    setZoomLevel(stored);
+    notifyZoom();
   };
-  return { zoom, zoomRef, pinch, panBy, forget, pictureStyle };
+  return { zoom, zoomRef, pinch, panBy, settle, forget, pictureStyle };
 }
 
 /** The zoom the pill, the ⋯ menu and the shortcuts work on. On the phone 1
@@ -154,6 +214,9 @@ export type RemoteZoom = {
   initial: boolean;
   set(level: number): void;
   reset(): void;
+  /** Live zoom subscription for the pill during a pinch without re-rendering the pane. */
+  subscribe?(listener: () => void): () => void;
+  getLevel?(): number;
 };
 
 /** The stage's layout size and the soft keyboard's bottom inset over it. */
@@ -237,10 +300,12 @@ export function useRemoteView(
   contentRef: RefObject<HTMLDivElement | null>,
   enabled: boolean,
   pictureWidth: number,
-  pictureHeight: number
+  pictureHeight: number,
+  surfaceRef?: RefObject<HTMLElement | null>
 ) {
   const [view, setViewState] = useState<RemoteView | null>(null);
   const viewRef = useRef<RemoteView | null>(null);
+  const dirtyRef = useRef(false);
   const stage = useStageTrack(contentRef, enabled);
   const layout = useMemo<RemoteViewLayout | null>(
     () =>
@@ -256,9 +321,26 @@ export function useRemoteView(
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const relaxFrame = useRef(0);
-  const setView = useCallback((next: RemoteView | null) => {
-    viewRef.current = next;
-    setViewState(next);
+  const setView = useCallback(
+    (next: RemoteView | null, commit = true) => {
+      viewRef.current = next;
+      const surface = surfaceRef?.current ?? null;
+      if (next && surface) {
+        surface.style.transform = `translate(${next.x}px, ${next.y}px) scale(${next.scale})`;
+      }
+      if (commit || !surface) {
+        dirtyRef.current = false;
+        setViewState(next);
+      } else {
+        dirtyRef.current = true;
+      }
+    },
+    [surfaceRef]
+  );
+  const settle = useCallback(() => {
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    setViewState(viewRef.current);
   }, []);
   const stopRelax = useCallback(() => {
     if (relaxFrame.current) window.cancelAnimationFrame(relaxFrame.current);
@@ -274,7 +356,7 @@ export function useRemoteView(
       const shape = layoutRef.current;
       if (!from || !viewReady(shape)) return;
       const result = relaxView({ from, elapsedMs: Date.now() - startedAt }, shape);
-      setView(result.view);
+      setView(result.view, result.settled);
       if (!result.settled) relaxFrame.current = window.requestAnimationFrame(step);
     };
     relaxFrame.current = window.requestAnimationFrame(step);
@@ -326,7 +408,7 @@ export function useRemoteView(
     const state = ready();
     if (!state) return;
     stopRelax();
-    setView(panView(state.view, state.layout, dx, dy));
+    setView(panView(state.view, state.layout, dx, dy), false);
   };
   /** Pinch about client point (x, y), the fingers moved by (dx, dy). */
   const pinch = (factor: number, x: number, y: number, dx: number, dy: number) => {
@@ -334,10 +416,11 @@ export function useRemoteView(
     if (!state) return;
     stopRelax();
     const at = origin();
-    setView(zoomView(state.view, state.layout, factor, { x: x - at.x, y: y - at.y }, { x: dx, y: dy }));
+    setView(zoomView(state.view, state.layout, factor, { x: x - at.x, y: y - at.y }, { x: dx, y: dy }), false);
   };
+  const liveView = viewRef.current ?? view;
   const contain = viewReady(layout) ? containScale(layout) : 0;
-  const level = view && contain > 0 ? view.scale / contain : 1;
+  const level = liveView && contain > 0 ? liveView.scale / contain : 1;
   const zoom: RemoteZoom = {
     level,
     range: {
@@ -345,7 +428,7 @@ export function useRemoteView(
       max: viewReady(layout) ? Math.floor((maxViewScale(layout) / containScale(layout)) * 100) / 100 : 1,
       step: BROWSER_ZOOM_STEP,
     },
-    initial: !view || !viewReady(layout) || sameView(view, initialView(layout)),
+    initial: !liveView || !viewReady(layout) || sameView(liveView, initialView(layout)),
     set(next: number) {
       const state = ready();
       if (!state) return;
@@ -362,7 +445,7 @@ export function useRemoteView(
   };
   /** The picture element's box and transform; none until the view is known. */
   const pictureStyle: CSSProperties | null =
-    view && layout
+    liveView && layout
       ? {
           position: 'absolute',
           left: 0,
@@ -371,7 +454,7 @@ export function useRemoteView(
           height: layout.picture.height,
           maxWidth: 'none',
           transformOrigin: '0 0',
-          transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+          transform: `translate(${liveView.x}px, ${liveView.y}px) scale(${liveView.scale})`,
         }
       : null;
   /** Whether the view is zoomed in (one finger pans it). */
@@ -387,5 +470,5 @@ export function useRemoteView(
     const at = origin();
     setView(toggleZoom(state.view, state.layout, { x: x - at.x, y: y - at.y }));
   };
-  return { zoom, pan, pinch, zoomed, toggle, forget, pictureStyle };
+  return { zoom, pan, pinch, settle, zoomed, toggle, forget, pictureStyle };
 }

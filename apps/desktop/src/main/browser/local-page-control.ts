@@ -31,6 +31,8 @@ export function createBrowserLocalPageControl(options: {
     // agent) needs no page of the pane's: it neither creates one, keeps one
     // for the user, nor stops the agent. A tab no longer open says so.
     if (input.type === 'select-tab' && input.follow) return control(owner, input);
+    // A download outlives the page it came from, and ending one takes nothing from the agent.
+    if (input.type === 'download') return control(owner, input);
     // Validate ownership before allowing an input to cancel this session's
     // automation. A stale frame must not take over a different document.
     const guest = options.currentGuest(owner);
@@ -47,8 +49,9 @@ export function createBrowserLocalPageControl(options: {
     const pageId = state.pageId(guest);
     const command = { action: 'remote_control', session_id: owner, tab: pageId };
     const hover = input.type === 'pointer' && input.phase === 'mouseMoved' && input.buttons === 0;
-    if (input.type !== 'resize' && !hover) options.retainGuest(guest);
+    // Scrolling and the pane's own size and zoom only look at the page: it stays whose it was.
     const looks = hover || input.type === 'wheel' || browserInputPresentation(input);
+    if (!looks) options.retainGuest(guest);
     if (!looks && !isSessionTabControl(input)) state.personActed(guest);
     if (browserInputImmediate(input)) {
       if (input.type === 'answer-dialog' || input.type === 'choose-files') {

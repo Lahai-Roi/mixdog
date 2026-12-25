@@ -683,9 +683,12 @@ impl ConnectorPolicy {
             return false;
         }
         let (data_dir, group, agent_id) = (self.data_dir.clone(), connectors::group_id(&server), agent.to_owned());
-        let Ok(job) =
-            self.io.durability.submit(&CancellationToken::new(), move |lane| write_agent_permission(lane, &data_dir, &agent_id, &group, &tool, permission))
-        else {
+        // The turn goes with the job, so an edit that starts while the caller stops waiting still sees what it wrote.
+        let turn = agent_turn(&data_dir, &agent_id).await;
+        let Ok(job) = self.io.durability.submit(&CancellationToken::new(), move |lane| {
+            let _turn = turn;
+            write_agent_permission(lane, &data_dir, &agent_id, &group, &tool, permission)
+        }) else {
             return false;
         };
         let saved = job.await.is_ok_and(|saved| saved);
@@ -696,8 +699,23 @@ impl ConnectorPolicy {
     }
 }
 
+/// One agent's definition edits run one at a time: held from the read of its `agent.json` an edit is derived from to the
+/// write of it, across awaits.
+pub async fn agent_turn(data_dir: &Path, agent: &str) -> mixdog_rt::ChainGuard {
+    static TURNS: std::sync::OnceLock<Arc<mixdog_rt::KeyedChains>> = std::sync::OnceLock::new();
+    TURNS.get_or_init(mixdog_rt::KeyedChains::new).acquire(&format!("{}\0{agent}", data_dir.display())).await
+}
+
+/// Held by a lane job from its read of an `agent.json` to its write, by every writer of one: a route is written outside
+/// its agent's [`agent_turn`], which the edit that sets it may hold.
+pub fn agent_manifest_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job (InLane proof)")]
 fn write_agent_permission(lane: &InLane<DurabilityIo>, data_dir: &Path, agent: &str, group: &str, tool: &str, permission: Permission) -> bool {
+    let _manifests = agent_manifest_turn();
     let store = bot_store(data_dir);
     let path = agent_policy_path(data_dir, agent, &store);
     let mut manifest: Map<String, Value> = match std::fs::read_to_string(&path) {

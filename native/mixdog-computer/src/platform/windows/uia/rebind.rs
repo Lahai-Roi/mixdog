@@ -4,25 +4,13 @@
 
 use super::element::{UiaElement, top_window};
 use super::{Uia, control_type_id, property_condition, text};
-use crate::a11y::Element;
+use crate::a11y::{Element, near};
 use crate::platform::{Wid, window_id};
 use crate::session::RefRecord;
 use std::rc::Rc;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::BSTR;
-
-/// How far each bounds value may drift and still be the same control.
-const BOUNDS_SLACK: f64 = 2.0;
-
-/// Whether `now` lies within the slack of the bounds the ref was handed out
-/// with, on every side.
-fn near(seen: (f64, f64, f64, f64), now: (f64, f64, f64, f64)) -> bool {
-    (seen.0 - now.0).abs() <= BOUNDS_SLACK
-        && (seen.1 - now.1).abs() <= BOUNDS_SLACK
-        && (seen.2 - now.2).abs() <= BOUNDS_SLACK
-        && (seen.3 - now.3).abs() <= BOUNDS_SLACK
-}
 
 /// The only item of `items`, none when there are none or several.
 fn exactly_one<T>(items: Vec<T>) -> Option<T> {
@@ -73,15 +61,7 @@ impl Uia {
 
 #[cfg(test)]
 mod tests {
-    use super::{exactly_one, near};
-
-    #[test]
-    fn bounds_may_drift_two_pixels_on_each_side_and_no_more() {
-        let seen = (10.0, 20.0, 30.0, 40.0);
-        assert!(near(seen, (12.0, 18.0, 32.0, 38.0)));
-        assert!(!near(seen, (13.0, 20.0, 30.0, 40.0)));
-        assert!(!near(seen, (10.0, 20.0, 30.0, 43.0)));
-    }
+    use super::exactly_one;
 
     #[test]
     fn a_stand_in_is_the_only_match() {

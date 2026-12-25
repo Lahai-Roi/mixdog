@@ -174,6 +174,7 @@ const { createTabTargeting } = await import('./tabs-target.ts');
 const { BACKGROUND_PAGE_IDLE_MS } = await import('./tab-policy.ts');
 const { DESKTOP_IPC } = await import('../../shared/contract.ts');
 const { createBrowserHostPages } = await import('./host-pages.ts');
+const { createBrowserDownloadLedger, MAX_BROWSER_DOWNLOAD_BYTES } = await import('./downloads.ts');
 const { createBrowserHostPresentation } = await import('./host-presentation.ts');
 const { createBrowserLocalPageControl } = await import('./local-page-control.ts');
 const { createBrowserHostAgent, fillBoundLogin, handoffPageFacts } = await import('./host-agent.ts');
@@ -524,7 +525,7 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
   const base = {
     ...{ state, sessions, cdp, display, nativeView: true, urlPolicy: {}, sendToRenderer() {} },
     ...{ partition: unused, ensurePartitionReady() {}, settle: unused, displayTextures: unused, leave: unused },
-    ...{ pageIdentity: unused, linkedSignIns: unused, urls: unused },
+    ...{ pageIdentity: unused, linkedSignIns: unused, httpSignIns: unused, urls: unused },
     ...{ isBackgroundBusy: () => false, isForegroundBusy: () => false },
   };
   const { lifecycle, retainGuest } = createBrowserHostPages({
@@ -534,7 +535,8 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
   const { remote } = createBrowserHostPresentation({
     ...{ window, base, lifecycle, retainGuest, tools: unused, emulationOwner: unused },
   });
-  const page = lifecycle.ensureOffscreen('s', 'sign-in').guest;
+  const entry = lifecycle.ensureOffscreen('s', 'sign-in');
+  const page = entry.guest;
   await page.loadURL(LOGIN);
   sessions.selectGuest('s', page);
   display.setPanelActive(page, true, true);
@@ -566,14 +568,20 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
     const id = `scroll${turn}`;
     h.ask(id, { purpose: 'login', url: LOGIN, tab: state.pageId(page) });
     await h.settle();
+    entry.keepAlive = undefined;
+    state.for(page).actor = 'agent';
     for (const look of looks) {
       await look();
       await h.settle();
       assert.deepEqual(h.last(), { id: `itm_${id}`, opened: true, inView: true }, String(look));
+      assert.deepEqual([entry.keepAlive, state.for(page).actor], [undefined, 'agent'], String(look));
     }
     await act();
     await h.settle();
     assert.deepEqual(h.last(), { id: `itm_${id}`, opened: true }, String(act));
+    // `h.input` retains no page.
+    if (turn > 1) assert.equal(entry.keepAlive, true, String(act));
+    if (turn > 3) assert.equal(state.for(page).actor, 'person', String(act));
     h.done(id);
   }
   assert.deepEqual(
@@ -586,6 +594,125 @@ test('scrolling the page is only looking, in the pane, a native view or on a pho
     ],
     'the agent is still interrupted by a scroll'
   );
+});
+
+test('what a person types or presses in the pane makes a page of the agent his; pointing at it, scrolling it, its size and its zoom do not', async () => {
+  const { state, sessions, cdp, display } = await wired();
+  const window = new FakeWindow();
+  const base = {
+    ...{ state, sessions, cdp, display, nativeView: false, urlPolicy: {}, sendToRenderer() {} },
+    ...{ partition: unused, ensurePartitionReady() {}, settle: unused, displayTextures: unused, leave: unused },
+    ...{ pageIdentity: unused, linkedSignIns: unused, httpSignIns: unused, urls: unused },
+    ...{ isBackgroundBusy: () => false, isForegroundBusy: () => false },
+  };
+  const { lifecycle, retainGuest } = createBrowserHostPages({ window, base, interruptForLocal() {} });
+  const { pageSurface } = createBrowserHostPresentation({
+    ...{ window, base, lifecycle, retainGuest, tools: unused, emulationOwner: unused },
+  });
+  const button = { button: 'left', buttons: 1, modifiers: 0, clickCount: 1 };
+  const acts = {
+    text: { type: 'text', text: 'me' },
+    press: { type: 'pointer', phase: 'mousePressed', x: 1, y: 1, ...button },
+  };
+  const pane = createBrowserLocalPageControl({
+    ...{ currentGuest: (sessionId) => sessions.currentGuest(sessionId), state, retainGuest },
+    ...{ control: pageSurface.control, bounded: (work) => work },
+    queue: { executeLocal: (_command, run) => run(), interruptForLocal() {} },
+  });
+  for (const [name, act] of Object.entries(acts)) {
+    const entry = lifecycle.ensureOffscreen('s', `helper-${name}`);
+    await entry.guest.loadURL('https://app.test/form');
+    sessions.selectGuest('s', entry.guest);
+    const agentAction = state.agentActs(entry.guest);
+    const input = (control) => pane('s', { documentId: browserDocumentId(state, entry.guest), ...control });
+    const looks = [
+      { type: 'pointer', phase: 'mouseMoved', x: 1, y: 1, ...button, buttons: 0 },
+      { type: 'wheel', x: 1, y: 1, deltaX: 0, deltaY: 40 },
+      { type: 'resize', width: 800, height: 600 },
+      { type: 'zoom', factor: 0.8 },
+    ];
+    for (const look of looks) {
+      await input(look);
+      assert.deepEqual([entry.keepAlive, state.for(entry.guest).agentAction], [undefined, agentAction], look.type);
+    }
+    await input(act);
+    assert.deepEqual([entry.keepAlive, state.for(entry.guest).agentAction], [true, undefined], name);
+  }
+});
+
+test("an agent that only looks at a page leaves its downloads, windows and leave requests the person's; one that acts in it makes them its own", async () => {
+  const { state, sessions, cdp, lifecycle, page, display } = await wired();
+  const ledger = createBrowserDownloadLedger({
+    ...{ downloadsDirectory: () => process.env.MIXDOG_DATA_DIR, defaultSessionId: 'default' },
+    sessionIdForGuest: (guest) => sessions.sessionIdForGuest(guest),
+    agentAction: (guest) => state.peek(guest)?.agentAction,
+  });
+  const left = [];
+  const agent = createBrowserHostAgent({
+    hostId: 'host',
+    base: {
+      ...{
+        state,
+        sessions,
+        cdp,
+        display,
+        leave: { agentActs: (guest) => left.push(guest) },
+        profileImporter: unused,
+        pageIdentity: unused,
+      },
+      ...{ partition: { downloadLedger: ledger }, linkedSignIns: { ...unused, beforeAction: async () => {} } },
+      ...{ commandChains: new Map(), pendingReads: new Map() },
+    },
+    ...{ tools: { snapshots: unused, credentialFill: unused } },
+    ...{ lifecycle, tabs: unused, taskLifecycle: unused, retainGuest() {} },
+  });
+  const { signal } = new AbortController();
+  /** Whether the next big download of the page is cut, and whose a wait takes it for. */
+  const download = () => {
+    const item = Object.assign(new EventEmitter(), {
+      ...{ cancels: 0, setSavePath() {}, getFilename: () => 'film.mkv', getURL: () => 'https://app.test/film' },
+      ...{ getMimeType: () => 'video/x-matroska', getTotalBytes: () => MAX_BROWSER_DOWNLOAD_BYTES + 1 },
+      getReceivedBytes: () => 0,
+      cancel() {
+        this.cancels += 1;
+      },
+    });
+    ledger.onWillDownload({}, item, page);
+    return [item.cancels, ledger.downloadsForSession('s')[0].fromLastAction];
+  };
+  const act = async (action, command = {}) => {
+    const release = agent.drivePage(page);
+    await agent.signIn.beforeAction(page, action, command, signal);
+    release();
+  };
+  /** Whose a window the page opens is, and how often the person's request to leave it was dropped. */
+  const whose = () => [state.for(page).actor, left.length];
+  state.for(page).actor = 'person';
+  for (const look of ['snapshot', 'status', 'read', 'extract', 'locate', 'wait', 'scroll', 'hover', 'downloads']) {
+    await act(look);
+    assert.deepEqual(download(), [0, false], look);
+    assert.deepEqual(whose(), ['person', 0], look);
+  }
+  const steps = (...actions) => ({ steps: actions.map((action) => ({ action })) });
+  await act('sequence', steps('scroll', 'wait', 'hover'));
+  assert.deepEqual(download(), [0, false], 'a sequence that only looks');
+  assert.deepEqual(whose(), ['person', 0], 'a sequence that only looks');
+  await act('sequence', steps('scroll', ' Click '));
+  assert.deepEqual(download(), [1, true], 'a sequence with a step that acts');
+  assert.deepEqual(whose(), ['agent', 1]);
+  await act('click');
+  assert.deepEqual(download(), [1, true]);
+  await act('snapshot');
+  assert.deepEqual(download(), [1, true], 'looking after it changes nothing');
+  await act('click', { internalStep: true });
+  assert.deepEqual(
+    ledger.downloadsForSession('s').filter((entry) => entry.fromLastAction).length,
+    2,
+    'a step belongs to the action of its sequence'
+  );
+  state.personActed(page);
+  await act('snapshot');
+  assert.deepEqual(download(), [0, false]);
 });
 
 test("the user's own input opens a sign-in nothing here shows; pointing at it, or the agent driving it, does not", async () => {

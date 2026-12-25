@@ -3,12 +3,14 @@
 // and the "→ name" chip once one is named. `@`, `/` and `$` keep their meaning.
 import { type RefObject, useMemo, useRef } from 'react';
 import { parseRoomAsk } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
-import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
 import { RoomMemberFace, type RoomMemberLabel, useRoomContacts } from './agent-room-parts';
 import { useAgentRoom } from './agent-room-store';
-import { ComposerPalette } from './ComposerPalette';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import { t } from './i18n';
 import type { DesktopPromptContent } from '../shared/contract';
+
+const composerPaletteModule = deferredModule(() => import('./ComposerPalette'));
 
 /** The members of the room `sessionId` is the log of that a new message can
  *  address (switched-off bots left out); null elsewhere. */
@@ -66,6 +68,9 @@ export function RoomAskPalette({
   onSelect(agentId: string): void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  const paletteMod = useDeferredModule(composerPaletteModule, { retry: true });
+  if (!paletteMod) return null;
+  const ComposerPalette = paletteMod.ComposerPalette;
   return (
     <ComposerPalette anchor={anchor} panel={panel} id="composer-room-ask-palette" label={t('Call a bot')}>
       <header>

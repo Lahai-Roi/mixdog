@@ -1,16 +1,25 @@
 import type React from 'react';
 import { createPortal } from 'react-dom';
 import type { DesktopSessionSummary } from '../shared/contract';
-import { explorerAbsolutePath } from './explorer-tree-model';
+import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
+import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import type { WorkspaceTab } from './nav-types';
+import { showErrorToast } from './desktop-toast-emit';
 import { t } from './i18n';
-import { revealFileFromWindow } from './server-transfers';
 import { PhoneSheetHead } from './phone-sheet';
-import { sessionOffersRename } from './session-sidebar-menus';
 import type { TabMenuAnchor } from './workspace-tab-layout';
 import type { TabRename } from './workspace-tab-strip-state';
-import { moveMenuItemFocus } from './ScmContextMenu';
+import { moveMenuItemFocus } from './menu-focus';
+
+function tabAbsolutePath(projectPath: string, rel: string): string {
+  const separator = projectPath.includes('\\') ? '\\' : '/';
+  return `${projectPath.replace(/[\\/]+$/, '')}${separator}${rel.replace(/[\\/]+/g, separator)}`;
+}
+
+function tabOffersRename(sessionId: string): boolean {
+  return !agentIdOfHomeSession(sessionId) && !roomIdOfSession(sessionId);
+}
 
 function menuFileTarget(selection: WorkspaceTab['selection']) {
   if (selection.kind === 'file') {
@@ -57,7 +66,7 @@ export function workspaceTabContextMenu({
   const renamable =
     selection.kind === 'new' ||
     (selection.kind === 'session' &&
-      sessionOffersRename(selection.id) &&
+      tabOffersRename(selection.id) &&
       sessions?.some((row) => row.id === selection.id) === true);
   const rename = renamable ? (tabRename?.(menuTab) ?? null) : null;
   const items: Array<{ label: string; disabled?: boolean; run: () => void }> = [
@@ -83,7 +92,7 @@ export function workspaceTabContextMenu({
           {
             label: t('Copy Path'),
             run: () => {
-              const absolute = explorerAbsolutePath(fileTarget.project, fileTarget.rel);
+              const absolute = tabAbsolutePath(fileTarget.project, fileTarget.rel);
               void navigator.clipboard?.writeText(absolute)?.then(undefined, () => {});
             },
           },
@@ -100,7 +109,11 @@ export function workspaceTabContextMenu({
           {
             label: t('Reveal in Explorer'),
             run: () => {
-              void revealFileFromWindow(fileTarget.project, fileTarget.rel, fileTarget.accessToken);
+              void import('./server-transfers')
+                .then(({ revealFileFromWindow }) =>
+                  revealFileFromWindow(fileTarget.project, fileTarget.rel, fileTarget.accessToken)
+                )
+                .catch((error: unknown) => showErrorToast(t('Unable to open file'), error));
             },
           },
         ]

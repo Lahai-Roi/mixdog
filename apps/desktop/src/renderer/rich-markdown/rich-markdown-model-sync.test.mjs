@@ -45,7 +45,7 @@ test('an edit is written as one minimal replacement; front matter and untouched 
   const { model, sync, events } = start(FRONT + BODY);
   const edited = codec.serialize(events[0].doc).replace('Some **bold** text.', 'Some **bold** text, edited.');
   assert.equal(sync.commit(codec.parse(edited)), true);
-  assert.equal(model.getValue(), `${FRONT}# Notes\n\n* first\n* second\n\nSome **bold** text, edited.\n`);
+  assert.equal(model.getValue(), `${FRONT}# Notes\n\n* first\n* second\n\nSome __bold__ text, edited.\n`);
   assert.equal(model.edits.length, 1);
   const [edit] = model.edits;
   assert.ok(edit.start >= (FRONT + BODY).indexOf('Some __bold__'), 'the edit starts inside the changed block');
@@ -388,3 +388,119 @@ for (const [label, front] of [
     });
   }
 }
+
+/** Inserts `text` after the first `anchor` of the document. */
+function typeAfter(doc, anchor, text) {
+  let at = -1;
+  doc.descendants((node, pos) => {
+    if (at < 0 && node.isText && node.text.includes(anchor)) at = pos + node.text.indexOf(anchor) + anchor.length;
+  });
+  assert.ok(at >= 0, anchor);
+  return new Transform(doc).insert(at, codec.schema.text(text, doc.resolve(at).marks())).doc;
+}
+
+test('typing keeps every other byte of the touched block, whatever its style', () => {
+  for (const [source, anchor] of [
+    ['one two\nthree HERE four\nfive six\n', 'HERE'],
+    ['A __bold__ and _em_ word, snake_case, 2 * 3\nHERE\\\nhard  \n  indented\n  wrap `a  b`\n', 'HERE'],
+    ['__bold\nHERE wrapped__ and [a\nlink](x.md "t") end\n', 'HERE'],
+    ['*   one\n    wrapped\n*   two __b__ HERE\n    wrapped too\n\n    * deep\n*   three\n', 'HERE'],
+    ['- one HERE\nlazy _line_\n- two\n', 'HERE'],
+    ['1) one\n   wrapped HERE\n1) two __b__\n', 'HERE'],
+    ['- [ ] task __b__\n  wrapped HERE\n- [x] done\n', 'HERE'],
+    ['> quoted __b__\n> wrapped HERE\nlazy line\n>\n>* a\n>* b\n', 'HERE'],
+    ['| Name   | __Size__ |\n|:-------|---------:|\n| HERE   |        1 |\n| b\\|c   |          |\n', 'HERE'],
+    ['|a|b|\n|-|:-|\n|HERE|_2_|\n', 'HERE'],
+    ['Setext __b__ HERE\n===\n\ntext\n', 'HERE'],
+    ['## Closed HERE __b__ ##\n', 'HERE'],
+    ['para\n\n\n\nnext __b__\nHERE\n\n\n', 'HERE'],
+  ]) {
+    const { model, sync, events, started } = start(source);
+    assert.equal(started, true, JSON.stringify(source));
+    let doc = codec.schema.nodeFromJSON(events[0].doc);
+    let typed = '';
+    for (const char of [...'x', ' ', ...'y가']) {
+      doc = typeAfter(doc, anchor + typed, char);
+      typed += char;
+      sync.commit(doc);
+      assert.equal(sync.heldReason, null, JSON.stringify(source));
+    }
+    assert.equal(model.getValue(), source.replace(anchor, anchor + typed));
+  }
+});
+
+test('a hard break the user makes in a wrapped paragraph is written as one; the wraps stay wraps', () => {
+  const { model, sync, events } = start('one\ntwo three\nfour\n');
+  const doc = codec.schema.nodeFromJSON(events[0].doc);
+  // After "two": one, wrap, two.
+  const edited = new Transform(doc).replaceWith(8, 9, codec.schema.nodes.hardBreak.create()).doc;
+  assert.equal(sync.commit(edited), true);
+  assert.equal(model.getValue(), 'one\ntwo  \nthree\nfour\n');
+  assert.equal(sync.heldReason, null);
+});
+
+test('emptying a wrapped line, and typing on it again, never holds the edit or splits the paragraph', () => {
+  const { model, sync, events } = start('one\ntwo\nthree\n');
+  const doc = codec.schema.nodeFromJSON(events[0].doc);
+  const emptied = new Transform(doc).delete(5, 8).doc;
+  assert.equal(sync.commit(emptied), true);
+  assert.equal(model.getValue(), 'one\nthree\n');
+  sync.commit(new Transform(emptied).insert(5, codec.schema.text('2')).doc);
+  assert.equal(model.getValue(), 'one\n2\nthree\n');
+  assert.equal(sync.heldReason, null);
+});
+
+test('two spaces typed before a line wrap are saved as two; typing on brings the wrap back as it was', () => {
+  for (const [source, joined] of [
+    ['one HERE\ntwo __b__\n', 'one HERE  two __b__\n'],
+    ['one __HERE__\r\ntwo __b__\r\n', 'one __HERE  __two __b__\r\n'],
+    ['*   one HERE\n    two __b__\n*   three\n', '*   one HERE  two __b__\n*   three\n'],
+    ['> one HERE\n> two __b__\n\nend __b__\n', '> one HERE  two __b__\n\nend __b__\n'],
+  ]) {
+    const { model, sync, events } = start(source);
+    const spaced = [' ', ' '].reduce((doc, char, index) => {
+      const next = typeAfter(doc, `HERE${' '.repeat(index)}`, char);
+      sync.commit(next);
+      return next;
+    }, codec.schema.nodeFromJSON(events[0].doc));
+    const saved = model.getValue();
+    assert.match(saved, /HERE(?:__|\*\*)? {2}/, JSON.stringify(saved));
+    if (!source.includes('__HERE')) assert.equal(saved, joined);
+    assert.equal(start(saved).started, true);
+    assert.equal(sync.heldReason, null);
+    sync.commit(typeAfter(spaced, 'HERE  ', 'x'));
+    if (!source.includes('__HERE')) assert.equal(model.getValue(), source.replace('HERE', 'HERE  x'));
+    else assert.match(model.getValue(), /HERE {2}x(?:__|\*\*)\r\ntwo __b__\r\n$/);
+  }
+});
+
+test('a wrap made a hard break keeps the indent after it', () => {
+  const { model, sync, events } = start('*   one __b__\n    two\n');
+  const doc = codec.schema.nodeFromJSON(events[0].doc);
+  let at = -1;
+  doc.descendants((node, pos) => {
+    if (node.attrs.soft) at = pos;
+  });
+  sync.commit(new Transform(doc).replaceWith(at, at + 1, codec.schema.nodes.hardBreak.create()).doc);
+  assert.equal(model.getValue(), '*   one __b__  \n    two\n');
+});
+
+test('restructuring a wrapped block keeps the text it moves', () => {
+  const { model, sync, events } = start('* one __b__\n  wrapped _i_\n* two\n');
+  const doc = codec.schema.nodeFromJSON(events[0].doc);
+  let at = -1;
+  doc.descendants((node, pos) => {
+    if (node.isText && node.text.startsWith('wrapped')) at = pos + 'wrapped'.length;
+  });
+  assert.equal(sync.commit(new Transform(doc).split(at, 2).doc), true);
+  assert.equal(model.getValue(), '* one __b__\n  wrapped\n* _i_\n* two\n');
+});
+
+test('typing in a padded table of a thousand rows keeps the padding of the others', () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => `| row ${i}   | __v${i}__ |`).join('\n');
+  const source = `| Name     | Value |\n|:---------|------:|\n${rows}\n`;
+  const { model, sync, events } = start(source);
+  const doc = codec.schema.nodeFromJSON(events[0].doc);
+  assert.equal(sync.commit(typeAfter(doc, 'row 500', 'x')), true);
+  assert.equal(model.getValue(), source.replace('row 500', 'row 500x'));
+});

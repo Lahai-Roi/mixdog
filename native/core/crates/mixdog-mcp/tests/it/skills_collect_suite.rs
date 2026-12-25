@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use mixdog_mcp::skills::InvalidSkill;
 use mixdog_mcp::skills::SkillGate;
 use mixdog_mcp::skills::SkillRefusal;
 use mixdog_mcp::skills::SkillRoot;
@@ -27,6 +28,10 @@ fn document(name: &str, description: &str, extra: &str) -> String {
 }
 
 async fn collected(data: PathBuf, roots: Vec<SkillRoot>) -> Vec<mixdog_mcp::skills::Skill> {
+    collected_and_invalid(data, roots).await.0
+}
+
+async fn collected_and_invalid(data: PathBuf, roots: Vec<SkillRoot>) -> (Vec<mixdog_mcp::skills::Skill>, Vec<InvalidSkill>) {
     let tokens = mixdog_rt::testing::tokens();
     tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| collect_skills(lane, &data, &roots)).unwrap().await.unwrap()
 }
@@ -79,14 +84,26 @@ async fn every_roots_skill_of_a_name_is_collected_in_root_order_with_its_source_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_skill_in_a_folder_of_another_name_or_with_a_broken_document_is_not_collected() {
+async fn a_skill_in_a_folder_of_another_name_or_with_a_broken_document_is_not_collected_but_told() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global");
     write(&global, "folder-name/SKILL.md", &document("other-name", "Misfiled.", ""));
     write(&global, "no-frontmatter/SKILL.md", "just text, no frontmatter\n");
     write(&global, "good/SKILL.md", &document("good", "Fine.", ""));
-    let skills = collected(dir.path().join("data"), vec![SkillRoot { dir: global, source: SkillSource::Global, plugin: None }]).await;
+    std::fs::create_dir_all(global.join("latin")).unwrap();
+    std::fs::write(global.join("latin/SKILL.md"), b"---\nname: latin\ndescription: caf\xE9\n---\n").unwrap();
+    let roots = vec![SkillRoot { dir: global, source: SkillSource::Global, plugin: None }];
+    let (skills, invalid) = collected_and_invalid(dir.path().join("data"), roots).await;
     assert_eq!(skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["good"]);
+    let told: Vec<(&str, &str)> = invalid.iter().map(|s| (s.file_path.parent().unwrap().file_name().unwrap().to_str().unwrap(), s.reason.as_str())).collect();
+    assert_eq!(
+        told,
+        [
+            ("folder-name", "The skill is named \"other-name\", and its folder must have that name."),
+            ("latin", "stream did not contain valid UTF-8"),
+            ("no-frontmatter", "SKILL.md must start with YAML frontmatter."),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

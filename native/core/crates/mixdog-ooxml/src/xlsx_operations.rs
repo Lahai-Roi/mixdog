@@ -38,8 +38,8 @@ static DEFINED_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"
 static LOCAL_SHEET_ID: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"\blocalSheetId="\d+""#, ""));
 static WHOLE_NUMBER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^\d+$", ""));
 static NAME_ATTRIBUTE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"\bname="[^"]*""#, ""));
-static ODD_FOOTER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<oddFooter>[\s\S]*?<\/oddFooter>", ""));
-static ODD_HEADER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<oddHeader>[\s\S]*?<\/oddHeader>", ""));
+static HEADER_FOOTER_OPEN: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^<headerFooter\b([^>]*?)\s*\/?>", ""));
+static ODD_HEADER: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<oddHeader\b[^>]*?(?:\/>|>[\s\S]*?<\/oddHeader>)", ""));
 static CF_PRIORITY: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"<cfRule\b[^>]*\bpriority="(\d+)""#, "g"));
 static VALIDATION_OPEN: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<dataValidation\b", "g"));
 static LEADING_EQUALS: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"^=", ""));
@@ -252,8 +252,8 @@ fn header_footer_story_text(slots: &[String; 3]) -> String {
     xml_encode(&joined)
 }
 
-/// `setWorksheetHeaderFooter(zip, sheet, xml, op)`: writes one slot of a sheet's header or footer, keeping the other slots and
-/// the other story.
+/// `setWorksheetHeaderFooter(zip, sheet, xml, op)`: writes one slot of a sheet's header or footer, keeping the other slots, the other
+/// stories (the even and first pages' among them) and the attributes that say which pages have their own.
 pub fn set_worksheet_header_footer(zip: &mut Package, sheet: &Sheet, xml: &str, op: &Map<String, Value>) -> Result<Value, String> {
     let named = js_to_lowercase(&text_or_empty(op.get("kind")));
     if named != "header" && named != "footer" {
@@ -267,18 +267,23 @@ pub fn set_worksheet_header_footer(zip: &mut Package, sheet: &Sheet, xml: &str, 
         _ => return Err("set_header_footer alignment must be left, center, or right".to_owned()),
     };
     let existing = worksheet_section(xml, "headerFooter").map_or("", |range| &xml[range]);
-    let other = if named == "header" { &ODD_FOOTER } else { &ODD_HEADER };
-    let kept = other.find(existing).map_or("", |range| &existing[range]);
+    let attributes = HEADER_FOOTER_OPEN.captures(existing).and_then(|found| found.get(1)).unwrap_or("");
+    let mut stories = container_body(existing, "headerFooter");
     // Excel keeps all three slots of one story in a single string. Writing the whole element for one slot dropped the
     // others, so a sheet could carry a title or a page number but never both: only the named slot is replaced.
     let story = if named == "header" { "oddHeader" } else { "oddFooter" };
-    let own = compiled(&format!(r"<{story}>([\s\S]*?)</{story}>"), "");
-    let current = xml_decode(own.captures(existing).and_then(|found| found.get(1)).unwrap_or(""));
+    let own = compiled(&format!(r"<{story}\b[^>]*?(?:/>|>([\s\S]*?)</{story}>)"), "");
+    let current = xml_decode(own.captures(&stories).and_then(|found| found.get(1)).unwrap_or(""));
     let mut slots = header_footer_slots(&current);
     slots[slot] = header_footer_fields(&text_or_empty_nullish(op.get("text")));
     let written = format!("<{story}>{}</{story}>", header_footer_story_text(&slots));
-    let element =
-        if named == "header" { format!("<headerFooter>{written}{kept}</headerFooter>") } else { format!("<headerFooter>{kept}{written}</headerFooter>") };
+    // The schema puts the odd header first and the odd footer after it, before the stories of the other pages.
+    let place = own.find(&stories).unwrap_or_else(|| {
+        let at = if named == "header" { 0 } else { ODD_HEADER.find(&stories).map_or(0, |header| header.end) };
+        at..at
+    });
+    stories.replace_range(place, &written);
+    let element = format!("<headerFooter{attributes}>{stories}</headerFooter>");
     zip.set(&sheet.path, upsert_worksheet_section(xml, "headerFooter", &element));
     Ok(json!({ "op": op.get("op"), "changed": true, "sheet": sheet.name, "kind": named, "alignment": alignment }))
 }

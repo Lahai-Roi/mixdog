@@ -64,12 +64,6 @@ fn meta<'a>(row: &'a AgentMessage, field: &str) -> Option<&'a Value> {
     row.stored.as_ref()?.get("meta")?.get(field)
 }
 
-pub(super) fn window_start(conversation: &[AgentMessage]) -> usize {
-    let Some(at) = conversation.iter().rposition(|m| m.source == Some(Source::CompactSkillWindow)) else { return 0 };
-    let Some(span) = meta(&conversation[at], "span").and_then(Value::as_u64).and_then(|span| usize::try_from(span).ok()) else { return 0 };
-    conversation[..at].iter().filter(|m| m.source != Some(Source::CompactSkillWindow) && !crate::project::is_summary_message(m)).count().saturating_add(span)
-}
-
 fn skill_name(call: &ToolCall) -> String {
     js_trim(call_arguments(&call.arguments).get("name").and_then(Value::as_str).unwrap_or_default()).to_owned()
 }
@@ -119,6 +113,10 @@ pub(super) struct SkillState<'a> {
 }
 
 impl<'a> SkillState<'a> {
+    pub(super) fn empty() -> Self {
+        Self { current: HashMap::new(), bodies: Vec::new(), previous: Vec::new(), loaders: HashMap::new(), last_use: HashMap::new() }
+    }
+
     pub(super) async fn read(live: &'a [AgentMessage], resolver: Option<&dyn CurrentSkills>, window: usize, preview: bool) -> Result<Self, String> {
         let bodies = latest_skill_bodies(live);
         let loaded: HashSet<&str> = bodies.iter().map(|body| body.name.as_str()).collect();

@@ -523,6 +523,7 @@ impl PortsHub {
 
 fn sampler(inner: Arc<HubInner>, generation: u64) {
     let mut published: Vec<ListeningPort> = Vec::new();
+    let mut has_sampled = false;
     loop {
         // A failed read keeps the previous list: nothing is published for it.
         if let Ok(sample) = (inner.source)() {
@@ -531,7 +532,8 @@ fn sampler(inner: Arc<HubInner>, generation: u64) {
                 break;
             }
             let diff = diff_ports(&published, &sample);
-            if !diff.is_empty() {
+            if !has_sampled || !diff.is_empty() {
+                has_sampled = true;
                 state.last = sample.clone();
                 published = sample;
                 // The sink runs under the hub lock so viewers join with a list that matches

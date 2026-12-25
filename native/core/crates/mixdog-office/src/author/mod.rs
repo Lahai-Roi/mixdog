@@ -3,6 +3,7 @@ pub mod pdf;
 pub mod pptx;
 pub mod pptx_session;
 pub mod script_runtime;
+pub mod sidecars;
 mod system;
 
 use std::future::Future;
@@ -12,10 +13,13 @@ use mixdog_js::{is_js_space, js_to_lowercase, js_trim, value_to_string};
 use mixdog_office_author::html_browser::RunError;
 use mixdog_office_author::source_drift::{HtmlSource, edits_replaced_by_author};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::{Earlier, Replace};
 use mixdog_rt::CancellationToken;
 use serde_json::{Map, Value};
 
-pub use self::pptx_session::AuthorError;
+use self::pptx_session::release_existing_session;
+pub use self::pptx_session::{AuthorError, Landing};
+use self::sidecars::Sidecars;
 pub use self::system::SystemAuthor;
 use crate::session::registry::lock;
 use crate::session::{Session, SessionHandle};
@@ -35,7 +39,17 @@ pub trait StageHost {
     fn read_text(&self, path: &Path) -> impl Future<Output = Result<String, String>>;
     /// `mkdir(parent, { recursive: true })` then `mkdtemp(join(parent, prefix))`: a new empty folder of the call's own.
     fn make_directory(&self, parent: &Path, prefix: &str) -> impl Future<Output = Result<std::path::PathBuf, String>>;
-    fn copy_file(&self, from: &Path, to: &Path) -> impl Future<Output = Result<(), String>>;
+    /// Moves a finished file to `to`: over the file there while it has the fingerprint `over`, else to a name nothing took meanwhile
+    /// ([`std::io::ErrorKind::AlreadyExists`] when it is another one, or something did).
+    fn move_file(&self, from: &Path, to: &Path, over: Option<&str>) -> impl Future<Output = std::io::Result<()>>;
+    /// What tells whether a file is still the one that was written; `None` when it cannot be read.
+    fn fingerprint(&self, path: &Path) -> impl Future<Output = Option<String>>;
+    /// Keeps the file at `path` beside it until the call has succeeded ([`Earlier::keep`]).
+    fn keep_earlier(&self, path: &Path) -> impl Future<Output = Result<Earlier, String>>;
+    /// The call succeeded: the kept file goes.
+    fn let_go(&self, earlier: &Earlier) -> impl Future<Output = ()>;
+    /// The call failed: the kept file comes back over what the call wrote ([`Earlier::put_back`]).
+    fn put_back(&self, earlier: &Earlier, written: Option<&str>) -> impl Future<Output = Result<bool, String>>;
     /// `rm(path, { force: true })`: a file that cannot be removed is left.
     fn remove_file(&self, path: &Path) -> impl Future<Output = ()>;
     /// `rm(path, { recursive: true, force: true })`: a folder that cannot be removed is left.
@@ -55,6 +69,9 @@ pub trait StageHost {
 pub trait AuthorHost: StageHost {
     /// The call's write ledger (`noteOfficeWrite`): told of a file before it is written.
     fn note_write(&self, path: &Path);
+    /// The fingerprint of what this app last put at `path`, a file kept beside a document.
+    fn own_file(&self, path: &Path) -> Option<String>;
+    fn note_own_file(&self, path: &Path, written: String);
     /// `new Date().toISOString()` of the host's clock.
     fn now_iso(&self) -> String;
 
@@ -77,13 +94,15 @@ pub trait AuthorHost: StageHost {
     /// `Err` says the script runtime is not available.
     fn run_pptx_script(&self, script: &str, output: &Path, cwd: &Path) -> impl Future<Output = Result<Value, String>>;
     /// `runPptxHtmlAuthoring(html, output, { target, signal, prepare })`; `frame` is a PDF's designed pages (the sheet is the
-    /// canvas). Each `run_*_html` writes the browser's page pictures into `pictures`, the call's own folder ([`author`]).
+    /// canvas). Each `run_*_html` writes the browser's page pictures into `pictures`, the call's own folder ([`author`]), and what it
+    /// keeps beside the document where `sidecars` says.
     fn run_pptx_html(
         &self,
         html: &str,
         output: &Path,
         target: &Path,
         pictures: &Path,
+        sidecars: &Sidecars,
         signal: Option<&CancellationToken>,
         frame: bool,
     ) -> impl Future<Output = Result<Value, RunError>>;
@@ -93,6 +112,7 @@ pub trait AuthorHost: StageHost {
         output: &Path,
         target: &Path,
         pictures: &Path,
+        sidecars: &Sidecars,
         signal: Option<&CancellationToken>,
     ) -> impl Future<Output = Result<Value, RunError>>;
     fn run_xlsx_html(
@@ -101,6 +121,7 @@ pub trait AuthorHost: StageHost {
         output: &Path,
         target: &Path,
         pictures: &Path,
+        sidecars: &Sidecars,
         signal: Option<&CancellationToken>,
     ) -> impl Future<Output = Result<Value, RunError>>;
     /// `printHtmlPdf(html, output, { sourcePath, properties, frame, signal })`.
@@ -208,9 +229,103 @@ pub(crate) fn replaced_edits_of(held: Option<&SessionHandle>) -> Option<Value> {
     edits_replaced_by_author(source.as_ref())
 }
 
+/// The fingerprint of the file at `target` while it is what the live session on it wrote there last.
+async fn sessions_own<H: StageHost>(host: &H, target: &str) -> Option<String> {
+    let written = host.session_for_document(target).and_then(|held| lock(&held).written.clone())?;
+    (host.fingerprint(Path::new(target)).await.as_ref() == Some(&written)).then_some(written)
+}
+
+/// The file at the target the call may replace: any when it says `overwrite:true`, else the one the live session on it wrote, while
+/// nobody changes it. Another one refuses the call.
+pub(crate) async fn target_to_replace<H: StageHost>(host: &H, args: &Value, target: &str) -> Result<Replace, AuthorError> {
+    if !host.exists(Path::new(target)).await {
+        return Ok(Replace::Nothing);
+    }
+    if flag_is(args, "overwrite", true) {
+        return Ok(Replace::Any);
+    }
+    sessions_own(host, target).await.map(Replace::Own).ok_or_else(|| target_exists(target))
+}
+
+/// Keeps the file at `path` the call is about to replace, and answers it with its fingerprint; none for a free name. What was kept
+/// tells whether it is still the one that may go: another one stays, and the call is refused.
+pub(crate) async fn keep_to_replace<H: StageHost>(host: &H, path: &Path, replace: &Replace) -> Result<Option<(Earlier, Option<String>)>, AuthorError> {
+    if *replace == Replace::Nothing {
+        return Ok(None);
+    }
+    let earlier = host.keep_earlier(path).await?;
+    let held = host.fingerprint(earlier.kept()).await;
+    if replace.allows(held.as_deref()) {
+        return Ok(Some((earlier, held)));
+    }
+    host.let_go(&earlier).await;
+    Err(target_exists(&path.to_string_lossy()))
+}
+
 /// The refusal of a target that is already there and was not named for replacement.
 fn target_exists(target: &str) -> AuthorError {
-    AuthorError::Failed(format!("author target already exists: {target}; pass overwrite:true to replace it"))
+    AuthorError::Failed(format!("author target already exists: {target}; pass overwrite:true to replace it, or another path to keep it"))
+}
+
+/// The refusal of a file that is not the one the call kept any more: what somebody saved since would go unseen.
+fn changed_meanwhile(path: &Path) -> AuthorError {
+    AuthorError::Failed(format!(
+        "author target was changed while its replacement was made: {}; it stays as it is. Read it, then pass overwrite:true to replace it, or another path to keep it",
+        path.display()
+    ))
+}
+
+/// The end of a call that replaced files. When it succeeded the earlier ones go; when it failed the session on the new document ends
+/// and the earlier files are back, or the error says where they are.
+async fn settle_landing<H: AuthorHost>(host: &H, landing: Landing, outcome: Result<Value, AuthorError>) -> Result<Value, AuthorError> {
+    let failed = outcome.is_err();
+    let mut told = Vec::new();
+    for sidecar in landing.sidecars {
+        match &sidecar.earlier {
+            Some(earlier) if failed => {
+                told.extend(host.put_back(earlier, Some(&sidecar.written)).await.err());
+                continue;
+            }
+            Some(earlier) => host.let_go(earlier).await,
+            None => {}
+        }
+        host.note_own_file(&sidecar.path, sidecar.written);
+    }
+    let outcome = outcome.map_err(|error| told.iter().fold(error, |error: AuthorError, sentence| error.with(sentence)));
+    let Some(earlier) = landing.earlier else { return outcome };
+    let error = match outcome {
+        Ok(answer) => {
+            host.let_go(&earlier).await;
+            return Ok(answer);
+        }
+        Err(error) => error,
+    };
+    let target = earlier.path().to_string_lossy().into_owned();
+    let mut written = landing.written;
+    if written.is_some()
+        && let Some(held) = host.session_for_document(&target)
+    {
+        // What the session wrote after the landing (the values of a workbook) is the call's own too.
+        let own = lock(&held).written.clone();
+        written = own.or(written);
+        let _ = release_existing_session(host, &target, None).await;
+    }
+    Err(match host.put_back(&earlier, written.as_deref()).await {
+        Ok(false) => error,
+        Ok(true) => error.with(&format!("{target} is the file it was before this call again.")),
+        Err(told) => error.with(&told),
+    })
+}
+
+/// The next step of an answer that has the caller author again, where a file at the target would refuse a call without
+/// `overwrite:true`.
+async fn note_overwrite<H: StageHost>(host: &H, target: &str, answer: &mut Value) {
+    if !host.exists(Path::new(target)).await || sessions_own(host, target).await.is_some() {
+        return;
+    }
+    if let Some(Value::String(next)) = answer.get_mut("nextAction") {
+        next.push_str(" The file at this path is replaced only with overwrite:true, so pass it when calling author again.");
+    }
 }
 
 /// `{ ...args, mode }`: the arguments the authored session is opened with.
@@ -427,11 +542,18 @@ pub async fn author<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>
     let prefix = format!("{CALL_PICTURES_PREFIX}{}-", std::process::id());
     let pictures = host.make_directory(&std::env::temp_dir(), &prefix).await?;
     let mut pictures_guard = PictureFolderGuard::new(host, pictures);
+    let mut landing = Landing::default();
     let outcome = match route {
-        Route::Pdf => pdf::author_pdf(host, args, call, pictures_guard.path()).await,
-        Route::HtmlDocument => html_document::author_html_document(host, args, call, pictures_guard.path()).await,
-        Route::Pptx => pptx::author_pptx(host, args, call, pictures_guard.path()).await,
+        Route::Pdf => pdf::author_pdf(host, args, call, pictures_guard.path(), &mut landing).await,
+        Route::HtmlDocument => html_document::author_html_document(host, args, call, pictures_guard.path(), &mut landing).await,
+        Route::Pptx => pptx::author_pptx(host, args, call, pictures_guard.path(), &mut landing).await,
     };
+    let mut outcome = settle_landing(host, landing, outcome).await;
+    if let Ok(answer) = &mut outcome
+        && let Ok(target) = crate::session::working_copy::full_path(&requested_path(args), call.cwd)
+    {
+        note_overwrite(host, &target, answer).await;
+    }
     let retained_by_session = outcome
         .as_ref()
         .ok()

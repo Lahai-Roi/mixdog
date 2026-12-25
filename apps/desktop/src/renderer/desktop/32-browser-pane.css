@@ -42,7 +42,7 @@
 }
 
 /* The page's own controls own the screen; nothing of the shell floats over it. */
-.browser-pane.is-page-fullscreen :is(.browser-zoom-pill, .browser-pane-remote-driving) {
+.browser-pane.is-page-fullscreen :is(.browser-zoom-pill, .browser-pane-remote-driving, .browser-downloads) {
   display: none;
 }
 

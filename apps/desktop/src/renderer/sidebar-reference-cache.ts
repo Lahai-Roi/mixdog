@@ -213,7 +213,17 @@ function followPushedSections(api: SidebarReferenceApi | undefined): void {
   const store = sectionStoreFor(api);
   if (!store) return;
   for (const [key, section] of Object.entries(SECTION_OF)) {
-    stops.push(store.subscribe(section as string, () => invalidateKeys([key as SidebarReferenceKey], false)));
+    const refKey = key as SidebarReferenceKey;
+    let seen = store.get(section, null);
+    stops.push(
+      store.subscribe(section, () => {
+        const current = store.get(section, null);
+        // The first arrival of a section fulfills a cold load waiting on it rather than invalidating it.
+        const hadBaseline = seen !== undefined || entries.has(refKey) || failures.has(refKey);
+        seen = current;
+        if (hadBaseline) invalidateKeys([refKey], false);
+      })
+    );
   }
   // The model rows are read by request; the core's push says they changed.
   stops.push(

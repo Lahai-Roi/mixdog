@@ -4,8 +4,8 @@
  * reply; the vault, the saved logins' automatic sign-in and the linked identity of a provider flow stay with the desktop, which
  * alone can read them, and these methods are the engine's way to them:
  *
- *  - `signIn` `beforeAction`: a click, fill or type is about to be sent; the field the agent names on a provider's sign-in page is
- *    noted (`linkedSignIn.beforeAction`).
+ *  - `signIn` `beforeAction`: an action a page can answer with a download is about to be sent; the page, and what it then downloads,
+ *    become the agent's, and the field the agent names on a provider's sign-in page is noted (`linkedSignIn.beforeAction`).
  *  - `signIn` `afterCommand`: a page that asks for a sign-in a saved login fits is signed in once per site and turn
  *    (`autoSignIn.afterCommand`, unless the command filled a saved account itself); the answer is the saved-login note, which the
  *    engine puts ahead of a fresh observation, and the line of the identity a provider flow last used here (`replyLine`). The flow

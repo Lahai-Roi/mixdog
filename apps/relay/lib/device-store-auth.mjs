@@ -54,10 +54,27 @@ export function registrableDeviceId(deviceId) {
   return REGISTRABLE_DEVICE_ID.test(String(deviceId || ''));
 }
 
+/** The PC ids of a comma-separated setting, or null when it is unset (any PC may register). */
+export function parseAllowedPcs(text) {
+  const value = String(text || '').trim();
+  if (!value) return null;
+  const ids = new Set();
+  for (const entry of value.split(',')) {
+    const id = entry.trim().toLowerCase();
+    if (registrableDeviceId(id)) ids.add(id);
+    else if (id) console.error('[relay] ALLOWED_PC_IDS has an entry that is no PC id; it allows nothing');
+  }
+  return ids;
+}
+
 export function authenticateDevice(store, deviceId, secret) {
   const known = store.devices.get(deviceId);
   if (!known) {
     if (!registrableDeviceId(deviceId)) return false;
+    if (store.allowedPcs && !store.allowedPcs.has(deviceId)) {
+      console.log(`[relay] registration refused cause=not-in-ALLOWED_PC_IDS device=${deviceId.slice(0, 8)}`);
+      return false;
+    }
     store.devices.set(deviceId, { secretHash: sha256(secret), clientTokenHash: '', clients: {} });
     if (!store.saveOrLog()) {
       store.devices.delete(deviceId);

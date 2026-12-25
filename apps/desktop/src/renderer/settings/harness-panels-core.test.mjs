@@ -1659,3 +1659,54 @@ test('HarnessSystemPanel guards tool-gated toggles while loading/failing and dis
   assert.equal(switchFor('Research').disabled, true, 'tool-gated rule stays disabled when tool list fails');
   assert.equal(calls.length, 0);
 });
+
+test('HarnessSystemPanel: a rule the preset of new conversations replaces says so and leads to the preset editor', async (ctx) => {
+  const opened = [];
+  const harness = (extra) => ({ group: 'harness', shipped: true, readOnly: true, ...extra });
+  const files = [
+    makeFile('shared', '05-tool-calls', 'Call tools.', { label: 'Tool Calls' }),
+    makeFile('shared', '10-workflow', 'Follow workflow.', { label: 'Tool Workflow' }),
+    harness({ id: 'mixdog', mode: 'none', contentRevision: 'm' }),
+    harness({ id: 'freedog', label: 'Freedog', mode: 'replace', contentRevision: 'f' }),
+  ];
+  const contextOn = (presetId, appliesTo) =>
+    makeContext({
+      data: {
+        instructionFiles: [
+          { group: 'harness', id: 'active', presetId, revision: 'a' },
+          ...files.map((file) => (appliesTo && file.id === presetId ? { ...file, appliesTo } : file)),
+        ],
+      },
+      openCategory: (category) => opened.push(category),
+      async run(capability, args) {
+        if (capability !== 'getInstructionFile' || args[0] !== 'harness') return undefined;
+        return {
+          ...files.find((file) => file.id === args[1]),
+          blocks: [
+            { id: 'shared/05-tool-calls', dir: 'shared', source: 'preset' },
+            { id: 'shared/10-workflow', dir: 'shared', source: 'base' },
+          ],
+        };
+      },
+    });
+  const { host, render } = await mountPanel(ctx, HarnessSystemPanel, contextOn('freedog'));
+  const replaced = [...host.querySelectorAll('.harness-block')].filter((row) =>
+    row.textContent.includes('Replaced by preset')
+  );
+  assert.deepEqual(
+    replaced.map((row) => row.querySelector('.harness-row-title').textContent),
+    ['Tool calls']
+  );
+  assert.match(host.textContent, /New conversations run on the Freedog preset/);
+  await click(findButton(host, 'Open preset editor'));
+  assert.deepEqual(opened, ['harness']);
+
+  assert.doesNotMatch(host.textContent, /It serves only the models/);
+  await render(contextOn('freedog', { roles: ['lead'], models: ['claude-opus-5*'] }));
+  assert.match(host.textContent, /It serves only the models it lists \(claude-opus-5\*\)/);
+
+  await render(contextOn('freedog', { roles: ['@assigned'], models: ['*'] }));
+  assert.doesNotMatch(host.textContent, /Replaced by preset/, 'a preset that does not steer the Lead replaces nothing');
+  await render(contextOn('mixdog'));
+  assert.doesNotMatch(host.textContent, /Replaced by preset/, 'nothing is replaced on Mixdog default');
+});

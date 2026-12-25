@@ -1,3 +1,5 @@
+import { nextLastTurnRequest } from './last-turn-ticket';
+import { registerSessionRelease } from './session-release-registry';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import type { DesktopGitFile } from '../shared/contract';
 import { SESSION_CHANGES_SOURCE_KEY, type Snapshot, type TranscriptItem } from './desktop-types';
@@ -337,6 +339,8 @@ export function purgeSessionChanges(sessionId: string): void {
   }
   if (hadFailedDiff) notifySessionDiffSettled();
 }
+
+registerSessionRelease(purgeSessionChanges);
 
 /** Pins a session or last-turn entry while a view reads it; transient cleanups
  *  unpin it in the bounded LRU without purging the cached snapshot. */
@@ -695,11 +699,7 @@ function retainChangesWatch(target: ChangesTarget): () => void {
   };
 }
 
-// Order physical reads, not replies (a mounted bar can join an older prefetch).
-let lastTurnRequest = 0;
-export function nextLastTurnRequest(): number {
-  return ++lastTurnRequest;
-}
+export { nextLastTurnRequest };
 type LastTurnAdoption = {
   ticket: number;
   pending?: { ticket: number; rows: ChangesRead['rows']; diffTooLarge: boolean };

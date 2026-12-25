@@ -7,13 +7,15 @@
 pub mod download;
 pub mod fsio;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mixdog_rt::{CpuBulk, LaneToken};
+use mixdog_statefile::process_exists;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::lane::on_lane;
 pub use download::{DownloadError, Spec, download_once, download_to_file, route_downloads, sha256_file};
 
 /// Bytes received so far of one file.
@@ -88,6 +90,33 @@ pub async fn write_file_atomic<L: LaneToken>(lane: L, path: &Path, bytes: &[u8])
         return Err(InstallError::io(error));
     }
     Ok(())
+}
+
+/// Where a download of `target` is written until it is whole, named by this process: a sibling may be fetching the same file.
+pub(crate) fn partial_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.part", std::process::id()));
+    target.with_file_name(name)
+}
+
+/// Removes the partial files of `target` whose process is gone. A download that fails or is cancelled removes its own
+/// ([`download_once`]); one that ended with its process cannot, and the next process writes under another name.
+#[allow(clippy::disallowed_methods, reason = "the call is a lane job")]
+pub(crate) async fn remove_abandoned_partials(lane: CpuBulk, target: &Path) -> Result<(), InstallError> {
+    let target = target.to_owned();
+    on_lane(lane, move || {
+        let (Some(dir), Some(name)) = (target.parent(), target.file_name().and_then(|name| name.to_str())) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let owner = file.to_str().and_then(|file| file.strip_prefix(name)?.strip_prefix('.')?.strip_suffix(".part")?.parse::<u32>().ok());
+            if owner.is_some_and(|pid| pid != std::process::id() && !process_exists(pid)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    })
+    .await
+    .map_err(InstallError::io)
 }
 
 #[cfg(test)]

@@ -121,9 +121,13 @@ export function firstPcCoreOpen(): Promise<unknown> | null {
   return firstPcOpen;
 }
 
+import { registerPcCoreClientReader } from './pc-client-bridge.ts';
+
 /** Forgets a slot's client (it was closed, or replaced by a reopen). */
 export function forgetDirectClient(slot: PortSlot = 'primary'): void {
   clients.delete(slot);
   windows.delete(slot);
   if (clients.size === 0) serverWindow = false;
 }
+
+registerPcCoreClientReader(pcCoreClient);

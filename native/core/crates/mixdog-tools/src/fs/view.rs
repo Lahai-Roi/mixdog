@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -46,9 +47,14 @@ const TAG_NOTE: &str = "Edit these rows by number by giving the view on the line
 pub(super) struct Lines {
     text: Box<str>,
     starts: Box<[u32]>,
+    /// [`digest_of`], once asked for.
+    digest: OnceLock<Hash>,
 }
 
 impl Lines {
+    /// What a view is charged besides its text and offsets. The digest is not charged.
+    const FIXED_BYTES: usize = size_of::<(Box<str>, Box<[u32]>)>();
+
     pub(super) fn len(&self) -> usize {
         self.starts.len().saturating_sub(1)
     }
@@ -65,7 +71,7 @@ impl Lines {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>() + self.text.len() + size_of_val(&*self.starts)
+        Self::FIXED_BYTES + self.text.len() + size_of_val(&*self.starts)
     }
 
     /// Check the offset budget before splitting a pending view. The last offset ends the last numbered row.
@@ -75,7 +81,7 @@ impl Lines {
         let tail = body.rsplit('\n').next().unwrap_or_default();
         let final_row = !matches!(tail, "" | "\r");
         let slots = body.bytes().filter(|&b| b == b'\n').count() + 1 + usize::from(final_row);
-        if size_of::<Self>() + text.len() + slots * size_of::<u32>() > budget {
+        if Self::FIXED_BYTES + text.len() + slots * size_of::<u32>() > budget {
             return None;
         }
         let mut starts = Vec::with_capacity(slots);
@@ -84,7 +90,7 @@ impl Lines {
         if final_row {
             starts.push(u32::try_from(text.len()).expect("view offsets fit in u32"));
         }
-        Some(Self { text, starts: starts.into_boxed_slice() })
+        Some(Self { text, starts: starts.into_boxed_slice(), digest: OnceLock::new() })
     }
 }
 
@@ -103,12 +109,14 @@ pub(super) type Hash = [u8; 32];
 
 /// The hash of a file's normalized lines; every line ends in a break, so no two line lists hash the same input.
 fn digest_of(lines: &Lines) -> Hash {
-    let mut hasher = sha2::Sha256::new();
-    for line in lines.rows(0..lines.len()) {
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
-    }
-    hasher.finalize().into()
+    *lines.digest.get_or_init(|| {
+        let mut hasher = sha2::Sha256::new();
+        for line in lines.rows(0..lines.len()) {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.finalize().into()
+    })
 }
 
 /// The hash of a file's bytes as stored: its line ends, BOM, final break and encoding included.
@@ -430,6 +438,7 @@ struct Inner {
     searched_bytes: usize,
     /// What each call of a session's newest numbered response showed.
     noted: Vec<Noted>,
+    noted_bytes: usize,
 }
 
 /// What one call's result showed, kept while its response is its session's newest: a result cut short afterwards takes
@@ -440,6 +449,7 @@ struct Noted {
     call: String,
     path: String,
     rows: NotedRows,
+    bytes: usize,
 }
 
 enum NotedRows {
@@ -453,15 +463,29 @@ enum NotedRows {
 /// The memory one call's notes may hold in all; past it the session noted longest ago gives its notes up.
 const MAX_NOTED_BYTES: usize = MAX_SEARCHED_BYTES;
 
+#[cfg(test)]
+static NOTED_BYTES_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Noted {
-    fn bytes(&self) -> usize {
+    /// What a note is charged besides its texts and rows. The sum it keeps is not charged.
+    const FIXED_BYTES: usize = size_of::<(String, u64, String, String, NotedRows)>();
+
+    fn new(scope: String, response: u64, call: String, path: String, rows: NotedRows) -> Self {
+        let mut noted = Self { scope, response, call, path, rows, bytes: 0 };
+        noted.bytes = noted.compute_bytes();
+        noted
+    }
+
+    fn compute_bytes(&self) -> usize {
+        #[cfg(test)]
+        NOTED_BYTES_SCANS.fetch_add(1, Ordering::Relaxed);
         let rows = match &self.rows {
             NotedRows::View { tag, shown } => tag.capacity() + shown.bytes(),
             NotedRows::Searched { rows, before, .. } => {
                 rows.iter().map(|(_, text)| searched_cost(text)).sum::<usize>() + before.iter().map(|(_, row)| searched_cost(&row.text)).sum::<usize>()
             }
         };
-        size_of::<Self>() + self.scope.capacity() + self.call.capacity() + self.path.capacity() + rows
+        Self::FIXED_BYTES + self.scope.capacity() + self.call.capacity() + self.path.capacity() + rows
     }
 }
 
@@ -469,9 +493,19 @@ impl Noted {
 /// Past [`MAX_NOTED_BYTES`] the oldest notes go, another session's before this response's own, and with them the rows
 /// they are notes of: a result that can no longer be taken back is not kept as delivered.
 fn note(inner: &mut Inner, scope: &str, response: u64, call: &str, path: &str, rows: NotedRows) {
-    inner.noted.retain(|noted| noted.scope != scope || noted.response >= response);
-    inner.noted.push(Noted { scope: scope.to_owned(), response, call: call.to_owned(), path: path.to_owned(), rows });
-    while inner.noted.iter().map(Noted::bytes).sum::<usize>() > MAX_NOTED_BYTES {
+    let mut dropped_bytes = 0usize;
+    inner.noted.retain(|noted| {
+        let keep = noted.scope != scope || noted.response >= response;
+        if !keep {
+            dropped_bytes += noted.bytes;
+        }
+        keep
+    });
+    inner.noted_bytes = inner.noted_bytes.saturating_sub(dropped_bytes);
+    let entry = Noted::new(scope.to_owned(), response, call.to_owned(), path.to_owned(), rows);
+    inner.noted_bytes += entry.bytes;
+    inner.noted.push(entry);
+    while inner.noted_bytes > MAX_NOTED_BYTES {
         let earlier = &inner.noted[..inner.noted.len() - 1];
         let Some(oldest) = earlier.iter().find(|noted| noted.scope != scope).or_else(|| earlier.first()) else { break };
         let (theirs, of, by) = (oldest.scope.clone(), oldest.response, oldest.call.clone());
@@ -489,6 +523,8 @@ fn take_back(inner: &mut Inner, scope: &str, response: u64, calls: Option<&[Stri
         inner.noted = kept;
         return;
     }
+    let cut_bytes: usize = cut.iter().map(|gone| gone.bytes).sum();
+    inner.noted_bytes = inner.noted_bytes.saturating_sub(cut_bytes);
     for gone in &cut {
         let whole = kept.iter().filter(|noted| of_response(noted) && noted.path == gone.path);
         let key = (scope.to_owned(), gone.path.clone());
@@ -980,11 +1016,41 @@ impl ViewStore {
         }
     }
 
-    pub(crate) async fn note_search_rows(&self, ctx: &ToolContext, path: &str, rows: Vec<(u64, String)>, response: u64) {
-        let Ok(abs) = super::common::resolve_path(&ctx.cwd, path) else { return };
-        let key = super::read_state::canonical_key(&super::common::fwd(abs.as_path()));
-        let version = ctx.files.stat(ctx.io.interactive, abs).await.ok().and_then(|stat| FileVersion::of(&stat));
-        self.note_searched(ctx.thread_id.as_str(), &key, rows, version, response, ctx.call_id.as_str());
+    pub(crate) async fn note_search_rows_batch(&self, ctx: &ToolContext, items: Vec<(String, Vec<(u64, String)>)>, response: u64) {
+        use futures::stream::StreamExt;
+        const SEARCH_STAT_CONCURRENCY: usize = 12;
+        if items.is_empty() {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(items.len());
+        let mut unique = Vec::new();
+        let mut index_by_path: HashMap<std::path::PathBuf, usize> = HashMap::new();
+        for (path, rows) in items {
+            let Ok(abs) = super::common::resolve_path(&ctx.cwd, &path) else { continue };
+            let key = super::read_state::canonical_key(&super::common::fwd(abs.as_path()));
+            let idx = *index_by_path.entry(abs.as_path().to_path_buf()).or_insert_with(|| {
+                let idx = unique.len();
+                unique.push(abs);
+                idx
+            });
+            resolved.push((key, idx, rows));
+        }
+        let versions: Vec<Option<FileVersion>> = futures::stream::iter(unique)
+            .map(|abs| async move { ctx.files.stat(ctx.io.interactive, abs).await.ok().and_then(|stat| FileVersion::of(&stat)) })
+            .buffered(SEARCH_STAT_CONCURRENCY)
+            .collect()
+            .await;
+        let scope = ctx.thread_id.as_str();
+        let call = ctx.call_id.as_str();
+        for (key, idx, rows) in resolved {
+            self.note_searched(scope, &key, rows, versions[idx], response, call);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn searched_row_version(&self, scope: &str, key: &str, line: u64) -> Option<FileVersion> {
+        let inner = self.lock();
+        inner.searched.get(&(scope.to_owned(), key.to_owned())).and_then(|file| file.rows.get(&line)).and_then(|row| row.version)
     }
 
     /// Notes that a search answering `call` of model response `response` showed `rows` (number, text as shown) of `path`,
@@ -1038,6 +1104,7 @@ impl ViewStore {
         };
         let key = (scope.to_owned(), path.to_owned());
         let mut inner = self.lock();
+        let mut noted_delta = 0isize;
         for noted in inner.noted.iter_mut().filter(|noted| noted.scope == scope && noted.path == path) {
             let NotedRows::Searched { rows, version, before } = &mut noted.rows else { continue };
             if *version == pre {
@@ -1051,7 +1118,11 @@ impl ViewStore {
                 row.version = post;
                 kept(*n)
             });
+            let updated = noted.compute_bytes();
+            noted_delta += updated as isize - noted.bytes as isize;
+            noted.bytes = updated;
         }
+        inner.noted_bytes = inner.noted_bytes.saturating_add_signed(noted_delta);
         let Some(file) = inner.searched.get_mut(&key) else { return };
         let mut freed = 0;
         file.rows.retain(|&n, row| {
@@ -1238,7 +1309,15 @@ impl ViewStore {
         inner.retired_bytes = inner.retired.iter().map(Retired::bytes).sum();
         inner.searched.retain(|(s, _), _| s != scope);
         inner.searched_bytes = inner.searched.values().flat_map(|file| file.rows.values()).map(|row| searched_cost(&row.text)).sum();
-        inner.noted.retain(|noted| noted.scope != scope);
+        let mut dropped_noted = 0usize;
+        inner.noted.retain(|noted| {
+            let keep = noted.scope != scope;
+            if !keep {
+                dropped_noted += noted.bytes;
+            }
+            keep
+        });
+        inner.noted_bytes = inner.noted_bytes.saturating_sub(dropped_noted);
     }
 
     /// The results of `calls`, calls of model response `response`, reached `scope` cut short or not at all: the rows they
@@ -1633,6 +1712,7 @@ mod tests {
         let one = View::new(digest, digest, digest_bytes(empty_lines.as_bytes()), Arc::new(lines(&empty_lines)), true);
         assert!(one.bytes() >= empty_lines.len() + 10_000 * size_of::<u32>(), "every line's offset counts, also an empty line's");
         assert!(one.bytes() < 10_000 * size_of::<String>(), "the entire view fits in less than the old line slots alone");
+        assert_eq!(lines("x\n").bytes(), size_of::<Box<str>>() + size_of::<Box<[u32]>>() + 2 + 2 * size_of::<u32>(), "a kept digest is not charged");
         let store = ViewStore { budget: one.bytes() / 2, ..ViewStore::default() };
         assert_eq!(record(&store, &empty_lines), None, "a view that cannot fit is not kept and gets no tag");
         assert!(store.lock().bytes <= store.budget);
@@ -1746,5 +1826,28 @@ mod tests {
         assert!(held.is_read() && held.shows(1, 1) && !held.shows(3, 3));
         assert!(store.latest("s", "a.txt").is_some_and(|view| view.tag == two && !view.is_read()));
         assert_eq!(store.latest_read("s", "a.txt").map(|view| view.tag), Some(read));
+    }
+
+    #[test]
+    fn noting_many_search_results_tracks_noted_bytes_linearly() {
+        let store = ViewStore::default();
+        NOTED_BYTES_SCANS.store(0, Ordering::Release);
+        let n = 200usize;
+        for i in 0..n {
+            store.note_searched("s", &format!("f{i}.txt"), vec![(1, "needle".into())], None, 1, "c1");
+        }
+        let scans = NOTED_BYTES_SCANS.load(Ordering::Acquire);
+        assert_eq!(scans, n, "each note must compute its byte size once, not re-sum all prior notes");
+        let tracked = store.lock().noted_bytes;
+        let actual: usize = store.lock().noted.iter().map(Noted::compute_bytes).sum();
+        assert_eq!(tracked, actual);
+        let bare = Noted::new(String::new(), 1, String::new(), String::new(), NotedRows::Searched { rows: Vec::new(), version: None, before: Vec::new() });
+        assert_eq!(bare.bytes, size_of::<Noted>() - size_of::<usize>(), "the sum a note keeps is not charged");
+
+        store.withhold("s", 1, &["c1".to_owned()]);
+        assert_eq!(store.lock().noted_bytes, 0);
+        store.note_searched("s", "a.txt", vec![(1, "x".into())], None, 2, "c2");
+        store.forget_scope("s");
+        assert_eq!(store.lock().noted_bytes, 0);
     }
 }

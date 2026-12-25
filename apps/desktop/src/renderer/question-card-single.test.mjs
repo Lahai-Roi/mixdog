@@ -50,6 +50,14 @@ const questions = [
     ],
   },
 ];
+// A question takes no answer for a moment after it came up (timed by Date.now()): each click waits it out.
+let clockSkew = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockSkew;
+const click = (node) => {
+  clockSkew += 450;
+  return act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })));
+};
 const askUser = (id, result) => ({
   kind: 'tool',
   id: `item-${id}`,
@@ -113,9 +121,7 @@ test('a pick whose card is out of the list still holds a reload, until its quest
   const asked = { sessionId: 's', busy: true, items: [askUser('held', null)], toolApproval };
   const ui = await mountRows(asked);
   try {
-    await act(async () =>
-      ui.doc.querySelector('.question-option').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-    );
+    await click(ui.doc.querySelector('.question-option'));
     assert.equal(hasUnsentInput(), true);
     await ui.show({ ...asked, items: [] });
     assert.equal(ui.doc.querySelector('.question-card'), null);
@@ -181,9 +187,7 @@ test('a remounted card (its call moved to another row) keeps the picks; an expli
   const base = { sessionId: 's', busy: true };
   const ui = await mountRows({ ...base, items: [askUser('c1', null)], toolApproval: approval });
   try {
-    await act(async () =>
-      ui.doc.querySelector('.question-option').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-    );
+    await click(ui.doc.querySelector('.question-option'));
     // A newer waiting call appears in another row: the approval names no call, so the card moves there.
     const later = [askUser('c1', null), { kind: 'assistant', id: 'a1', text: 'again' }, askUser('c2', null)];
     await ui.show({ ...base, items: later, toolApproval: approval });
@@ -206,10 +210,7 @@ test('a remounted card (its call moved to another row) keeps the picks; an expli
   }
 });
 
-const clickFirstOption = (ui) =>
-  act(async () =>
-    ui.doc.querySelector('.question-option').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-  );
+const clickFirstOption = (ui) => click(ui.doc.querySelector('.question-option'));
 
 test("after this device's accepted answer, a row move leaves no enabled card and no second submit", async () => {
   decisions.length = 0;
@@ -218,11 +219,7 @@ test("after this device's accepted answer, a row move leaves no enabled card and
   const ui = await mountRows({ ...base, items: [askUser('c1', null)] });
   try {
     await clickFirstOption(ui);
-    await act(async () =>
-      ui.doc
-        .querySelector('button[data-action="send"]')
-        .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-    );
+    await click(ui.doc.querySelector('button[data-action="send"]'));
     assert.equal(decisions.length, 1);
     // The snapshot still holds the accepted approval; its card's row moves.
     const moved = [askUser('c1', null), { kind: 'assistant', id: 'a1', text: 'again' }, askUser('c2', null)];
@@ -244,11 +241,7 @@ test('a reissued approval id (after the accepted one left the snapshot, result r
   const ui = await mountRows({ ...base, items: [askUser('c1', null)], toolApproval: approval });
   try {
     await clickFirstOption(ui);
-    await act(async () =>
-      ui.doc
-        .querySelector('button[data-action="send"]')
-        .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-    );
+    await click(ui.doc.querySelector('button[data-action="send"]'));
     assert.equal(decisions.length, 1);
     await ui.show({ ...base, items: [askUser('c1', null)], toolApproval: approval });
     assert.equal(ui.state.approvals.answerQuestion, null, 'still suppressed while the same instance is pending');
@@ -389,9 +382,7 @@ test('a question left without a result does not get a second card that wipes the
   try {
     await act(async () => root.render(React.createElement(Harness, { tick: 0 })));
     assert.equal(doc.querySelectorAll('.question-card').length, 1, 'one card for the one pending approval');
-    await act(async () =>
-      doc.querySelector('.question-option').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-    );
+    await click(doc.querySelector('.question-option'));
     // A later render of the conversation (a background notice) must keep the pick.
     await act(async () => root.render(React.createElement(Harness, { tick: 1 })));
     await approvals.answerQuestion('hello');
@@ -421,10 +412,7 @@ const twoQuestions = [
     ],
   },
 ];
-const clickPrimary = (ui) =>
-  act(async () =>
-    ui.doc.querySelector('button[data-primary]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-  );
+const clickPrimary = (ui) => click(ui.doc.querySelector('button[data-primary]'));
 
 const threeQuestions = [
   ...twoQuestions,
@@ -620,12 +608,7 @@ const shownCards = (doc) =>
     note: card.querySelector('.ask-user-record-note')?.textContent ?? '',
   }));
 const answeredCard = (head, rows, note = '') => ({ live: false, head, meta: 0, rows, note });
-const clickSend = (ui) =>
-  act(async () =>
-    ui.doc
-      .querySelector('button[data-action="send"]')
-      .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
-  );
+const clickSend = (ui) => click(ui.doc.querySelector('button[data-action="send"]'));
 
 /** The conversation of `threadId` as `core` projects it, rendered again at each `view`. */
 async function conversationOf(core, threadId) {

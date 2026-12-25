@@ -1,4 +1,9 @@
-import { registerThemeAppearanceOverride, reapplyDesktopThemePreference } from '../desktop-theme';
+import {
+  registerThemeAppearanceOverride,
+  registerUserThemeBacking,
+  reapplyDesktopThemePreference,
+} from '../desktop-theme';
+import { blend } from '../skin-color';
 import {
   type Appearance,
   BUILTIN_ROLES,
@@ -22,7 +27,7 @@ import {
   type ThemeSource,
 } from './theme-presets';
 import { themeStyleText } from './theme-tokens';
-import { safeLocalStorage } from '../local-storage';
+import { readChoice, writeChoice } from '../local-storage';
 
 export type StoredTheme = ThemeSource;
 
@@ -36,7 +41,7 @@ const MAX_THEMES = 24;
 /** The imported themes (presets are not stored). */
 export function listUserThemes(): StoredTheme[] {
   try {
-    const parsed = JSON.parse(safeLocalStorage()?.getItem(THEMES_KEY) || '[]') as unknown;
+    const parsed = JSON.parse(readChoice(THEMES_KEY) || '[]') as unknown;
     return Array.isArray(parsed) ? parsed.filter(isThemeSource) : [];
   } catch {
     return [];
@@ -49,11 +54,11 @@ export function listColorThemes(): ThemeEntry[] {
 }
 
 function saveThemes(themes: StoredTheme[]): void {
-  safeLocalStorage()?.setItem(THEMES_KEY, JSON.stringify(themes));
+  writeChoice(THEMES_KEY, JSON.stringify(themes));
 }
 
 export function getActiveUserThemeId(): string | null {
-  return findColorTheme(safeLocalStorage()?.getItem(ACTIVE_KEY), listUserThemes())?.id ?? null;
+  return findColorTheme(readChoice(ACTIVE_KEY), listUserThemes())?.id ?? null;
 }
 
 type Active =
@@ -79,7 +84,7 @@ function resolveRead(read: ThemeRead, theme: ParsedTheme, appearance: Appearance
 }
 
 function activeTheme(): Active | null {
-  const stored = findColorTheme(safeLocalStorage()?.getItem(ACTIVE_KEY), listUserThemes());
+  const stored = findColorTheme(readChoice(ACTIVE_KEY), listUserThemes());
   if (!stored) return null;
   const read = readTheme(stored.source);
   const { result } = read;
@@ -174,6 +179,7 @@ function changed(): void {
   // A single-appearance theme moves the app to its appearance (and back).
   reapplyDesktopThemePreference();
   paint();
+  ensureThemeObserver();
   window.dispatchEvent(new window.Event(CHANGE_EVENT));
 }
 
@@ -198,7 +204,7 @@ export function importUserTheme(source: string): ImportResult {
   const id = previous?.id ?? `theme-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const next = [{ id, name: theme.name, source }, ...themes.filter((entry) => entry.id !== id)].slice(0, MAX_THEMES);
   saveThemes(next);
-  safeLocalStorage()?.setItem(ACTIVE_KEY, id);
+  writeChoice(ACTIVE_KEY, id);
   changed();
   return {
     ok: true,
@@ -211,8 +217,7 @@ export function importUserTheme(source: string): ImportResult {
 
 /** Turn a preset or an imported theme on, or back to the built-in theme with null. */
 export function setActiveUserTheme(id: string | null): void {
-  if (findColorTheme(id, listUserThemes())) safeLocalStorage()?.setItem(ACTIVE_KEY, id as string);
-  else safeLocalStorage()?.removeItem(ACTIVE_KEY);
+  writeChoice(ACTIVE_KEY, findColorTheme(id, listUserThemes()) ? id : null);
   changed();
 }
 
@@ -220,7 +225,7 @@ export function setActiveUserTheme(id: string | null): void {
 export function removeUserTheme(id: string): void {
   if (isPresetThemeId(id)) return;
   saveThemes(listUserThemes().filter((entry) => entry.id !== id));
-  if (safeLocalStorage()?.getItem(ACTIVE_KEY) === id) safeLocalStorage()?.removeItem(ACTIVE_KEY);
+  if (readChoice(ACTIVE_KEY) === id) writeChoice(ACTIVE_KEY, null);
   changed();
 }
 
@@ -240,17 +245,51 @@ export function activeUserThemeAppearance(): Appearance | null {
   return active && 'theme' in active ? (active.theme.appearance ?? null) : null;
 }
 
+const NATIVE_SURFACE_DARK = '#111111';
+const NATIVE_SURFACE_LIGHT = '#fcfcfc';
+
+function normalizeOpaqueHexColor(color: string | undefined, backdrop: string): string | null {
+  if (!color) return null;
+  const trimmed = color.trim();
+  if (/^#[0-9a-f]{6}$/iu.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-f]{8}$/iu.test(trimmed)) {
+    const alpha = Number.parseInt(trimmed.slice(7), 16) / 255;
+    return blend(trimmed.slice(0, 7), backdrop, alpha).toLowerCase();
+  }
+  return null;
+}
+
 registerThemeAppearanceOverride(() => {
   const active = activeTheme();
   if (!active || 'error' in active) return null;
   return active.theme.appearance ?? 'follow';
 });
 
-/** Boot: paint the stored theme synchronously; repaint when light/dark flips. */
-export function applyStoredUserTheme(): void {
-  paint();
+registerUserThemeBacking((resolved) => {
+  const active = activeTheme();
+  if (!active || 'error' in active) return { surface: null, band: null };
+  const resolvedUser = active.resolve(resolved === 'light' ? 'light' : 'dark');
+  const base = resolvedUser.mode === 'light' ? '#ffffff' : '#000000';
+  const resolvedBackground =
+    normalizeOpaqueHexColor(resolvedUser.colors.background, base) ??
+    (resolvedUser.mode === 'light' ? NATIVE_SURFACE_LIGHT : NATIVE_SURFACE_DARK);
+  return {
+    surface: resolvedUser.supplied.has('background') ? resolvedBackground : null,
+    band: resolvedUser.supplied.has('sidebar')
+      ? normalizeOpaqueHexColor(resolvedUser.colors.sidebar, resolvedBackground)
+      : null,
+  };
+});
+
+function ensureThemeObserver(): void {
   const root = document.documentElement;
   if (observedRoot === root || typeof MutationObserver === 'undefined') return;
   observedRoot = root;
   new MutationObserver(paint).observe(root, { attributes: true, attributeFilter: ['data-mixdog-theme'] });
+}
+
+/** Boot: paint the stored theme synchronously; repaint when light/dark flips. */
+export function applyStoredUserTheme(): void {
+  paint();
+  ensureThemeObserver();
 }

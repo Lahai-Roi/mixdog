@@ -1,19 +1,27 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { dismissShellJobs, useDismissedShellJobs } from './background-jobs-dismissed-store';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  dismissShellJobs,
+  subscribeDismissedJobs,
+  useDismissedShellJobs,
+} from './background-jobs-dismissed-store';
 import {
   clearableAgentNode,
   concludedAgentRows,
   dismissFinishedAgentRows,
   hostAgentListing,
   hostDismissListing,
-  useVisibleAgentPool,
+  visibleAgentPool,
 } from './agent-dismiss';
 import type { DesktopAgentPoolRow } from '../shared/contract';
 import {
+  agentPlaceGeneration,
   agentPoolStore,
   islandAgentRows,
   noteSessionClears,
+  ownerAgentPoolRows,
   startAgentPool,
+  subscribeAgentPlaceReset,
+  touchAgentPlaceOwner,
   type IslandAgentRow,
 } from './agent-activity-model';
 import {
@@ -98,7 +106,22 @@ function useAgentPlacesUntilClear(sessionId: string): void {
   }, [sessionId, clears]);
 }
 
-const noAgentPool = () => null;
+const EMPTY_ISLAND_AGENTS: {
+  agentRows: IslandAgentRow[];
+  poolRows: DesktopAgentPoolRow[] | null;
+} = {
+  agentRows: [],
+  poolRows: null,
+};
+
+function sameRowRefs(left: readonly DesktopAgentPoolRow[], right: readonly DesktopAgentPoolRow[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
 
 /** The session's agent rows, finished ones included (closed ones while `hideReleased` is off); polls the shared
  *  pool only while any of them is active. */
@@ -111,21 +134,67 @@ function useIslandAgentRows(
   poolRows: DesktopAgentPoolRow[] | null;
 } {
   const poolStore = useMemo(() => agentPoolStore(window.mixdogDesktop), []);
-  // The view keeps its identity through progress the rows do not show.
-  const readView = sessionId ? poolStore.getView : noAgentPool;
-  const view = useSyncExternalStore(poolStore.subscribe, readView, readView);
-  // The usage cue's ledger token is progress the view leaves out: it re-renders on its own.
-  const readCue = () => (usageShown ? islandUsageCue(poolStore.getSnapshot(), sessionId, 0) : '');
-  const cue = useSyncExternalStore(poolStore.subscribe, readCue, readCue);
-  // Rows the user cleared ("Clear finished") are not listed.
-  const agentRows = islandAgentRows(useVisibleAgentPool(view), sessionId, hideReleased);
   useEffect(() => {
     startAgentPool(poolStore);
   }, [poolStore]);
-  // The raw rows only carry the cue: they stay the same ones until it or a listed agent changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: view and cue are the triggers
-  const poolRows = useMemo(() => poolStore.getSnapshot(), [poolStore, view, cue]);
-  return { agentRows, poolRows };
+  const cached = useRef<{
+    sessionId: string;
+    hideReleased: boolean;
+    usageShown: boolean;
+    placeGen: number;
+    ownerRows: readonly DesktopAgentPoolRow[];
+    cue: string;
+    result: { agentRows: IslandAgentRow[]; poolRows: DesktopAgentPoolRow[] | null };
+  } | null>(null);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!sessionId) return () => {};
+      const offPool = poolStore.subscribe(listener);
+      const offDismissed = subscribeDismissedJobs(listener);
+      const offPlaceReset = subscribeAgentPlaceReset(sessionId, listener);
+      return () => {
+        offPool();
+        offDismissed();
+        offPlaceReset();
+      };
+    },
+    [poolStore, sessionId]
+  );
+  const read = useCallback(() => {
+    if (!sessionId) {
+      cached.current = null;
+      return EMPTY_ISLAND_AGENTS;
+    }
+    const visible = visibleAgentPool(poolStore.getView());
+    const ownerRows = ownerAgentPoolRows(visible, sessionId);
+    if (ownerRows.length > 0) touchAgentPlaceOwner(sessionId);
+    const placeGen = agentPlaceGeneration(sessionId);
+    const cue = usageShown ? islandUsageCue(poolStore.getSnapshot(), sessionId, 0) : '';
+    const prev = cached.current;
+    if (
+      prev &&
+      prev.sessionId === sessionId &&
+      prev.hideReleased === hideReleased &&
+      prev.usageShown === usageShown &&
+      prev.placeGen === placeGen &&
+      prev.cue === cue &&
+      sameRowRefs(prev.ownerRows, ownerRows)
+    ) {
+      return prev.result;
+    }
+    const sameRows =
+      prev !== null &&
+      prev.sessionId === sessionId &&
+      prev.hideReleased === hideReleased &&
+      prev.placeGen === placeGen &&
+      sameRowRefs(prev.ownerRows, ownerRows);
+    const agentRows = sameRows ? prev.result.agentRows : islandAgentRows(visible, sessionId, hideReleased);
+    const nextPlaceGen = agentPlaceGeneration(sessionId);
+    const result = { agentRows, poolRows: poolStore.getSnapshot() };
+    cached.current = { sessionId, hideReleased, usageShown, placeGen: nextPlaceGen, ownerRows, cue, result };
+    return result;
+  }, [hideReleased, poolStore, sessionId, usageShown]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 const CLEARABLE_AGENTS = new WeakMap<readonly IslandAgentRow[], DesktopAgentPoolRow[]>();

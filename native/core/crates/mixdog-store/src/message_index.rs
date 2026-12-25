@@ -169,10 +169,51 @@ fn put_version(tx: &Transaction<'_>, session: &str, key: (i64, i64, i64), loc: F
 
 /// A model message item at `ordinal`, in the frame at `loc`.
 pub(crate) fn add_item(tx: &Transaction<'_>, session: &str, ordinal: i64, loc: FrameLoc, iid: &str, row: &MessageRow) -> rusqlite::Result<()> {
-    ensure_root(tx, session)?;
-    let e = live_epoch(tx, session)?;
-    put_version(tx, session, (ordinal, 0, ordinal), loc, iid, row, e.count + i64::from(row.counted))?;
-    add_to_epoch(tx, session, e.start, i64::from(row.counted), i64::from(row.real))
+    add_item_cached(tx, session, ordinal, loc, iid, row, &mut None)
+}
+
+/// [`add_item`] reusing a validated live epoch `(start, count, real)` to avoid redundant `message_epochs` reads and no-op updates.
+pub(crate) fn add_item_cached(
+    tx: &Transaction<'_>,
+    session: &str,
+    ordinal: i64,
+    loc: FrameLoc,
+    iid: &str,
+    row: &MessageRow,
+    cached_epoch: &mut Option<(i64, i64, i64)>,
+) -> rusqlite::Result<()> {
+    let e = if let Some((start, count, real)) = *cached_epoch {
+        Epoch { start, count, real }
+    } else {
+        ensure_root(tx, session)?;
+        live_epoch(tx, session)?
+    };
+    let next_count = e.count + i64::from(row.counted);
+    let next_real = e.real + i64::from(row.real);
+    put_version(tx, session, (ordinal, 0, ordinal), loc, iid, row, next_count)?;
+    if row.counted || row.real {
+        add_to_epoch(tx, session, e.start, i64::from(row.counted), i64::from(row.real))?;
+    }
+    *cached_epoch = Some((e.start, next_count, next_real));
+    Ok(())
+}
+
+/// Advances cached [`StatsRows`] identically to [`read_stats`] after appending a contiguous model message item.
+pub(crate) fn apply_item_to_stats(stats: &mut StatsRows, with_incoming: bool, row: &MessageRow) {
+    stats.count += u64::from(row.counted);
+    stats.real += u64::from(row.real);
+    if stats.preview.is_empty() && !row.preview.is_empty() {
+        stats.preview = row.preview.clone();
+    }
+    if !row.line.is_empty() {
+        stats.last = Some((row.line.clone(), row.routine.clone()));
+    }
+    if with_incoming && row.incoming {
+        stats.incoming.push(stats.count);
+        if stats.incoming.len() > INCOMING_TAIL_MAX {
+            stats.incoming.remove(0);
+        }
+    }
 }
 
 /// A `compacted` frame at `loc`: a new epoch whose rows are the replacement; its totals

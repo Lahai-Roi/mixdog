@@ -181,7 +181,14 @@ const optionLabels = (card) => [...card.querySelectorAll('.question-option-label
 const lineAbove = (card) => card.closest('.mx-handoff-question').previousElementSibling;
 const seats = (host) =>
   cards(host).map((card) => lineAbove(card)?.querySelector('.mx-handoff-name')?.textContent ?? '');
-const click = (node) => act(async () => node.click());
+// A question takes no answer for a moment after it came up (timed by Date.now()): each click waits it out.
+let clockSkew = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockSkew;
+const click = (node) => {
+  clockSkew += 450;
+  return act(async () => node.click());
+};
 
 async function twoSessions(t) {
   const ui = harness(t);
@@ -512,21 +519,42 @@ test("the chat's own question comes first: the composer answers it, not a handed
   assert.deepEqual(sent, [], 'an answer, not a message');
 });
 
-test("an attachment or a slash command from the chat's composer closes the oldest handed-off question, then goes to the chat", async (t) => {
-  const { calls, show, rows, sent, compose } = await oneSend(t);
+test("what no answer can hold is refused: the handed-off question and its picks stay, nothing goes to the chat's agent", async (t) => {
+  const { host, calls, show, rows, sent, compose } = await oneSend(t);
+  await show(rows, [copy('q1', LEAD, MULTI), copy('q2', TASK, MARKETS)]);
+  await click(cards(host)[0].querySelector('.question-option'));
   for (const [content, options] of [
     ['see this', { pastedImages: { 1: { data: 'x' } } }],
-    ['/compact', undefined],
+    ['/ask gh look at it', undefined],
   ]) {
-    calls.length = 0;
-    sent.length = 0;
-    await show(rows, [copy('q1', LEAD, RANK), copy('q2', TASK, MARKETS)]);
-    assert.deepEqual(await compose(content, options), { result: true });
-    assert.deepEqual(
-      calls.map(([chat, id, decision]) => [chat, id, decision.approved, decision.reason]),
-      [[HOME, 'q1', false, 'dismissed by user']],
-      'the oldest question is closed, unanswered'
+    assert.equal(
+      (await compose(content, options)).error,
+      'Only plain text can answer this question. Answer or close it first, then send this message. Your draft has been kept.'
     );
-    assert.deepEqual(sent, [[content, options]], 'then sent on as a message, as the session composer does');
+    assert.deepEqual([calls, sent], [[], []]);
   }
+  assert.deepEqual(await compose('this one'), { result: true });
+  assert.deepEqual(
+    calls.map(([, id, decision]) => [id, decision.answers, decision.reply]),
+    [['q1', [{ selected: ['All five'] }], 'this one']]
+  );
+});
+
+test("the chat's own question: picks go as the answer, and the message's attachments after it", async (t) => {
+  const { host, calls, show, rows, pane, sent, compose } = await oneSend(t);
+  const own = { id: 'own1', kind: 'question', name: 'ask_user', args: MULTI, sessionId: HOME, toolCallId: 'call-1' };
+  await show(rows, null, { own });
+  const card = document.createElement('div');
+  const cardRoot = createRoot(card);
+  await act(async () => cardRoot.render(pane.approvals.questionCard));
+  await click(card.querySelector('.question-option'));
+  const pastedTexts = { 1: { id: 1, text: 'lines' } };
+  assert.deepEqual(await compose('as in [Pasted text #1 +9 lines]', { pastedTexts }), { result: true });
+  assert.deepEqual(
+    calls.map(([, id, decision]) => [id, decision]),
+    [['own1', { approved: true, answers: [{ selected: ['All five'] }], reply: 'as in [Pasted text #1 +9 lines]' }]]
+  );
+  assert.deepEqual(sent, [['[Pasted text #1 +9 lines]', { pastedTexts, displayText: '[Pasted text #1 +9 lines]' }]]);
+  assert.equal(cards(host).length, 0);
+  await act(async () => cardRoot.unmount());
 });

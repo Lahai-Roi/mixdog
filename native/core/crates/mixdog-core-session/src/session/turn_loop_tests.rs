@@ -1096,7 +1096,9 @@ async fn work_let_go_of_while_the_session_was_not_loaded_closes_its_loop_when_it
 
 /// A Lead's follow-up waits in a running worker's queue, the Lead's loop waiting for it, when the process dies. After the restart a
 /// header write opens the worker cold and lets go of it: it unloads, its queue still owing the follow-up. The follow-up holds the
-/// Lead's loop through that unload and the worker's next load, runs once, and the loop closes after it.
+/// Lead's loop through that unload and the worker's next load, runs once, and its result is reported to the Lead, whose turn on
+/// that report closes the loop: whoever watched the follow-up died with the process. A second send of the Lead's that the same turn
+/// answers is settled with it, unreported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follow_up_queued_on_a_worker_holds_its_loop_across_a_restart_and_the_workers_unload() {
     use mixdog_core_ports::ports::threads::ThreadState;
@@ -1122,7 +1124,8 @@ async fn a_follow_up_queued_on_a_worker_holds_its_loop_across_a_restart_and_the_
     let qid = queued["queuedId"].as_str().expect("queued on the busy worker").to_owned();
     let mut send = record("queued-send-1", AGENT, lead.id.as_str(), None, None);
     (send.operation, send.worker_session_id, send.queued_id) = (Some("queued-send".into()), Some(worker.id.as_str().to_owned()), Some(qid));
-    let _sent = provenance.admit(send).await.expect("admitted");
+    let second_send = LaunchProvenance { task_id: "queued-send-2".into(), ..send.clone() };
+    let _sent = [provenance.admit(send).await.expect("admitted"), provenance.admit(second_send).await.expect("admitted")];
     at(&rig, 1_000);
     turn(&lead, "send a follow-up", "op-1").await;
     assert_eq!(shown(&lead, 1).await, [end(1_000, None)], "the follow-up holds the Lead's loop");
@@ -1139,6 +1142,7 @@ async fn a_follow_up_queued_on_a_worker_holds_its_loop_across_a_restart_and_the_
     *lock(&killed.store.drafts) = lock(&rig.store.drafts).clone();
     let restarted = dir.path().join("restarted.json");
     std::fs::copy(&path, &restarted).expect("the provenance on disk");
+    std::fs::copy(dir.path().join("work-provenance.json.journal"), dir.path().join("restarted.json.journal")).expect("the provenance's journal");
     at(&killed, 60_000);
     let provenance = WorkProvenanceStore::open(restarted, mixdog_rt::testing::tokens().durability_io).await.expect("provenance");
     let second = Arc::new(SessionDirectory::new(killed.deps()));
@@ -1152,17 +1156,43 @@ async fn a_follow_up_queued_on_a_worker_holds_its_loop_across_a_restart_and_the_
     eventually_on!(&[second.left()], || second.handle(&worker_id).is_none().then_some(())).await;
     // Its next load waits for the unloaded actor to be gone.
     let worker = second.open_handle(&worker_id, &CallContext::internal("test")).await.expect("open");
-    let holds = |thread: &ThreadId| provenance.holding(thread.as_str()).into_iter().map(|held| held.work.task_id).collect::<Vec<_>>();
-    assert_eq!(holds(&lead_id), ["queued-send-1"], "the follow-up holds the Lead's loop through the worker's unload and its next load");
+    let holds =
+        |thread: &ThreadId| provenance.holding(thread.as_str()).into_iter().map(|held| held.work.task_id).collect::<std::collections::BTreeSet<String>>();
+    let sends = std::collections::BTreeSet::from(["queued-send-1", "queued-send-2"].map(str::to_owned));
+    assert_eq!(holds(&lead_id), sends, "the follow-up holds the Lead's loop through the worker's unload and its next load");
     assert!(lead.cell.header.load().contains_key(HEADER_KEY), "the Lead's loop is open");
 
     attached_runtime(&worker, 7).await;
     eventually_on!(&[&worker.cell.stepped], || (worker.cell.queue.load().is_empty() && settled_idle(&worker)).then_some(())).await;
     let ran = |record: &Record| matches!(record, Record::Item(item) if matches!(&item.body, Slot::Inline(body) if body["role"] == "user" && body.to_string().contains("follow up")));
     assert_eq!(killed.store.records(&worker_id).iter().filter(|(_, record)| ran(record)).count(), 1, "the follow-up runs once");
-    let closed = shown(&lead, 2).await;
-    assert!(matches!(closed[1], Row::Done(Some(1_000), Some(_))), "the Lead's loop closes once its follow-up ran: {closed:?}");
+    assert_eq!(shown(&lead, 2).await, [end(1_000, None), end(1_000, Some(60_000))], "the turn of the follow-up's report closes the Lead's loop");
+    let reports: Vec<String> = killed
+        .store
+        .records(&lead_id)
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::Queue(queue) if matches!(queue.action, mixdog_store::schema::record::QueueAction::Enqueue) => match queue.entry {
+                Some(Slot::Inline(entry)) => Some(entry.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|entry| entry.contains("<task-id>queued-send-"))
+        .collect();
+    assert!(
+        matches!(&reports[..], [report] if report.contains("<status>completed</status>") && report.contains("done")),
+        "the Lead is told once, with what the turn answered: {reports:?}"
+    );
     assert!(holds(&lead_id).is_empty());
+    // The records settle after the report was handed on, which wakes nobody.
+    let completed = |task: &str| provenance.get(task).is_some_and(|send| send.state == WorkState::Completed);
+    let settled = async {
+        while !(completed("queued-send-1") && completed("queued-send-2")) {
+            tokio::task::yield_now().await;
+        }
+    };
+    super::testing::awaiting(|| "both sends' records to settle".to_owned(), settled).await;
 }
 
 /// The launch record of a send `lead` queued on `worker` as the entry `qid`.
@@ -1312,6 +1342,7 @@ async fn a_follow_up_taken_back_out_of_the_queue_lets_go_at_once() {
         queued_task_id: Some("taken-back".into()),
         lease: Some(Arc::new(lease)),
         submission: Some("sub-1".into()),
+        sessions: None,
     };
     let watch = turns.watch_queued(worker.id.as_str(), follow_up);
     let qid = queued(&worker, json!({ "prompt": "follow up", "options": { "clientSubmissionId": "sub-1" } }), "op-w2").await;

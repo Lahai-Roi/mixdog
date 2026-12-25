@@ -228,6 +228,20 @@ async fn a_warm_writes_a_cache_warm_row_under_the_session_and_account_with_its_o
     assert_eq!((row.ts, row.duration_ms), (1_700_000_005_000, 4000.0), "the row's time is now, its duration the warm's");
 }
 
+/// The row of a warm is priced and grouped by the speed its own request asked for.
+#[tokio::test]
+async fn a_warm_sent_at_fast_speed_is_booked_at_the_fast_tier() {
+    for (speed, read_rate, sent_tier) in [("fast", 0.6, Some("fast")), ("", 0.3, None)] {
+        let ledger = Arc::new(Ledger::default());
+        let usage = WarmUsage { input: 10.0, output: 1.0, output_known: true, cached: 900.0, speed, ..WarmUsage::default() };
+        deps(json!({}), false, 1_700_000_005_000.0, Some(ledger.clone())).record_usage(&PRICED, &usage, 1_700_000_001_000.0, "").await.unwrap();
+        let rows = ledger.0.lock().unwrap();
+        let rates: Value = serde_json::from_str(rows[0].rates.as_deref().expect("rates")).unwrap();
+        assert_eq!(rates["cacheReadCostPerM"], json!(read_rate), "{speed:?}");
+        assert_eq!(rates.get("sentSpeedTier").and_then(Value::as_str), sent_tier, "{speed:?}");
+    }
+}
+
 #[tokio::test]
 async fn with_no_open_ledger_a_warm_records_nothing_and_does_not_fail() {
     let usage = WarmUsage { input: 1.0, output: 1.0, output_known: true, ..WarmUsage::default() };

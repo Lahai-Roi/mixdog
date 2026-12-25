@@ -55,17 +55,33 @@ export function useBrowserPageInput(
     []
   );
   // `beforeinput` is native only (React's onBeforeInput is another event): a
-  // soft keyboard's line break is Send. Rebound each render: the bar mounts late.
+  // soft keyboard's line break is Send. Rebound only when the mounted field changes.
+  const boundField = useRef<PageTypingField | null>(null);
+  const beforeInputListener = useMemo(
+    () => (event: Event) => {
+      const field = boundField.current;
+      if (field && sendAtOnce.current && bar.beforeInput({ inputType: (event as InputEvent).inputType }, field)) {
+        event.preventDefault();
+      }
+    },
+    [bar]
+  );
   useEffect(() => {
     const field = keyboard.current;
-    if (!field) return undefined;
-    const listener = (event: Event) => {
-      if (sendAtOnce.current && bar.beforeInput({ inputType: (event as InputEvent).inputType }, field))
-        event.preventDefault();
-    };
-    field.addEventListener('beforeinput', listener);
-    return () => field.removeEventListener('beforeinput', listener);
+    if (boundField.current === field) return;
+    if (boundField.current) boundField.current.removeEventListener('beforeinput', beforeInputListener);
+    boundField.current = field;
+    if (field) field.addEventListener('beforeinput', beforeInputListener);
   });
+  useEffect(
+    () => () => {
+      if (boundField.current) {
+        boundField.current.removeEventListener('beforeinput', beforeInputListener);
+        boundField.current = null;
+      }
+    },
+    [beforeInputListener]
+  );
   const composing = useRef(false);
   const compositionOwner = useRef<{ client: typeof client; token: string } | null>(null);
   const pressed = useRef(new Map<number, 'left' | 'middle' | 'right'>());

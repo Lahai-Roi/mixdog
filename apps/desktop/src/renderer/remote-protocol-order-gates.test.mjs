@@ -37,6 +37,7 @@ test("a call of one group waits in the connection's queue behind an unfinished c
         log.push(method);
         return {};
       },
+      status: { state: 'ready' },
       notify() {},
     }),
     declareLane() {},

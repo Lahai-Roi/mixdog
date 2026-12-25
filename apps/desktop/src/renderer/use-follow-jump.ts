@@ -1,4 +1,5 @@
 import { type MutableRefObject, type RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import { cancelReadFrame, scheduleReadFrame } from './interaction-frame-scheduler';
 import {
   distanceFromBottom,
   END_TOLERANCE_PX,
@@ -97,7 +98,10 @@ export function useJumpButtonState({
   hasNewer?: () => boolean;
 }) {
   const [showJump, setShowJump] = useState(false);
-  const scrollStateFrame = useRef(0);
+  const showJumpRef = useRef(false);
+  showJumpRef.current = showJump;
+  const scrollStateKey = useRef({});
+  const scrollStateScheduled = useRef(false);
   const scrollStateTarget = useRef<HTMLDivElement | null>(null);
   // Where the reader's own move last brought a view with follow off to the end, while nothing has moved it up since: a
   // turn streaming on below it takes the end away again before the reader's input ends, and the view is still the
@@ -115,6 +119,13 @@ export function useJumpButtonState({
       // force a layout of the opening pane from this animation frame.
       if (!transcriptScrollGeometryRegistered(element)) {
         setShowJump(false);
+        return false;
+      }
+      // Following without a hold always hides the jump control and clears off-end state, so skip DOM reads.
+      if (followingRef.current && !holds()) {
+        offEnd.current = null;
+        reachedEnd.current = null;
+        if (showJumpRef.current) setShowJump(false);
         return false;
       }
       const metrics = scrollMetrics(element);
@@ -157,24 +168,40 @@ export function useJumpButtonState({
 
   const scheduleScrollState = useCallback(
     (element: HTMLDivElement) => {
+      if (
+        followingRef.current &&
+        !holds() &&
+        !showJumpRef.current &&
+        offEnd.current === null &&
+        reachedEnd.current === null
+      ) {
+        return;
+      }
       scrollStateTarget.current = element;
-      if (scrollStateFrame.current) return;
+      if (scrollStateScheduled.current) return;
       const frame = (): void => {
-        scrollStateFrame.current = 0;
+        scrollStateScheduled.current = false;
         const target = scrollStateTarget.current;
         scrollStateTarget.current = null;
         if (!target || !updateScrollState(target)) return;
         scrollStateTarget.current ??= target;
-        scrollStateFrame.current ||= window.requestAnimationFrame(frame);
+        if (!scrollStateScheduled.current) {
+          scrollStateScheduled.current = true;
+          scheduleReadFrame(scrollStateKey.current, frame);
+        }
       };
-      scrollStateFrame.current = window.requestAnimationFrame(frame);
+      scrollStateScheduled.current = true;
+      scheduleReadFrame(scrollStateKey.current, frame);
     },
-    [updateScrollState]
+    [followingRef, holds, updateScrollState]
   );
 
   useEffect(
     () => () => {
-      if (scrollStateFrame.current) window.cancelAnimationFrame(scrollStateFrame.current);
+      if (scrollStateScheduled.current) {
+        scrollStateScheduled.current = false;
+        cancelReadFrame(scrollStateKey.current);
+      }
     },
     []
   );

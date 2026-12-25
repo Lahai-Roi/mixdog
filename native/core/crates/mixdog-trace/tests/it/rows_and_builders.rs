@@ -82,6 +82,133 @@ fn tool_arguments_are_summarised_by_the_tools_own_keys_and_secrets_never_survive
 }
 
 #[test]
+fn a_credential_written_as_a_lone_user_an_escaped_name_or_with_raw_separators_is_redacted() {
+    for (text, want) in [
+        ("https://opaque-1@h.example/x", "https://[redacted]@h.example/x"),
+        ("https://opaque-1:@h.example/x", "https://[redacted]:@h.example/x"),
+        ("https://ann:p/w?x#y@h.example/x", "https://ann:[redacted]@h.example/x"),
+        ("https://a.example/?access%5Ftoken=t-1&page=2", "https://a.example/?access%5Ftoken=[redacted]&page=2"),
+        ("https://a.example/?%74oken=t-1&x%5B0%5D=ok", "https://a.example/?%74oken=[redacted]&x%5B0%5D=ok"),
+        ("push with glpat-a1b2c3d4e5f6g7h8i9j0", "push with [redacted]"),
+    ] {
+        assert_eq!(t::redact_log_text(text), want);
+        assert_eq!(t::redact_shell_command(text), want);
+        assert_eq!(t::summarize_tool_args("grep", Some(&json!({"pattern": text}))).unwrap()["pattern"], want);
+    }
+    assert!(!t::redact_shell_command("curl --data 'user=u&password=abc#def' https://a.example").contains("def"));
+}
+
+/// Code that names a token holds none; what may be one is redacted although it looks odd.
+#[test]
+fn code_that_names_a_token_stays_and_a_value_that_may_be_one_does_not() {
+    let shown = |text: &str| t::summarize_tool_args("grep", Some(&json!({"pattern": text}))).unwrap()["pattern"].as_str().unwrap().to_owned();
+    for code in [
+        "if token == expected {",
+        "if (token === expected)",
+        "tokens.map(token => token.id)",
+        "const token = await getToken();",
+        "let token = load_token(path);",
+        "token = getToken(user, scopes)",
+        "let token = String::new();",
+        "let token = store.token().await?;",
+        "const token = req.headers[\"x\"];",
+        "npx server --auth azure-cli --auth=interactive --no-auth ./folder",
+        "token = process.env.GITHUB",
+        "api_key: string;",
+        "api_key: Option<String>,",
+        "http://localhost:3000/@vite/client",
+        "http://[::1]:3000/@vite/client",
+    ] {
+        assert_eq!(shown(code), code);
+    }
+    for (text, want) in [
+        ("password = hunter2", "password = [redacted]"),
+        ("password = abc(def", "password = [redacted]"),
+        ("TOKEN=getToken()", "TOKEN=[redacted]"),
+        ("password = Secret(\"hunter2\")", "password = [redacted]"),
+        ("password = abc[def]", "password = [redacted]"),
+        ("npx server --auth opaque-1 --port 80", "npx server --auth [redacted] --port 80"),
+        ("npx server --bearer=opaque --pat opaque", "npx server --bearer=[redacted] --pat [redacted]"),
+        ("api_key: string-1", "api_key: [redacted]"),
+    ] {
+        assert_eq!(shown(text), want);
+    }
+}
+
+/// Opaque words, quoted multi-word values and uppercase `--AUTH` are redacted; known sign-in modes stay readable.
+#[test]
+fn an_opaque_quoted_or_uppercase_auth_flag_is_redacted_and_known_modes_stay() {
+    let shell = |text: &str| t::summarize_tool_args("shell", Some(&json!({"command": text}))).unwrap()["command"].as_str().unwrap().to_owned();
+    let arg = |text: &str| t::summarize_tool_args("grep", Some(&json!({"pattern": text}))).unwrap()["pattern"].as_str().unwrap().to_owned();
+    for (text, want) in [
+        ("npx server --auth hunter --port 80", "npx server --auth [redacted] --port 80"),
+        ("npx server --auth my-secret-phrase --auth=another-secret", "npx server --auth [redacted] --auth=[redacted]"),
+        (r#"npx server --auth "Bearer tok-123" --port 80"#, "npx server --auth [redacted] --port 80"),
+        ("npx server --auth='Bearer tok-123'; next", "npx server --auth=[redacted]; next"),
+        (r#"npx server --auth "Bearer \"tok-123\"" --port 80"#, "npx server --auth [redacted] --port 80"),
+        (r#"npx server --auth "oauth"extra --port 80"#, "npx server --auth [redacted] --port 80"),
+        (r#"npx server --auth "basic secret" --port 80"#, "npx server --auth [redacted] --port 80"),
+        (r#"npx server --AUTH opaque-1 --Auth=my-secret --AUTH "Bearer tok-123""#, "npx server --AUTH [redacted] --Auth=[redacted] --AUTH [redacted]"),
+    ] {
+        assert_eq!(t::redact_shell_command(text), want, "shell: {text}");
+        assert_eq!(t::redact_log_text(text), want, "log: {text}");
+        assert_eq!(shell(text), want, "shell arg: {text}");
+        assert_eq!(arg(text), want, "grep arg: {text}");
+    }
+    for kept in [
+        "npx server --auth basic --auth oauth --auth=oauth2.0 --auth azure-cli --auth=interactive",
+        r#"npx server --auth "oauth" --auth 'azure-cli' --AUTH basic --NO-AUTH ./folder"#,
+        "npx server --auth --port 80",
+    ] {
+        assert_eq!(t::redact_shell_command(kept), kept, "shell: {kept}");
+        assert_eq!(t::redact_log_text(kept), kept, "log: {kept}");
+        assert_eq!(shell(kept), kept, "shell arg: {kept}");
+        assert_eq!(arg(kept), kept, "grep arg: {kept}");
+    }
+}
+
+/// Runs that a pattern could start on at every character: with a scan from each, these texts take minutes.
+#[test]
+fn long_runs_are_redacted_in_linear_time() {
+    for run in
+        ["-", "_-", "eyJ-", "://a:", "https://a", "?a%", "token =", "token = a.", " -p", "--auth", "--auth a-", "--auth \"a\" ", "--AUTH ", "token = a(a,"]
+    {
+        let text = run.repeat(20_000 / run.len());
+        t::redact_log_text(&text);
+        t::redact_shell_command(&text);
+    }
+    let long = format!("--token t-1 {}", "x".repeat(5_000_000));
+    let shown = t::summarize_tool_args("note", Some(&json!({"text": long}))).unwrap();
+    assert_eq!(shown["text"], format!("--token [redacted] {}...", "x".repeat(180 - "--token [redacted] ".len())));
+}
+
+/// A credential in any text argument is replaced before the cut; addresses and ordinary text stay as they were.
+#[test]
+fn a_credential_in_an_address_or_any_other_argument_is_redacted_and_the_rest_stays_readable() {
+    let shown = |tool: &str, args: Value| t::summarize_tool_args(tool, Some(&args)).unwrap();
+    let fetch = shown("web_fetch", json!({"url": "https://api.example/v1?access_token=tok-abc&client_secret=qq9&key=k-1&page=2#top"}));
+    assert_eq!(fetch["url"], "https://api.example/v1?access_token=[redacted]&client_secret=[redacted]&key=[redacted]&page=2#top");
+    let login = shown("browser", json!({"action": "open", "input": {"url": "https://ann:pw-xyz@host.example/x"}}));
+    assert_eq!(login["input"]["url"], "https://ann:[redacted]@host.example/x");
+    let many = shown("fetch_all", json!({"urls": ["https://a.example/?token=t-1", "https://b.example/"]}));
+    assert_eq!(many["urls"], json!(["https://a.example/?token=[redacted]", "https://b.example/"]));
+    let text = shown("note", json!({"text": "push with ghp_abcdefghijklmnopqrst or --client-secret s-1"}));
+    assert_eq!(text["text"], "push with [redacted] or --client-secret [redacted]");
+    let long = shown("web_fetch", json!({"url": format!("https://a.example/{}?token={}", "p".repeat(150), "s".repeat(80))}));
+    assert!(!long["url"].as_str().unwrap().contains("sss"), "{long}");
+    for plain in [
+        "http://localhost:3000/@vite/client",
+        "https://h.example:8443/users/ann@example.com?q=token+ring&page_size=5",
+        "ssh://git@host.example/repo.git",
+        "mkdir -p out/bin",
+        "fn max_tokens(limit: usize)",
+        "C:\\work\\secret\\notes.txt",
+    ] {
+        assert_eq!(shown("grep", json!({"pattern": plain}))["pattern"], plain);
+    }
+}
+
+#[test]
 fn the_argument_hash_ignores_key_order() {
     let hash = t::hash_trace_value(&json!({"a": 1, "b": 2}));
     assert_eq!(hash.len(), 16);

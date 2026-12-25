@@ -60,6 +60,8 @@ const PAIRING_KEYS = [
   'mixdog.push-server-key',
 ];
 
+const THEMES = 'mixdog.desktop.user-themes.v1';
+
 test('a bundle file is checked for its format, schema version and sections', () => {
   const parsed = parseBundleText(`\uFEFF${JSON.stringify(BUNDLE)}`);
   assert.equal(parsed.ok, true);
@@ -100,16 +102,24 @@ test('pairing, push and backup keys are never client preferences', () => {
   }
 });
 
-test('an export carries only the allowed preferences this device has set', () => {
+const setValues = (section) => Object.fromEntries(Object.entries(section.storage).filter(([, value]) => value !== null));
+
+test('an export carries only the allowed preferences, those this device has not set as null', () => {
   const storage = memoryStorage({
     'mixdog.desktop.chat-text-size.v1': 'large',
     'mixdog.desktop.session-tab-mode.v1': 'single',
     'mixdog.desktop.pane-layout.v1': '{"panes":[]}',
     ...Object.fromEntries(PAIRING_KEYS.map((key) => [key, 'secret'])),
   });
-  assert.deepEqual(readClientSection(storage), {
-    storage: { 'mixdog.desktop.chat-text-size.v1': 'large', 'mixdog.desktop.session-tab-mode.v1': 'single' },
+  const section = readClientSection(storage);
+  assert.deepEqual(setValues(section), {
+    'mixdog.desktop.chat-text-size.v1': 'large',
+    'mixdog.desktop.session-tab-mode.v1': 'single',
   });
+  assert.deepEqual(
+    Object.keys(section.storage),
+    CLIENT_PREFERENCE_KEYS.filter((key) => key !== THEMES)
+  );
   const full = bundleWithClient(BUNDLE, storage);
   assert.deepEqual(Object.keys(full.sections), ['routes', 'general', 'client']);
   assert.doesNotMatch(JSON.stringify(full), /secret/);
@@ -404,4 +414,46 @@ test('exportClientSection and serializeExportBundle enforce client and bundle si
   const rejected = serializeExportBundle({ bundle: hugeBundle, warnings: [] }, memoryStorage());
   assert.equal(rejected.ok, false);
   assert.equal(rejected.problem, 'sizeLimit');
+});
+
+test("a file never clears the user's own themes, and an unreadable preference is left out, not reset", () => {
+  const storage = memoryStorage({ [THEMES]: '[{"id":"harbor"}]', 'mixdog.desktop.prompt-rail.v1': 'off' });
+  for (const file of [readClientSection(memoryStorage()), { storage: { [THEMES]: null } }]) {
+    applyClientValues(clientValues(file), storage);
+    assert.equal(storage.getItem(THEMES), '[{"id":"harbor"}]');
+  }
+  const { section, warnings } = exportClientSection({
+    getItem: (key) => {
+      if (key === 'mixdog.desktop.prompt-rail.v1') throw new Error('denied');
+      return null;
+    },
+  });
+  assert.equal('mixdog.desktop.prompt-rail.v1' in section.storage, false);
+  assert.deepEqual(warnings, ['client.mixdog.desktop.prompt-rail.v1: could not be read, left out']);
+});
+
+test('a device backup taken at the defaults puts them back; an older file leaves them alone', () => {
+  const backup = JSON.parse(JSON.stringify(readClientSection(memoryStorage({ 'mixdog.desktop.time-format.v1': '24h' }))));
+  const changed = {
+    'mixdog.desktop.prompt-rail.v1': 'off',
+    'mixdog.desktop.chat-text-size.v1': 'large',
+    'mixdog.desktop.time-format.v1': '12h',
+  };
+  const storage = memoryStorage(changed);
+  assert.deepEqual(previewClientSection(backup, storage).changes, [
+    { key: 'mixdog.desktop.chat-text-size.v1', before: 'large' },
+    { key: 'mixdog.desktop.prompt-rail.v1', before: 'off' },
+    { key: 'mixdog.desktop.time-format.v1', before: '12h', after: '24h' },
+  ]);
+  applyClientValues(clientValues(backup), storage);
+  assert.equal(storage.getItem('mixdog.desktop.prompt-rail.v1'), null);
+  assert.equal(storage.getItem('mixdog.desktop.chat-text-size.v1'), null);
+  assert.equal(storage.getItem('mixdog.desktop.time-format.v1'), '24h');
+  assert.deepEqual(readClientBackups(storage)[0].values, changed);
+  assert.equal(previewClientSection(backup, storage).status, 'same');
+
+  const old = memoryStorage(changed);
+  applyClientValues(clientValues({ storage: { 'mixdog.desktop.time-format.v1': '24h' } }), old);
+  assert.equal(old.getItem('mixdog.desktop.prompt-rail.v1'), 'off');
+  assert.equal(old.getItem('mixdog.desktop.chat-text-size.v1'), 'large');
 });

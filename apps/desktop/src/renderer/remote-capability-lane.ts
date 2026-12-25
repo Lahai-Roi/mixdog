@@ -1,6 +1,6 @@
 import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import { createCapabilityLane } from '../main/protocol/capability-route';
-import { DESKTOP_READ_CAPABILITIES, type DesktopCapability } from '../shared/contract';
+import { DESKTOP_READ_CAPABILITIES, type DesktopCapability } from '../shared/contract-capabilities';
 import type { PhoneProtocolHost } from './remote-shim-protocol';
 import { phoneTransferCall } from './remote-transfer-call';
 

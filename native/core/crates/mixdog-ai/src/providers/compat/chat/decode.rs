@@ -35,6 +35,8 @@ enum Key {
 struct ToolEntry {
     key: Key,
     id: String,
+    /// `id` is the provider's own, not one made here while it gives none.
+    has_provider_id: bool,
     started_id: String,
     kind: String,
     name: String,
@@ -336,12 +338,17 @@ impl ChatDecoder {
             };
             // Bare argument deltas continue the most recently identified call.
             self.last_key = Some(key.clone());
-            let at = match self.tools.iter().position(|t| t.key == key) {
+            // Some servers number every call of a turn 0: a call named under another id is one of its own there.
+            let of_id = id.and_then(|id| self.tools.iter().position(|t| t.key == key && t.id == id));
+            let latest = self.tools.iter().rposition(|t| t.key == key);
+            let starts = |t: &ToolEntry| id.is_some() && name.is_some() && t.has_provider_id && !t.name.is_empty();
+            let at = match of_id.or(latest.filter(|&at| !starts(&self.tools[at]))) {
                 Some(at) => at,
                 None => {
                     self.tools.push(ToolEntry {
                         key,
                         id: String::new(),
+                        has_provider_id: false,
                         started_id: String::new(),
                         kind: "function".into(),
                         name: String::new(),
@@ -356,6 +363,7 @@ impl ChatDecoder {
                     out.push(StreamEvent::ToolCallIdRenamed { from: entry.id.clone(), to: id.to_owned() });
                 }
                 entry.id = id.to_owned();
+                entry.has_provider_id = true;
             }
             if let Some(kind) = call.get("type").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) {
                 entry.kind = kind.to_owned();
@@ -779,6 +787,64 @@ mod number_tests {
         };
         assert_eq!(deltas_for(&starts[0]), "{\"path\":\"a\"}");
         assert_eq!(deltas_for(&starts[1]), "{\"path\":\"b\"}");
+    }
+
+    /// Some servers number every call of a turn 0: a named call under an id of its own is a call of its own, and a fragment
+    /// goes to the call its id names, or to the latest one of its number.
+    #[test]
+    fn compat_parallel_calls_under_one_index_stay_apart() {
+        let profile = CompatProfile::plain(
+            "gateway",
+            "https://gateway.invalid/v1",
+            crate::providers::compat::profile::CredentialKind::StaticKey { reauth_on_401: false },
+        );
+        let named =
+            |id: &str, name: &str, arguments: &str| json!({ "index": 0, "id": id, "type": "function", "function": { "name": name, "arguments": arguments } });
+        let bare = |arguments: &str| json!({ "index": 0, "function": { "arguments": arguments } });
+        let call = |id: &str, name: &str, arguments: JsonValue| (id.to_owned(), name.to_owned(), arguments);
+        for (chunks, expected) in [
+            // Whole calls, in one chunk and over two.
+            (
+                vec![vec![named("call_a", "grep", "{\"path\":\"a\"}"), named("call_b", "grep", "{\"path\":\"b\"}")], vec![named("call_c", "read", "{}")]],
+                vec![call("call_a", "grep", json!({ "path": "a" })), call("call_b", "grep", json!({ "path": "b" })), call("call_c", "read", json!({}))],
+            ),
+            // Fragments without an id, and one that names the earlier call again.
+            (
+                vec![
+                    vec![named("call_a", "grep", "")],
+                    vec![bare("{\"path\":")],
+                    vec![named("call_b", "read", "{\"path\"")],
+                    vec![bare(":\"b\"}")],
+                    vec![json!({ "index": 0, "id": "call_a", "function": { "arguments": "\"a\"}" } })],
+                ],
+                vec![call("call_a", "grep", json!({ "path": "a" })), call("call_b", "read", json!({ "path": "b" }))],
+            ),
+            // One call whose id and name come with every fragment, and one whose id changes without a name.
+            (vec![vec![named("call_a", "grep", "{\"path\":")], vec![named("call_a", "grep", "\"a\"}")]], vec![call("call_a", "grep", json!({ "path": "a" }))]),
+            (
+                vec![vec![named("call_a", "grep", "{\"path\":")], vec![json!({ "index": 0, "id": "call_z", "function": { "arguments": "\"a\"}" } })]],
+                vec![call("call_z", "grep", json!({ "path": "a" }))],
+            ),
+        ] {
+            let mut decoder = ChatDecoder::new(profile.clone(), ProviderId::from("gateway"));
+            let mut events = Vec::new();
+            for calls in chunks {
+                let chunk = json!({ "choices": [{ "delta": { "tool_calls": calls }, "finish_reason": null }] });
+                events.extend(decoder.feed(format!("data: {chunk}\n\n").as_bytes()).expect("decode chunk"));
+            }
+            let end = json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+            events.extend(decoder.feed(format!("data: {end}\n\ndata: [DONE]\n\n").as_bytes()).expect("decode end"));
+            events.extend(decoder.finish().expect("finish"));
+            let done: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::ToolCallDone(call) => Some((call.id.clone(), call.name.clone(), call.arguments.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(done, expected);
+            assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::ToolCallStart { .. })).count(), expected.len());
+        }
     }
 
     #[test]

@@ -92,7 +92,8 @@ fn dialog_answer(input: &Map<String, Value>) -> Checked<()> {
     let prompt_ok = input.get("promptText").is_none_or(|v| v.as_str().is_some_and(|s| len16(s) <= 2000));
     let keep_ok = input.get("keepDefault").is_none_or(Value::is_boolean);
     let remember_ok = input.get("remember").is_none_or(|v| matches!(v.as_str(), Some("site" | "all")));
-    if !input.get("accept").is_some_and(Value::is_boolean) || !prompt_ok || !keep_ok || !remember_ok {
+    let sign_in_ok = ["username", "password"].iter().all(|name| input.get(*name).is_none_or(|v| v.as_str().is_some_and(|s| len16(s) <= 2000)));
+    if !input.get("accept").is_some_and(Value::is_boolean) || !prompt_ok || !keep_ok || !remember_ok || !sign_in_ok {
         return invalid("Browser dialog answer is invalid.");
     }
     text(input, "requestId", 100)?;
@@ -402,6 +403,9 @@ mod tests {
         assert_eq!(answer(json!({"remember": "always"})).as_deref(), Some("Browser dialog answer is invalid."));
         assert_eq!(answer(json!({"keepDefault": 1})).as_deref(), Some("Browser dialog answer is invalid."));
         assert_eq!(answer(json!({"requestId": ""})).as_deref(), Some("Browser requestId is invalid."));
+        assert_eq!(answer(json!({"username": "admin", "password": ""})), None);
+        assert_eq!(answer(json!({"username": "admin", "password": 1})).as_deref(), Some("Browser dialog answer is invalid."));
+        assert_eq!(answer(json!({"username": "a".repeat(2001)})).as_deref(), Some("Browser dialog answer is invalid."));
     }
 
     #[test]

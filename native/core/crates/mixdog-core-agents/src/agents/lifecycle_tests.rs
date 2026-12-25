@@ -368,6 +368,8 @@ async fn a_restored_agent_gets_its_chat_back_out_of_the_archive_and_mixys_is_nev
     homes.restore("ada").await.unwrap();
     homes.restore("lead").await.unwrap();
     assert!(deps.world().archived.is_empty() && deps.world().retired.is_empty());
+    // Never archived without the deleted mark in between: "Delete all archived" would take the live bot's chat.
+    assert_eq!(deps.take_log(), [json!(["setArchived", "sess_home_ada", false]), json!(["setRetired", "sess_home_ada", false])]);
 }
 
 #[tokio::test]

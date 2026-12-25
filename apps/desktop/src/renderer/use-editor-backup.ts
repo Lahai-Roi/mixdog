@@ -94,6 +94,16 @@ export function useEditorBackup({
     return enqueueBackup(() => remover(projectPath, relPath, accessToken));
   }, [accessToken, api, enqueueBackup, projectPath, relPath]);
 
+  /** Deletes the draft of another device that was offered as `offeredAt`. */
+  const discardOffered = useCallback(
+    (offeredAt: number): Promise<void> => {
+      const remover = api?.deleteEditorBackup;
+      if (!remover) return Promise.resolve();
+      return enqueueBackup(() => remover(projectPath, relPath, accessToken, offeredAt));
+    },
+    [accessToken, api, enqueueBackup, projectPath, relPath]
+  );
+
   /** Writes `content` (read when the write happens, if a function; null
    *  writes nothing) after a short pause, as based on `expectedContent`
    *  (likewise read then; default: the current disk baseline). */
@@ -154,5 +164,5 @@ export function useEditorBackup({
     };
   }, [flush, heldDiskText, heldText, readModel, savedText, skipUnmountBackup, writeBackupNow]);
 
-  return { backupTimer, writeBackupNow, deleteBackup, scheduleBackup };
+  return { backupTimer, writeBackupNow, deleteBackup, discardOffered, scheduleBackup };
 }

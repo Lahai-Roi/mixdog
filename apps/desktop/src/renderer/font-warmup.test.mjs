@@ -5,7 +5,7 @@ import { UI_LANGUAGE_STORAGE_KEY } from './i18n';
 import { installTestDom } from './test-support/test-dom.mjs';
 
 const DESKTOP = { navigator: { userAgent: 'Electron/43.0.0' } };
-const BASE_LOADS = ['400 13px "JetBrains Mono Variable"', '16px "codicon"', '16px "seti"'];
+const BASE_LOADS = ['400 13px "JetBrains Mono Variable"', '16px "seti"'];
 const KOREAN_LOADS = [
   '400 15px "Pretendard Variable" 가한글새잘ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ',
   '400 15px "Pretendard Variable" ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ',

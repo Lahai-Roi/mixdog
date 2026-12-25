@@ -6,6 +6,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::error::ScmFailure;
+use crate::worktree::errors;
 
 /// The desktop's byte size text.
 pub fn format_byte_size(bytes: u64) -> String {
@@ -115,7 +116,11 @@ pub fn failure_text(code: &str, detail: Option<&DomainErrorDetail>) -> String {
         ("WORKTREE_DIRTY", Some(D::WorktreeDirty { reason: Some(reason), .. })) if reason == "project-dirty" => {
             "The project folder has uncommitted changes. Commit or stash them before switching branches.".to_owned()
         }
-        ("WORKTREE_DIRTY", Some(D::WorktreeDirty { reason: Some(reason), .. })) => reason.clone(),
+        ("WORKTREE_DIRTY", Some(D::WorktreeDirty { reason, ignored, submodules, unreadable, .. })) => {
+            errors::only_here_text(ignored.as_deref(), submodules.as_deref(), unreadable.as_deref())
+                .or_else(|| reason.clone())
+                .unwrap_or_else(|| "The worktree has uncommitted changes.".to_owned())
+        }
         ("WORKTREE_DIRTY", _) => "The worktree has uncommitted changes.".to_owned(),
         ("WORKTREE_PROJECT_UNKNOWN", _) => "Project is not available.".to_owned(),
         ("WORKTREE_PROJECT_MISMATCH", _) => "This session keeps a worktree of another project. Remove it before creating a new one here.".to_owned(),

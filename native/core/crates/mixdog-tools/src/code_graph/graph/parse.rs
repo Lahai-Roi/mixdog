@@ -125,6 +125,16 @@ pub(super) fn parse_record(root: &Path, path: &Path, lang: &'static str, origin:
     Ok(Some(finish_parsed_file(pf, &mut words, &origin.words)))
 }
 
+const BATCH_SOURCE_BYTES: u64 = 8 * MAX_FILE_BYTES;
+
+#[cfg(test)]
+static PARALLEL_BATCH_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn take_parallel_batch_runs() -> usize {
+    PARALLEL_BATCH_RUNS.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
 pub(super) fn parse_entries(
     root: &Path,
     entries: &[Entry],
@@ -132,15 +142,72 @@ pub(super) fn parse_entries(
     origin: &Arc<Origin>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<(usize, Slot)>, String> {
-    let parse_one = |&idx: &usize| -> Result<(usize, Slot), String> {
+    parse_entries_batched(root, entries, indices, origin, cancel, BATCH_SOURCE_BYTES)
+}
+
+pub(super) fn parse_entries_batched(
+    root: &Path,
+    entries: &[Entry],
+    indices: &[usize],
+    origin: &Arc<Origin>,
+    cancel: Option<&AtomicBool>,
+    batch_source_bytes: u64,
+) -> Result<Vec<(usize, Slot)>, String> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parallel = indices.len() > 32;
+    let mut out = Vec::with_capacity(indices.len());
+    let mut start = 0usize;
+    while start < indices.len() {
         check_cancelled(cancel)?;
-        let entry = &entries[idx];
-        match parse_record(root, &entry.path, entry.lang, origin)? {
-            Some(record) => Ok((idx, Slot::Node(Node::of(Arc::new(record), origin)))),
-            None => Ok((idx, Slot::Unverified(entry.rel.clone()))),
+        let mut end = start;
+        let mut batch_bytes = 0u64;
+        while end < indices.len() {
+            let sz = entries[indices[end]].stamp.map_or(0, |(size, _)| size);
+            if end > start && batch_bytes.saturating_add(sz) > batch_source_bytes {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(sz);
+            end += 1;
         }
-    };
-    if indices.len() > 32 { indices.par_iter().map(parse_one).collect() } else { indices.iter().map(parse_one).collect() }
+        let batch = &indices[start..end];
+        let parsed: Vec<(usize, Result<Option<ParsedFile>, String>)> = if parallel {
+            #[cfg(test)]
+            PARALLEL_BATCH_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            batch
+                .par_iter()
+                .map(|&idx| {
+                    if is_cancelled(cancel) {
+                        return (idx, Err(CANCELLED_ERR.to_owned()));
+                    }
+                    let entry = &entries[idx];
+                    (idx, parse_file_unlocked(root, &origin.canonical_root, &entry.path, entry.lang))
+                })
+                .collect()
+        } else {
+            let mut seq = Vec::with_capacity(batch.len());
+            for &idx in batch {
+                check_cancelled(cancel)?;
+                let entry = &entries[idx];
+                seq.push((idx, parse_file_unlocked(root, &origin.canonical_root, &entry.path, entry.lang)));
+            }
+            seq
+        };
+        check_cancelled(cancel)?;
+        let mut words = origin.words_write();
+        for (idx, res) in parsed {
+            match res? {
+                Some(pf) => {
+                    let record = finish_parsed_file(pf, &mut words, &origin.words);
+                    out.push((idx, Slot::Node(Node::of(Arc::new(record), origin))));
+                }
+                None => out.push((idx, Slot::Unverified(entries[idx].rel.clone()))),
+            }
+        }
+        start = end;
+    }
+    Ok(out)
 }
 
 /// Every entry of a cold build with no disk cache, parsed largest first across the whole tree so heavy files start
@@ -151,16 +218,25 @@ pub(super) fn parse_all(root: &Path, entries: &[Entry], origin: &Arc<Origin>, ca
     let mut nodes = Vec::with_capacity(entries.len());
     let mut unverified = Vec::new();
     if entries.len() <= 32 {
-        for entry in entries {
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
             check_cancelled(cancel)?;
-            match parse_record(root, &entry.path, entry.lang, origin)? {
-                Some(record) => nodes.push(Node::of(Arc::new(record), origin)),
-                None => unverified.push(entry.rel.clone()),
+            parsed.push((i, parse_file_unlocked(root, &origin.canonical_root, &entry.path, entry.lang)?));
+        }
+        if !parsed.is_empty() {
+            let mut words = origin.words_write();
+            for (i, pf) in parsed {
+                match pf {
+                    Some(pf) => {
+                        let record = finish_parsed_file(pf, &mut words, &origin.words);
+                        nodes.push(Node::of(Arc::new(record), origin));
+                    }
+                    None => unverified.push(entries[i].rel.clone()),
+                }
             }
         }
         return Ok((nodes, unverified));
     }
-    const BATCH_SOURCE_BYTES: u64 = 8 * MAX_FILE_BYTES;
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_unstable_by_key(|&i| std::cmp::Reverse(entries[i].stamp.map_or(0, |(size, _)| size)));
     let mut slots: Vec<Option<Slot>> = (0..entries.len()).map(|_| None).collect();

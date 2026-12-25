@@ -116,6 +116,65 @@ async fn a_damaged_bot_file_reads_from_its_last_good_copy() {
     std::fs::write(dir.path().join("bots/ada/agent.json"), b"\0\0").unwrap();
     assert_eq!(routes.own_route("ada").await.unwrap(), route("b"));
 }
+
+/// A route write that finds the bot's file damaged with no good copy, or not readable, leaves it alone: its name, avatar
+/// and connectors are not written over with the route alone.
+#[tokio::test]
+async fn a_route_write_over_an_unreadable_bot_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = routes(&dir, json!({}), true).await;
+    let file = dir.path().join("bots/ada/agent.json");
+    std::fs::write(&file, "{ \"name\": \"Ada\", broken").unwrap();
+    assert!(routes.save_route("ada", route("b"), false).await.is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ \"name\": \"Ada\", broken");
+}
+
+/// A bot whose file is gone reads from its last good copy, and a route write starts from that copy: its name, avatar and
+/// connectors stay.
+#[tokio::test]
+async fn a_route_write_starts_from_the_copy_the_bot_is_read_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = routes(&dir, json!({}), true).await;
+    let mut kept = json!({ "name": "Ada", "avatar": { "kind": "mascot" }, "connectors": { "off": ["gmail"] }, "route": route("a") });
+    std::fs::write(dir.path().join("bots/ada/agent.json.bak"), kept.to_string()).unwrap();
+    assert_eq!(routes.own_route("ada").await.unwrap(), route("a"));
+    routes.save_route("ada", route("b"), false).await.unwrap();
+    kept["route"] = route("b");
+    assert_eq!(bot_file(&dir, "ada"), kept);
+}
+
+/// A route write waits for a save of the same file that is under way, and keeps what it stored. The test lanes run a job
+/// on the task that submits it, so the waiting write needs a thread beside the test's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_write_takes_turns_with_a_save_of_the_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = Arc::new(routes(&dir, json!({}), true).await);
+    let file = dir.path().join("bots/ada/agent.json");
+    std::fs::write(&file, r#"{"name":"Ada"}"#).unwrap();
+    let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+    let (taken, wait) = (held.0, release.1);
+    let saving = std::thread::spawn({
+        let file = file.clone();
+        move || {
+            let _turn = agent_manifest_turn();
+            taken.send(()).unwrap();
+            wait.recv().unwrap();
+            std::fs::write(&file, r#"{"name":"Grace"}"#).unwrap();
+        }
+    });
+    held.1.recv().unwrap();
+    let write = tokio::spawn({
+        let routes = routes.clone();
+        async move { routes.save_route("ada", route("b"), false).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(bot_file(&dir, "ada"), json!({ "name": "Ada" }), "the route waits");
+    release.0.send(()).unwrap();
+    saving.join().unwrap();
+    write.await.unwrap().unwrap();
+    assert_eq!(bot_file(&dir, "ada"), json!({ "name": "Grace", "route": route("b") }));
+}
+
 async fn routes_of(dir: &tempfile::TempDir, root: Value) -> AgentRoutes {
     let tokens = mixdog_rt::testing::tokens();
     let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };

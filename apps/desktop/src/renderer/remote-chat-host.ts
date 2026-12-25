@@ -16,7 +16,7 @@ import type { StartCall } from '../shared/blank-snapshot.ts';
 import { MAX_SECRET_LENGTH, SECRET_REQUEST_ID } from '../shared/secret-slots.ts';
 import { viewIsStale } from '../main/remote-view-staleness.ts';
 import { remoteToolOutput, remoteTranscriptRow, remoteTranscriptSnapshot } from '../main/remote-transcript.ts';
-import { historyPositionOf, rowsOf } from '../../../../packages/protocol-client/src/rows.ts';
+import { hiddenPositionsAfter, historyPositionOf, rowsOf } from '../../../../packages/protocol-client/src/rows.ts';
 import { registerIdleReclaim } from './idle-reclaim.ts';
 import { isMobileBudgetSurface } from './mobile-surface.ts';
 import { outputCutByCore, readWholeToolOutput, type WholeOutputReader } from './remote-item-output.ts';
@@ -362,12 +362,56 @@ export function createChatHostApi(client: ChatClient, shared: ChatHostShared, ba
     };
     return (page.data ?? []).flatMap(rowsOf);
   };
+  /** The newest stored position held without a gap, so the staleness check reads only items after it. */
+  const tailAnchorOf = (threadId: string, held: readonly unknown[]): string | null => {
+    if (!held.length) return null;
+    const fold = (
+      client as { store?: { thread?: (id: string) => { state?: { held?: { gap?: string } } } | undefined } }
+    ).store?.thread?.(threadId)?.state;
+    if (fold?.held?.gap !== undefined) return null;
+    const first = held[0] as { id?: unknown } | null | undefined;
+    const firstPos = historyPositionOf(first, 'before');
+    if (first?.id == null || !firstPos || !CORE_TRANSCRIPT_HISTORY_POSITION.test(firstPos)) return null;
+    for (let i = held.length - 1; i >= 0; i -= 1) {
+      const row = held[i];
+      const hidden = hiddenPositionsAfter(row);
+      for (let j = hidden.length - 1; j >= 0; j -= 1) {
+        if (CORE_TRANSCRIPT_HISTORY_POSITION.test(hidden[j])) return hidden[j];
+      }
+      const pos = historyPositionOf(row, 'after');
+      if (pos && CORE_TRANSCRIPT_HISTORY_POSITION.test(pos)) return pos;
+    }
+    return null;
+  };
   /** remote-relay-device-methods.ts staleView: the rows this connection holds against the thread's latest rows. */
   const staleView = async (threadId: string): Promise<boolean> => {
     const held = shared.sessionStateOf(threadId)?.items;
     if (!held) return false;
     const device = client.server.connection?.device || 'Web app';
-    if (!viewIsStale(held, await latestRows(threadId), device)) return false;
+    let stale: boolean;
+    const anchor = tailAnchorOf(threadId, held);
+    if (anchor) {
+      try {
+        const page = (await send('thread/items/list', {
+          threadId,
+          cursor: anchor,
+          sortDirection: 'asc',
+          limit: LATEST_ROWS,
+        })) as { data?: Parameters<typeof rowsOf>[0][]; hasNewer?: boolean };
+        if (page.hasNewer === true) {
+          stale = viewIsStale(held, await latestRows(threadId), device);
+        } else {
+          const added = (page.data ?? []).flatMap(rowsOf);
+          stale = added.length > 0 && viewIsStale(held, [held[0], ...added], device);
+        }
+      } catch (error) {
+        if (reasonOf(error) !== 'cursorInvalidated') throw error;
+        stale = viewIsStale(held, await latestRows(threadId), device);
+      }
+    } else {
+      stale = viewIsStale(held, await latestRows(threadId), device);
+    }
+    if (!stale) return false;
     // Node re-sent the current transcript (`sessionStates.refresh`).
     const [resume] = shared.routeService('prefetchSession', [threadId]).requests;
     void client.resumeThread(threadId, resume?.params.window).catch(() => undefined);
@@ -409,8 +453,8 @@ export function createChatHostApi(client: ChatClient, shared: ChatHostShared, ba
     setModelRoute: async (...args: Parameters<ChatApi['setModelRoute']>) =>
       decorated(await base.setModelRoute(...args)),
     setFast: async (...args: Parameters<ChatApi['setFast']>) => decorated(await base.setFast(...args)),
-    deleteSession: async (sessionId: string) => {
-      const result = await base.deleteSession(sessionId);
+    deleteSession: async (...[sessionId, options]: Parameters<ChatApi['deleteSession']>) => {
+      const result = await base.deleteSession(sessionId, options);
       history.forget(sessionId);
       return result;
     },

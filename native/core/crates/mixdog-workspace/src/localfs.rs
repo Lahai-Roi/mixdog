@@ -720,15 +720,7 @@ fn pre_image(target: &Path) -> Result<PreImage, FsError> {
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(from)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, to)?;
-        #[cfg(windows)]
-        if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-            std::os::windows::fs::symlink_dir(target, to)?;
-        } else {
-            std::os::windows::fs::symlink_file(target, to)?;
-        }
+        crate::links::copy_link(from, to)?;
     } else if meta.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
@@ -3525,6 +3517,69 @@ mod tests {
         assert_eq!(run(lookahead).await, vec![("bin.dat".into(), 0, String::new(), 0)]);
     }
 
+    /// Text beyond ASCII cannot match in a file of another encoding, so a search for it tells of that file; an ASCII pattern can,
+    /// and nothing is told. UTF-16 with its byte order mark is read as text, and a file with a NUL stays a binary one.
+    #[tokio::test]
+    async fn a_file_that_is_not_utf8_is_told_of_when_the_pattern_is_beyond_ascii() {
+        let (_dir, root) = root();
+        let fs = LocalFileService::new();
+        let l = lanes();
+        let utf16: Vec<u8> = std::iter::once(0xFEFF).chain("한글 needle\n".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let files: [(&str, &[u8]); 5] = [
+            ("bin.dat", b"\xc7\xd1\x00\n"),
+            ("cp949.txt", b"\xc7\xd1\xb1\xdb needle\n"),
+            ("cut.txt", b"needle \xed\x95"),
+            ("utf16.txt", &utf16),
+            ("utf8.txt", "한글 needle\n".as_bytes()),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(root.join(name).as_path(), bytes).unwrap();
+        }
+        for summary in [false, true] {
+            let run = |pattern: &str| {
+                let request = SearchRequest { pattern: pattern.into(), ..needle_request(&root, None) };
+                let mut s = if summary { fs.search_summary(l.maintenance, request) } else { fs.search_text(l.maintenance, request) };
+                async move {
+                    let mut rows = Vec::new();
+                    while let Some(m) = s.next().await {
+                        let m = m.unwrap();
+                        rows.push((m.path.as_path().file_name().unwrap().to_string_lossy().into_owned(), m.line, m.column, m.count));
+                    }
+                    rows.sort();
+                    rows
+                }
+            };
+            let expected = [("bin.dat", 0, 0, 0), ("cp949.txt", 0, 1, 0), ("cut.txt", 0, 1, 0), ("utf16.txt", 1, 1, 1), ("utf8.txt", 1, 1, 1)];
+            assert_eq!(run("한글").await, expected.map(|(name, line, column, count)| (name.to_owned(), line, column, count)), "summary={summary}");
+            let told: Vec<_> = run("needle").await.into_iter().filter(|row| row.1 == 0).map(|row| (row.0, row.2)).collect();
+            assert_eq!(told, [("bin.dat".to_owned(), 0)], "summary={summary}");
+        }
+    }
+
+    #[test]
+    fn a_character_that_two_reads_share_is_utf8() {
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.1.min(self.0.len()).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let other = |bytes: &[u8], size: usize| {
+            let mut reader = Utf8Reader::new(Pieces(bytes, size), true);
+            reader.read_to_end(&mut Vec::new()).unwrap();
+            reader.other
+        };
+        let text = "a한é漢😀\n".repeat(5);
+        for size in 1..9 {
+            assert!(!other(text.as_bytes(), size), "{size}");
+            assert!(other(&text.as_bytes()[..text.len() - 2], size), "{size}: ends within a character");
+            assert!(other(&[text.as_bytes(), b"\xc7\xd1\n"].concat(), size), "{size}: CP949");
+        }
+    }
+
     #[tokio::test]
     async fn a_long_multiline_lookahead_keeps_the_match_and_its_count() {
         let (_dir, root) = root();
@@ -6287,7 +6342,7 @@ fn search_with_output(
         open,
         parallel,
         left: request.limit,
-        how: How { first_per_file: request.first_per_file, only_matching: request.only_matching, summary },
+        how: How { first_per_file: request.first_per_file, only_matching: request.only_matching, summary, utf8: !request.pattern.is_ascii() },
         volumes,
         #[cfg(feature = "count-jobs")]
         root: request.root.as_path().to_path_buf(),
@@ -7403,6 +7458,63 @@ struct How {
     first_per_file: bool,
     only_matching: bool,
     summary: bool,
+    /// The pattern holds text beyond ASCII, so a file that is not in UTF-8 is told of ([`Utf8Reader`]).
+    utf8: bool,
+}
+
+/// A searched file's reader that sees, when `on`, whether its bytes are UTF-8: the matcher reads them as such, so the pattern's
+/// text beyond ASCII cannot match in a file of another encoding (`other`). UTF-16 with its byte order mark is decoded by the
+/// searcher.
+struct Utf8Reader<R> {
+    reader: R,
+    on: bool,
+    started: bool,
+    /// The start of a character whose rest the next read brings.
+    cut: Vec<u8>,
+    other: bool,
+}
+
+impl<R> Utf8Reader<R> {
+    fn new(reader: R, on: bool) -> Self {
+        Self { reader, on, started: false, cut: Vec::new(), other: false }
+    }
+
+    fn see(&mut self, read: &[u8]) {
+        if !std::mem::replace(&mut self.started, true) && matches!(read, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+            self.on = false;
+            return;
+        }
+        let joined;
+        let bytes = if self.cut.is_empty() {
+            read
+        } else {
+            // The file ends within a character.
+            self.other = read.is_empty();
+            self.cut.extend_from_slice(read);
+            joined = std::mem::take(&mut self.cut);
+            &joined[..]
+        };
+        if let Err(error) = std::str::from_utf8(bytes) {
+            self.other |= error.error_len().is_some();
+            self.cut = bytes[error.valid_up_to()..].to_vec();
+        }
+        self.on = !self.other;
+    }
+}
+
+impl<R: Read> Read for Utf8Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if self.on && !buf.is_empty() {
+            self.see(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+/// The row that tells of a file, not of a match ([`SearchMatch`]).
+fn file_row(path: &AbsPath, binary: bool) -> SearchMatch {
+    SearchMatch { path: path.clone(), line: 0, column: u64::from(!binary), text: String::new(), count: 0 }
 }
 
 /// One file's search, read from `reader`, its items through `turn` (`sent`: the items it took). `Ok(true)`: `turn`
@@ -7418,9 +7530,11 @@ fn search_file<M: Matcher, R: Read>(
     turn: &mut dyn Turn,
     sent: &mut usize,
 ) -> io::Result<bool> {
+    let mut reader = Utf8Reader::new(reader, how.utf8);
     if how.summary {
         let mut sink = Summarize { matcher, ctl, first_per_file: how.first_per_file, count: None, binary: false };
-        searcher.search_reader(matcher, reader, &mut sink)?;
+        searcher.search_reader(matcher, &mut reader, &mut sink)?;
+        let told = sink.binary || reader.other;
         if let Some(count) = sink.count {
             turn.wait()?;
             ctl.check()?;
@@ -7428,15 +7542,15 @@ fn search_file<M: Matcher, R: Read>(
                 return Ok(true);
             }
             *sent = 1;
-            if sink.binary && !turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+            if told && !turn.emit(file_row(path, sink.binary)) {
                 return Ok(true);
             }
             return Ok(false);
         }
-        if sink.binary {
+        if told {
             turn.wait()?;
             ctl.check()?;
-            if !turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+            if !turn.emit(file_row(path, sink.binary)) {
                 return Ok(true);
             }
             return Ok(false);
@@ -7448,11 +7562,11 @@ fn search_file<M: Matcher, R: Read>(
     let mut printer =
         StandardBuilder::new().heading(false).path(false).max_columns(Some(MAX_COLUMNS)).max_columns_preview(true).build_no_color(printed.clone());
     let mut sink = Collect { printer: printer.sink(matcher), printed, matcher, path, turn, how, sent: 0, closed: false, binary: false };
-    let searched = searcher.search_reader(matcher, reader, &mut sink);
+    let searched = searcher.search_reader(matcher, &mut reader, &mut sink);
     *sent = sink.sent;
-    if searched.is_ok() && sink.binary && !sink.closed {
+    if searched.is_ok() && (sink.binary || reader.other) && !sink.closed {
         sink.turn.wait()?;
-        if *sink.turn.left() != Some(0) && !sink.turn.emit(SearchMatch { path: path.clone(), line: 0, column: 0, text: String::new(), count: 0 }) {
+        if *sink.turn.left() != Some(0) && !sink.turn.emit(file_row(path, sink.binary)) {
             return Ok(true);
         }
     }

@@ -108,6 +108,101 @@ test('cursor-moving output is a mismatch, never consumed', () => {
   echo.reset();
 });
 
+/** `makeEcho` with `type`: each key of `text`, answered before the next one is typed. */
+function makeTypedEcho() {
+  const { echo, writes } = makeEcho();
+  const type = (text, answer = (key) => key) => {
+    for (const key of text) {
+      echo.onInput(key);
+      const echoed = answer(key);
+      if (echoed) echo.onIncoming(echoed);
+    }
+  };
+  return { echo, writes, type };
+}
+
+const silent = () => '';
+
+test('a password typed after `ssh host` is never drawn, however the prompt comes', () => {
+  // Typed line by line, each key echoed before the next.
+  const prompt = makeTypedEcho();
+  prompt.type('ssh host');
+  assert.deepEqual(prompt.writes, [...' host'], 'the command itself is predicted');
+  prompt.writes.length = 0;
+  prompt.echo.onInput('\r');
+  prompt.type('secret', silent);
+  assert.deepEqual(prompt.writes, [], 'before the prompt is there');
+  prompt.echo.onIncoming("\r\nuser@host's password: ");
+  prompt.type('secret', silent);
+  assert.deepEqual(prompt.writes, []);
+  prompt.echo.reset();
+
+  // The echo of the command is still on its way when the password is typed.
+  const slow = makeTypedEcho();
+  slow.type('ssh');
+  slow.type(' host', silent);
+  slow.writes.length = 0;
+  slow.echo.onInput('\r');
+  slow.echo.onIncoming(' host');
+  slow.type('secret', silent);
+  assert.deepEqual(slow.writes, []);
+  slow.echo.reset();
+
+  // The command came from the chat, or a running script asks: no Enter was typed here.
+  const script = makeTypedEcho();
+  script.type('ab');
+  script.echo.onIncoming('[sudo] password for user: ');
+  script.type('secret', silent);
+  assert.deepEqual(script.writes, []);
+  script.echo.reset();
+});
+
+test('a password in a masked field is never drawn, whatever the mask and also when the mask is part of it', () => {
+  for (const mask of ['*', '#', 'x']) {
+    const masked = makeTypedEcho();
+    masked.echo.onIncoming('Password: ');
+    masked.type(`${mask}b${mask}${mask}c`, () => mask);
+    assert.deepEqual(masked.writes, [], `masked by ${mask}`);
+    masked.echo.reset();
+  }
+});
+
+test('a piece of a password prompt that happens to be the key typed confirms no echo', () => {
+  const pieces = makeTypedEcho();
+  pieces.type('ssh host');
+  pieces.echo.onInput('\r');
+  pieces.writes.length = 0;
+  pieces.type('p');
+  pieces.type('in', silent);
+  assert.deepEqual(pieces.writes, []);
+  pieces.echo.reset();
+});
+
+test('the next command line is predicted again once its first keys are echoed, also those typed faster than that', () => {
+  const { echo, writes, type } = makeTypedEcho();
+  const enter = () => {
+    echo.onInput('\r');
+    echo.onIncoming('\r\na.txt\r\n$ ');
+    writes.length = 0;
+  };
+  type('ls');
+  enter();
+  type('cd s', (key) => `\x1b[93m${key}\x1b[0m`);
+  assert.deepEqual(writes, [' ', 's']);
+
+  enter();
+  type('cd sf', silent);
+  echo.onInput('\x7f');
+  assert.equal(echo.onIncoming('cd'), 'cd');
+  assert.deepEqual(writes, [], 'nothing is drawn before the echoes are back');
+  type('r', silent);
+  assert.deepEqual(writes, [' sf\b \br'], 'the next key draws what is still on its way');
+  assert.equal(echo.onIncoming(' sf\b \br'), '', 'their echoes are not written a second time');
+  type('c');
+  assert.deepEqual(writes.slice(1), ['c']);
+  echo.reset();
+});
+
 test('the shim announces a completed reconnection to mounted terminal panes, never the first connect', async () => {
   const { world } = await adapterWorld();
   const reconnected = () => world.events.filter((event) => event.ev === 'reconnected').length;

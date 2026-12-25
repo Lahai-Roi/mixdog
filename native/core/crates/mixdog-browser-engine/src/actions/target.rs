@@ -37,6 +37,7 @@ use crate::refs::ref_set::RefSet;
 use crate::refs::reply_recovery::RecoveryFailure;
 use crate::refs::reply_recovery::RecoveryHost;
 use crate::refs::reply_recovery::RefRecoveryContext;
+use crate::refs::reply_recovery::clicks_its_ref;
 use crate::refs::target_resolve::ResolvedTarget;
 use crate::refs::target_resolve::TargetContext;
 use crate::refs::target_resolve::TargetError;
@@ -250,6 +251,9 @@ pub fn adopt_resolved_targets(cx: &mut ActionContext<'_>, resolved: &[ResolvedTa
     for entry in resolved {
         cx.recovery.resolved_targets.push(format!("{} -> {}", entry.description, entry.ref_id));
     }
+    if clicks_its_ref(cx.command) {
+        cx.recovery.click_resolved(resolved.iter().map(|entry| entry.ref_id.as_str()));
+    }
 }
 
 /// Resolves the raw targets against ONE observation. A target that matched nothing (yet) is retried, as every read-only preflight is;
@@ -427,6 +431,10 @@ pub(crate) mod testing {
             state.ref_set = Some(refs.clone());
             Ok(FreshSnapshot { refs, report: "REPORT".into() })
         }
+
+        async fn node_key(&self, _ref_id: &str) -> Option<String> {
+            None
+        }
     }
 
     #[async_trait]
@@ -526,6 +534,7 @@ mod tests {
     use crate::fake::page_facts;
     use crate::refs::ref_set::tests::element;
     use crate::refs::ref_set::tests::payload;
+    use crate::refs::reply_recovery::with_ref_recovery;
 
     fn snapshot_answer(snapshot_id: &str, elements: Vec<BrowserSnapshotElement>) -> Expect {
         let payload = payload(snapshot_id, elements, "https://a.test/");
@@ -597,6 +606,38 @@ mod tests {
         assert_eq!(rig.baseline.as_ref().map(|set| set.snapshot_id.as_str()), Some("p1-s2"));
         assert_eq!(rig.recovery.resolved_targets, ["\"Save\" -> p1-s2-e1".to_string()]);
         host.finish().expect("one snapshot");
+    }
+
+    #[tokio::test]
+    async fn what_a_click_or_a_drag_named_by_a_target_resolved_to_is_not_followed_onto_another_element() {
+        for (action, refused) in [("click", true), ("drag", true), ("hover", false)] {
+            let listed = |snapshot_id: &str| vec![element(&format!("{snapshot_id}-e1"), "button", "Delete")];
+            let refs = |snapshot_id: &str| RefSet::from_payload(snapshot_id, &payload(snapshot_id, listed(snapshot_id), "https://a.test/"));
+            let host = FakeHost::scripted(vec![snapshot_answer("p1-s2", listed("p1-s2"))]);
+            let page = TestPage::with(|state| {
+                state.adopted = Some(refs("p1-s2"));
+                state.fresh = Some(refs("p1-s3"));
+            });
+            let mut rig = Rig::new(None);
+            let command = json!({"action": action, "target": {"name": "Delete"}});
+            let mut cx = ActionContext {
+                host: &host,
+                page: &page,
+                command: &command,
+                cancel: &rig.source.view(),
+                recovery: &mut rig.recovery,
+                effect_baseline: &mut rig.baseline,
+            };
+            let ref_id = action_ref(&mut cx).await.expect("resolved").expect("a ref");
+            let outcome = with_ref_recovery(&page, &mut rig.recovery, &ref_id, |candidate| async move {
+                if candidate == "p1-s2-e1" { Err(HostCallError::Failed { message: "ref is stale".into() }) } else { Ok(candidate) }
+            })
+            .await;
+            match outcome {
+                Err(RecoveryFailure::Message(text)) => assert!(refused && text.contains("another item"), "{action}: {text}"),
+                other => assert_eq!((refused, other), (false, Ok("p1-s3-e1".to_string())), "{action}"),
+            }
+        }
     }
 
     #[tokio::test]

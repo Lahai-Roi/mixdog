@@ -36,8 +36,9 @@ export function useClaimQueue(): Claims {
   );
 }
 
-/** Answers a claim. Resolves true when the host handled it; a lost request
- *  clears the whole stale batch. A failed call rejects and keeps the queue. */
+/** Answers a claim and takes it off the list. Resolves true when the host
+ *  handled it, false when it was no longer open there (another phone's request
+ *  may well be). A failed call rejects and keeps the queue. */
 export async function resolveClaim(claim: DesktopRemoteClientClaim, approved: boolean): Promise<boolean> {
   const resolve = window.mixdogDesktop?.resolveRemoteClientClaim;
   if (!resolve) return false;
@@ -46,7 +47,7 @@ export async function resolveClaim(claim: DesktopRemoteClientClaim, approved: bo
     return false;
   }
   const handled = await resolve(claim.claimId, approved);
-  updateClaimQueue((current) => (handled ? current.filter((row) => row.claimId !== claim.claimId) : []));
+  updateClaimQueue((current) => current.filter((row) => row.claimId !== claim.claimId));
   return handled;
 }
 

@@ -56,9 +56,13 @@ fn step(handler: &mut dyn SessionHandler, out: &mut Emitter, line: &str, request
 }
 
 /// A request that failed: the error answer, with the session and the application's pid when a state exists (a reopen may
-/// have changed the application before a later step failed).
-fn failure(handler: &dyn SessionHandler, message: &str) -> Value {
+/// have changed the application before a later step failed). `written` is the fingerprint of the file a create saved before it failed:
+/// without it Office wrote nothing the caller may take for its own.
+fn failure(handler: &dyn SessionHandler, message: &str, written: Option<String>) -> Value {
     let mut answer = error_answer(message);
+    if let (Value::Object(object), Some(written)) = (&mut answer, written) {
+        object.set("written", Value::String(written));
+    }
     if let (Value::Object(object), Some(id)) = (&mut answer, handler.session_id()) {
         object.set("session", Value::String(id));
         object.set("appPid", handler.app_pid());
@@ -75,9 +79,10 @@ pub fn run(handler: &mut dyn SessionHandler, out: &mut Emitter, inbox: &Inbox) -
         }
         let mut request_id = String::new();
         let handled = step(handler, out, &line, &mut request_id);
+        let written = out.take_created();
         let mut result = match handled.answer {
             Ok(value) => value,
-            Err(message) => failure(handler, &message),
+            Err(message) => failure(handler, &message, written),
         };
         if !request_id.is_empty() {
             if let Value::Object(object) = &mut result {
@@ -132,7 +137,11 @@ mod tests {
         fn open(&mut self, out: &mut Emitter, payload: &Value) -> Result<Value, String> {
             let id = convert::to_ps_string(&payload::property(payload, "session"));
             out.line(&object(vec![("session", Value::string(&id)), ("lifecycle", Value::string("initializing"))]));
-            if convert::to_ps_string(&payload::property(payload, "path")) == "fail" {
+            let path = convert::to_ps_string(&payload::property(payload, "path"));
+            if path == "save, then fail" {
+                out.note_created(Some("f00d".to_owned()));
+            }
+            if path.ends_with("fail") {
                 return Err("open failed".to_owned());
             }
             self.id = Some(id.clone());
@@ -271,6 +280,21 @@ mod tests {
         let (stdout, _) = serve(&mut handler, &["{\"action\":\"open_session\",\"session\":\"s1\",\"path\":\"fail\",\"requestId\":\"o\"}"]);
         assert!(stdout.ends_with("{\"ok\":false,\"backend\":\"microsoft-office-com\",\"error\":\"open failed\",\"requestId\":\"o\"}\r\n"));
         assert_eq!(handler.ended, 0);
+    }
+
+    #[test]
+    fn a_failed_create_says_what_office_saved_and_the_next_answer_does_not() {
+        let mut handler = Scripted::default();
+        let (stdout, _) = serve(
+            &mut handler,
+            &[
+                "{\"action\":\"open_session\",\"session\":\"s1\",\"path\":\"save, then fail\",\"requestId\":\"a\"}",
+                "{\"action\":\"open_session\",\"session\":\"s1\",\"path\":\"fail\",\"requestId\":\"b\"}",
+            ],
+        );
+        let lines: Vec<&str> = stdout.split("\r\n").collect();
+        assert_eq!(lines[1], "{\"ok\":false,\"backend\":\"microsoft-office-com\",\"error\":\"open failed\",\"written\":\"f00d\",\"requestId\":\"a\"}");
+        assert_eq!(lines[3], "{\"ok\":false,\"backend\":\"microsoft-office-com\",\"error\":\"open failed\",\"requestId\":\"b\"}");
     }
 
     #[test]

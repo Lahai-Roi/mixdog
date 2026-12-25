@@ -398,6 +398,7 @@ async fn undo_shell_survivors_blocks_until_process_tree_confirmed_terminated() {
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(golden_ms),
     });
     let prov = TestProvenance::new("rt-surv");
@@ -490,6 +491,7 @@ async fn shell_survivors_hold_the_launchers_loop_past_the_shells_report_until_th
         windows: false,
         powershell: false,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(golden_ms),
     });
     let prov = mixdog_store::work_provenance::WorkProvenanceStore::in_memory();

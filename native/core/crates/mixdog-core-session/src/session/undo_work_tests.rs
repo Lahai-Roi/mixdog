@@ -341,6 +341,7 @@ impl UndoHarness {
             windows: false,
             powershell: false,
             warm_standby: false,
+            task_id: |_, call| format!("task-{call}"),
             now_ms: Arc::new(|| 1_700_000_000_000),
         });
         exec_runtime.set_provenance(provenance.clone());

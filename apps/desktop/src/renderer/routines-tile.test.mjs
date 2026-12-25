@@ -347,6 +347,22 @@ test('a refused result delivery offers a retry; a self-paused routine says why',
   }
 });
 
+test('runs whose time passed while the PC slept are one line until a run finishes again', async (t) => {
+  const daily = { whenCron: '0 9 * * *', enabled: true, owner: 'lead', lastSuccessAt: '2030-01-03T09:00:05.000Z' };
+  const schedules = [
+    { ...daily, name: 'slept', lastMissedAt: '2030-01-06T09:00:00.000Z', missedCount: 3 },
+    { ...daily, name: 'once', lastMissedAt: '2030-01-04T09:00:00.000Z', missedCount: 1 },
+    { ...daily, name: 'ran-since', lastMissedAt: '2030-01-02T09:00:00.000Z', missedCount: 2 },
+  ];
+  await mountTile(t, { schedules });
+  const [slept, once, ranSince] = [...document.querySelectorAll('.routines-row')];
+  const line = (row) => row.querySelector('.routines-missed')?.textContent ?? null;
+  assert.match(line(slept), /^Missed 3 in a row · Latest Jan 6, /);
+  assert.match(line(once), /^Missed: Jan 4, /);
+  assert.equal(line(ranSince), null);
+  assert.equal(slept.querySelector('.routines-tag'), null, 'a missed run is no failure');
+});
+
 test('the full-queue notice reads as a routine row', () => {
   assert.equal(routineNoticeText({ omitted: 3 }), '⏱ Routine results omitted: 3');
 });

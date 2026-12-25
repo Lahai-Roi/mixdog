@@ -288,6 +288,9 @@ impl Element for UiaElement {
         // SAFETY: a plain property read; an unreadable element counts as off screen.
         unsafe { self.element.CurrentIsOffscreen() }.map_or(true, |flag| flag.as_bool())
     }
+    fn visible_lines(&self) -> Vec<String> {
+        super::snapshot::read_visible_lines(&self.element).unwrap_or_default()
+    }
     fn exclusive_selection(&self) -> Result<(), String> {
         super::selection::exclusive(self)
     }

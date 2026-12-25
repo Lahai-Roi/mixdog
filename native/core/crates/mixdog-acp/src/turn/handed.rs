@@ -335,8 +335,14 @@ impl Reply<'_> {
             if let Some(MidTurnCompact::Trigger { due, effective_window }) = self.mid_turn_compact {
                 self.cancel_for_rollover(due, effective_window);
             }
-            ask.refuse(COMPACTED);
+            self.refuse_compacted(ask);
         }
         Ok(())
+    }
+
+    /// Refuses the agent's call `ask`: the turn goes on in a fresh session.
+    pub(super) fn refuse_compacted(&mut self, ask: ToolAsk) {
+        self.refused_for_rollover = true;
+        ask.refuse(COMPACTED);
     }
 }

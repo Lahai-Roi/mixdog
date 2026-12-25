@@ -113,6 +113,17 @@ impl Screens {
         None
     }
 
+    /// Told of every connection that ends: the sessions shown by a desktop that is gone end with it.
+    #[cfg(windows)]
+    pub fn connection_owner(&self) -> Option<Arc<dyn crate::connection_close::ConnectionOwner>> {
+        self.service.clone().map(|service| service as Arc<dyn crate::connection_close::ConnectionOwner>)
+    }
+
+    #[cfg(not(windows))]
+    pub fn connection_owner(&self) -> Option<Arc<dyn crate::connection_close::ConnectionOwner>> {
+        None
+    }
+
     /// The first step of the stop: every session releases its input and stops under the quit budget, before the viewers and the
     /// sender go (`SCREEN_QUIT_BUDGET_MS`).
     #[cfg(windows)]

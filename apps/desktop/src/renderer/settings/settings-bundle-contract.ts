@@ -205,6 +205,7 @@ export const CLIENT_PREFERENCE_KEYS: readonly string[] = [
   'mixdog.desktop.route-label.v1',
   'mixdog.desktop.link-preview.v1',
   'mixdog.desktop.next-message-suggestion.v1',
+  'mixdog.desktop.prompt-rail.v1',
   'mixdog.desktop.question-confirm.v1',
   'mixdog.desktop.time-format.v1',
   'mixdog.desktop.tool-activity-expansion.v1',
@@ -237,11 +238,14 @@ const DENIED_CLIENT_KEYS = [/^mixdog\.remote-/, /^mixdog\.savedPcs$/, /^mixdog\.
 
 const ALLOWED = new Set(CLIENT_PREFERENCE_KEYS);
 
+/** What the user made, not a choice with a default: a file that has none never clears it. */
+const CLIENT_COLLECTIONS: ReadonlySet<string> = new Set(['mixdog.desktop.user-themes.v1']);
+
 export const isClientPreferenceKey = (key: string): boolean =>
   ALLOWED.has(key) && !DENIED_CLIENT_KEYS.some((pattern) => pattern.test(key));
 
 type ReadStorage = Pick<Storage, 'getItem'>;
-type WriteStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
+type WriteStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 function storedValue(storage: ReadStorage, key: string): string | null {
   try {
     return storage.getItem(key);
@@ -253,18 +257,31 @@ function storedValue(storage: ReadStorage, key: string): string | null {
 const utf8Encoder = new TextEncoder();
 const byteLength = (text: string): number => utf8Encoder.encode(text).byteLength;
 
-/** The `client` section of an export, omitting keys exceeding the per-key or total caps. */
+/** A device preference as a bundle holds it; null: unset, so its default is in force. */
+export type ClientValues = Record<string, string | null>;
+
+/** The `client` section of an export, omitting keys that cannot be read or exceed the per-key or total caps. */
 export function exportClientSection(storage: ReadStorage | null): {
-  section: { storage: Record<string, string> };
+  section: { storage: ClientValues };
   warnings: string[];
 } {
-  const values: Record<string, string> = {};
+  const values: ClientValues = {};
   const warnings: string[] = [];
   let totalBytes = 0;
   if (storage) {
     for (const key of CLIENT_PREFERENCE_KEYS) {
-      const value = storedValue(storage, key);
-      if (value === null || !isClientPreferenceKey(key)) continue;
+      if (!isClientPreferenceKey(key)) continue;
+      let value: string | null;
+      try {
+        value = storage.getItem(key);
+      } catch {
+        warnings.push(`${CLIENT_SECTION}.${key}: could not be read, left out`);
+        continue;
+      }
+      if (value === null) {
+        if (!CLIENT_COLLECTIONS.has(key)) values[key] = null;
+        continue;
+      }
       const bytes = byteLength(value);
       if (bytes > CLIENT_VALUE_MAX_BYTES) {
         warnings.push(`${CLIENT_SECTION}.${key}: larger than 512 KB, left out`);
@@ -281,20 +298,25 @@ export function exportClientSection(storage: ReadStorage | null): {
   return { section: { storage: values }, warnings };
 }
 
-/** The `client` section of an export: the allowed preferences set on this device. */
-export function readClientSection(storage: ReadStorage | null): { storage: Record<string, string> } {
+/** The `client` section of an export: the allowed preferences of this device. */
+export function readClientSection(storage: ReadStorage | null): { storage: ClientValues } {
   return exportClientSection(storage).section;
 }
 
 function parseClientValues(
   section: unknown
-): { ok: true; values: Record<string, string> } | { ok: false; reason?: 'sizeLimit' } {
+): { ok: true; values: ClientValues } | { ok: false; reason?: 'sizeLimit' } {
   const values = object(object(section)?.storage);
   if (!values) return { ok: false };
-  const allowed: Record<string, string> = {};
+  const allowed: ClientValues = {};
   let totalBytes = 0;
   for (const [key, value] of Object.entries(values)) {
-    if (typeof value !== 'string' || !isClientPreferenceKey(key)) continue;
+    if (!isClientPreferenceKey(key)) continue;
+    if (value === null) {
+      if (!CLIENT_COLLECTIONS.has(key)) allowed[key] = null;
+      continue;
+    }
+    if (typeof value !== 'string') continue;
     const bytes = byteLength(value);
     if (bytes > CLIENT_VALUE_MAX_BYTES) return { ok: false, reason: 'sizeLimit' };
     totalBytes += bytes;
@@ -304,9 +326,9 @@ function parseClientValues(
   return { ok: true, values: allowed };
 }
 
-/** The allowed string values of an imported `client` section; undefined when
+/** The allowed values of an imported `client` section; undefined when
  *  the section is not shaped as an export writes it or exceeds size caps. */
-export function clientValues(section: unknown): Record<string, string> | undefined {
+export function clientValues(section: unknown): ClientValues | undefined {
   const parsed = parseClientValues(section);
   return parsed.ok ? parsed.values : undefined;
 }
@@ -325,7 +347,8 @@ export function previewClientSection(section: unknown, storage: ReadStorage | nu
   const changes: BundleChange[] = [];
   for (const [key, after] of Object.entries(parsed.values)) {
     const before = storage ? storedValue(storage, key) : null;
-    if (before !== after) changes.push(before === null ? { key, after } : { key, before, after });
+    if (before === after) continue;
+    changes.push({ key, ...(before === null ? {} : { before }), ...(after === null ? {} : { after }) });
   }
   return { id: CLIENT_SECTION, status: changes.length ? 'change' : 'same', changes };
 }
@@ -382,7 +405,7 @@ export function readClientBackups(storage: ReadStorage): ClientBackup[] {
 
 function restoreSlot(storage: WriteStorage, key: string, previous: string | null): void {
   try {
-    if (previous === null) storage.removeItem?.(key);
+    if (previous === null) storage.removeItem(key);
     else storage.setItem(key, previous);
   } catch {
     // Best-effort rollback so the original write error still surfaces.
@@ -393,7 +416,7 @@ function restoreSlot(storage: WriteStorage, key: string, previous: string | null
  *  (null: was unset) to the backups under CLIENT_BACKUP_KEY, which keeps the
  *  newest CLIENT_BACKUP_LIMIT. Rolls back already-written keys if a write fails. */
 export function applyClientValues(
-  values: Readonly<Record<string, string>>,
+  values: Readonly<ClientValues>,
   storage: WriteStorage,
   now: Date = new Date()
 ): string[] {
@@ -411,7 +434,9 @@ export function applyClientValues(
   const written: string[] = [];
   try {
     for (const key of keys) {
-      storage.setItem(key, values[key]);
+      const value = values[key];
+      if (value === null) storage.removeItem(key);
+      else storage.setItem(key, value);
       written.push(key);
     }
   } catch (error) {
@@ -428,6 +453,23 @@ export function applyClientValues(
 /** The export file: the core's bundle with this device's `client` section. */
 export function bundleWithClient(bundle: SettingsBundle, storage: ReadStorage | null): SettingsBundle {
   return { ...bundle, sections: { ...bundle.sections, [CLIENT_SECTION]: readClientSection(storage) } };
+}
+
+/** What the core imports of a bundle, as one text: a text of any size reaches it (sized-call.ts), an object only up to one
+ *  request frame. This device's own section stays here. */
+export function coreBundleText(bundle: SettingsBundle): string {
+  const { [CLIENT_SECTION]: _client, ...sections } = bundle.sections;
+  return JSON.stringify({ ...bundle, sections });
+}
+
+/** Whether the core refused the bundle for coming as text: only one from before it could be sent so does. */
+export function refusesBundleText(error: unknown): boolean {
+  const failure = error as { message?: unknown; detail?: unknown; cause?: { detail?: unknown } } | null;
+  if (String(failure?.message).includes('SETTINGS_BUNDLE_REFUSED: the bundle must be an object')) return true;
+  const detail = object(failure?.detail) ?? object(failure?.cause?.detail);
+  const data = object(detail?.data);
+  // A text too large for one frame, which that core takes for this field in no other form.
+  return data?.reason === 'invalidParams' && data.path === '/input/bundle';
 }
 
 export type ExportSerializeResult =

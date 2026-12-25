@@ -948,6 +948,51 @@ async fn a_started_stack_serves_the_close_ingest_and_the_turn_search_copy() {
     assert!(stack.search().db().session_ids().await.expect("ids").contains("boot-1"));
     stack.stop().await.expect("stops");
 }
+/// A delete recorded while no stack served the profile is settled by the opening itself, one whose end only the stored sessions tell
+/// too: the first use already finds nothing of either.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn an_opening_forgets_the_owed_deletes_before_it_serves() {
+    struct Kept;
+    #[async_trait::async_trait]
+    impl crate::memory::session_search::ingest::StoredSessions for Kept {
+        async fn session_ids(&self) -> crate::memory::error::Result<Vec<String>> {
+            Ok(vec!["kept".into()])
+        }
+        async fn record_stamp(&self, _: &str) -> crate::memory::error::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn read(&self, _: &str) -> Option<IngestSession> {
+            None
+        }
+    }
+    struct NeverFires;
+    impl crate::bots::delivery::env::RetryTimer for NeverFires {
+        fn arm(&self, _delay: std::time::Duration, _fire: Box<dyn FnOnce() + Send>) {}
+    }
+    let runtime = PathBuf::from(std::env::var_os("MIXDOG_PG_RUNTIME").expect("MIXDOG_PG_RUNTIME names a bundled postgres runtime dir"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = stack_over(dir.path(), PgRuntimeSource::Dir(runtime.clone())).await;
+    let messages = vec![json!({ "role": "user", "content": "Please remember that the build uses the g-tools target." })];
+    for id in ["gone", "cut-off", "kept"] {
+        first.module().memory(json!({ "action": "ingest_session", "sessionId": id, "messages": messages })).await;
+        first.search().ingest_turn(IngestSession { id: id.into(), messages: messages.clone(), agent_only: false });
+        first.search().settle(id).await;
+    }
+    first.stop().await.expect("stops");
+    let owed = json!({ "version": 1, "sessions": { "gone": { "stage": "deleted", "agents": [] }, "cut-off": { "stage": "asked", "agents": [] } } });
+    std::fs::write(dir.path().join("memory-forget.json"), owed.to_string()).expect("the owed deletes");
+
+    let mut boot = boot_over(dir.path(), PgRuntimeSource::Dir(runtime));
+    boot.backfill = Some(crate::memory::boot::BackfillBoot { stored: Arc::new(Kept), timer: Arc::new(NeverFires) });
+    let second = MemoryStack::start(boot).await.expect("built");
+    let rows = second.db().query("SELECT DISTINCT session_id FROM entries", &[]).await.expect("first use");
+    let sessions: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+    let copies = second.search().db().session_ids().await.expect("ids");
+    second.stop().await.expect("stops");
+    assert_eq!(sessions, ["kept"]);
+    assert!(copies.contains("kept") && copies.len() == 1, "{copies:?}");
+}
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
 async fn memory_and_search_reopen_together_after_the_postmaster_exits() {

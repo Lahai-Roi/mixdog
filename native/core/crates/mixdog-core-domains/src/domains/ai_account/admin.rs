@@ -16,6 +16,7 @@ use mixdog_ai::accounts::policy::Limit;
 use mixdog_ai::accounts::policy::account_blocked_until;
 use mixdog_ai::accounts::policy::account_limit;
 use mixdog_ai::oauth::CredentialIo;
+use mixdog_ai::oauth::Probe;
 use mixdog_ai::providers::antigravity_cli::binary as agy_binary;
 use mixdog_ai::providers::antigravity_cli::binary::AgyBinaryAction;
 use mixdog_ai::providers::google::auth::vertex::parse_service_account;
@@ -42,7 +43,6 @@ use super::failure::Failure;
 use super::flows::Settle;
 use super::js::clean;
 use super::js::truthy;
-use mixdog_core_base::support::on_lane;
 use mixdog_core_config::config::Config;
 
 /// `API_PROVIDERS` ids, in setup order.
@@ -51,6 +51,9 @@ const OPENAI_USAGE_SESSION_KEY_ACCOUNT: &str = "agent.openai.usageSessionKey";
 const VERTEX_ADC_MODE: &str = "adc";
 const VERTEX_API_KEY_MODE: &str = "api-key";
 const MODEL_PROXY_ENV: &str = "MIXDOG_MODEL_PROXY";
+
+/// What an account's credential file held when it was read.
+type Held = Probe<Map<String, Value>>;
 
 pub(crate) fn acct(error: AccountError) -> Failure {
     match error {
@@ -770,17 +773,19 @@ impl ProviderAdmin {
         let mut account = signed_in.to_owned();
         // Signing the same real account in again replaces that roster entry's credentials
         // (label and order stay) instead of minting a second id.
-        let existing = if add_account { self.roster_account_for_identity(oauth, id, signed_in, &auth).await? } else { None };
-        if let Some(existing) = existing {
-            let from = self.accounts.account_path(id, signed_in).map_err(acct)?;
-            let to = self.accounts.account_path(id, &existing).map_err(acct)?;
-            if let (Some(from), Some(to)) = (from, to) {
-                let cancel = CancellationToken::new();
-                #[allow(clippy::disallowed_methods, reason = "body of a durability-io lane job")]
-                let renamed = on_lane(self.credential_io.write, &cancel, move |_lane| std::fs::rename(from, to));
-                renamed.await.map_err(|e| Failure::error(e.to_string()))?.map_err(|e| Failure::error(e.to_string()))?;
+        while add_account && account == signed_in {
+            let Some((existing, seen)) = self.account_for_identity(oauth, id, signed_in, &auth).await? else { break };
+            let failed = |error: std::io::Error| Failure::error(error.to_string());
+            let fresh = self.accounts.credential_file(id, signed_in).map_err(acct)?;
+            let Probe::Present(document) = fresh.load_document_checked().await.map_err(failed)? else { return Ok(false) };
+            // Written under the credential's lock, as every other write of it: a refresh of the sign-in it replaces cannot
+            // put that one back. A file that has changed since it was compared is compared again.
+            if self.accounts.credential_file(id, &existing).map_err(acct)?.replace_seen(seen, document).await.map_err(failed)? {
+                if let Err(error) = fresh.remove().await {
+                    tracing::warn!("[providers] a renewed sign-in is stored; its first copy {} could not be removed: {error}", fresh.path().display());
+                }
+                account = existing;
             }
-            account = existing;
         }
         self.accounts.register(id, &account, label, include_default).await.map_err(acct)?;
         // A re-connect can follow a re-created subscription under the same account id.
@@ -789,17 +794,27 @@ impl ProviderAdmin {
         Ok(true)
     }
 
-    /// The roster account (other than the implicit `default`) the fresh sign-in is the same real
-    /// account as.
-    async fn roster_account_for_identity(&self, oauth: &Arc<dyn OAuthProvider>, id: &str, new_account: &str, auth: &Value) -> Result<Option<String>, Failure> {
+    /// The account the fresh sign-in is the same real account as: the provider's own (`default`),
+    /// which the roster may not hold yet, or another of the roster. With it, what its file held before it was compared.
+    async fn account_for_identity(&self, oauth: &Arc<dyn OAuthProvider>, id: &str, new_account: &str, auth: &Value) -> Result<Option<(String, Held)>, Failure> {
         let pool = self.accounts.pool(id).await.map_err(acct)?;
         let null = Value::Null;
         let identity = (auth.get("identityId").unwrap_or(&null), auth.get("email").unwrap_or(&null));
-        for row in pool.accounts.iter().filter(|r| r.id != "default" && r.id != new_account) {
-            let existing = oauth.describe(&row.id).await;
-            let theirs = (existing.get("identityId").unwrap_or(&null), existing.get("email").unwrap_or(&null));
-            if same_identity(identity, theirs) {
-                return Ok(Some(row.id.clone()));
+        let others = pool.accounts.iter().map(|row| row.id.as_str()).filter(|other| *other != "default" && *other != new_account);
+        for account in std::iter::once("default").chain(others) {
+            let file = self.accounts.credential_file(id, account).map_err(acct)?;
+            let mut seen = file.load_document_checked().await;
+            loop {
+                let existing = oauth.describe(account).await;
+                let theirs = (existing.get("identityId").unwrap_or(&null), existing.get("email").unwrap_or(&null));
+                if !same_identity(identity, theirs) {
+                    break;
+                }
+                match seen {
+                    Ok(seen) => return Ok(Some((account.to_owned(), seen))),
+                    // It could be read by the time it was described: what it holds is read now, and compared again after.
+                    Err(_) => seen = Ok(file.load_document_checked().await.map_err(|error| Failure::error(error.to_string()))?),
+                }
             }
         }
         Ok(None)

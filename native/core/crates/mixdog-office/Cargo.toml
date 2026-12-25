@@ -13,6 +13,7 @@ name = "features"
 path = "tests/features/main.rs"
 
 [dependencies]
+encoding_rs = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 mixdog-core-api = { workspace = true }
 mixdog-fonts = { workspace = true }

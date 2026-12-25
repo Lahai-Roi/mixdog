@@ -242,7 +242,7 @@ impl Uia {
     }
 }
 
-fn read_visible_lines(element: &IUIAutomationElement) -> Option<Vec<String>> {
+pub(super) fn read_visible_lines(element: &IUIAutomationElement) -> Option<Vec<String>> {
     // SAFETY: plain text-pattern reads.
     unsafe {
         let pattern: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;

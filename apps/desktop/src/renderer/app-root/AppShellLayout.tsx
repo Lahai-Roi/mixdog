@@ -7,7 +7,7 @@ import { DesktopBootGate } from '../PaneSurfaceGate';
 import { RemoteConnectionBanner } from '../RemoteConnectionBanner';
 import { SessionBrowserParkingHost } from '../session-browser-surfaces';
 import { SessionContextWarmupContext } from '../session-open-intent';
-import { warmSessionContextStatus } from '../session-rail-info';
+import { warmSessionContextStatus } from '../session-context-prefetch';
 import { SessionTerminalParkingHost } from '../session-terminal-surfaces';
 import { SideFileEditorPortals } from '../side-file-editor-portals';
 import { PanelBackdrop, SidebarBackdrop } from './app-backdrops';

@@ -26,6 +26,7 @@ use super::LIVE_CACHE_TTL_MS;
 use super::NEGATIVE_CACHE_TTL_MS;
 use super::Obj;
 use super::STALE_DISK_CACHE_TTL_MS;
+use super::Taken;
 use super::fresh;
 use super::fresh_reading;
 use super::newest_provider_snapshot;
@@ -34,7 +35,7 @@ use super::read_json_file;
 use super::update_json_atomic;
 use crate::oauth::CredentialIo;
 
-pub(super) type Measuring = Shared<BoxFuture<'static, Option<Value>>>;
+pub(super) type Measuring = Shared<BoxFuture<'static, Taken>>;
 
 /// A cached reading. `live` is one this process measured; one read from the file at start is served for display only,
 /// never taken for a current measurement.
@@ -301,7 +302,7 @@ impl UsageCache {
     // measurements
 
     /// The measurement of a route in flight for the current epoch, or the one `start` begins with a ticket for it.
-    pub(super) async fn measuring(&self, key: &str, slot: &str, start: impl FnOnce(Ticket) -> BoxFuture<'static, Option<Value>>) -> (Ticket, Measuring) {
+    pub(super) async fn measuring(&self, key: &str, slot: &str, start: impl FnOnce(Ticket) -> BoxFuture<'static, Taken>) -> (Ticket, Measuring) {
         self.ready().await;
         let mut state = self.state();
         if let Some(flight) = state.flights.get(key) {

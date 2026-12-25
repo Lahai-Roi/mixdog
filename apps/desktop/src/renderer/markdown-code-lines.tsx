@@ -1,5 +1,6 @@
 import {
   cloneElement,
+  Fragment,
   isValidElement,
   type ReactElement,
   type ReactNode,
@@ -207,7 +208,9 @@ export function lineStretches(children: ReactNode, lines: number, memo?: Stretch
       const frame = frames[frames.length - 1];
       const node = frame.list[frame.index];
       if (Array.isArray(node)) frames.push({ list: node, index: place.path[level], element: false });
-      else {
+      else if (isValidElement(node) && node.type === Fragment) {
+        frames.push({ list: listOf((node as CodeElement).props.children), index: place.path[level], element: false });
+      } else {
         const element = node as CodeElement;
         const held = mark?.open[open.length];
         open.push({ element, children: held ? held.children.slice(0, held.length) : [], cut: held?.cut ?? true });
@@ -238,6 +241,9 @@ export function lineStretches(children: ReactNode, lines: number, memo?: Stretch
     if (string) text(String(node), offset);
     else if (Array.isArray(node)) {
       frames.push({ list: node, index: 0, element: false });
+      continue;
+    } else if (isValidElement(node) && node.type === Fragment) {
+      frames.push({ list: listOf((node as CodeElement).props.children), index: 0, element: false });
       continue;
     } else if (isValidElement(node)) {
       enter(node as CodeElement);

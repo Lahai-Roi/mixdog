@@ -11,6 +11,7 @@ import type {
   DesktopNewTaskSubmitResult,
   DesktopPromptContent,
   DesktopSessionContentMatch,
+  DesktopSessionDeleteOptions,
   DesktopShellJobOutput,
   DesktopShellStopResult,
   DesktopSubmitOptions,
@@ -92,7 +93,7 @@ export interface ChatLane {
   setSessionFavorite(sessionId: string, favorite: boolean): Promise<void>;
   setSessionProject(sessionId: string, projectPath: string): Promise<void>;
   setSessionArchived(sessionId: string, archived: boolean): Promise<void>;
-  deleteSession(sessionId: string): Promise<void>;
+  deleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<void>;
   stopShellJob(sessionId: string, taskId: string): Promise<DesktopShellStopResult>;
   releaseShellJob(sessionId: string, taskId: string): Promise<{ released: boolean; error?: string }>;
   readShellJobOutput(
@@ -299,8 +300,8 @@ export function createChatApi(client: ChatClient, shared: ChatShared) {
       // Node's remove answered nothing; `room/remove` answers `{}` (service.rs:268).
       return action === 'remove' ? undefined : reply;
     },
-    deleteSession: async (sessionId: string): Promise<SessionSnapshot> => {
-      await lane.deleteSession(sessionId);
+    deleteSession: async (sessionId: string, options?: DesktopSessionDeleteOptions): Promise<SessionSnapshot> => {
+      await lane.deleteSession(sessionId, options);
       await client.unsubscribeThread(sessionId).catch(() => undefined);
       // Node answers `null`: the page keeps its own state (use-app-session-actions applySnapshot).
       return null as unknown as SessionSnapshot;

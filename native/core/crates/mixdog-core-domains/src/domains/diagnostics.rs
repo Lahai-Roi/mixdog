@@ -649,7 +649,9 @@ fn report_registry(label: &str, status: &Value) -> Option<Verdict> {
         array(status.get("missing")).map(|all| all.iter().filter(|e| e.get("enabled") != Some(&Value::Bool(false))).collect()).unwrap_or_default();
     let mut detail = vec![phrase_with("{{active}}/{{total}} active", [("active", active.len().to_string()), ("total", entries.len().to_string())])];
     detail.extend(scope);
-    let issues: Vec<&Value> = broken.into_iter().chain(if label == "plugins" { missing } else { Vec::new() }).collect();
+    // A skill file that is no skill as it stands has no entry.
+    let invalid = array(status.get("invalid")).into_iter().flatten().filter(|_| label == "skills");
+    let issues: Vec<&Value> = broken.into_iter().chain(if label == "plugins" { missing } else { Vec::new() }).chain(invalid).collect();
     if issues.is_empty() {
         return verdict(Level::Ok, detail);
     }
@@ -744,19 +746,25 @@ fn report_voice(voice: &Value) -> Option<Verdict> {
 
 /// A hooks configuration that failed to load is a failure naming the file, never zero rules: the rules and events it would
 /// have added were not read. A file in scope that was not read is a failure; one read in part (a malformed event beside
-/// loaded ones) is a warning. The status words each problem without quoting the file.
+/// loaded ones), or whose last rules are kept while it does not read, is a warning. The status words each problem without
+/// quoting the file.
 fn report_hooks(hooks: &Value) -> Option<Verdict> {
     let failed_load = |error: &Value| {
         phrase_with("configuration failed to load: {{path}} ({{error}})", [("path", js_text(error.get("file"))), ("error", js_text(error.get("error")))])
     };
     let partly =
         |error: &Value| phrase_with("partly loaded: {{path}} ({{error}})", [("path", js_text(error.get("file"))), ("error", js_text(error.get("error")))]);
+    let kept = |error: &Value| {
+        phrase_with("no longer readable, last rules kept: {{path}} ({{error}})", [("path", js_text(error.get("file"))), ("error", js_text(error.get("error")))])
+    };
     let errors: &[Value] = array(hooks.get("errors")).map_or(&[], Vec::as_slice);
-    let (partial, unread): (Vec<&Value>, Vec<&Value>) = errors.iter().partition(|error| error.get("effect").and_then(Value::as_str) == Some("partial"));
+    let effect = |error: &Value| error.get("effect").and_then(Value::as_str).map(str::to_owned);
+    let (applied, unread): (Vec<&Value>, Vec<&Value>) = errors.iter().partition(|error| matches!(effect(error).as_deref(), Some("partial" | "kept")));
+    let told = |error: &&Value| if effect(error).as_deref() == Some("kept") { kept(error) } else { partly(error) };
+    let problems: Vec<Phrase> = unread.iter().map(|error| failed_load(error)).chain(applied.iter().map(told)).collect();
     let fix = || phrase("fix the file, then run /doctor again");
     if hooks.get("loaded") == Some(&Value::Bool(false)) {
-        let detail = errors.iter().map(failed_load).chain([phrase("rules and events not checked")]);
-        return with_hint(Level::Fail, detail, fix());
+        return with_hint(Level::Fail, problems.into_iter().chain([phrase("rules and events not checked")]), fix());
     }
     let rules = hooks.get("ruleCount").and_then(Value::as_f64).filter(|n| n.is_finite());
     let (Some(enabled), Some(events), Some(rules)) = (hooks.get("enabled").and_then(Value::as_bool), array(hooks.get("configuredEvents")), rules) else {
@@ -768,11 +776,11 @@ fn report_hooks(hooks: &Value) -> Option<Verdict> {
     } else {
         phrase_with("disabled · {{rules}} rules · {{events}} configured events", counts)
     };
-    let detail = std::iter::once(summary).chain(unread.iter().map(|error| failed_load(error))).chain(partial.iter().map(|error| partly(error)));
+    let detail = std::iter::once(summary).chain(problems);
     if !unread.is_empty() {
         return with_hint(Level::Fail, detail, fix());
     }
-    if !partial.is_empty() {
+    if !applied.is_empty() {
         return with_hint(Level::Warn, detail, fix());
     }
     verdict(Level::Ok, detail)

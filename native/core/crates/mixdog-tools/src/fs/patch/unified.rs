@@ -44,18 +44,21 @@ fn to_uhunks(file: &UFile) -> Vec<UHunk> {
         .collect()
 }
 
-/// The header the engine is given: an absolute name inside the base is made relative to it.
+/// The header the engine is given: an absolute name inside the base is made relative to it, behind the diff prefix the engine
+/// takes off.
 fn engine_name(base: &AbsPath, raw: &str) -> String {
     let stripped = strip_diff_prefix(raw);
-    if std::path::Path::new(stripped).is_absolute()
-        && let Some(rel) = relative_inside(base.as_path(), &PathBuf::from(stripped)).filter(|r| !r.as_os_str().is_empty())
+    if std::path::Path::new(&crate::fs::expand_path_spelling(stripped)).is_absolute()
+        && let Ok(abs) = resolve_path(base, stripped)
+        && let Some(rel) = relative_inside(base.as_path(), abs.as_path()).filter(|r| !r.as_os_str().is_empty())
     {
-        return fwd(&rel);
+        return format!("a/{}", fwd(&rel));
     }
     raw.to_owned()
 }
 
-/// Node `rewriteParsedReadRedirects`: a missing target with one relocated twin is re-pointed at it.
+/// Node `rewriteParsedReadRedirects`: a missing target with one relocated twin is re-pointed at it, behind a diff prefix as the
+/// headers read later are: a folder named `a` or `b` is not taken for one.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn redirect_files(ctx: &ToolContext, base: &AbsPath, mut files: Vec<UFile>) -> Result<Vec<UFile>, ToolError> {
     for file in &mut files {
@@ -65,14 +68,14 @@ async fn redirect_files(ctx: &ToolContext, base: &AbsPath, mut files: Vec<UFile>
             continue;
         }
         let requested = resolve_path(base, strip_diff_prefix(&old))?;
-        if let Some(header) = relocated_header(ctx, base, &requested).await? {
+        if let Some(header) = relocated_header(ctx, base, strip_diff_prefix(&old), &requested).await? {
             if kind == UKind::Modify
                 && let Some(new) = file.new_name.clone().filter(|n| !n.is_empty())
                 && path_key(&resolve_path(base, strip_diff_prefix(&new))?) == path_key(&requested)
             {
-                file.new_name = Some(header.clone());
+                file.new_name = Some(format!("b/{header}"));
             }
-            file.old_name = Some(header);
+            file.old_name = Some(format!("a/{header}"));
         }
     }
     Ok(files)

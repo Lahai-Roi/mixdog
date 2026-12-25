@@ -28,7 +28,8 @@ const SAVED_TWO = JSON.stringify({
 // none set the relay is unreachable.
 const STUBS: Record<string, string> = {
   '@capacitor/app':
-    'export const App = { addListener: async (event, cb) => { if (event === "appUrlOpen") globalThis.__mx.onAppUrlOpen = cb; return { remove() {} }; } };',
+    'export const App = { addListener: async (event, cb) => { if (event === "appUrlOpen") { globalThis.__mx.onAppUrlOpen = cb;' +
+    ' if (globalThis.__mx.openedWith) cb({ url: globalThis.__mx.openedWith }); } return { remove() {} }; } };',
   '@capacitor/browser': 'export const Browser = { open: async () => {} };',
   '@capacitor/core':
     'export const Capacitor = { getPlatform: () => globalThis.__mx.platform, isNativePlatform: () => true };' +
@@ -78,7 +79,11 @@ async function boot(options: {
   url?: string;
   platform?: string;
   update?: unknown;
+  /** What the other update calls answer. */
+  updateReplies?: Record<string, unknown>;
   saveFails?: boolean;
+  /** The URL the app was opened with: Capacitor hands it to the first `appUrlOpen` listener. */
+  openedWith?: string;
   presence?: Record<string, boolean>;
   slowOrigin?: string;
   slowPromise?: Promise<unknown>;
@@ -110,13 +115,14 @@ async function boot(options: {
         const origins = ((args as { origins?: string[] } | undefined)?.origins ?? []).slice();
         await options.onOriginSync(origins, originSyncIndex++);
       }
-      return method === 'getAppUpdate' ? (options.update ?? null) : null;
+      return method === 'getAppUpdate' ? (options.update ?? null) : (options.updateReplies?.[method] ?? null);
     },
   };
   const mx = {
     platform: options.platform ?? 'web',
     saved: options.saved ?? null,
     saveFails: options.saveFails,
+    openedWith: options.openedWith,
     presence: options.presence,
     slowOrigin: options.slowOrigin,
     slowPromise: options.slowPromise,
@@ -430,6 +436,54 @@ test('an automatic download in progress still opens the saved PC', async () => {
   assert.equal(b.navigations.length, 1);
 });
 
+test('an update that waits for Wi-Fi opens the saved PC, and the PC list offers it over mobile data', async () => {
+  const update = {
+    status: 'available',
+    installed: '0.1.16',
+    version: '9.9.9',
+    auto: true,
+    waiting: true,
+    receivedBytes: 0,
+    totalBytes: 9,
+  };
+  const opened = await boot({ saved: SAVED, platform: 'android', update, settle: (x) => x.navigations.length > 0 });
+  assert.equal(opened.navigations.length, 1);
+
+  const list = await boot({
+    saved: SAVED,
+    platform: 'android',
+    search: '?manage=1',
+    update,
+    settle: (x) => x.actions().includes('update-get'),
+  });
+  const get = list.screen.querySelector<HTMLButtonElement>('[data-action="update-get"]');
+  assert.equal(get?.disabled, false);
+  get?.click();
+  assert.ok(list.mx.bridgeCalls.some(({ method }) => method === 'startAppUpdate'));
+});
+
+test('Wi-Fi that left again after the tap gives the Update button back', async () => {
+  const update = { status: 'available', installed: '0.1.16', version: '9.9.9', auto: true, waiting: true };
+  const b = await boot({
+    saved: SAVED,
+    platform: 'android',
+    search: '?manage=1',
+    update,
+    updateReplies: { startAppUpdate: { ...update, status: 'downloading', waiting: undefined } },
+    settle: (x) => x.actions().includes('update-get'),
+  });
+  const get = () => b.screen.querySelector<HTMLButtonElement>('[data-action="update-get"]');
+  const starts = () => b.mx.bridgeCalls.filter(({ method }) => method === 'startAppUpdate').length;
+  get()?.click();
+  await settleUntil(() => get()?.disabled === true);
+  assert.equal(get()?.disabled, true, 'Wi-Fi was there: it downloads');
+  window.dispatchEvent(new window.Event('mixdognativeupdate'));
+  await settleUntil(() => get()?.disabled === false);
+  assert.equal(get()?.disabled, false);
+  get()?.click();
+  assert.equal(starts(), 2);
+});
+
 test('a saved PC that fails to open falls back to the picker', async () => {
   const b = await boot({ saved: SAVED, saveFails: true, settle: (x) => x.actions().length > 0 });
   assert.deepEqual(b.actions(), ['open-pc', 'scan', 'enter-code']);
@@ -503,6 +557,19 @@ test('the list a launch is sent back to keeps the last PC, shown offline, and op
   await settleUntil(() => b.navigations.length > 0);
   assert.equal(b.navigations.length, 1);
   assert.equal(JSON.parse(b.mx.stored ?? '{}').last, HOST);
+});
+
+test('a pairing link the app was started with opens its own PC, not the last one', async () => {
+  const b = await boot({
+    saved: SAVED,
+    platform: 'android',
+    openedWith: `mixdog://pair?link=${encodeURIComponent(OFFICE)}`,
+    presence: { [ID2]: false },
+    settle: (x) => x.navigations.length > 0,
+  });
+  for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(b.navigations.length, 1);
+  assert.equal(JSON.parse(b.mx.stored ?? '{}').last, OFFICE);
 });
 
 test('ordinary saved-host startup syncs native allowed origins only once', async () => {

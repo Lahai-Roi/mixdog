@@ -366,6 +366,101 @@ async fn a_cancelled_batch_reports_all_its_calls_cut_short() {
     assert!(reports.iter().any(|(_, calls)| calls == &["c1".to_owned(), "c2".to_owned()]), "{reports:?}");
 }
 
+/// Answers a text and a picture.
+struct Picture(ToolSpec);
+
+#[async_trait]
+impl Tool for Picture {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    async fn call(&self, _ctx: &ToolContext, _args: JsonValue) -> ToolOutcome {
+        let image =
+            ToolPart::Image { mime: "image/png".into(), data: mixdog_core_api::domain::tool::ImageData::Bytes(vec![1, 2, 3]), width: None, height: None };
+        Ok(ToolOutput { parts: vec![ToolPart::Text("the page".into()), image], ..ToolOutput::default() })
+    }
+}
+
+/// An attachment store that takes every picture.
+struct TakesPictures;
+
+#[async_trait]
+impl mixdog_agent::offload::ImageCompactor for TakesPictures {
+    async fn compact(&self, _data: &str, mime: &str) -> mixdog_agent::offload::ImageOutcome {
+        mixdog_agent::offload::ImageOutcome::Stored { reference: "ab".repeat(32), mime: mime.to_owned(), note: None }
+    }
+}
+
+/// Tells the end of the background task `job-1`, as `task` does.
+struct TellsAnEnd(ToolSpec);
+
+#[async_trait]
+impl Tool for TellsAnEnd {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    async fn call(&self, _ctx: &ToolContext, _args: JsonValue) -> ToolOutcome {
+        let meta = json!({ "code": "task-completion", "executionId": "job-1", "status": "completed" });
+        Ok(ToolOutput { parts: vec![ToolPart::Text("exit 0".into())], meta: Some(meta), ..ToolOutput::default() })
+    }
+}
+
+/// A stop while a call of the batch still runs keeps what the finished ones would have stored: a long result as its
+/// pointer, a picture with its picture, an answer that reads as an error as one, the notice of a call refused for its
+/// arguments, and a short text whether or not its early notice came before the stop. The call the stop ended keeps nothing.
+#[tokio::test]
+async fn a_stopped_batch_keeps_its_finished_results_as_it_would_have_stored_them() {
+    let named = |name: &str| Echo::named(name).spec().clone();
+    let h = Harness::new(vec![turn(vec![
+        call("c1", "big", json!({})),
+        call("c2", "picture", json!({})),
+        call("c3", "told", json!({})),
+        call("c4", "fails", json!({})),
+        call("c5", "echo", json!({ "__invalidToolArgs": true, "__rawArguments": "{\"a\":" })),
+        call("c6", "hang", json!({})),
+        done(StopReason::ToolUse),
+    ])]);
+    let mut env = h.run_env();
+    env.artifacts = Some(Arc::new(Persisting));
+    env.images = Some(Arc::new(TakesPictures));
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(LongOfResponse(named("big"), Arc::default())),
+        Arc::new(Picture(named("picture"))),
+        Arc::new(TellsAnEnd(named("told"))),
+        Arc::new(ErrorText(named("fails"))),
+        Echo::tool(),
+        Hang::tool(),
+    ];
+    let names = tools.iter().map(|tool| tool.spec().name.clone()).collect();
+    let messages = vec![AgentMessage::user("go")];
+    let run = Run::new(env, h.cancel.clone(), h.provider.clone(), ToolSet::with_builtins(tools, names), h.tool_env(), config(), messages, RunCarry::default());
+    let task = tokio::spawn(run.run());
+    let told = |id: &str| h.observer.events().iter().any(|e| matches!(e, RunEvent::EarlyResult(m) if m.tool_call_id() == Some(id)));
+    let in_batch = || h.observer.events().iter().any(|e| matches!(e, RunEvent::ToolPhase(ToolPhase::Started)));
+    while !["c1", "c2", "c3", "c4"].into_iter().all(told) || !in_batch() {
+        tokio::task::yield_now().await;
+    }
+    // The refusal of c5 is told nowhere: its call has long ended by now.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    h.cancel.cancel();
+    assert!(matches!(task.await.unwrap().expect_err("aborted").error, AgentError::Aborted));
+
+    let kept = h.observer.handed_on.lock().unwrap().clone();
+    assert_eq!(kept.iter().map(|m| m.tool_call_id().unwrap_or_default()).collect::<Vec<_>>(), ["c1", "c2", "c3", "c4", "c5"]);
+    assert!(kept[0].text().starts_with("[tool output offloaded: big → /art/x.txt"), "{}", kept[0].text());
+    let Content::Parts(parts) = &kept[1].message.content else { panic!("{:?}", kept[1].message.content) };
+    assert!(
+        matches!(&parts[..], [mixdog_core_api::domain::provider::ContentPart::Text(text, _), mixdog_core_api::domain::provider::ContentPart::File { .. }] if text == "the page"),
+        "{parts:?}"
+    );
+    assert_eq!((kept[2].text().as_str(), kept[2].tool_kind), ("exit 0", Some(ToolKind::Normal)));
+    assert_eq!(kept[2].tool_meta.as_ref().map(|meta| &meta["executionId"]), Some(&json!("job-1")), "the task's end is told: it starts no turn");
+    assert_eq!(kept[3].tool_kind, Some(ToolKind::Error), "{}", kept[3].text());
+    assert!(kept[4].text().contains("could not be parsed") && kept[4].tool_kind == Some(ToolKind::Error), "{}", kept[4].text());
+}
+
 /// A failed call's stored assistant turn gets its full command text back, so the model retries its own draft; a call that
 /// succeeded keeps the stored marker.
 #[tokio::test]

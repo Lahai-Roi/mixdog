@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { writeFileAtomicAsync, writeJsonAtomicAsync } from '../../../../../src/runtime/shared/atomic-file.mjs';
+import { writeFileAtomicAsync } from '../../../../../src/runtime/shared/atomic-file.mjs';
 import {
   cookiePartitionKey,
   storedCookieSetDetails,
@@ -153,11 +153,19 @@ function excludeSites(layer: SealedSessionLayer, sites: string[]): SealedSession
   return { ...layer, excludedSites: [...new Set([...layer.excludedSites, ...sites])] };
 }
 
+function layeredSnapshot(layers: SealedSessionLayer[]): Buffer {
+  return Buffer.concat([LAYERED_HEADER, Buffer.from(JSON.stringify(layers))]);
+}
+
+/** The file system refused, as opposed to a content that can never be restored. */
+const readFailed = (error: unknown): boolean => (error as NodeJS.ErrnoException).code !== undefined;
+
 export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
   const encrypt = host.encrypt || safeStorageEncrypt;
   const decrypt = host.decrypt || safeStorageDecrypt;
   const now = host.now || Date.now;
   const file = join(host.directory, FILE_NAME);
+  /** Where earlier versions noted the sites signed out of; it is read, and goes with the next save. */
   const exclusionsFile = `${file}.sign-outs.json`;
   let saving: Promise<number> | null = null;
   let restoring: Promise<unknown> | null = null;
@@ -168,9 +176,13 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
   let inherited = new Map<string, { record: StoredSessionCookie; details: BrowserCookieSetDetails }>();
   let tailKeys = new Set<string>();
   let hasReadableTail = false;
-  let restoreBlocked = false;
+  /** The restore could not read the file; what it holds is not known to be lost. */
+  let unread = false;
   // What the file last received, so an autosave of the same cookies writes nothing.
   let lastWritten: { fingerprint: string; at: number } | null = null;
+  let changeSeq = 0;
+  let savedSeq = 0;
+  let lastSaveFailed = false;
 
   const digest = (sealed: Buffer) => createHash('sha256').update(sealed).digest('hex');
   async function exclusionsFor(sealed: Buffer): Promise<string[]> {
@@ -198,7 +210,8 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
     if (saving) return saving;
     saving = (async () => {
       await restoring;
-      if (restoreBlocked) return 0;
+      if (unread) await retainUnread();
+      const seenSeq = changeSeq;
       const jar = await host.cookies.get({});
       let records = serializeSessionCookies(jar, retainedLayers.length ? Infinity : MAX_COOKIES);
       let removed = new Set<string>();
@@ -225,6 +238,8 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
       const hasUpdates = records.length > 0 || removed.size > 0;
       const fingerprint = JSON.stringify([records, [...removed], retainedLayers]);
       if (lastWritten?.fingerprint === fingerprint && now() - lastWritten.at < UNCHANGED_REFRESH_MS) {
+        savedSeq = Math.max(savedSeq, seenSeq);
+        lastSaveFailed = false;
         return records.length;
       }
       const sealed = hasUpdates
@@ -232,14 +247,16 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
             JSON.stringify({ savedAt: now(), cookies: records, ...(removed.size ? { removed: [...removed] } : {}) })
           )
         : null;
-      if (hasUpdates && !sealed) return 0;
+      if (hasUpdates && !sealed) {
+        lastSaveFailed = true;
+        return 0;
+      }
       if (retainedLayers.length) {
         if (!sealed && !hasReadableTail) return 0;
         const layers = sealed
           ? [...retainedLayers, { sealed: sealed.toString('base64'), excludedSites: [] }]
           : retainedLayers;
-        const snapshot = Buffer.concat([LAYERED_HEADER, Buffer.from(JSON.stringify(layers))]);
-        await writeFileAtomicAsync(file, snapshot, { secret: true, fsyncDir: true });
+        await writeFileAtomicAsync(file, layeredSnapshot(layers), { secret: true, fsyncDir: true });
       } else if (sealed) {
         await writeFileAtomicAsync(file, sealed, { secret: true, fsyncDir: true });
       } else {
@@ -248,26 +265,54 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
       hasReadableTail = sealed !== null;
       tailKeys = new Set([...writtenKeys, ...removed]);
       lastWritten = { fingerprint, at: now() };
+      savedSeq = Math.max(savedSeq, seenSeq);
+      lastSaveFailed = false;
       await rm(exclusionsFile, { force: true }).catch(() => undefined);
       return records.length;
-    })().finally(() => {
-      saving = null;
-    });
+    })()
+      .catch((error: unknown) => {
+        lastSaveFailed = true;
+        throw error;
+      })
+      .finally(() => {
+        saving = null;
+      });
     return saving;
   }
 
   /** Restore readable layers, keeping undeciphered snapshots for a later start. */
   function restore(): Promise<number> {
     const run = restoreFromFile().catch((error: unknown) => {
-      restoreBlocked = true;
+      unread = readFailed(error);
       throw error;
     });
     restoring = run.catch(() => undefined);
     return run;
   }
 
+  /** What a failed restore could not read stays in the file under what this run saves, like a layer that could not
+   *  be deciphered: the next start restores both. A file that still cannot be read fails the save, which is then
+   *  tried again. */
+  async function retainUnread(): Promise<void> {
+    retainedLayers = await heldLayers();
+    unread = false;
+  }
+
+  /** The layers of the file; none when there is no file, or nothing in it that a start could ever restore. */
+  async function heldLayers(): Promise<SealedSessionLayer[]> {
+    try {
+      const sealed = await readFile(file);
+      if (!sealed.length) return [];
+      const sites = await exclusionsFor(sealed);
+      return readSealedLayers(sealed).map((layer) => excludeSites(layer, sites));
+    } catch (error) {
+      if (readFailed(error) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return [];
+    }
+  }
+
   async function restoreFromFile(): Promise<number> {
-    restoreBlocked = false;
+    unread = false;
     lastWritten = null;
     retainedLayers = [];
     inherited.clear();
@@ -342,15 +387,26 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
     return restored;
   }
 
-  function startAutosave(): () => void {
+  const nothingOwed = (): boolean =>
+    !lastSaveFailed &&
+    lastWritten !== null &&
+    savedSeq === changeSeq &&
+    now() - lastWritten.at < UNCHANGED_REFRESH_MS;
+
+  function noteChange(): void {
+    changeSeq += 1;
+  }
+
+  function startAutosave(shouldSave?: () => boolean): () => void {
     const timer = setInterval(() => {
+      if (shouldSave && !shouldSave() && nothingOwed()) return;
       void save().catch(() => undefined);
     }, host.autosaveMs ?? DEFAULT_AUTOSAVE_MS);
     timer.unref?.();
     return () => clearInterval(timer);
   }
 
-  /** Bind exclusions to the old sealed bytes, so a restart can still restore
+  /** The old sealed bytes stay, with the site named beside them in the same file, so a restart can still restore
    * other sites and a newer snapshot can include a later deliberate sign-in. */
   async function withSnapshotInvalidated<T>(work: () => Promise<T>, site?: string): Promise<T> {
     invalidating = true;
@@ -364,22 +420,15 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
         inherited.clear();
         tailKeys.clear();
         hasReadableTail = false;
-        restoreBlocked = false;
+        unread = false;
       } else {
         if (!validSignOutSite(site)) throw new TypeError('Signed-in site is invalid.');
-        const previous = await readFile(file).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return null;
-          throw error;
-        });
-        if (previous?.length) {
-          const sites = [...new Set([...(await exclusionsFor(previous)), site])];
-          await writeJsonAtomicAsync(
-            exclusionsFile,
-            { digest: digest(previous), sites },
-            { secret: true, fsyncDir: true }
-          );
-          retainedLayers = retainedLayers.map((layer) => excludeSites(layer, sites));
-          const excluded = signOutCookieMatcher(sites);
+        const held = await heldLayers();
+        if (held.length) {
+          const layers = held.map((layer) => excludeSites(layer, [site]));
+          await writeFileAtomicAsync(file, layeredSnapshot(layers), { secret: true, fsyncDir: true });
+          retainedLayers = retainedLayers.map((layer) => excludeSites(layer, [site]));
+          const excluded = signOutCookieMatcher([site]);
           for (const [key, { record }] of inherited) {
             if (excluded(record.domain, record.hostOnly)) inherited.delete(key);
           }
@@ -393,7 +442,7 @@ export function createBrowserSessionStore(host: BrowserSessionStoreHost) {
     }
   }
 
-  return { save, restore, withSnapshotInvalidated, startAutosave, file };
+  return { save, restore, withSnapshotInvalidated, startAutosave, noteChange, file };
 }
 
 type CookieChangeListener = (event: unknown, cookie: { session?: boolean }, cause: string, removed: boolean) => void;
@@ -408,7 +457,7 @@ export function watchBrowserSessionCookies(
     on(event: 'changed', listener: CookieChangeListener): unknown;
     removeListener(event: 'changed', listener: CookieChangeListener): unknown;
   },
-  store: { save(): Promise<number> },
+  store: { save(): Promise<number>; noteChange?(): void },
   jar: Pick<BrowserCookieJar, 'flushStore'>,
   delayMs = 1_000
 ): () => void {
@@ -422,7 +471,10 @@ export function watchBrowserSessionCookies(
     void jar.flushStore().catch(() => undefined);
   };
   const listener: CookieChangeListener = (_event, cookie) => {
-    if (cookie?.session === true) sessionChanged = true;
+    if (cookie?.session === true) {
+      sessionChanged = true;
+      store.noteChange?.();
+    }
     timer ??= setTimeout(write, delayMs);
     timer.unref?.();
   };

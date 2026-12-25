@@ -269,6 +269,121 @@ async fn a_failed_recovery_read_preserves_the_seal_and_refuses_work_until_a_heal
     assert_sealed_recovery(&rig, &id, &SessionDirectory::new(deps)).await;
 }
 
+/// Stores what the draft holds of an answer the process died in as that answer's row, as the run host does.
+pub(super) struct PartialRecovery;
+
+impl super::RunFactory for PartialRecovery {
+    fn start(&self, _: super::RunStart) -> std::pin::Pin<Box<dyn std::future::Future<Output = RunOutcome> + Send>> {
+        panic!("recovery must not start a turn")
+    }
+
+    fn crashed(&self, run: super::CrashedRun) -> super::CrashedRows {
+        let body = json!({ "role": "assistant", "content": run.draft.text });
+        let row = ItemCommit { iid: super::run::new_item_id(), role: Some("assistant".into()), model: true, visible: true, body, prompt: None };
+        let context = run.context.into_iter().chain([(row.iid.clone(), row.body.clone())]).collect();
+        super::CrashedRows { rows: vec![row], context: Some(context), ..Default::default() }
+    }
+}
+
+const HALF: &str = "half an answer";
+
+/// What a process left on disk that died with half an answer streamed to `question`: the log, and the draft holding [`HALF`].
+async fn half_an_answer_left() -> (Rig, mixdog_core_api::ids::ThreadId) {
+    let rig = Rig::new();
+    let drafted = Arc::new(tokio::sync::Notify::new());
+    rig.set_script(Arc::new({
+        let drafted = drafted.clone();
+        move |run| {
+            let drafted = drafted.clone();
+            Box::pin(async move {
+                run.port.input_durable().await.expect("input durable");
+                run.port.draft(json!({ "text": HALF, "started": true })).await.expect("drafted");
+                drafted.notify_one();
+                std::future::pending::<RunOutcome>().await
+            })
+        }
+    }));
+    let first = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&first).await;
+    turn(&handle, "question", "op-question").await;
+    drafted.notified().await;
+    let id = handle.id.clone();
+    let next = Rig::new();
+    for (_, record) in rig.store.records(&id) {
+        next.store.append_record(&id, record);
+    }
+    for (rid, bodies) in rig.store.draft_files(&id) {
+        next.store.drafts.lock().unwrap().insert((id.as_str().to_owned(), rid), bodies);
+    }
+    (next, id)
+}
+
+/// A process that died with half an answer streamed: a read of the context that may pass leaves that half in its draft for the next
+/// open, and a context no later read can do better on still stores it, with the context left as it is.
+#[tokio::test(start_paused = true)]
+async fn half_an_answer_outlives_a_context_that_cannot_be_read() {
+    for damaged in [false, true] {
+        let (next, id) = half_an_answer_left().await;
+        let mut deps = next.deps_parts(next.store.clone());
+        deps.runs = Arc::new(PartialRecovery);
+        let deps = Arc::new(deps);
+        let ctx = mixdog_core_api::call::CallContext::internal("test");
+        if damaged {
+            next.store.damaged.lock().unwrap().insert(id.as_str().to_owned());
+        } else {
+            next.store.fail_context.store(true, std::sync::atomic::Ordering::SeqCst);
+            let open = SessionDirectory::new(deps.clone()).open_handle(&id, &ctx).await;
+            assert!(matches!(open, Err(CoreError::ThreadClosing { .. })), "the draft waits for an open that reads the context");
+            assert_eq!(next.store.draft_files(&id).len(), 1);
+        }
+        let directory = SessionDirectory::new(deps);
+        let handle = directory.open_handle(&id, &ctx).await.expect("the next open");
+        crate::eventually_on!(&[&next.store.committed, &handle.cell.stepped], || {
+            (handle.recovered() && next.store.draft_files(&id).is_empty()).then_some(())
+        })
+        .await;
+        assert_eq!(texts(&next, &id), ["question", HALF], "damaged {damaged}");
+        let replaced = next.store.records(&id).iter().any(|(_, record)| matches!(record, Record::Compacted(_)));
+        assert_eq!(replaced, !damaged, "a context that was not read is not replaced");
+    }
+}
+
+/// The save of a recovery fails: the half answer it was to store stays in its draft. One that may pass closes the open again, and a
+/// log that takes no write until its repair is opened to be read, its run left open also once it takes writes again; the next
+/// open stores the half.
+#[tokio::test(start_paused = true)]
+async fn half_an_answer_outlives_a_recovery_that_cannot_be_saved() {
+    for cause in ["EIO: injected", super::seams::BarrierError::STORE_DAMAGED] {
+        let (rig, id) = half_an_answer_left().await;
+        let mut deps = rig.deps_parts(rig.store.clone());
+        deps.runs = Arc::new(PartialRecovery);
+        let deps = Arc::new(deps);
+        let ctx = mixdog_core_api::call::CallContext::internal("test");
+        let drafts = rig.store.draft_files(&id);
+        *rig.store.failing.lock().unwrap() = Some(cause.into());
+        let failed = SessionDirectory::new(deps.clone());
+        let open = failed.open_handle(&id, &ctx).await;
+        if cause == super::seams::BarrierError::STORE_DAMAGED {
+            let handle = open.expect("opened to be read");
+            crate::eventually_on!(&[&handle.cell.stepped], || handle.recovered().then_some(())).await;
+            *rig.store.failing.lock().unwrap() = None;
+            handle.request(internal_title(&handle, "after")).await.expect("the repaired log takes it");
+            crate::eventually_on!(&[&handle.cell.stepped], || super::tests::settled_idle(&handle).then_some(())).await;
+        } else {
+            assert!(matches!(open, Err(CoreError::ThreadClosing { .. })), "the draft waits for an open whose recovery is saved");
+            *rig.store.failing.lock().unwrap() = None;
+        }
+        assert_eq!(rig.store.draft_files(&id), drafts, "{cause}");
+        assert_eq!(texts(&rig, &id), ["question"], "{cause}");
+
+        let directory = SessionDirectory::new(deps);
+        let handle = directory.open_handle(&id, &ctx).await.expect("the next open");
+        crate::eventually_on!(&[&rig.store.committed, &handle.cell.stepped], || (handle.recovered() && rig.store.draft_files(&id).is_empty()).then_some(()))
+            .await;
+        assert_eq!(texts(&rig, &id), ["question", HALF], "{cause}");
+    }
+}
+
 /// A context no later open can read either keeps neither the finished answer nor the conversation closed.
 #[tokio::test(start_paused = true)]
 async fn a_damaged_context_opens_with_the_sealed_answer_stored() {
@@ -735,9 +850,8 @@ async fn a_record_still_encoding_when_a_barrier_fails_is_written_with_the_held_o
     let texts: Vec<String> = stored(&rig, &handle.id).into_iter().filter(|text| !text.is_empty()).collect();
     assert_eq!(texts, ["first task", "A", "B", "second task"]);
 }
-/// A recovery at open that cannot read the model context closes the crashed run without what it left, its draft given up,
-/// ahead of anything the session writes next: the turn sent after the open follows the close, and no later open finalizes
-/// the run behind that turn.
+/// A recovery at open that cannot read the model context closes a crashed run that had answered nothing yet ahead of anything the
+/// session writes next: the turn sent after the open follows the close, and no later open finalizes the run behind that turn.
 #[tokio::test(start_paused = true)]
 async fn a_recovery_that_cannot_read_the_context_closes_the_run_ahead_of_the_next_turn() {
     use mixdog_store::schema::record::RunPhase;
@@ -752,7 +866,6 @@ async fn a_recovery_that_cannot_read_the_context_closes_the_run_ahead_of_the_nex
             if !crashes {
                 return RunOutcome::Completed(Default::default());
             }
-            run.port.draft(json!({ "text": "streamed before" })).await.expect("drafted");
             signal.notify_one();
             // The process dies here: the run never ends.
             std::future::pending::<RunOutcome>().await

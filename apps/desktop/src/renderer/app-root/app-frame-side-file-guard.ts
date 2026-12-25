@@ -2,7 +2,7 @@ import { navigationKey } from '../text-format';
 import type { usePaneWorkspace } from '../pane-workspace-state';
 import type { useAppSideDocks } from '../use-app-side-docks';
 import { getLinkPreview } from '../link-preview-preference';
-import { paneDockActiveFile, paneDockOwnerOf } from '../pane-side-dock';
+import { paneDockActiveFile, paneDockOwnerOf } from '../pane-side-dock-model';
 import { paneActiveSelection } from '../pane-layout';
 import { paneDockOwnedBy } from '../session-side-surface-policy';
 import { bindSideFileGuard } from './use-side-file-guard';

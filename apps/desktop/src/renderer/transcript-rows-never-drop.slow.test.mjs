@@ -765,6 +765,63 @@ for (const [when, idle] of [
     assert.equal(await endRoom(p), 0);
   });
 
+test('a reply grows in place, then the strip above the composer closes: the growth takes none of the room the strip leaves, and no row comes down', async (t) => {
+  const running = (rig) => {
+    rig.core.prompt('A');
+    rig.core.runtime('A', { spinner: { active: true, startedAt: Date.now(), mode: 'responding' } });
+    rig.core.stream('A', 'I start with the files. ');
+  };
+  const { p } = await ready(t, running, takenIdle, ['a']);
+  const said = paneFrames(
+    await p.frames((rig) => rig.core.stream('A', 'Here is what I found in it. '.repeat(60)), { count: 120 })
+  );
+  const grown = said.at(-1);
+  assert.ok(grown.height - said[0].height > 60, `the reply grew ${grown.height - said[0].height}px`);
+  // The slot eases shut as composer-island-layout.ts closes it once nothing is carried.
+  const close = [36, 24, 12, 0].map(
+    (height) =>
+      new Function(`
+      const slot = document.querySelector('.persistent-pane-surface:not([data-retained]) .composer-island-slot');
+      slot.dataset.presence = ${height} ? 'closing' : 'closed';
+      slot.style.setProperty('--island-slot-height', '${height}px');
+    `)
+  );
+  const closing = paneFrames(await p.frames(close[0], { count: 30, at: { 4: close[1], 8: close[2], 12: close[3] } }));
+  const given = closing.at(-1).dock - grown.dock;
+  assert.ok(given > 20, `the strip gave up ${given}px`);
+  assertNeverDown(grown, closing, 'the strip closing');
+  assert.ok(Math.abs((await endRoom(p)) - given) <= 1, 'the room under the rows is what the strip gave up');
+});
+
+test('a row that grew at the end before a frame reads the view: the read finds the view at the end', async (t) => {
+  const { p } = await ready(t, () => {}, takenIdle, ['a']);
+  const reads = await p.run(async () => {
+    const view = document.querySelector('.persistent-pane-surface:not([data-retained]) .transcript');
+    const row = [...view.querySelectorAll('.transcript-virtual-row')].at(-1);
+    // The offset and the distance the edge fades are drawn by, as each frame's read finds them (scroll-progress.ts).
+    const found = [];
+    const { setProperty } = view.style;
+    view.style.setProperty = (name, value) => {
+      if (name === '--mx-scroll-top') found.push([Number(value)]);
+      if (name === '--mx-scroll-max') found.at(-1).push(Number(value));
+      setProperty.call(view.style, name, value);
+    };
+    for (let grown = 0; grown < 3; grown += 1) {
+      requestAnimationFrame(() =>
+        row.firstElementChild.append(Object.assign(document.createElement('i'), { style: 'display:block;height:60px' }))
+      );
+      view.dispatchEvent(new Event('scroll'));
+      for (let frame = 0; frame < 6; frame += 1) await new Promise(requestAnimationFrame);
+    }
+    return found;
+  });
+  assert.ok(reads.length >= 3, `the view was read as it grew: ${JSON.stringify(reads)}`);
+  assert.deepEqual(
+    reads.filter(([top, max]) => Math.abs(max - top) > 1),
+    [],
+    'no read finds the row grown and the view not yet there'
+  );
+});
 /** Runs in the page: what one publish of the core tells of session `id`, the `n`-th of its sequence. */
 function publishes(id, step, n) {
   const { core } = window.rig;

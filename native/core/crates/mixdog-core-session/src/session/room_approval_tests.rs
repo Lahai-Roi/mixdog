@@ -60,7 +60,8 @@ fn offered(input: Value) -> Value {
 }
 
 /// The command a shell card is approved as reaches the row whole: newlines, quotes and spacing as it will run, longer than a
-/// detail line, cut only at the card's own limit; a mail card's detail lines are trimmed and capped as before.
+/// detail line, cut only at the card's own limit; so do a mail's receivers, hidden copies included, and its other detail lines
+/// are trimmed and capped.
 #[test]
 fn a_shell_cards_command_reaches_the_row_whole() {
     use mixdog_core_api::domain::approval::ActionKind;
@@ -72,8 +73,12 @@ fn a_shell_cards_command_reaches_the_row_whole() {
     assert_eq!(row(card(&command))["outbound"]["details"], json!({ "command": command }));
     let long = "z".repeat(40_005);
     assert_eq!(row(card(&long))["outbound"]["details"]["command"], json!("z".repeat(40_000)));
-    let mail = json!({ "category": "email", "target": "t", "account": "a", "payload": "", "editable": [], "details": { "to": format!(" a\n{} ", "b".repeat(250)), "note": "x" } });
-    assert_eq!(row(mail)["outbound"]["details"], json!({ "to": format!("a\n{}", "b".repeat(198)) }));
+    let receivers = ["someone@example.com"; 30].join(", ");
+    let mail = json!({
+        "category": "email", "target": "t", "account": "a", "payload": "", "editable": [],
+        "details": { "to": receivers, "cc": receivers, "bcc": receivers, "subject": format!(" a\n{} ", "b".repeat(250)), "note": "x" },
+    });
+    assert_eq!(row(mail)["outbound"]["details"], json!({ "to": receivers, "cc": receivers, "bcc": receivers, "subject": format!("a\n{}", "b".repeat(198)) }));
 }
 
 #[test]

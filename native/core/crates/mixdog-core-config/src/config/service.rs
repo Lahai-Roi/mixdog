@@ -3,8 +3,8 @@
 //! (`getToolModuleSettings` and its setters, [`ToolModules`]), the worktree settings and the
 //! scalar settings of the agent config.
 //!
-//! `config/read` answers only the published subtrees, so provider credentials never leave the
-//! core through it. The service claims exactly [`METHODS`]; the other `config/*` methods
+//! `config/read` answers only the published subtrees, so provider credentials and MCP connection
+//! values never leave the core through it. The service claims exactly [`METHODS`]; the other `config/*` methods
 //! belong to the service that owns their data.
 
 use std::sync::Arc;
@@ -193,7 +193,7 @@ impl ConfigService {
         match params.get("keys").filter(|keys| !keys.is_null()) {
             None => {
                 for name in PUBLISHED_SUBTREES {
-                    if let Some(value) = self.config.get(name) {
+                    if let Some(value) = self.config.get_shown(name) {
                         config.insert((*name).to_owned(), value);
                     }
                 }
@@ -205,7 +205,7 @@ impl ConfigService {
                     if !PUBLISHED_SUBTREES.contains(&top) {
                         return Err(invalid("params.keys", "a path inside a published subtree"));
                     }
-                    if let Some(value) = self.config.get(path) {
+                    if let Some(value) = self.config.get_shown(path) {
                         config.insert(path.to_owned(), value);
                     }
                 }
@@ -236,7 +236,7 @@ async fn value_write(config: &Config, params: &Value, relay: bool) -> Result<Val
         if edit.value.as_f64() != Some(1.0) {
             return Err(invalid(&edit.path, "Desktop zoom is fixed at 100%."));
         }
-        let saved: Map<String, Value> = SAVED_SUBTREES.iter().filter_map(|name| config.get(name).map(|value| ((*name).to_owned(), value))).collect();
+        let saved: Map<String, Value> = SAVED_SUBTREES.iter().filter_map(|name| config.get_shown(name).map(|value| ((*name).to_owned(), value))).collect();
         return Ok(json!({ "revision": config.revision(), "values": [1], "config": saved }));
     }
     write(config, vec![edit], announce).await
@@ -277,7 +277,7 @@ fn relay_may_write(edit: &ConfigEdit) -> bool {
 /// `announce`: the scope the writer announces once it is saved ([`Config::batch_write_saved`]).
 async fn write(config: &Config, edits: Vec<ConfigEdit>, announce: Option<&'static str>) -> Result<Value, CoreError> {
     let (_, saved) = config.batch_write_saved(&edits, SAVED_SUBTREES, announce).await.map_err(core_error)?;
-    let values: Vec<Value> = edits.iter().map(|edit| config.get(&edit.path).unwrap_or(Value::Null)).collect();
+    let values: Vec<Value> = edits.iter().map(|edit| config.get_shown(&edit.path).unwrap_or(Value::Null)).collect();
     Ok(json!({ "revision": config.revision(), "values": values, "config": saved }))
 }
 

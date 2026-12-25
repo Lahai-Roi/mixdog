@@ -40,6 +40,8 @@ struct PortsFeed {
     publisher: Option<Arc<FramePublisher>>,
     current: BTreeMap<u16, ListeningPort>,
     revision: u64,
+    /// Whether the current viewing period has received at least one sample from the hub.
+    sampled: bool,
 }
 
 pub struct SystemService {
@@ -59,6 +61,13 @@ fn state_json(revision: u64, list: Value) -> Value {
 }
 
 impl PortsFeed {
+    fn snapshot_state(&self) -> Value {
+        if !self.sampled {
+            return json!({ "sections": [] });
+        }
+        state_json(self.revision, list_json(&self.current))
+    }
+
     /// Publishes the whole list as the `ports` section with the next revision.
     fn publish(&mut self) {
         let Some(publisher) = self.publisher.clone() else {
@@ -101,6 +110,7 @@ impl SystemService {
             for port in &diff.upserted {
                 feed.current.insert(port.port, port.clone());
             }
+            feed.sampled = true;
             feed.publish();
         });
         Arc::new(Self { scoped, hub, state })
@@ -122,6 +132,7 @@ impl SystemService {
         if self.hub.viewers() == 0 {
             let mut feed = self.state.lock().unwrap_or_else(|e| e.into_inner());
             feed.current.clear();
+            feed.sampled = false;
             if let Some(publisher) = feed.publisher.take() {
                 publisher.close();
             }
@@ -148,8 +159,7 @@ impl DomainService for SystemService {
                 let publisher = match feed.publisher.clone() {
                     Some(publisher) => publisher,
                     None => {
-                        let publisher =
-                            Arc::new(FramePublisher::create(self.scoped.as_ref(), FeedId::from("ports"), state_json(feed.revision, list_json(&feed.current))));
+                        let publisher = Arc::new(FramePublisher::create(self.scoped.as_ref(), FeedId::from("ports"), feed.snapshot_state()));
                         feed.publisher = Some(Arc::clone(&publisher));
                         publisher
                     }

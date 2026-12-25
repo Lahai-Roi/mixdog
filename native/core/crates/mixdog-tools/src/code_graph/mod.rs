@@ -164,9 +164,8 @@ impl CodeGraphTool {
             }
         }
         if let Some(response) = ctx.options.response {
-            for ((path, _), rows) in files {
-                views.note_search_rows(ctx, path, rows.into_iter().collect(), response).await;
-            }
+            let items: Vec<(String, Vec<(u64, String)>)> = files.into_iter().map(|((path, _), rows)| (path.to_owned(), rows.into_iter().collect())).collect();
+            views.note_search_rows_batch(ctx, items, response).await;
         } else {
             let bodies = files.into_iter().map(|((path, raw), rows)| (path, raw, rows.into_keys().collect()));
             views.tag_graph_bodies(ctx, &mut answer.text, bodies, output::max_bytes());

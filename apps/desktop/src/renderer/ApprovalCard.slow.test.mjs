@@ -32,10 +32,10 @@ test('an outbound post: the question, the plate (service, target, editable text)
     const prompt = ui.doc.querySelector('.approval-prompt');
     assert.equal(prompt.getAttribute('role'), 'alertdialog');
     assert.equal(ui.doc.getElementById(prompt.getAttribute('aria-labelledby')).textContent, 'Post this comment?');
-    // Title → plate → buttons, in that order.
+    // Title → plate → how far "Always allow" reaches → buttons, in that order.
     assert.deepEqual(
       [...prompt.children].map((node) => node.className),
-      ['approval-title-row', 'approval-preview', 'approval-actions']
+      ['approval-title-row', 'approval-preview', 'approval-reach', 'approval-actions']
     );
     assert.equal(ui.doc.querySelector('.approval-plate-title').textContent, 'github');
     assert.equal(ui.doc.querySelector('.approval-preview-main').textContent, '22nsuk/mixdog#120');
@@ -46,8 +46,8 @@ test('an outbound post: the question, the plate (service, target, editable text)
       [0, 1, 2].map((index) => ui.row(index).getAttribute('aria-keyshortcuts')),
       ['Escape', null, 'Enter']
     );
-    // No text lines under the card (reason, note, scope): what "Always allow"
-    // changes is that button's tooltip; the others keep their label.
+    // No other text lines under the card (reason, note, scope): the line above the buttons says what "Always allow"
+    // changes, and that button's tooltip too; the others keep their label.
     assert.equal(ui.doc.querySelector('.approval-reason, .approval-note, .approval-scope'), null);
     assert.equal(
       ui.button('Always allow').title,

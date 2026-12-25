@@ -11,8 +11,8 @@ export function createSecretInput<Page extends object>(
   /** By page: the field whose text was refused last. */
   const refused = new WeakMap<Page, string>();
   /** By page: the fields whose text moved the focus on to `at` (the boxes of a
-   *  one-time code), and whether each takes a code. A viewer still names the one
-   *  it last saw. Sites mark only the first box, so a code goes on into any
+   *  one-time code or a card's number), and whether each is one. A viewer still names the one
+   *  it last saw. Sites mark only the first box, so such text goes on into any
    *  next one; a password only into one that takes a secret itself. */
   const passed = new WeakMap<Page, { fields: ReadonlyMap<string, boolean>; at: string }>();
   return async function dispatchSecret(

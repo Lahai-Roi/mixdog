@@ -5,6 +5,7 @@
 use std::sync::OnceLock;
 
 use regex::Captures;
+use regex::NoExpand;
 use regex::Regex;
 
 use crate::com::Error;
@@ -83,9 +84,19 @@ fn cell_value(value: &Value) -> Option<Com> {
     }
 }
 
+/// Whether a number cell does not give the digits of a figure back: Excel keeps 15 of them, wherever the point stands, and the zeros around
+/// them are no loss (the card number "1234567890123456" ends in 0, "10000000000000000" is whole). `%` divides by a hundred.
+fn loses_digits(figure: &str) -> bool {
+    let kept = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>().trim_matches('0').to_owned();
+    let scale = if figure.contains('%') { 100.0 } else { 1.0 };
+    let number: Option<f64> = figure.replace([',', '%'], "").trim().parse().ok();
+    let given_back = |number: f64| kept(format!("{:.14e}", number / scale).split('e').next().unwrap_or(""));
+    kept(figure).len() > 15 || number.is_none_or(|number| given_back(number) != kept(figure))
+}
+
 /// `Excel-TextMayBecomeValue`: a text Excel's typed entry may read as a value of its own (a date from "1-2", a number from
 /// "007" or "1e3", a truth value, an error), where the portable writer keeps the text. The forms both backends type alike are
-/// left to Excel: a formula, an ISO date, a plain or thousands-grouped number, a percentage.
+/// left to Excel: a formula, an ISO date, a plain or thousands-grouped number that Excel keeps every digit of, a percentage.
 fn text_may_become_value(entered: &str) -> Result<bool> {
     let trimmed = entered.trim();
     if trimmed.starts_with('=') {
@@ -95,7 +106,7 @@ fn text_may_become_value(entered: &str) -> Result<bool> {
         return Ok(false);
     }
     if is_match(trimmed, r"^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+|[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?)%?$")? {
-        return Ok(false);
+        return Ok(loses_digits(trimmed));
     }
     Ok(is_match(trimmed, r"\d")? || is_match(trimmed, r"^(?:true|false)$")? || is_match(trimmed, r"^#(?:N/A|DIV/0!|VALUE!|REF!|NAME\?|NUM!|NULL!)$")?)
 }
@@ -143,15 +154,73 @@ pub(super) fn set_cell_value(cell: &Com, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `replace_text`.
+/// `xlCellTypeConstants`.
+const CONSTANT_CELLS: i32 = 2;
+
+/// The characters Excel's search reads as a pattern (`*`, `?`, and the `~` that takes them literally), taken literally.
+fn literal_search(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '~' | '*' | '?') {
+            literal.push('~');
+        }
+        literal.push(c);
+    }
+    literal
+}
+
+/// Replaces in the one cell `cell`: Excel's Replace on a range of a single cell may take the whole sheet. What was a text stays one.
+fn replace_in_cell(cell: &Com, find: &str, replacement: &str) -> Result<bool> {
+    if find.is_empty() {
+        return Ok(false);
+    }
+    let stored = cell.member("Value2")?;
+    let entered = match &stored {
+        Com::Str(text) => text.clone(),
+        _ => string_of(&cell.member("Formula")?),
+    };
+    let pattern = Regex::new(&format!("(?i){}", regex::escape(find))).map_err(|error| Error::host(error.to_string()))?;
+    let replaced = pattern.replace_all(&entered, NoExpand(replacement)).into_owned();
+    if replaced == entered {
+        return Ok(false);
+    }
+    let format = cell.member("NumberFormat")?;
+    cell.set_member("Value2", single_cell_array(com_text(replaced.clone())))?;
+    if matches!(stored, Com::Str(_)) && !replaced.is_empty() && !holds_text(&cell.member("Value2")?, &replaced) {
+        restore_text(cell, &replaced, &format)?;
+    }
+    Ok(true)
+}
+
+/// `replace_text`: the text of the cells, as the portable writer replaces it. Excel's own Replace reads into formulas, so on a sheet
+/// that has any it gets the cells that hold values. Excel does not single those out on a protected sheet: its name is in the record.
 pub(super) fn replace_text(book: &Com, op: &Value) -> Result<Value> {
+    let find = literal_search(&text_of(op, "find"));
     let mut changed = false;
+    let mut skipped = Vec::new();
     for sheet in super::cells::items_of(&book.member("Worksheets")?)? {
-        let cells = sheet.member("Cells")?;
+        let mut cells = sheet.member("Cells")?;
+        // `HasFormula` of a range is false when no cell has one, and null when some have.
+        if !matches!(sheet.member("UsedRange")?.member("HasFormula")?, Com::Bool(false)) {
+            match cells.call_member("SpecialCells", &[Com::I4(CONSTANT_CELLS)]) {
+                Ok(constants) if constants.member("CountLarge")?.as_f64() == Some(1.0) => {
+                    changed = replace_in_cell(&constants, &text_of(op, "find"), &text_of(op, "replace"))? || changed;
+                    continue;
+                }
+                Ok(constants) => cells = constants,
+                Err(_) => {
+                    // Excel fails where there is no such cell.
+                    if bool_of(&sheet.member("ProtectContents")?) {
+                        skipped.push(Value::String(string_of(&sheet.member("Name")?)));
+                    }
+                    continue;
+                }
+            }
+        }
         let replaced = cells.call_member(
             "Replace",
             &[
-                com_text(text_of(op, "find")),
+                com_text(find.clone()),
                 com_text(text_of(op, "replace")),
                 Com::I4(2),
                 Com::I4(1),
@@ -163,7 +232,8 @@ pub(super) fn replace_text(book: &Com, op: &Value) -> Result<Value> {
         )?;
         changed = bool_of(&replaced) || changed;
     }
-    Ok(record_of("replace_text", changed, Vec::new()))
+    let notes = if skipped.is_empty() { Vec::new() } else { vec![("skippedProtectedSheets", Value::Array(skipped))] };
+    Ok(record_of("replace_text", changed, notes))
 }
 
 /// `set_cell`.

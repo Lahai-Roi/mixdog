@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React, { act } from 'react';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { waitFor } from './test-support/wait-for.mjs';
 
 const { window, document, root, restore } = installTestDom(null, {
   html: '<!doctype html><html><body><div id="root"></div></body></html>',
@@ -32,6 +33,42 @@ async function drainWarmup(idle) {
     }
   });
 }
+
+test('the request cards are loaded at idle after boot, on a phone too, so an agent that asks later finds them', async (t) => {
+  const { loadedApprovalCardExports } = await import('./approval-state.tsx');
+  const idle = [];
+  const enqueue = (callback) => idle.push(callback);
+  _resetBootWarmupForTest({ requestIdleCallback: enqueue, setTimeout: enqueue, clearTimeout: () => {} });
+  t.after(() => _resetBootWarmupForTest());
+  const host = document.createElement('div');
+  const { createRoot } = await import('react-dom/client');
+  const bootRoot = createRoot(host);
+  function Boot({ settled }) {
+    useAppModuleWarmup(settled);
+    return null;
+  }
+  const agent = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userAgent');
+  Object.defineProperty(globalThis.navigator, 'userAgent', {
+    configurable: true,
+    value: 'Mozilla/5.0 (Linux; Android 14) Mobile',
+  });
+  t.after(() => {
+    Object.defineProperty(globalThis.navigator, 'userAgent', agent);
+  });
+  await act(async () => bootRoot.render(React.createElement(Boot, { settled: false })));
+  assert.deepEqual(_bootWarmupPendingForTest(), [], 'nothing before the boot has settled');
+  await act(async () => bootRoot.render(React.createElement(Boot, { settled: true })));
+  const queued = _bootWarmupPendingForTest();
+  assert.ok(queued.includes('module:request-cards'));
+  assert.ok(!queued.includes('module:session-goal'), 'this is the phone lane');
+  assert.equal(loadedApprovalCardExports(), null);
+  armBootWarmup();
+  await waitFor(
+    () => loadedApprovalCardExports() !== null,
+    () => idle.shift()?.()
+  );
+  await act(async () => bootRoot.unmount());
+});
 
 test('restored tabs behind the shown one, and the goal capsule, are downloaded at boot, never evaluated', async (t) => {
   window.mixdogDesktop = { readCapabilities: async (requests) => requests.map(() => ({ ok: true, value: null })) };

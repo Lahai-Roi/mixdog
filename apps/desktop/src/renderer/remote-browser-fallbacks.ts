@@ -1,7 +1,5 @@
 import type { DesktopApi, DesktopUpdaterState } from '../shared/contract';
 import { type MixdogNativeInfo, nativeAppInfo } from '../shared/native-app';
-import { saveUrlOnDevice } from './file-download-transfer';
-import { openImageLightbox } from './image-lightbox-host';
 import { normalizeRemoteExternalUrl } from './remote-pairing-recovery';
 import { linkFileName } from './text-format';
 
@@ -110,7 +108,8 @@ export const REMOTE_BROWSER_FALLBACKS: RemoteBrowserFallbacks = {
   // No perfLog: the Composer's keystroke paint sampler keys on its presence,
   // and a phone should not pay a double-rAF per keystroke to feed a no-op.
   rendererReady: () => {},
-  openAttachmentImage: (dataUrl, name) => {
+  openAttachmentImage: async (dataUrl, name) => {
+    const { openImageLightbox } = await import('./image-lightbox-host');
     return openImageLightbox({ src: String(dataUrl), name: name || 'image' });
   },
   // No dialog of ours to show, and the host's would appear on another
@@ -121,6 +120,7 @@ export const REMOTE_BROWSER_FALLBACKS: RemoteBrowserFallbacks = {
     // Fetched, then saved through this device's sink; the answer is the real
     // outcome (a dismissed share sheet is not a save). A cross-origin URL
     // that refuses CORS fails here instead of navigating the app away.
+    const { saveUrlOnDevice } = await import('./file-download-transfer');
     const result = await saveUrlOnDevice(source, suggestedName || linkFileName(source));
     return result !== 'dismissed';
   },

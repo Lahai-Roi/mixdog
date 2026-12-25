@@ -133,7 +133,7 @@ test('a user edit is written back to the model as a minimal change', async (t) =
       .run();
   });
   await settle(400);
-  assert.equal(f.model.getValue(), FRONT + BODY.replace('Some __bold__ text.', 'Some **bold** text now.'));
+  assert.equal(f.model.getValue(), FRONT + BODY.replace('Some __bold__ text.', 'Some __bold__ text now.'));
   assert.equal(f.model.edits.length, 1);
   assert.ok(f.model.edits[0].start > (FRONT + BODY).indexOf('* second'), 'untouched blocks are not rewritten');
 });
@@ -524,4 +524,107 @@ test('pasted literal text keeps its empty lines', async (t) => {
   assert.ok(one >= 0, JSON.stringify(paragraphs));
   assert.deepEqual(paragraphs.slice(one, one + 4), ['<pre>line one', '', '', 'line two</pre>']);
   assert.match(f.model.getValue(), /&lt;pre&gt;line one\n\n(?:\n)*line two&lt;\/pre&gt;\n$/);
+});
+
+/** What a browser does while the user types: the text node under the caret
+ *  changes, ProseMirror reads the DOM back. With `steps` it is one IME
+ *  composition whose text is replaced in place. */
+async function typeInDom(f, anchor, steps, composing) {
+  const { document, NodeFilter, CompositionEvent } = f.dom.window;
+  const walker = document.createTreeWalker(f.content(), NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node && !node.data.includes(anchor)) node = walker.nextNode();
+  assert.ok(node, anchor);
+  let at = node.data.indexOf(anchor) + anchor.length;
+  const caret = (offset) => document.getSelection().collapse(node, offset);
+  const fire = (type, data) =>
+    act(async () => f.content().dispatchEvent(new CompositionEvent(type, { data, bubbles: true, cancelable: true })));
+  caret(at);
+  if (composing) await fire('compositionstart', '');
+  let previous = '';
+  for (const step of steps) {
+    if (composing) await fire('compositionupdate', step);
+    await act(async () => {
+      node.replaceData(at, previous.length, step);
+      caret(at + step.length);
+      if (composing) previous = step;
+      else at += step.length;
+    });
+    await settle();
+  }
+  if (composing) await fire('compositionend', steps.at(-1));
+  await settle(60);
+}
+
+test('typing and composing in the DOM write only what was typed', async (t) => {
+  const source = [
+    'A wrapped __paragraph__ of one',
+    'two HERE three',
+    'four _five_ snake_case\\',
+    'after a hard break',
+    '',
+    '*   item one',
+    '    wrapped ITEM text',
+    '*   item __two__',
+    '',
+    '> quoted text',
+    '> wrapped QUOTE text',
+    '',
+    '| Name   | __Size__ |',
+    '|:-------|---------:|',
+    '| CELL   |        1 |',
+    '',
+  ].join('\r\n');
+  const f = await mount(t, source);
+  let expected = source;
+  for (const anchor of ['HERE', 'ITEM', 'QUOTE', 'CELL']) {
+    await typeInDom(f, anchor, ['x', 'y'], false);
+    expected = expected.replace(anchor, `${anchor}xy`);
+    assert.equal(f.model.getValue(), expected);
+    await typeInDom(f, `${anchor}xy`, ['\u3131', '\uac00', '\uac04'], true);
+    expected = expected.replace(`${anchor}xy`, `${anchor}xy\uac04`);
+    assert.equal(f.model.getValue(), expected);
+  }
+  assert.equal(f.doc.querySelector('.rich-markdown-held'), null);
+});
+
+test('two spaces typed in the DOM before a line wrap are both saved, and the wrap stays once a word follows', async (t) => {
+  const f = await mount(t, '- one HERE\n  two\n');
+  await typeInDom(f, 'HERE', [' ', ' '], false);
+  assert.equal(f.model.getValue(), '- one HERE  two\n');
+  await typeInDom(f, 'HERE  ', ['x'], false);
+  assert.equal(f.model.getValue(), '- one HERE  x\n  two\n');
+  assert.equal(f.doc.querySelector('.rich-markdown-held'), null);
+});
+
+test('Shift+Enter in a wrapped paragraph makes a hard break; joining paragraphs keeps the wraps', async (t) => {
+  const f = await mount(t, 'one\ntwo three\n\nfour\nfive\n');
+  const editor = f.editor();
+  const press = (key, init = {}) =>
+    act(async () =>
+      f
+        .content()
+        .dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+    );
+  await act(async () => editor.commands.setTextSelection({ from: 8, to: 9 }));
+  await press('Enter', { shiftKey: true });
+  assert.equal(f.model.getValue(), 'one\ntwo  \nthree\n\nfour\nfive\n');
+  await typeInDom(f, 'three', ['!'], false);
+  assert.equal(f.model.getValue(), 'one\ntwo  \nthree!\n\nfour\nfive\n');
+  // Backspace at the start of the second paragraph.
+  await act(async () => editor.commands.setTextSelection(17));
+  await press('Backspace');
+  assert.equal(f.model.getValue(), 'one\ntwo  \nthree!four\nfive\n');
+});
+
+test('wrapped Markdown pasted as rich content keeps its wraps', async (t) => {
+  const f = await mount(t, 'start\n');
+  await act(async () => f.editor().commands.setTextSelection(6));
+  const event = new f.dom.window.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', {
+    value: { getData: (type) => (type === 'text/plain' ? '\n**one**\ntwo\n\n- a\n- b\n' : '') },
+  });
+  await act(async () => f.content().dispatchEvent(event));
+  await typeInDom(f, 'two', ['!'], false);
+  assert.match(f.model.getValue(), /\*\*one\*\*\ntwo!\n/);
 });

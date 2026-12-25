@@ -60,6 +60,7 @@ test('prompts and typed-in state end with the document, the renderer or the fram
   record.pendingDialog = dialog(undefined);
   record.userInput = true;
   record.actor = 'person';
+  const action = store.agentActs(page);
   record.personDialogAnswerAt = 1;
   record.windowOpens.push({ url: 'https://pay.example/', userGesture: true, at: 1 });
   store.beginDocument(page, true);
@@ -71,6 +72,9 @@ test('prompts and typed-in state end with the document, the renderer or the fram
   assert.equal(record.pendingDialog, null, 'the committed document has no dialog');
   assert.equal(record.userInput, false, 'nor anything typed into the old one');
   assert.equal(record.actor, undefined, "nobody has acted on the new document: the old one's gesture is gone");
+  assert.equal(record.agentAction, action, 'the agent brought the page here: a file it now downloads by itself is his');
+  store.personActed(page);
+  assert.equal(record.agentAction, undefined);
   assert.equal(record.personDialogAnswerAt, undefined);
   assert.deepEqual(record.windowOpens, [], "nor the old document's window-open gestures");
 

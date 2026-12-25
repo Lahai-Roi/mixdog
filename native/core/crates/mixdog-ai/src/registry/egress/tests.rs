@@ -173,7 +173,7 @@ impl Supply {
                 let rendition = v.rendition.map(|(kind, png)| {
                     let digest = hex_of(&png);
                     let size = mixdog_imaging::decoded_dimensions(&png).unwrap_or((0, 0));
-                    let r = Rendition { kind, digest: digest.clone(), width: size.0, height: size.1, encoded_len: png.len() as u64 };
+                    let r = Rendition { kind, digest: digest.clone(), width: size.0, height: size.1, encoded_len: png.len() as u64, turned: v.turned };
                     self.blobs.lock().unwrap().insert(digest, Arc::from(png));
                     r
                 });

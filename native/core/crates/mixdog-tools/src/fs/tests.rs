@@ -486,6 +486,179 @@ async fn a_project_root_spelled_as_an_extended_length_path_is_not_refused() {
     }
 }
 
+/// `path` named from the home folder: `~/…`.
+fn from_home(path: &Path) -> String {
+    let home = super::read_paths::home_dir().expect("a home folder");
+    let home: Vec<_> = Path::new(&home).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let path: Vec<_> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let same = |a: &str, b: &str| if cfg!(windows) { a.to_lowercase() == b.to_lowercase() } else { a == b };
+    let shared = home.iter().zip(&path).take_while(|(a, b)| same(a, b)).count();
+    assert!(shared > 0, "the temporary folder is on the home folder's drive");
+    let up = std::iter::repeat_n("..".to_owned(), home.len() - shared);
+    std::iter::once("~".to_owned()).chain(up).chain(path[shared..].iter().cloned()).collect::<Vec<_>>().join("/")
+}
+
+/// A path from the home folder, and on Windows one whose drive is spelled as in a POSIX shell, is the same file to every
+/// tool that writes as it is to `read`, in the project and outside it.
+#[tokio::test]
+async fn a_path_is_the_same_file_to_every_tool_that_writes_as_to_read() {
+    let (dir, root) = small_dir();
+    let ctx = context_seeded_local(&root, local_ctx_files(), vec![("keep.txt".to_owned(), b"keep\n".to_vec())]);
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let (edit, write, patch) = (EditTool::new(), WriteTool::new(), ApplyPatchTool::new());
+    for folder in [root.as_path(), outside.as_path()] {
+        let named = |name: &str| from_home(&folder.join(name));
+        let disk = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_else(|e| format!("{name}: {e}"));
+        let done = |outcome: ToolOutcome| {
+            let (failed, text) = text_of(outcome);
+            assert!(!failed, "{folder:?}: {text}");
+        };
+        done(write.call(&ctx, serde_json::json!({ "file_path": named("w.txt"), "contents": "w\n" })).await);
+        assert_eq!(disk("w.txt"), "w\n");
+        done(edit.call(&ctx, serde_json::json!({ "file_path": named("e.txt"), "old_string": "", "new_string": "one\ntwo\n" })).await);
+        done(edit.call(&ctx, serde_json::json!({ "file_path": named("e.txt"), "old_string": "one", "new_string": "1" })).await);
+        assert_eq!(disk("e.txt"), "1\ntwo\n");
+        done(edit.call(&ctx, serde_json::json!({ "file_path": named("e.txt"), "op": "move", "to": named("m.txt") })).await);
+        assert_eq!(disk("m.txt"), "1\ntwo\n");
+        let sections = format!("*** Begin Patch\n*** Add File: {}\n+p\n*** Update File: {}\n@@\n-two\n+2\n*** End Patch", named("p.txt"), named("m.txt"));
+        done(patch.call(&ctx, serde_json::json!({ "patch": sections })).await);
+        assert_eq!((disk("p.txt").as_str(), disk("m.txt").as_str()), ("p\n", "1\n2\n"));
+        let unified = format!("--- {0}\n+++ {0}\n@@ -1,2 +1,2 @@\n-1\n+one\n 2\n", named("m.txt"));
+        done(patch.call(&ctx, serde_json::json!({ "patch": unified })).await);
+        assert_eq!(disk("m.txt"), "one\n2\n");
+        done(patch.call(&ctx, serde_json::json!({ "patch": "*** Begin Patch\n*** Add File: b.txt\n+b\n*** End Patch", "base_path": from_home(folder) })).await);
+        assert_eq!(disk("b.txt"), "b\n");
+        if cfg!(windows) {
+            let full = folder.join("m.txt").to_string_lossy().replace('\\', "/");
+            let posix = format!("/{}{}", full[..1].to_lowercase(), &full[2..]);
+            done(edit.call(&ctx, serde_json::json!({ "file_path": posix, "old_string": "one", "new_string": "1" })).await);
+            let sections = format!("*** Begin Patch\n*** Update File: {posix}\n@@\n-2\n+two\n*** End Patch");
+            done(patch.call(&ctx, serde_json::json!({ "patch": sections })).await);
+            assert_eq!(disk("m.txt"), "1\ntwo\n");
+        }
+        let mut names: Vec<String> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names.iter().filter(|name| *name != "keep.txt").collect::<Vec<_>>(), ["b.txt", "m.txt", "p.txt", "w.txt"]);
+    }
+}
+
+/// A file stored under a decomposed name is the file its composed name means to every tool that changes it, as it is to
+/// `read`, and no tool makes a twin of it. A move still gives a file the other form of its name.
+#[tokio::test]
+async fn a_file_stored_under_a_decomposed_name_is_changed_by_its_composed_name() {
+    let (stored, typed) = ("\u{1112}\u{1161}\u{11ab}.txt", "\u{d55c}.txt");
+    let (_dir, root) = small_dir();
+    let ctx = context_seeded_local(&root, local_ctx_files(), vec![(stored.to_owned(), b"one\ntwo\n".to_vec())]);
+    let (edit, write, patch) = (EditTool::new(), WriteTool::new(), ApplyPatchTool::new());
+    let names = || {
+        let mut names: Vec<String> = std::fs::read_dir(root.as_path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let now = |outcome: ToolOutcome, want: &str| {
+        let (failed, text) = text_of(outcome);
+        assert!(!failed, "{text}");
+        assert_eq!(names(), [stored], "{text}");
+        assert_eq!(std::fs::read_to_string(root.as_path().join(stored)).unwrap(), want, "{text}");
+    };
+    now(edit.call(&ctx, serde_json::json!({ "file_path": typed, "old_string": "one", "new_string": "1" })).await, "1\ntwo\n");
+    now(edit.call(&ctx, serde_json::json!({ "file_path": typed, "op": "overwrite", "new_string": "one\n2\n" })).await, "one\n2\n");
+    now(write.call(&ctx, serde_json::json!({ "file_path": typed, "contents": "1\n2\n" })).await, "1\n2\n");
+    let sections = format!("*** Begin Patch\n*** Update File: {typed}\n@@\n-1\n+one\n*** End Patch");
+    now(patch.call(&ctx, serde_json::json!({ "patch": sections })).await, "one\n2\n");
+    let unified = format!("--- a/{typed}\n+++ b/{typed}\n@@ -1,2 +1,2 @@\n-one\n+1\n 2\n");
+    now(patch.call(&ctx, serde_json::json!({ "patch": unified })).await, "1\n2\n");
+    let (failed, text) = text_of(edit.call(&ctx, serde_json::json!({ "file_path": typed, "old_string": "", "new_string": "twin\n" })).await);
+    assert!(failed && text.contains("file exists"), "{text}");
+    let (failed, text) = text_of(edit.call(&ctx, serde_json::json!({ "file_path": typed, "op": "move", "to": "moved.txt" })).await);
+    assert!(!failed, "{text}");
+    assert_eq!(names(), ["moved.txt"]);
+    // The file systems of macOS take both forms for one name.
+    if !cfg!(target_os = "macos") {
+        for (from, to) in [("moved.txt", typed), (typed, stored)] {
+            let (failed, text) = text_of(edit.call(&ctx, serde_json::json!({ "file_path": from, "op": "move", "to": to })).await);
+            assert!(!failed, "{text}");
+            assert_eq!(names(), [to]);
+        }
+    }
+}
+
+/// The names of a path may each be stored in a Unicode form of their own: the file is found by its composed path all the same,
+/// and a patch written against its old folder still finds it.
+#[tokio::test]
+async fn a_file_is_found_whatever_unicode_form_each_name_of_its_path_is_stored_in() {
+    let (folder, folder_parts) = ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}");
+    let (file, file_parts) = ("\u{ae00}.txt", "\u{1100}\u{1173}\u{11af}.txt");
+    let typed = format!("{folder}/{file}");
+    for stored in [format!("{folder}/{file_parts}"), format!("{folder_parts}/{file}"), format!("{folder_parts}/{file_parts}")] {
+        let (_dir, root) = small_dir();
+        let ctx = context_seeded_local(&root, local_ctx_files(), vec![(stored.clone(), b"one\ntwo\n".to_vec())]);
+        let (edit, write, patch) = (EditTool::new(), WriteTool::new(), ApplyPatchTool::new());
+        let now = |outcome: ToolOutcome, want: &str| {
+            let (failed, text) = text_of(outcome);
+            assert!(!failed, "{stored:?}: {text}");
+            assert_eq!(std::fs::read_to_string(root.as_path().join(&stored)).unwrap(), want, "{stored:?}: {text}");
+            assert_eq!(std::fs::read_dir(root.as_path()).unwrap().count(), 1, "{stored:?}: a second folder");
+            assert_eq!(std::fs::read_dir(root.as_path().join(&stored).parent().unwrap()).unwrap().count(), 1, "{stored:?}: a second file");
+        };
+        let full = root.as_path().join(folder).join(file);
+        let (failed, text) = text_of(ReadTool::new(None, None).call(&ctx, serde_json::json!({ "file_path": full })).await);
+        assert!(!failed && text.contains("one"), "{stored:?}: {text}");
+        now(edit.call(&ctx, serde_json::json!({ "file_path": typed, "old_string": "one", "new_string": "1" })).await, "1\ntwo\n");
+        now(edit.call(&ctx, serde_json::json!({ "file_path": full, "op": "overwrite", "new_string": "one\n2\n" })).await, "one\n2\n");
+        now(write.call(&ctx, serde_json::json!({ "file_path": typed, "contents": "1\n2\n" })).await, "1\n2\n");
+        let sections = format!("*** Begin Patch\n*** Update File: {typed}\n@@\n-1\n+one\n*** End Patch");
+        now(patch.call(&ctx, serde_json::json!({ "patch": sections })).await, "one\n2\n");
+        let unified = format!("--- a/{typed}\n+++ b/{typed}\n@@ -1,2 +1,2 @@\n-one\n+1\n 2\n");
+        now(patch.call(&ctx, serde_json::json!({ "patch": unified })).await, "1\n2\n");
+        let moved = format!("*** Begin Patch\n*** Update File: old/{file}\n@@\n-1\n+one\n*** End Patch");
+        now(patch.call(&ctx, serde_json::json!({ "patch": moved })).await, "one\n2\n");
+    }
+}
+
+/// A folder named `a` is no diff prefix once a header has been pointed at the file it means: the file of the same name beside the
+/// folder stays as it is.
+#[tokio::test]
+async fn a_header_pointed_at_a_file_in_a_folder_named_a_changes_that_file() {
+    let (stored, typed) = ("\u{1112}\u{1161}\u{11ab}.txt", "\u{d55c}.txt");
+    let (_dir, root) = small_dir();
+    let names = [format!("a/{stored}"), "a/x.txt".to_owned(), "a/moved.txt".to_owned(), stored.to_owned(), "x.txt".to_owned()];
+    let ctx = context_seeded_local(&root, local_ctx_files(), names.iter().map(|name| (name.clone(), b"one\n".to_vec())).collect());
+    let full = root.as_path().join("a").join("x.txt").to_string_lossy().replace('\\', "/");
+    for (old, new, changed) in
+        [(format!("a/a/{typed}"), format!("b/a/{typed}"), 0), (full.clone(), full, 1), ("a/old/moved.txt".to_owned(), "b/old/moved.txt".to_owned(), 2)]
+    {
+        let patch = format!("--- {old}\n+++ {new}\n@@ -1 +1 @@\n-one\n+two\n");
+        let (failed, text) = text_of(ApplyPatchTool::new().call(&ctx, serde_json::json!({ "patch": patch })).await);
+        for (at, name) in names.iter().enumerate() {
+            let want = if at <= changed { "two\n" } else { "one\n" };
+            assert_eq!(std::fs::read_to_string(root.as_path().join(name)).unwrap(), want, "{name:?} after {old:?}: {text}");
+        }
+        assert!(!failed, "{old:?}: {text}");
+    }
+}
+
+/// A project folder named `~` is not the home folder to a patch: a target in it is looked for, and changed, in the project.
+#[tokio::test]
+async fn a_patch_target_in_a_project_folder_named_tilde_is_never_taken_from_the_home_folder() {
+    let (stored, typed) = ("\u{1112}\u{1161}\u{11ab}.txt", "\u{d55c}.txt");
+    let (_dir, root) = small_dir();
+    // Two files of the name: only the folder in the header tells them apart.
+    let (meant, other) = (format!("~/{stored}"), format!("other/{stored}"));
+    let ctx = context_seeded_local(&root, local_ctx_files(), vec![(meant.clone(), b"0\n".to_vec()), (other.clone(), b"0\n".to_vec())]);
+    let disk = |name: &str| std::fs::read_to_string(root.as_path().join(name)).unwrap();
+    for (patch, want) in [
+        (format!("*** Begin Patch\n*** Update File: ./~/{typed}\n@@\n-0\n+1\n*** End Patch"), "1\n"),
+        (format!("*** Begin Patch\n*** Update File: gone/~/{typed}\n@@\n-1\n+2\n*** End Patch"), "2\n"),
+        (format!("--- a/gone/~/{typed}\n+++ b/gone/~/{typed}\n@@ -1 +1 @@\n-2\n+3\n"), "3\n"),
+    ] {
+        let (failed, text) = text_of(ApplyPatchTool::new().call(&ctx, serde_json::json!({ "patch": patch })).await);
+        assert!(!failed, "{patch:?}: {text}");
+        assert_eq!((disk(&meant).as_str(), disk(&other).as_str()), (want, "0\n"), "{patch:?}: {text}");
+    }
+}
+
 // ---- locks, renames, rollback bounds ----
 
 fn link_dir(link: &Path, target: &Path) -> bool {
@@ -1688,6 +1861,26 @@ async fn the_advisory_lock_waits_for_a_live_holder_reclaims_a_dead_one_and_relea
     let both = super::advisory::lock_in(&ctx, &locks, &[target.as_path(), again.as_path()], short, poll).await;
     assert!(both.is_ok());
 }
+/// A lock a crashed process left holds nothing up once its pid is handed out again: the process that has the pid now (here our
+/// own) started after the lock was written.
+#[tokio::test(start_paused = true)]
+async fn a_lock_older_than_the_process_that_has_its_pid_now_is_reclaimed() {
+    use std::time::Duration;
+    let (_dir, root) = small_dir();
+    let locks = root.as_path().join("locks");
+    let ctx = context(&root).await;
+    let target = root.as_path().join("t.txt");
+    let (wait, poll) = (Duration::from_secs(2), Duration::from_millis(10));
+    std::fs::create_dir_all(&locks).unwrap();
+    let file = super::advisory::lock_file_for(&locks, &target);
+    std::fs::write(&file, format!("{}.left", std::process::id())).unwrap();
+    let blocked = super::advisory::lock_in(&ctx, &locks, &[target.as_path()], wait, poll).await;
+    assert!(blocked.is_err(), "a lock written while the process runs is its own");
+    let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(long_ago).unwrap();
+    drop(super::advisory::lock_in(&ctx, &locks, &[target.as_path()], wait, poll).await.expect("the lock its dead holder left is reclaimed"));
+    assert!(!file.exists());
+}
 /// `edit` and `apply_patch` wait for another process holding the file's advisory lock.
 #[tokio::test]
 async fn edit_and_apply_patch_wait_for_the_advisory_lock_of_their_file() {
@@ -2121,6 +2314,28 @@ async fn read_reports_an_incomplete_glob_without_losing_the_readable_match() {
     assert!(text.contains("(no lines in range"), "{text}");
 }
 
+/// A folder that could not be read is told as that, not as a search that ran out of time.
+#[tokio::test]
+async fn a_walk_that_could_not_read_a_folder_does_not_blame_a_deadline() {
+    let (_dir, root) = small_dir();
+    let control = Arc::new(StatControl { missed_walk_entry: true, ..StatControl::default() });
+    let files = Arc::new(StatFails(Arc::new(MockFileService::default()), &[], &[], control));
+    let ctx = context_seeded(&root, files, vec![("found.txt".to_owned(), b"x\n".to_vec())]).await;
+    let (glob, find, list) = (GlobTool::new(), FindTool::new(), ListTool::new());
+    for (tool, args, first) in [
+        (&glob as &dyn Tool, serde_json::json!({ "pattern": "*.txt" }), "found.txt\n"),
+        (&glob, serde_json::json!({ "pattern": "*.zz" }), "(no files found) "),
+        (&find, serde_json::json!({ "query": "found" }), "found.txt\n"),
+        (&list, serde_json::json!({ "mode": "find", "name": "*.txt" }), "found.txt\t"),
+    ] {
+        let out = tool.call(&ctx, args.clone()).await.unwrap();
+        assert_eq!(out.meta.as_ref().unwrap()["complete"], false, "{args}");
+        let text = text_of(Ok(out)).1;
+        assert!(text.starts_with(first) && text.contains("1 folder(s) or file(s) could not be read (permission or I/O error)"), "{args}: {text}");
+        assert!(!text.contains("deadline") && !text.contains("timed out"), "{args}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn read_refuses_a_guarded_pattern_without_stating_or_expanding_it() {
     let (_dir, root) = small_dir();
@@ -2179,8 +2394,9 @@ async fn a_failed_tail_read_reports_the_error_without_reading_the_head() {
     assert!(!control.reads.as_ref().unwrap().lock().unwrap().iter().any(|p| p.as_path().ends_with("tail.txt")));
 }
 
+/// The file a whole-file write replaces is read once, for the form its text is kept in and, under review, for its content.
 #[tokio::test]
-async fn whole_file_write_reads_previous_contents_only_for_review() {
+async fn a_whole_file_write_reads_the_previous_contents_once() {
     let (_dir, root) = small_dir();
     let control = Arc::new(StatControl { reads: Some(std::sync::Mutex::default()), ..StatControl::default() });
     let files = Arc::new(StatFails(local_ctx_files(), &[], &[], control.clone()));
@@ -2190,12 +2406,13 @@ async fn whole_file_write_reads_previous_contents_only_for_review() {
     let first = write.call(&ctx, write_args("first\n")).await.unwrap();
     assert!(text_of(Ok(first)).1.contains("Updated "));
     let reads = control.reads.as_ref().unwrap();
-    assert!(reads.lock().unwrap().is_empty(), "without review the old content is not read");
+    let once = [AbsPath::new(root.as_path().join("a.txt")).unwrap()];
+    assert_eq!(std::mem::take(&mut *reads.lock().unwrap()), once);
     let review = Arc::new(FakeReview::default());
     ctx.review = Some(review.clone());
     let second = write.call(&ctx, write_args("second\n")).await.unwrap();
     assert_eq!(card_of(&second), Some("card:c"));
-    assert_eq!(reads.lock().unwrap().as_slice(), &[AbsPath::new(root.as_path().join("a.txt")).unwrap()]);
+    assert_eq!(*reads.lock().unwrap(), once);
     let calls = review.calls.lock().unwrap();
     let change = &calls[0].3[0];
     assert_eq!(change.before, mixdog_core_api::turn_review::ReviewContent::bytes(&b"first\n"[..]));
@@ -2203,6 +2420,128 @@ async fn whole_file_write_reads_previous_contents_only_for_review() {
     assert_eq!(std::fs::read(root.as_path().join("a.txt")).unwrap().as_slice(), b"second\n");
 }
 
+/// A whole-file write keeps the encoding, byte order mark and line endings of the file it replaces, as `op: "overwrite"`
+/// does; a new file and one that is not text take the content as given.
+#[tokio::test]
+async fn a_whole_file_write_keeps_the_encoding_and_line_endings_of_the_file() {
+    let utf16 = |text: &str| -> Vec<u8> { [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect() };
+    let marked = |text: &str| -> Vec<u8> { [0xef, 0xbb, 0xbf].into_iter().chain(text.bytes()).collect() };
+    let cases = [
+        ("bom.txt", Some(marked("one\r\ntwo\r\n")), "three\nfour\n", marked("three\r\nfour\r\n")),
+        ("marked.txt", Some(marked("one\n")), "\u{feff}two\n", marked("two\n")),
+        ("wide.txt", Some(utf16("one\r\ntwo\r\n")), "three\n", utf16("three\r\n")),
+        ("lf.txt", Some(b"one\n".to_vec()), "two\r\n", b"two\n".to_vec()),
+        ("bin.dat", Some(vec![0x41, 0x00, 0x42]), "text\n", b"text\n".to_vec()),
+        ("new.txt", None, "one\r\n", b"one\r\n".to_vec()),
+    ];
+    let (_dir, root) = small_dir();
+    let seeds = cases.iter().filter_map(|(name, before, ..)| Some(((*name).to_owned(), before.clone()?))).collect();
+    let ctx = context_seeded_local(&root, local_ctx_files(), seeds);
+    for (name, _, contents, after) in &cases {
+        let (failed, text) = text_of(WriteTool::new().call(&ctx, serde_json::json!({ "file_path": name, "contents": contents })).await);
+        assert!(!failed && text.ends_with(&format!("({} bytes)", after.len())), "{name}: {text}");
+        assert_eq!(&std::fs::read(root.as_path().join(name)).unwrap(), after, "{name}");
+    }
+}
+
+/// A whole-file overwrite, by `edit` or `write`, replaces the text this session saw: what was saved since stays until the
+/// session reads the file again. A file it never looked at, one it changed itself last and one saved with the same text are
+/// overwritten.
+#[tokio::test]
+async fn a_whole_file_overwrite_leaves_what_was_saved_since_the_session_saw_the_file() {
+    for by_edit in [true, false] {
+        let (_dir, root) = small_dir();
+        let ctx = context_seeded_local(&root, local_ctx_files(), vec![("a.txt".to_owned(), b"one\ntwo\n".to_vec())]);
+        let state = Arc::new(ReadState::new(None));
+        let read = ReadTool::new(None, None).with_state(state.clone());
+        let (edit, write) = (EditTool::new().with_state(state.clone()), WriteTool::new().with_state(state.clone()));
+        let patch = ApplyPatchTool::new().with_state(state);
+        let path = root.as_path().join("a.txt");
+        let (ctx, edit, write) = (&ctx, &edit, &write);
+        let over = |text: &'static str| async move {
+            text_of(if by_edit {
+                edit.call(ctx, serde_json::json!({ "file_path": "a.txt", "op": "overwrite", "new_string": text })).await
+            } else {
+                write.call(ctx, serde_json::json!({ "file_path": "a.txt", "contents": text })).await
+            })
+        };
+        let disk = || std::fs::read_to_string(&path).unwrap();
+        let (failed, text) = over("never read\n").await;
+        assert!(!failed && disk() == "never read\n", "by_edit={by_edit}: {text}");
+        let (failed, text) = over("one\ntwo\nthree\n").await;
+        assert!(!failed && disk() == "one\ntwo\nthree\n", "by_edit={by_edit}: {text}");
+        for window in [serde_json::json!({ "file_path": "a.txt" }), serde_json::json!({ "file_path": "a.txt", "offset": 1, "limit": 1 })] {
+            let (failed, text) = text_of(read.call(ctx, window.clone()).await);
+            assert!(!failed, "{text}");
+            std::fs::write(&path, "one\ntwo\nthree\nsaved by the user\n").unwrap();
+            let (failed, text) = over("mine\n").await;
+            assert!(failed && text.contains("read it again"), "by_edit={by_edit}: {text}");
+            assert_eq!(disk(), "one\ntwo\nthree\nsaved by the user\n", "by_edit={by_edit}");
+            let (failed, text) = text_of(read.call(ctx, window).await);
+            assert!(!failed, "{text}");
+            let (failed, text) = over("one\ntwo\n").await;
+            assert!(!failed && disk() == "one\ntwo\n", "by_edit={by_edit}: {text}");
+        }
+        let (failed, text) = text_of(edit.call(ctx, serde_json::json!({ "file_path": "a.txt", "old_string": "one", "new_string": "first" })).await);
+        assert!(!failed, "{text}");
+        let (failed, text) = over("one\ntwo\n").await;
+        assert!(!failed, "by_edit={by_edit}, after its own edit: {text}");
+        let sections = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+first\n*** End Patch";
+        let (failed, text) = text_of(patch.call(ctx, serde_json::json!({ "patch": sections })).await);
+        assert!(!failed, "{text}");
+        let (failed, text) = over("one\ntwo\n").await;
+        assert!(!failed, "by_edit={by_edit}, after its own patch: {text}");
+        let saved = std::fs::File::options().write(true).open(&path).unwrap();
+        saved.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        drop(saved);
+        let (failed, text) = over("last\n").await;
+        assert!(!failed && disk() == "last\n", "by_edit={by_edit}, saved with the same text: {text}");
+    }
+}
+
+/// A save the file's clock does not show, one of the same size within one of its ticks, is still not overwritten unread.
+#[tokio::test]
+async fn a_whole_file_overwrite_leaves_a_save_that_kept_the_identity_of_the_file() {
+    for by_edit in [true, false] {
+        let (_dir, root) = small_dir();
+        let ctx = context_seeded_local(&root, local_ctx_files(), vec![("a.txt".to_owned(), b"two\n".to_vec())]);
+        let path = AbsPath::new(root.as_path().join("a.txt")).unwrap();
+        let state = Arc::new(ReadState::new(None));
+        let stat = ctx.files.stat(ctx.io.interactive, path.clone()).await.unwrap();
+        // The session saw `one` under the very identity the file has now.
+        let seen = SnapshotMeta { content_hash: super::read::content_hash_of(b"one\n"), ..SnapshotMeta::new("read") };
+        state.record(Some(&ctx.thread_id.to_string()), &read_state_key(path.as_path()), FileVersion::of(&stat), seen);
+        let (failed, text) = text_of(if by_edit {
+            let args = serde_json::json!({ "file_path": "a.txt", "op": "overwrite", "new_string": "mine\n" });
+            EditTool::new().with_state(state).call(&ctx, args).await
+        } else {
+            WriteTool::new().with_state(state).call(&ctx, serde_json::json!({ "file_path": "a.txt", "contents": "mine\n" })).await
+        });
+        assert!(failed && text.contains("read it again"), "by_edit={by_edit}: {text}");
+        assert_eq!(std::fs::read(path.as_path()).unwrap().as_slice(), b"two\n", "by_edit={by_edit}");
+    }
+}
+
+/// `write` replaces the file it read and creates only a file that is not there: what another writer saved or created while the
+/// call ran stays.
+#[tokio::test]
+async fn a_whole_file_write_leaves_what_was_saved_while_it_ran() {
+    let (_dir, root) = small_dir();
+    let control = Arc::new(StatControl { change_after_read: std::sync::Mutex::new(Some(b"theirs\n".to_vec())), ..StatControl::default() });
+    let files = Arc::new(StatFails(local_ctx_files(), &[], &[], control));
+    let ctx = context_seeded_local(&root, files, vec![("a.txt".to_owned(), b"old\n".to_vec())]);
+    let (failed, text) = text_of(WriteTool::new().call(&ctx, serde_json::json!({ "file_path": "a.txt", "contents": "mine\n" })).await);
+    assert!(failed && text.contains("read it again"), "{text}");
+    assert_eq!(std::fs::read(root.as_path().join("a.txt")).unwrap().as_slice(), b"theirs\n");
+
+    let (_dir, root, ctx) = interfered_workspace(|root| std::fs::write(root.join("new.txt"), "theirs\n").unwrap(), false).await;
+    let (failed, text) = text_of(WriteTool::new().call(&ctx, serde_json::json!({ "file_path": "new.txt", "contents": "mine\n" })).await);
+    assert!(failed && text.contains("created concurrently"), "{text}");
+    assert_eq!(std::fs::read(root.as_path().join("new.txt")).unwrap().as_slice(), b"theirs\n");
+}
+
+/// A write over a file it could not read is refused, as `edit` refuses it: neither what the session saw of the file nor its
+/// encoding can be compared, and the review records no change.
 #[tokio::test]
 async fn a_write_over_a_file_it_could_not_read_is_never_recorded_as_an_addition() {
     let (_dir, root) = small_dir();
@@ -2212,10 +2551,10 @@ async fn a_write_over_a_file_it_could_not_read_is_never_recorded_as_an_addition(
     let mut ctx = context_seeded_local(&root, files, vec![("tail.txt".to_owned(), b"old\n".to_vec())]);
     let review = Arc::new(FakeReview::default());
     ctx.review = Some(review.clone());
-    WriteTool::new().call(&ctx, serde_json::json!({ "file_path": "tail.txt", "contents": "new\n" })).await.unwrap();
-    assert_eq!(std::fs::read(root.as_path().join("tail.txt")).unwrap().as_slice(), b"new\n");
-    let calls = review.calls.lock().unwrap();
-    assert!(matches!(calls[0].3[0].before, mixdog_core_api::turn_review::ReviewContent::Omitted { .. }), "{:?}", calls[0].3[0].before);
+    let (failed, text) = text_of(WriteTool::new().call(&ctx, serde_json::json!({ "file_path": "tail.txt", "contents": "new\n" })).await);
+    assert!(failed && text.contains("cannot read"), "{text}");
+    assert_eq!(std::fs::read(root.as_path().join("tail.txt")).unwrap().as_slice(), b"old\n");
+    assert!(review.calls.lock().unwrap().is_empty());
 }
 
 /// `edit`'s `op: "delete"` removes a text file and the review keeps its exact bytes; `op: "move"` moves the bytes
@@ -2749,7 +3088,7 @@ async fn a_scan_of_the_filesystem_root_skips_the_kernel_trees() {
         entries.into_iter().map(|e| super::common::display_under(e.path.as_path(), root.as_path())).collect::<Vec<_>>()
     };
     let walked = super::search::walk_entries_pruned(&ctx, &root, false, |_| true, super::search::root_scan_prunes(&root, true), None, None).await.unwrap();
-    assert!(walked.complete);
+    assert!(walked.end.complete());
     assert_eq!(listed(walked.entries), ["home/u/a.txt", "procfs.txt"]);
     let proc_root = AbsPath::new(root.as_path().join("proc")).unwrap();
     let walked =
@@ -2771,7 +3110,7 @@ async fn glob_and_find_see_files_past_fifty_thousand_entries() {
     let (_, find) = text_of(FindTool::new().call(&ctx, serde_json::json!({ "query": "last-one" })).await);
     assert_eq!(find, "zz/last-one.txt");
     let walked = super::search::walk_entries_pruned(&ctx, &root, false, |_| true, Vec::new(), Some(super::search::GLOB_ACCUM_CAP), None).await.unwrap();
-    assert!(walked.capped && walked.entries.len() == 50_000);
+    assert!(walked.end.capped && walked.entries.len() == 50_000);
 }
 /// find ranks with the matcher of Node's native search server (nucleo): an equal score is ordered by path,
 /// not by length, and every whitespace-separated fragment has to match the path.

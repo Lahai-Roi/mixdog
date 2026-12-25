@@ -26,6 +26,8 @@ pub struct WarmUsage {
     pub prompt_tokens: Option<f64>,
     /// A gateway's reported cost.
     pub cost_usd: Option<f64>,
+    /// The speed the warm's request asked for (`fast`), empty at standard speed: the tier it is billed at.
+    pub speed: &'static str,
 }
 
 /// A warm that ended in failure: the error's text, the provider's classified error when the wire

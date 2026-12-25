@@ -463,3 +463,9 @@
     gap: 0;
   }
 }
+
+.harness-stranded-draft {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}

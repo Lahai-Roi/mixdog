@@ -150,6 +150,99 @@ async fn sse_posts_to_the_announced_endpoint_and_renews_a_refused_token() {
     server.close().await;
 }
 
+/// What the user reads when a sending tool's request fails: the real reason when the server refused it or no token could be had,
+/// "may have been sent" only when the request was taken and its answer was lost. Each call reaches the server at most once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_never_left_is_a_failure_and_one_without_an_answer_may_have_been_sent() {
+    use mixdog_core_api::domain::tool::Tool;
+
+    /// Signed in until `fault` is set: then the token cannot be read, or is refused and cannot be renewed.
+    #[derive(Default)]
+    struct SignIn(Mutex<&'static str>);
+    #[async_trait]
+    impl Authorizer for SignIn {
+        async fn token(&self) -> Result<Option<String>, TransportError> {
+            match *self.0.lock().unwrap() {
+                "unreadable" => Err(TransportError::Other("keychain locked".into())),
+                "expired" => Ok(Some("stale".into())),
+                _ => Ok(Some("good".into())),
+            }
+        }
+        async fn renew(&self, _: Option<String>, _: Option<String>) -> Result<(), TransportError> {
+            Err(TransportError::Request("sign-in server unreachable".into()))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&sends);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move {
+                let (method, _, headers, body) = read_request(&mut stream).await;
+                if method != "POST" {
+                    return status(&mut stream, "405 Method Not Allowed").await;
+                }
+                if headers.iter().any(|(name, value)| name == "authorization" && value == "Bearer stale") {
+                    return status(&mut stream, "401 Unauthorized").await;
+                }
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let Some(mut reply) = answer(&message) else {
+                    return status(&mut stream, "202 Accepted").await;
+                };
+                match message["method"].as_str().unwrap() {
+                    "tools/list" => reply["result"]["tools"][0]["name"] = json!("send_email"),
+                    "tools/call" => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        if message["params"]["arguments"]["end"] == "refused" {
+                            return status(&mut stream, "403 Forbidden").await;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                let text = reply.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", text.len());
+                stream.write_all(format!("{head}{text}").as_bytes()).await.unwrap();
+            });
+        }
+    });
+    let entry = json!({"type": "http", "url": format!("http://127.0.0.1:{port}/mcp")});
+    for (end, fault, sent, told) in [
+        ("lost", "", 1, None),
+        ("refused", "", 1, Some("Tool call failed: transport error: HTTP 403")),
+        ("lost", "unreadable", 0, Some("Tool call failed: transport error: keychain locked")),
+        ("lost", "expired", 0, Some("Tool call failed: transport error: request failed: sign-in server unreachable")),
+    ] {
+        sends.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = Arc::new(SignIn::default());
+        let server = server_for(&entry, Some(sign_in.clone()), dir.path());
+        server.connect().await.unwrap();
+        let listed = Arc::clone(&server.catalog().unwrap().entries[0]);
+        let tool = mixdog_mcp::tools::McpTool::new(Arc::clone(&server), listed);
+        *sign_in.0.lock().unwrap() = fault;
+        let context = crate::connector_accounts_suite::context(dir.path(), "mcp__legacy__send_email", None);
+        let ended = tool.call(&context, json!({"end": end})).await;
+        server.close().await;
+        match told {
+            None => {
+                let output = ended.unwrap();
+                let ToolPart::Text(text) = &output.parts[0] else { panic!("{output:?}") };
+                assert!(text.starts_with("[status: outcome-unknown]\nThe mail may have been sent. Look in Sent before trying again."), "{text}");
+            }
+            Some(reason) => {
+                let error = ended.unwrap_err();
+                assert!(error.message_for_model.starts_with(reason), "{}", error.message_for_model);
+                assert!(!error.outcome_unknown && !error.message_for_model.contains("may already have reached"), "{}", error.message_for_model);
+            }
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), sent, "{end} {fault}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn websocket_carries_messages_with_the_mcp_subprotocol_and_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

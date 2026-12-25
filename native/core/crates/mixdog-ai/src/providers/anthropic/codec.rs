@@ -250,7 +250,7 @@ impl WireCodec for AnthropicCodec {
 
     /// The request a conversation's first send puts on the wire: its thread create form when it threads.
     fn encode(&self, request: &ModelRequest) -> Result<WireRequest, ProviderError> {
-        let mut built = self.encode_plain_map(request)?;
+        let mut built = self.encode_plain_map_with_prefix(request, false)?;
         if self.thread_scope(request).is_some() {
             let current = header_beta_names(&built.headers);
             if let Some(betas) = threads::create_form_map(&mut built.map, &current) {
@@ -309,6 +309,7 @@ pub(crate) fn vertex_body(
         custom_reasoning: None,
         custom_endpoint: false,
         message_slots: std::env::var("ANTHROPIC_MSG_SLOTS").ok(),
+        compute_prefix: false,
     };
     let built = build_body_map(&cfg, &sent)?;
     Ok((built.map, built.betas.tool_search))
@@ -339,7 +340,7 @@ pub(super) fn beta_names(wire: &WireRequest) -> Vec<String> {
 pub(super) struct Plain {
     pub wire: WireRequest,
     /// The body's prefix fingerprint, recorded when the request is sent.
-    pub prefix: super::prefix_trace::Fingerprint,
+    pub prefix: Option<super::prefix_trace::Fingerprint>,
     /// The body's cache layout, for a request whose transcript a cache owner judges.
     pub manifest: Option<std::sync::Arc<mixdog_core_api::domain::cache_tail::WireManifest>>,
     /// The full unthreaded body until [`Self::write`] puts it on the wire; `None` for a body that is there already.
@@ -369,7 +370,7 @@ pub(super) struct PlainMap {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub map: Map<String, Value>,
-    pub prefix: super::prefix_trace::Fingerprint,
+    pub prefix: Option<super::prefix_trace::Fingerprint>,
     pub known_tools: HashSet<String>,
     pub speed: &'static str,
 }
@@ -413,7 +414,7 @@ impl AnthropicCodec {
 
     fn relays_display_updates(&self, request: &ModelRequest) -> bool {
         let inputs = self.request_inputs(request);
-        super::body::relays_display_updates(&self.body_config(&inputs, None), request)
+        super::body::relays_display_updates(&self.body_config(&inputs, None, false), request)
     }
 
     fn request_inputs(&self, request: &ModelRequest) -> RequestInputs {
@@ -426,7 +427,7 @@ impl AnthropicCodec {
         }
     }
 
-    fn body_config<'a>(&'a self, inputs: &'a RequestInputs, message_slots: Option<String>) -> BodyConfig<'a> {
+    fn body_config<'a>(&'a self, inputs: &'a RequestInputs, message_slots: Option<String>, compute_prefix: bool) -> BodyConfig<'a> {
         BodyConfig {
             gateway_effort: inputs.gateway_effort.as_deref(),
             custom_reasoning: inputs.custom_reasoning.as_ref(),
@@ -442,6 +443,7 @@ impl AnthropicCodec {
             beta_headers: !self.config.disable_beta_headers,
             fast_mode: &self.config.fast_mode,
             message_slots,
+            compute_prefix,
         }
     }
 
@@ -451,9 +453,9 @@ impl AnthropicCodec {
 
     /// The full request map before JSON serialization, unthreaded.
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-    pub(super) fn encode_plain_map(&self, request: &ModelRequest) -> Result<PlainMap, ProviderError> {
+    pub(super) fn encode_plain_map_with_prefix(&self, request: &ModelRequest, compute_prefix: bool) -> Result<PlainMap, ProviderError> {
         let inputs = self.request_inputs(request);
-        let built = build_body_map(&self.body_config(&inputs, std::env::var("ANTHROPIC_MSG_SLOTS").ok()), request)?;
+        let built = build_body_map(&self.body_config(&inputs, std::env::var("ANTHROPIC_MSG_SLOTS").ok(), compute_prefix), request)?;
         Ok(PlainMap {
             url: self.config.messages_url(),
             headers: self.request_headers(self.beta_for(built.betas)),
@@ -466,9 +468,9 @@ impl AnthropicCodec {
 
     /// The full request, unthreaded: what Node's request builder makes and a cache warm sends.
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
-    pub(super) fn encode_plain(&self, request: &ModelRequest) -> Result<Plain, ProviderError> {
+    pub(super) fn encode_plain_with_prefix(&self, request: &ModelRequest, compute_prefix: bool) -> Result<Plain, ProviderError> {
         let inputs = self.request_inputs(request);
-        let built = build_body(&self.body_config(&inputs, std::env::var("ANTHROPIC_MSG_SLOTS").ok()), request)?;
+        let built = build_body(&self.body_config(&inputs, std::env::var("ANTHROPIC_MSG_SLOTS").ok(), compute_prefix), request)?;
         Ok(Plain {
             wire: WireRequest {
                 transport: TransportKind::Http1,
@@ -483,6 +485,18 @@ impl AnthropicCodec {
             known_tools: built.known_tools,
             speed: built.speed,
         })
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
+    pub(super) fn encode_plain_map(&self, request: &ModelRequest) -> Result<PlainMap, ProviderError> {
+        self.encode_plain_map_with_prefix(request, true)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
+    pub(super) fn encode_plain(&self, request: &ModelRequest) -> Result<Plain, ProviderError> {
+        self.encode_plain_with_prefix(request, true)
     }
 
     fn request_headers(&self, beta: String) -> Vec<(String, String)> {

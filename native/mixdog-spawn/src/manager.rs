@@ -99,6 +99,14 @@ pub trait OutputFilter: Send {
     fn admitted(&mut self) -> bool {
         false
     }
+    /// Zero-copy path: borrows `bytes` unchanged when the filter leaves them untouched; paired with `admitted_bytes`.
+    fn filter_cow<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        std::borrow::Cow::Owned(self.filter(bytes))
+    }
+    /// Counterpart to `filter_cow`, receiving the admitted slice so the filter need not duplicate it.
+    fn admitted_bytes(&mut self, _bytes: &[u8]) -> bool {
+        self.admitted()
+    }
 }
 
 /// Runs on the process's waiter thread once the root has ended and its output pipes are finished
@@ -381,9 +389,17 @@ impl InputQueue {
 pub struct HungUp(Arc<Proc>);
 
 impl HungUp {
-    /// Ends this process's tree; `AlreadyExited` once its exit is final.
+    /// Ends this process; `AlreadyExited` once its exit is final. On Windows what it started is left alone: its console's processes got the
+    /// same close, and a program with a window of its own (an editor with unsaved work) outlives the shell it was started from.
     pub fn kill(&self) -> Result<(), ProcessError> {
-        self.0.kill(KillReason::Requested)
+        #[cfg(windows)]
+        {
+            self.0.kill_root(KillReason::Requested)
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.kill(KillReason::Requested)
+        }
     }
 }
 
@@ -453,6 +469,23 @@ impl Proc {
         crate::testing::kill_window();
         // A stalled consumer must not keep a killed process's reader from reaching the end; the
         // one that holds the reader reads to the exit, and takes the rest of its output first.
+        self.feed.release_reader();
+        Ok(())
+    }
+
+    /// Ends the root process alone, under the same rule as [`Self::kill`]: accepted only before the exit is final.
+    #[cfg(windows)]
+    fn kill_root(&self, reason: KillReason) -> Result<(), ProcessError> {
+        let mut life = self.life();
+        if life.finalized {
+            return Err(ProcessError::AlreadyExited);
+        }
+        life.killed.get_or_insert(reason);
+        if let Some(root) = &life.win_root {
+            // A root that ended meanwhile refuses it: its exit is already on its way.
+            let _ = root.terminate(crate::contain::KILL_EXIT_CODE);
+        }
+        drop(life);
         self.feed.release_reader();
         Ok(())
     }
@@ -590,6 +623,9 @@ struct OwnedProc {
     proc: Weak<Proc>,
     containment: Arc<Containment>,
     done: watch::Receiver<Option<bool>>,
+    /// A terminal tab's: what the user started from its shell is theirs, and outlives the reuse of the tab's id.
+    #[cfg(windows)]
+    of_terminal: bool,
 }
 
 #[derive(Default)]
@@ -671,7 +707,9 @@ impl Inner {
                 owned.handle = None;
                 // End the previous Windows job on handle reuse while keeping the handle to confirm its exit.
                 #[cfg(windows)]
-                owned.containment.kill();
+                if !owned.of_terminal {
+                    owned.containment.kill();
+                }
             }
         }
         table.slots.insert(handle.clone(), Slot::Reserved);
@@ -1110,8 +1148,8 @@ fn finish_filter(feed: &Weak<Feed>, stream: OutputStream, filter: &mut Option<Bo
 fn deliver_output(feed: &Weak<Feed>, stream: OutputStream, bytes: &[u8], filter: &mut Option<Box<dyn OutputFilter>>) {
     let Some(feed) = feed.upgrade() else { return };
     if let Some(filter) = filter.as_mut() {
-        let bytes = filter.filter(bytes);
-        feed.admit(stream, &bytes, || filter.admitted());
+        let filtered = filter.filter_cow(bytes);
+        feed.admit(stream, &filtered, || filter.admitted_bytes(&filtered));
     } else {
         feed.push_output(stream, bytes);
     }
@@ -1325,7 +1363,14 @@ fn launch_process(
     let stopping = {
         let mut table = inner.table();
         table.incomplete_coverage |= !proc.containment.covers_all_descendants();
-        table.owned.push(OwnedProc { handle: None, proc: Arc::downgrade(&proc), containment: Arc::clone(&proc.containment), done: proc.done.subscribe() });
+        table.owned.push(OwnedProc {
+            handle: None,
+            proc: Arc::downgrade(&proc),
+            containment: Arc::clone(&proc.containment),
+            done: proc.done.subscribe(),
+            #[cfg(windows)]
+            of_terminal: matches!(request.owner, ProcessOwner::TerminalTab { .. }),
+        });
         table.stopping
     };
     if stopping {
@@ -1861,6 +1906,36 @@ impl LocalProcessManager {
         Ok(self.inner.lookup(handle)?.info())
     }
 
+    /// The programs started from terminal tabs, closed ones included, that a shutdown would end: the file names of their images without
+    /// `.exe`, each once. A tab's own shell is one of them while `busy` says of its handle that it may be at work itself, for what a shell
+    /// runs without a process of its own (a script, a loop, everything inside WSL). `None` when there are some and none could be read. Only a
+    /// Windows job names its processes; elsewhere the list is empty.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub fn terminal_programs(&self, busy: impl Fn(&ProcessHandle) -> bool) -> Option<Vec<String>> {
+        #[cfg(windows)]
+        {
+            let own = |owned: &OwnedProc| (Arc::clone(&owned.containment), owned.proc.upgrade(), owned.handle.clone());
+            let trees: Vec<_> = self.inner.table().owned.iter().filter(|owned| owned.of_terminal).map(own).collect();
+            let mut listed: Vec<String> = Vec::new();
+            let mut all_read = true;
+            for (tree, root, handle) in trees {
+                let shell = root.filter(|root| !root.root_ended()).map(|root| root.pid);
+                let (programs, all) = tree.programs();
+                all_read &= all;
+                for name in programs_at_work(programs, shell, || handle.is_some_and(|handle| busy(&handle))) {
+                    if !listed.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+                        listed.push(name);
+                    }
+                }
+            }
+            (all_read || !listed.is_empty()).then_some(listed)
+        }
+        #[cfg(not(windows))]
+        {
+            Some(Vec::new())
+        }
+    }
+
     /// Processes admitted and not yet exited.
     pub fn live(&self) -> u32 {
         self.inner.live.load(Ordering::Acquire)
@@ -2034,6 +2109,96 @@ impl ProcessManager for LocalProcessManager {
 
     fn lower_priority(&self, handle: &ProcessHandle) -> Result<(), ProcessError> {
         self.inner.lookup(handle)?.lower_priority()
+    }
+}
+
+/// Whether `launcher` is no shell itself but starts one, at `program`: Git's `bin\bash.exe` that of its `usr\bin`, the system's `wsl.exe` the
+/// installed WSL's, a Scoop shim the program of its name.
+#[cfg(windows)]
+fn launches(launcher: &str, program: &str) -> bool {
+    let (launcher, program) = (launcher.to_ascii_lowercase(), program.to_ascii_lowercase());
+    if let Some(git) = launcher.strip_suffix(r"\bin\bash.exe") {
+        return program.strip_prefix(git) == Some(r"\usr\bin\bash.exe");
+    }
+    if launcher.ends_with(r"\system32\wsl.exe") {
+        return program.ends_with(r"\wsl\wsl.exe");
+    }
+    let name = |path: &str| path.rsplit('\\').next().map(str::to_owned);
+    launcher.contains(r"\scoop\shims\") && launcher != program && name(&launcher) == name(&program)
+}
+
+/// The names of what runs in one tab's tree (`programs`, the oldest first) besides its idle `shell` (its pid, while it runs) and the
+/// consoles' hosts. Shells are named only where nothing else is: a program's launcher (`npm`'s cmd) says nothing beside it.
+#[cfg(windows)]
+fn programs_at_work(mut programs: Vec<crate::console_hosts::Program>, shell: Option<u32>, busy: impl FnOnce() -> bool) -> Vec<String> {
+    /// What Windows starts beside a console or a WSL shell.
+    const HOSTS: [&str; 3] = ["wslhost", "conhost", "openconsole"];
+    const SHELLS: [&str; 9] = ["powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish", "nu", "wsl"];
+    let one_of = |names: &[&str], name: &str| names.iter().any(|known| name.eq_ignore_ascii_case(known));
+    programs.retain(|program| !one_of(&HOSTS, program.name()));
+    if let Some(at) = programs.iter().position(|program| Some(program.pid) == shell) {
+        let shell = programs.remove(at);
+        // Started by the launcher before anything the user runs in it.
+        if let Some(at) = programs.iter().position(|program| launches(&shell.path, &program.path)) {
+            programs.remove(at);
+        }
+        if programs.is_empty() && busy() {
+            programs.push(shell);
+        }
+    }
+    if programs.iter().any(|program| !one_of(&SHELLS, program.name())) {
+        programs.retain(|program| !one_of(&SHELLS, program.name()));
+    }
+    programs.iter().map(|program| program.name().to_owned()).collect()
+}
+
+#[cfg(all(test, windows))]
+mod terminal_programs {
+    use super::programs_at_work;
+    use crate::console_hosts::Program;
+
+    /// What a tree of `paths` (the first is the tab's shell, `closed`: it has ended) counts as running.
+    fn at_work(paths: &[&str], closed: bool, busy: bool) -> Vec<String> {
+        let programs = paths.iter().enumerate().map(|(at, path)| Program { pid: at as u32 + 1, started: at as u64, path: (*path).to_owned() }).collect();
+        programs_at_work(programs, (!closed).then_some(1), || busy)
+    }
+
+    const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    const CONHOST: &str = r"C:\Windows\System32\conhost.exe";
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+    const NODE: &str = r"C:\Program Files\nodejs\node.exe";
+    const GIT: [&str; 2] = [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"];
+
+    #[test]
+    fn only_an_idle_shell_is_none() {
+        assert_eq!(at_work(&[POWERSHELL, CONHOST], false, false), Vec::<String>::new());
+        assert_eq!(at_work(&[POWERSHELL, CONHOST], false, true), ["powershell"], "a script the shell runs itself");
+        assert_eq!(at_work(&[POWERSHELL, CONHOST, POWERSHELL], false, false), ["powershell"], "a script in a shell of its own");
+        assert_eq!(at_work(&[CONHOST, CMD], true, false), ["cmd"], "started from a shell that is gone");
+    }
+
+    #[test]
+    fn a_shell_proper_started_by_its_launcher_is_as_idle_as_the_launcher() {
+        const WSL: [&str; 3] = [r"C:\Windows\System32\wsl.exe", r"C:\Program Files\WSL\wsl.exe", r"C:\Program Files\WSL\wslhost.exe"];
+        const SCOOP: [&str; 2] = [r"C:\Users\u\scoop\shims\pwsh.exe", r"C:\Users\u\scoop\apps\pwsh\current\pwsh.exe"];
+        for tree in [&GIT[..], &WSL[..], &SCOOP[..]] {
+            assert_eq!(at_work(tree, false, false), Vec::<String>::new());
+            assert_eq!(at_work(tree, false, true).len(), 1);
+        }
+        assert_eq!(at_work(&[GIT[0], GIT[1], GIT[1]], false, false), ["bash"], "a script left running in the background");
+    }
+
+    #[test]
+    fn a_script_run_by_another_installation_of_the_shell_counts() {
+        const PWSH: [&str; 2] = [r"C:\Program Files\PowerShell\7\pwsh.exe", r"D:\tools\PowerShell-7.6\pwsh.exe"];
+        assert_eq!(at_work(&[PWSH[0], CONHOST, PWSH[1]], false, false), ["pwsh"]);
+        assert_eq!(at_work(&[GIT[1], r"D:\msys64\usr\bin\bash.exe"], false, false), ["bash"]);
+        assert_eq!(at_work(&[GIT[0], GIT[1], r"D:\msys64\usr\bin\bash.exe"], false, false), ["bash"], "beside a launcher's own shell");
+    }
+
+    #[test]
+    fn a_program_is_named_without_the_shells_that_started_it() {
+        assert_eq!(at_work(&[POWERSHELL, CMD, NODE], false, true), ["node"]);
     }
 }
 

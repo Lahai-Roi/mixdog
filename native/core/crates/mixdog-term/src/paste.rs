@@ -298,6 +298,7 @@ pub fn split_pasted_image_path_candidates(text: &str, platform: Platform) -> Vec
         for (at, c) in line.char_indices() {
             if c == ' ' && path_starts_at(&line[at + 1..]) {
                 chunks.push(&line[chunk_start..at]);
+                chunks.push(" ");
                 chunk_start = at + 1;
             }
         }
@@ -526,7 +527,17 @@ mod tests {
         let texts: Vec<(&str, bool)> = parts.iter().map(|part| (part.text.as_str(), part.image_path)).collect();
         assert_eq!(
             texts,
-            vec![("/a/one.png", true), ("~/two.JPG", true), ("C:\\three.gif", true), ("\n", false), ("note", false), ("file:///x/four.webp  x", false),]
+            vec![
+                ("/a/one.png", true),
+                (" ", false),
+                ("~/two.JPG", true),
+                (" ", false),
+                ("C:\\three.gif", true),
+                ("\n", false),
+                ("note", false),
+                (" ", false),
+                ("file:///x/four.webp  x", false),
+            ]
         );
     }
 

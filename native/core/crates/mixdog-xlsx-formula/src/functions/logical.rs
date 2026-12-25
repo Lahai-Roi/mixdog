@@ -18,7 +18,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 use super::information::is_error;
-use crate::coerce::{flatten, is_truthy, js_strict_equals};
+use crate::coerce::{beside, flatten, is_truthy, js_strict_equals};
 use crate::{ErrorValue as E, Failure, Table, Value};
 fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).cloned().unwrap_or(Value::Undefined)
@@ -103,7 +103,7 @@ pub fn switch(a: &[Value]) -> Result<Value, Failure> {
         return Ok(Value::Error(E::Value));
     };
     for pair in a[1..].as_chunks::<2>().0 {
-        if js_strict_equals(target, &pair[0]) {
+        if js_strict_equals(&beside(target, &pair[0]), &beside(&pair[0], target)) {
             return Ok(pair[1].clone());
         }
     }

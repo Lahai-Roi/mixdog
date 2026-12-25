@@ -93,6 +93,16 @@ impl SessionActor {
                     if error.data.get("failureReason").and_then(Value::as_str)
                         == Some(mixdog_agent::agent_tool::flow::worker_turns::COMPACT_FAILED_FAILURE)
             ),
+            // As the caller of an agent's own turn hears it (`SessionTurns::turn`): the text leaves the session for its owner.
+            error: match &outcome {
+                RunOutcome::Completed(_) => None,
+                RunOutcome::Interrupted => Some(super::super::failure_record::TURN_INTERRUPTED.to_owned()),
+                RunOutcome::Failed(error) => {
+                    let route = super::super::failure_record::Route { provider: &slot.provider, model: "" };
+                    let text = super::super::failure_record::task_failure_text(error, &route);
+                    Some(self.deps.sensitive.redact_text(&self.id, &text)).filter(|text| !text.is_empty())
+                }
+            },
             queued: self.queue_starts_unasked(),
             submissions: slot.work.submissions.clone(),
         };
@@ -107,6 +117,8 @@ impl SessionActor {
         for done in slot.joined {
             self.agent_done.push((done, outcome.clone()));
         }
+        // Read while the turn still names the task it ran for: the endings below let go of that.
+        let unwatched = self.unwatched_sends(&turn, &slot.sends);
         // The worker row's final status lands while the run still reads live: no listing sees the run gone and the row running.
         for listener in self.cell.turn_listeners() {
             listener.turn_ending(&turn_outcome);
@@ -264,9 +276,13 @@ impl SessionActor {
         // A wait on the person the run ended in (its requests were just taken) closes with it.
         let ended_at = self.deps.clock.now_ms();
         slot.paused.close(ended_at);
-        for (_, hold) in slot.sends {
-            hold.end_at(u64::try_from(ended_at).unwrap_or_default());
+        let ended = u64::try_from(ended_at).unwrap_or_default();
+        let (reported, over): (Vec<_>, Vec<_>) =
+            slot.sends.into_iter().map(|(_, hold)| hold).partition(|hold| unwatched.iter().any(|(send, tells)| *tells && send.task_id == hold.task_id()));
+        for hold in over {
+            hold.end_at(ended);
         }
+        self.report_unwatched(unwatched, reported, &turn_outcome, ended);
         let turn_loop = self.close_loop(&turn, ended_at);
         match error {
             Some(error) => {

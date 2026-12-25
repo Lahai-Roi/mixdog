@@ -18,11 +18,22 @@ pub const CLEANUP_PREFIX: &str = "MIXDOG_OFFICE_CLEANUP ";
 pub struct Emitter {
     out: Box<dyn Write>,
     err: Box<dyn Write>,
+    created: Option<String>,
 }
 
 impl Emitter {
     pub fn new(out: Box<dyn Write>, err: Box<dyn Write>) -> Self {
-        Self { out, err }
+        Self { out, err, created: None }
+    }
+
+    /// Notes the fingerprint of the file Office has just saved as a new document, for the answer of an open that fails after it.
+    pub fn note_created(&mut self, file: Option<String>) {
+        self.created = file;
+    }
+
+    /// What was noted since the last answer.
+    pub fn take_created(&mut self) -> Option<String> {
+        self.created.take()
     }
 
     /// The process's stdout and stderr.

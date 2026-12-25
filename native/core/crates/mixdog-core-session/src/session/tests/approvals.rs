@@ -252,7 +252,7 @@ async fn a_deleted_session_refuses_what_a_call_let_go_of_still_asks() {
     let (_mark, mark) = tokio::sync::oneshot::channel();
     let (marked, _) = tokio::sync::oneshot::channel();
     let abort = mixdog_agent::cancel::Abort::close_session(asked.handle.id.as_str(), "test-delete");
-    let delete = super::super::control::Ctl::Delete { abort, idle: false, guard: None, closed, mark, marked };
+    let delete = super::super::control::Ctl::Delete { abort, spare: super::super::control::Spare::Nothing, guard: None, closed, mark, marked };
     assert!(asked.handle.cell.ctl_tx.try_send(delete).is_ok(), "the control lane takes the delete");
     let resolution = eventually_on!(&[&asked.handle.cell.stepped], || asked.resolved.lock().unwrap().clone()).await;
     assert!(matches!(resolution, ApprovalResolution::Interrupted { .. }), "{resolution:?}");

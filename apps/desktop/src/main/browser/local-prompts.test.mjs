@@ -8,6 +8,7 @@ import { createRefUpload } from './ref-upload.ts';
 /** A state view over one record, as the record's own page sees it. */
 const recordState = (record) => ({
   for: () => record,
+  personActed() {},
   blockingDialog: (guest) => (record.pendingDialog ? { owner: guest, dialog: record.pendingDialog } : null),
   invalidateInteraction() {},
 });
@@ -39,7 +40,11 @@ function chooserPage({ files = [fileURLToPath(import.meta.url)], chooser = {}, o
     chooseFiles: async () => ({ canceled: false, filePaths: files }),
   });
   const choose = (extra = {}) =>
-    prompts.answer(page, { type: 'choose-files', requestId: prompts.describe(page).fileChooser.id, ...extra }, () => {});
+    prompts.answer(
+      page,
+      { type: 'choose-files', requestId: prompts.describe(page).fileChooser.id, ...extra },
+      () => {}
+    );
   return { state, page, attached, choose };
 }
 
@@ -255,6 +260,7 @@ test("a renderer peer's dialog is shown and answered from a page of the session 
   const answeredAt = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now: answeredAt });
   const same = sharedRenderer('s1', 's1');
+  same.state.agentActs(same.opener);
   const shown = same.service.describe(same.popup);
   assert.deepEqual(shown.dialog, {
     id: shown.dialog.id,
@@ -270,6 +276,7 @@ test("a renderer peer's dialog is shown and answered from a page of the session 
   );
   // The page resumes as the person's: a window it opens next is theirs to see.
   assert.deepEqual(same.answered, [['opener', true, 'Bo', 'person']], 'the answer reaches the dialog page');
+  assert.equal(same.state.for(same.opener).agentAction, undefined, 'and a file it downloads next is theirs');
   assert.equal(same.state.for(same.opener).personDialogAnswerAt, answeredAt, 'stamped with the answer instant');
   assert.equal(same.service.describe(same.popup).dialog, undefined, 'answered');
 });

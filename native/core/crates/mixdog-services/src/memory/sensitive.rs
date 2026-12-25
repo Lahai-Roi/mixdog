@@ -29,11 +29,16 @@ const SEARCH_RULE: &str = include_str!("../../../../../../src/runtime/shared/sec
 /// place in text is as unlikely as guessing it (about 2^-20); a shorter value (one box of a code, a PIN, a short field) is
 /// spelled by ordinary text, and searching for it rewrites words, refs, line ranges and numbers.
 pub fn searchable(value: &str) -> bool {
+    value.chars().count() >= search_floor()
+}
+
+/// The rule's number of Unicode code points.
+pub fn search_floor() -> usize {
     static FLOOR: LazyLock<usize> = LazyLock::new(|| {
         let rule: Value = serde_json::from_str(SEARCH_RULE).expect("the search rule is JSON");
         rule["minCodePoints"].as_u64().and_then(|floor| usize::try_from(floor).ok()).expect("the search rule names its floor")
     });
-    value.chars().count() >= *FLOOR
+    *FLOOR
 }
 
 #[derive(Default)]

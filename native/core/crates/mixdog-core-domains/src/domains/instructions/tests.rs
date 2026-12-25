@@ -537,6 +537,42 @@ async fn a_refused_change_writes_and_archives_nothing() {
     assert!(rig.archived().is_empty(), "{:?}", rig.archived());
 }
 
+/// The id of an archived preset is not given again: conversations still run on it. The list names it for the editor.
+#[tokio::test]
+async fn an_archived_presets_id_is_not_given_again() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "preset-1", "cloneFrom": "freedog", "label": "하나" })).await.unwrap();
+    rig.reset("harness", "preset-1", None).await.unwrap();
+    let again = rig.save(json!({ "group": "harness", "id": "preset-1", "cloneFrom": "freedog", "label": "둘" })).await.unwrap_err();
+    assert_eq!(code_of(again), "INSTRUCTION_FILE_CONFLICT");
+    assert!(!rig.data.path().join("harness/presets/preset-1").exists());
+    let listed = rig.call("instructions/listInstructionFiles", json!({ "group": "harness" })).await.unwrap();
+    assert_eq!(listed[0]["archivedIds"], json!(["preset-1"]));
+    assert!(rig.save(json!({ "group": "harness", "id": "preset-2", "cloneFrom": "freedog" })).await.is_ok());
+    assert!(rig.save(json!({ "group": "harness", "id": "aux", "cloneFrom": "freedog" })).await.is_err(), "a device name cannot be exported");
+}
+
+/// A rule the preset switched off and an update took away leaves the preset usable and editable, and is named; a change
+/// that adds an id naming no rule is refused.
+#[tokio::test]
+async fn a_switched_off_rule_an_update_took_away_leaves_the_preset_editable() {
+    let mut rig = rig().await;
+    rig.save(json!({ "group": "harness", "id": "lite", "cloneFrom": "freedog" })).await.unwrap();
+    let file = rig.data.path().join("harness/presets/lite/preset.json");
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    raw["rules"]["disabled"] = json!(["shared/99-gone"]);
+    std::fs::write(&file, raw.to_string()).unwrap();
+    let item = rig.get("harness", "lite").await.unwrap();
+    assert!(item.get("problem").is_none(), "{item}");
+    assert_eq!(item["unknownDisabled"], json!(["shared/99-gone"]));
+    rig.save(json!({ "group": "rule", "id": "lite/shared/00-core", "body": "Lite core." })).await.unwrap();
+    rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/99-gone", "shared/00-core"] } } })).await.unwrap();
+    let typo = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": ["shared/98-typo"] } } })).await.unwrap_err();
+    assert_eq!(code_of(typo), "HARNESS_INVARIANT");
+    let repaired = rig.save(json!({ "group": "harness", "id": "lite", "preset": { "rules": { "disabled": [] } } })).await.unwrap();
+    assert!(repaired.get("unknownDisabled").is_none(), "{repaired}");
+}
+
 /// A section the preset does not hold starts from what it inherits: a partial `appliesTo` keeps the inherited roles and
 /// a `disabled` list keeps the inherited mode. A document with a byte-order mark is patched like any other.
 #[tokio::test]

@@ -791,11 +791,23 @@ pub(super) fn remove_staged_present_guarded(
     Ok(())
 }
 
+/// What reconciliation found of one incomplete `RecoveryIntentPath`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IntentPathOnDisk {
+    /// Proven to have landed before the interruption.
+    Landed,
+    /// Not landed, and nothing of it is missing from its place.
+    NotLanded,
+    /// Its place cannot be read now, or the version moved aside is still beside it: its journal row goes on naming that.
+    Unsettled,
+}
+
 /// Crash-reconciliation action for one incomplete `RecoveryIntentPath` on disk:
 /// - Never overwrites an unexplained live file or user file created during restart.
 /// - Restores a displaced file back to `rel_path` via no-replace rename if the crash happened
 ///   between displacement and placement and `rel_path` is still absent.
-/// - Unlinks leftover stage/disp files ONLY after proving they hold our exact staged/displaced bytes.
+/// - Unlinks leftover stage/disp files ONLY after proving they hold our exact staged/displaced bytes, and the version
+///   moved aside only once the change that replaced it landed.
 /// - Credits `CreateAbsent` / `ReplacePresent` as completed ONLY when `live` matches BOTH
 ///   `stage_file_id` AND `expected_after` (never crediting a user's recreated file with identical bytes).
 #[allow(clippy::too_many_arguments)]
@@ -807,26 +819,36 @@ pub(super) fn reconcile_intent_path_on_disk(
     stage_name: Option<&str>,
     disp_name: Option<&str>,
     stage_file_id: Option<OsFileId>,
-    has_reapply_backup: bool,
     max_file_bytes: u64,
-) -> bool {
+) -> IntentPathOnDisk {
+    let landed = |landed: bool| if landed { IntentPathOnDisk::Landed } else { IntentPathOnDisk::NotLanded };
     let Ok(comps) = validate_native_rel_path(rel_path) else {
-        return false;
+        return IntentPathOnDisk::NotLanded;
     };
     let (parents, leaf) = (&comps[..comps.len() - 1], &comps[comps.len() - 1]);
     let mut created = Vec::new();
     let parent_dir = match walk_parents_checked(root, parents, false, &mut created) {
         Ok(Some(parent)) => parent,
-        Ok(None) => return expected_before.is_some() && expected_after.is_none(),
-        Err(_) => return false,
+        Ok(None) => return landed(expected_before.is_some() && expected_after.is_none()),
+        Err(_) => return IntentPathOnDisk::Unsettled,
     };
 
     let live_before = inspect_live_meta(root, rel_path, max_file_bytes);
+    if matches!(live_before, LiveInspectMeta::Unreadable(_) | LiveInspectMeta::SharingViolation(_)) {
+        return IntentPathOnDisk::Unsettled;
+    }
     let live_matches_staged_after = match (expected_after, stage_file_id, &live_before) {
         (Some((exp_sha, exp_sz)), Some(sfid), LiveInspectMeta::RegularFile { sha256, size, file_id: Some(lfid), .. }) => {
             *lfid == sfid && sha256 == exp_sha && *size == exp_sz
         }
         _ => false,
+    };
+
+    let holds_before = |name: &str| {
+        expected_before.is_some_and(|(bef_sha, bef_sz, _)| {
+            hash_regular_nofollow_streaming(&to_long_path(&parent_dir.join(name)), max_file_bytes.max(bef_sz))
+                .is_ok_and(|(sha, _, sz, _, _)| sha == bef_sha && sz == bef_sz)
+        })
     };
 
     // 1. Handle leftover displacement sibling (Windows crash between displace and place, or after
@@ -835,10 +857,7 @@ pub(super) fn reconcile_intent_path_on_disk(
     if let Some(dname) = disp_name
         && let Some((bef_sha, bef_sz, bef_mode)) = expected_before
     {
-        let disp_long = to_long_path(&parent_dir.join(dname));
-        let disp_is_ours =
-            hash_regular_nofollow_streaming(&disp_long, max_file_bytes.max(bef_sz)).ok().is_some_and(|(sha, _, sz, _, _)| sha == bef_sha && sz == bef_sz);
-        if disp_is_ours {
+        if holds_before(dname) {
             if matches!(live_before, LiveInspectMeta::Absent) && expected_after.is_some() {
                 // Crash right between displacement and placement: restore displaced original back
                 // to `leaf` via atomic no-replace rename (never overwrites a racing user file).
@@ -846,10 +865,9 @@ pub(super) fn reconcile_intent_path_on_disk(
                     let _ = fs_ops::sync_dir(&to_long_path(&parent_dir));
                     restored_displaced_to_leaf = true;
                 }
-            } else if live_matches_staged_after || (expected_after.is_none() && matches!(live_before, LiveInspectMeta::Absent)) || has_reapply_backup {
-                // Placement already succeeded (proven by `stage_file_id`), or remove completed, or
-                // user wrote a new file at `leaf` during restart while `expected_before` is safely
-                // backed up in private storage: remove verified displacement temp file only.
+            } else if live_matches_staged_after || (expected_after.is_none() && matches!(live_before, LiveInspectMeta::Absent)) {
+                // Placement already succeeded (proven by `stage_file_id`), or remove completed:
+                // remove verified displacement temp file only.
                 let _ = remove_verified_temp_file(&parent_dir, dname, None, bef_sha, bef_sz);
             }
         }
@@ -863,29 +881,31 @@ pub(super) fn reconcile_intent_path_on_disk(
         // Unswapped staging file: must match BOTH `stage_file_id` (if known) AND `expected_after`.
         let removed_unswapped = remove_verified_temp_file(&parent_dir, sname, stage_file_id, aft_sha, aft_sz).is_ok();
         if !removed_unswapped
-            && (live_matches_staged_after || has_reapply_backup)
+            && live_matches_staged_after
             && let Some((bef_sha, bef_sz, _)) = expected_before
         {
             // Unix crash right after RENAME_EXCHANGE succeeded: `stage_name` holds the verified
-            // displaced `expected_before`, and `leaf` holds our `stage_file_id` or, with that
-            // content backed up in private storage, whatever the user wrote during restart.
+            // displaced `expected_before`, and `leaf` holds our `stage_file_id`.
             let _ = remove_verified_temp_file(&parent_dir, sname, None, bef_sha, bef_sz);
         }
     }
 
     if restored_displaced_to_leaf {
-        return false;
+        return IntentPathOnDisk::NotLanded;
+    }
+    // The version moved aside could not be put back, or another file took its place since.
+    if !live_matches_staged_after
+        && (disp_name.is_some_and(|d| std::fs::symlink_metadata(to_long_path(&parent_dir.join(d))).is_ok()) || stage_name.is_some_and(holds_before))
+    {
+        return IntentPathOnDisk::Unsettled;
     }
 
     // 3. Decide whether this incomplete path is proven to have landed on disk.
     match (expected_before, expected_after) {
-        (_, Some(_)) => live_matches_staged_after,
-        (Some(_), None) => {
-            // RemovePresent: completed iff `leaf` is absent and `disp_name` (if any) is also gone.
-            let disp_still_present = disp_name.is_some_and(|d| std::fs::symlink_metadata(to_long_path(&parent_dir.join(d))).is_ok());
-            matches!(live_before, LiveInspectMeta::Absent) && !disp_still_present
-        }
-        (None, None) => false,
+        (_, Some(_)) => landed(live_matches_staged_after),
+        // RemovePresent: `leaf` is absent and `disp_name` (if any) is gone too.
+        (Some(_), None) => landed(matches!(live_before, LiveInspectMeta::Absent)),
+        (None, None) => IntentPathOnDisk::NotLanded,
     }
 }
 

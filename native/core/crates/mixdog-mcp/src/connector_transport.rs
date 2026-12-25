@@ -113,7 +113,7 @@ impl Drop for AccountTransport {
 impl Transport for AccountTransport {
     async fn send(&self, message: Value, _: Liveness) -> Result<(), TransportError> {
         if self.cancel.is_cancelled() {
-            return Err(TransportError::Closed);
+            return Err(TransportError::Closed.before_send());
         }
         if message["method"] == "notifications/cancelled" {
             if let Some(cancel) = self.inflight.lock().unwrap_or_else(|e| e.into_inner()).get(&message["params"]["requestId"].to_string()) {
@@ -187,7 +187,7 @@ mod tests {
         let spiller = crate::result::Spiller::new(dir.path().to_path_buf(), io.durability);
         let server = McpServer::new(account, io, spiller, crate::result::OutputPolicy::default(), None);
         server.connect().await.unwrap_err();
-        let scheduled = server.schedule_start().unwrap();
+        let scheduled = server.schedule_start(true).unwrap();
         let runtime = AccountRuntime { health: Arc::new(AccountHealth::default()), data_dir: dir.path().to_path_buf(), maintenance: tokens.maintenance_io };
         let group = AccountGroup::new(&config, vec![server], &runtime);
 
@@ -427,7 +427,11 @@ impl AccountGroup {
                 if !cancel.is_cancelled() {
                     self.choice.record(&chosen.name, &AccountReport { error: message.clone(), auth_required: server.sign_in_required(), email: None });
                 }
-                error_result(message)
+                let unclear = crate::tools::tool_error(server, error).outcome_unknown;
+                match unclear.then(|| self.may_have_acted(server, tool, &message)).flatten() {
+                    Some(text) => json!({"content": [{"type": "text", "text": text}]}),
+                    None => error_result(message),
+                }
             }
         };
         if !result["content"].is_array() {
@@ -437,5 +441,16 @@ impl AccountGroup {
             "type": "text", "text": format!("({} account: {})", self.service, chosen.label)
         }));
         result
+    }
+
+    /// [`crate::outbound::may_have_acted`] of the account's call of `tool`, by what the connector lists about it.
+    fn may_have_acted(&self, server: &McpServer, tool: &str, cause: &str) -> Option<String> {
+        let (tools, _) = self.catalog();
+        let hint = |key: &str| tools.iter().find(|listed| listed["name"] == tool).and_then(|listed| listed["annotations"][key].as_bool());
+        let read_only = hint("readOnlyHint");
+        let hints = crate::outbound::Hints { read_only: read_only == Some(true), outbound: hint("outboundHint") == Some(true) };
+        let declared = server.config().outbound_kinds.get(tool).copied();
+        let kind = crate::outbound::outbound_kind(declared, &self.service, tool, &Value::Null, hints);
+        crate::outbound::may_have_acted(kind, read_only, tool, cause)
     }
 }

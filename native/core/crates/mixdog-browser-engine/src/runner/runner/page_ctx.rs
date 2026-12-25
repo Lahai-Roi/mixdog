@@ -8,6 +8,11 @@ use crate::actions::sequence::StepRunner;
 use crate::actions::target::ActionContext;
 use crate::actions::target::ActionPage;
 use crate::actions::target::adopt_resolved_targets;
+use crate::actions::target::snapshot_of_ref;
+use crate::approval::inspect::approval_inspect_ref_function;
+use crate::approval::inspect::parse_inspected_ref_value;
+use crate::refs::access::RefTarget;
+use crate::refs::access::call_ref;
 use crate::refs::ref_actions::RefActions;
 use crate::refs::reply_recovery::FreshSnapshot;
 use crate::refs::reply_recovery::RecoveryFailure;
@@ -76,6 +81,13 @@ impl RecoveryHost for PageCtx {
         let result = self.timer.phase(Phase::Snapshot, self.host().snapshot(params, self.token())).await?;
         let refs = self.record_snapshot(&result);
         Ok(FreshSnapshot { refs, report: self.format_snapshot_text(&result) })
+    }
+
+    async fn node_key(&self, ref_id: &str) -> Option<String> {
+        let expect = self.page_precondition();
+        let target = RefTarget { page_id: &self.page_id, snapshot_id: snapshot_of_ref(ref_id), ref_id, expect: Some(&expect) };
+        let inspected = call_ref(self.host(), &target, &approval_inspect_ref_function(), Vec::new(), self.token()).await.ok()?;
+        parse_inspected_ref_value(inspected).map(|dom| dom.element_key).filter(|key| !key.is_empty())
     }
 }
 

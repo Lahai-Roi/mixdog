@@ -114,6 +114,7 @@ use super::outbox::Ready;
 use super::outbox::answers_a_client;
 use super::pending;
 use super::prompt_history;
+use super::recovery_mark::Recovery;
 use super::run::DrainRequest;
 use super::run::DrainStage;
 use super::run::InputState;
@@ -540,7 +541,7 @@ pub(crate) enum Init {
     /// An opened log: interrupted runs and their approvals are recovered (P §5.2, §8.2); the
     /// ops its scope fenced are refused from the start (P §9.4).
     /// `ready` is told once the recovery is saved (or failed): the opener returns the thread only then.
-    Open { fenced: Vec<String>, ready: oneshot::Sender<()> },
+    Open { fenced: Vec<String>, ready: oneshot::Sender<()>, recovery: Recovery },
 }
 
 /// How many committed receipts the actor keeps in memory (`SUBMISSION_ID_MEMORY`, `session-flow/queue.mjs`). A cache only:
@@ -865,6 +866,8 @@ fn prompt_text(input: &TurnInput) -> String {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Taken {
     id: String,
+    /// `options.clientSubmissionId` when present, distinct from the core's queue id `id`.
+    submission_id: Option<String>,
     /// The prompt's text (`entry.text`).
     text: String,
     /// `entry.pastedImages` and `entry.pastedTexts` (the options' maps), as queued: references or inline.
@@ -891,7 +894,16 @@ impl Taken {
         let files = queued.entry["message"].as_array().map(|parts| parts.iter().filter(|part| part["type"] == "file").cloned().collect()).unwrap_or_default();
         let pasted_images = queued.entry.pointer("/options/pastedImages").cloned();
         let image_positions = super::prompt_submission::sent_image_positions(&queued.entry["message"], pasted_images.as_ref().unwrap_or(&Value::Null));
-        Self { id: queued.qid.clone(), text, pasted_images, pasted_texts: queued.entry.pointer("/options/pastedTexts").cloned(), image_positions, files }
+        let submission_id = queued.entry.pointer("/options/clientSubmissionId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
+        Self {
+            id: queued.qid.clone(),
+            submission_id,
+            text,
+            pasted_images,
+            pasted_texts: queued.entry.pointer("/options/pastedTexts").cloned(),
+            image_positions,
+            files,
+        }
     }
 }
 
@@ -958,6 +970,7 @@ pub(super) fn restored_reply(taken: &[Taken], current_text: Option<&str>) -> Val
     let mut reply = json!({
         "count": taken.len(),
         "ids": taken.iter().map(|entry| entry.id.as_str()).filter(|id| !id.is_empty()).collect::<Vec<_>>(),
+        "submissionIds": taken.iter().filter_map(|entry| entry.submission_id.as_deref()).collect::<Vec<_>>(),
         "text": combined,
         "pastedImages": images,
         "pastedTexts": merged_pasted(taken, |entry| entry.pasted_texts.as_ref()),
@@ -1222,6 +1235,10 @@ pub(crate) enum Inbox {
     WritesLanded {
         tx: oneshot::Sender<Result<(), RunError>>,
     },
+    /// A person's message goes to the thread: its damaged log is repaired first ([`SessionActor::repair`]).
+    Repair {
+        tx: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// `thread/window/set`: read in the line of unit reads and installed at the feed's position then (`units.rs`).
     WindowDemand {
         params: mixdog_app_protocol::v2::thread::ThreadWindowSetParams,
@@ -1396,10 +1413,16 @@ enum MoveApply {
 /// Whether `msg` writes the thread's header: such a message waits behind a pending route move.
 fn writes_header(msg: &Inbox) -> bool {
     match msg {
-        Inbox::UpdateHeader { .. } | Inbox::UpdateHeaderAwaiting { .. } | Inbox::StoredPatch { .. } | Inbox::ProjectMove { .. } => true,
+        Inbox::UpdateHeader { .. } | Inbox::UpdateHeaderAwaiting { .. } | Inbox::StoredPatch { .. } | Inbox::ProjectMove { .. } | Inbox::Repair { .. } => true,
         Inbox::Request { req, .. } => req.method.as_str() == "thread/header/patch",
         _ => false,
     }
+}
+
+/// A repair of the thread's log: the message that waits for it, and the records stored with it once the durability task has it.
+struct Repairing {
+    tx: oneshot::Sender<Result<(), CoreError>>,
+    records: Option<Vec<Record>>,
 }
 
 /// The end of a continuation decision's task, sent however it ends: armed until the decision is returned, it reports a task that
@@ -1527,6 +1550,8 @@ pub(in crate::session) enum JobDone {
     },
     /// The end record of run `.0` is durable: its draft file goes.
     DraftEnded(String),
+    /// The ends of the runs an open left out, and what it says of them, passed their barrier: their mark goes.
+    LeftOutEnded(super::recovery_mark::MarkFile),
     /// [`DRAFT_RETRY`] passed: the draft removals and the sweep that failed run again.
     DraftRetryDue,
     ApprovalId {
@@ -2258,6 +2283,8 @@ pub(crate) struct SessionActor {
     /// The runs the process died in are being finalized (`recover`): requests wait for them, so the first read or turn
     /// sees the recovered conversation (Node recovers before the session is returned).
     recovering: bool,
+    /// What the open does about the runs the process died in, until it is done.
+    recovery: Recovery,
     /// The opener waiting for the open-time recovery.
     opened: Option<oneshot::Sender<()>>,
     /// When a thread nobody watches, quiet since, is unloaded (Node's `idleEvictMs` deadline
@@ -2311,6 +2338,8 @@ pub(crate) struct SessionActor {
     draft_stopped: std::collections::HashSet<String>,
     /// Ended runs whose drafts wait for the held records (their end records among them) to land.
     drafts_after_save: Vec<String>,
+    /// The mark of the runs the open left out, waiting for their held ends to land.
+    mark_after_save: Option<super::recovery_mark::MarkFile>,
     /// The tool rows accepted and not yet on disk whose call has a result in its run's draft, by outbox entry: the run and
     /// the call's id. A result leaves its run's draft only when the write of its call's row is acknowledged
     /// ([`Self::durability_acked`]), on a retry or after the run ended as well: until then the draft is the one place a
@@ -2347,6 +2376,9 @@ pub(crate) struct SessionActor {
     after_publish: Vec<oneshot::Sender<Result<(), CoreError>>>,
     /// The callers waiting for the log's unknown outcome to be reconciled ([`Ctl::Reconcile`]), told by the retry's answer.
     reconciles: Vec<oneshot::Sender<Result<(), CoreError>>>,
+    /// The repair of the log a message waits for ([`Self::repair`]): until it is over nothing is taken from the inbox, no turn
+    /// starts, and once it is asked for no record is handed on.
+    repairing: Option<Repairing>,
     releasing: bool,
     replies_after_publish: Vec<(Waiter, Value)>,
     /// The surfaced tool calls running now (`createActiveToolTracker`'s `activeToolCalls`), by call id: category, count and start.
@@ -2696,6 +2728,7 @@ impl SessionActor {
             storing: false,
             goal_checking: false,
             recovering: false,
+            recovery: Recovery::default(),
             opened: None,
             idle_evict_at: None,
             rest_at: None,
@@ -2720,6 +2753,7 @@ impl SessionActor {
             ended_run: None,
             draft_stopped: std::collections::HashSet::new(),
             drafts_after_save: Vec::new(),
+            mark_after_save: None,
             draft_results: std::collections::HashMap::new(),
             ended_drafts: std::collections::HashMap::new(),
             drafts_removing: std::collections::HashSet::new(),
@@ -2732,6 +2766,7 @@ impl SessionActor {
             exit_failed: None,
             after_publish: Vec::new(),
             reconciles: Vec::new(),
+            repairing: None,
             releasing: false,
             replies_after_publish: Vec::new(),
             active_calls: std::collections::BTreeMap::new(),
@@ -2834,7 +2869,7 @@ impl SessionActor {
                     self.publish_frame(flushed);
                 }
                 Some(msg) = self.ch.prod_rx.recv(), if producers_open => { self.stepping(); self.on_producer(msg) }
-                Some(msg) = self.ch.inbox_rx.recv(), if !self.recovering && self.submission_lookup.is_none() && !self.prune_holds() => { self.stepping(); self.take_inbox(msg).await }
+                Some(msg) = self.ch.inbox_rx.recv(), if !self.recovering && self.repairing.is_none() && self.submission_lookup.is_none() && !self.prune_holds() => { self.stepping(); self.take_inbox(msg).await }
                 else => break,
             }
             self.apply_ready_producers();
@@ -2843,9 +2878,10 @@ impl SessionActor {
             {
                 self.run_ended(turn, outcome, changes);
             }
-            // Under the inbox's own hold: a lookup, the recovery or a prune's granted deletes hold every write behind them.
+            // Under the inbox's own hold: a lookup, the recovery, a repair or a prune's granted deletes hold every write behind them.
             while self.route_move.is_none()
                 && !self.recovering
+                && self.repairing.is_none()
                 && self.submission_lookup.is_none()
                 && !self.prune_holds()
                 && let Some(msg) = self.route_queue.pop_front()
@@ -2915,12 +2951,13 @@ impl SessionActor {
                 let reply = if kept { Effect::Kept { tx, value } } else { Effect::Reply { op: None, tx, value } };
                 self.accept_record(session, Class::Normal, Display::None, Vec::new(), vec![reply]);
             }
-            Init::Open { fenced, ready } => {
+            Init::Open { fenced, ready, recovery } => {
                 self.only_read = true;
                 for op in fenced {
                     self.ops.fence(&OpId::from(op)).expect("a loading actor has seen no op");
                 }
                 self.opened = Some(ready);
+                self.recovery = recovery;
                 self.normalize_stale_compacting();
                 self.let_go_of_closed_loop();
                 self.recover();
@@ -3630,6 +3667,14 @@ impl SessionActor {
                     self.draft_push(super::turn_draft::DraftWrite::Remove { rid }, None);
                 }
             }
+            JobDone::LeftOutEnded(mark) => {
+                // As a run's draft: records a failed save holds pass a barrier unsaved.
+                if self.outbox.has_unsaved() {
+                    self.mark_after_save = Some(mark);
+                } else {
+                    mark.clear();
+                }
+            }
             // A timer cancelled after it fired (its job already queued) finds no owner: its toast is gone.
             JobDone::ToastExpired(id) => {
                 if self.toast_timers.remove(&id).is_some() {
@@ -3673,7 +3718,7 @@ impl SessionActor {
                     tracing::warn!("[session] the recovered turn of {} could not be saved: {error:?}", self.id.as_str());
                     // A log that takes no write keeps the run and its draft as they are, and is still opened to be read.
                     let passing = &*self.save_failure != super::seams::BarrierError::STORE_DAMAGED;
-                    if passing && self.acked.runs.values().any(|draft| draft.sealed.is_some()) {
+                    if passing && self.acked.runs.values().any(|draft| draft.sealed.is_some() || draft.started) {
                         self.cell.close();
                         self.exit_unwritten(CoreError::ThreadClosing { thread_id: self.id.clone() }, "recovery save failed");
                         let _ = self.opened.take();
@@ -4124,6 +4169,9 @@ impl SessionActor {
             Ctl::StopWork { submissions, reply } => {
                 let _ = reply.send(self.stop_submissions(&submissions));
             }
+            Ctl::HoldTyped { turn, reply } => {
+                let _ = reply.send(self.hold_typed_prompts(&turn));
+            }
             // What an earlier process left queued runs at the first resume: the restore alone starts no turn
             // (`restoreLeadSteeringFromDisk`, `steering.mjs:291`), the resume's release drains it once (`resume.mjs:72`).
             // A resume also drains the rows the thread holds queued now.
@@ -4192,7 +4240,7 @@ impl SessionActor {
                 self.closed_acks.push(taken);
                 self.try_unload();
             }
-            Ctl::Delete { abort, idle, guard, closed, mark, marked } => self.delete(&abort, idle, guard, closed, mark, marked),
+            Ctl::Delete { abort, spare, guard, closed, mark, marked } => self.delete(&abort, spare, guard, closed, mark, marked),
             Ctl::Shutdown(done) => {
                 self.cell.close();
                 self.resumed_tools = None;
@@ -5063,6 +5111,7 @@ impl SessionActor {
                 self.outbox.push(None, Change::Barrier, Vec::new(), vec![Effect::ItemAck(ack)]);
             }
             Inbox::WritesLanded { tx } => self.when_writes_landed(tx),
+            Inbox::Repair { tx } => self.repair(tx),
             Inbox::ForkPlan { idle, tx } => {
                 // A person's clear (the idle plan) waits out the scheduled compaction, as Node's `afterCompaction(clear)`
                 // does: its copy is then of the conversation the compaction left.
@@ -5333,9 +5382,9 @@ impl SessionActor {
     }
 
     /// `awaitPreviousTurnDurable` (`ask-turn-open.mjs:41`), which every ask passes: the previous turn's records
-    /// (through its `turnCoverage`) have not all landed, or the crashed runs are still being finalized.
+    /// (through its `turnCoverage`) have not all landed, the crashed runs are still being finalized, or the log is being repaired.
     fn turn_unsettled(&self) -> bool {
-        self.outbox.has_unsaved() || self.recovering || self.coverage.is_some_and(|id| self.outbox.contains(id))
+        self.outbox.has_unsaved() || self.recovering || self.repairing.is_some() || self.coverage.is_some_and(|id| self.outbox.contains(id))
     }
 
     /// The scheduled compaction runs (`afterCompaction`): what holds an ask back as a queued prompt.

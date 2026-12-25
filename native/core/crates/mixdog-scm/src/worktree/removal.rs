@@ -26,8 +26,10 @@ use crate::error::ScmFailure;
 use crate::repo::on_lane;
 use crate::repo::operation_in_progress;
 use crate::worktree::activity::Grant;
+use crate::worktree::carry::Settled;
 use crate::worktree::dependencies::dependency_artefacts;
 use crate::worktree::errors;
+use crate::worktree::holdings::Unsaid;
 use crate::worktree::housekeeping::is_gone;
 use crate::worktree::housekeeping::remnant;
 use crate::worktree::housekeeping::repo_cwd;
@@ -45,6 +47,8 @@ use crate::worktree::registry::WorktreeRecord;
 pub const FINAL_DIRTY_CHECK_TIMEOUT: Duration = Duration::from_millis(1_500);
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 const MIXDOG_LOCK_PREFIX: &str = "mixdog session=";
+/// `recovery.reason` of a rollback of a creation whose process ended before it did.
+pub(crate) const INTERRUPTED_CREATION: &str = "interrupted creation";
 
 /// A host cleanup tied to a folder going away (live terminal handles, caches keyed by it). A
 /// failure is reported and retried with the deletion; it never keeps the checkout.
@@ -154,8 +158,27 @@ fn hidden_paths(listing: &str) -> Option<Vec<String>> {
     Some(hidden)
 }
 
-fn no_index_refresh() -> crate::git::RunOptions {
-    crate::git::RunOptions { extra_env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())], ..crate::git::RunOptions::default() }
+pub(crate) fn no_index_refresh() -> crate::git::RunOptions {
+    let extra_env = vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())];
+    crate::git::RunOptions { extra_env, read_limit: false, ..crate::git::RunOptions::listing() }
+}
+
+/// What an automatic removal answers for folders nobody can look into: they are never read as empty.
+fn assert_all_seen(unreadable: &[String]) -> Result<(), ScmFailure> {
+    if unreadable.is_empty() {
+        return Ok(());
+    }
+    let named = unreadable.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    Err(errors::busy_text(format!("These folders of the worktree could not be looked into: {named}")))
+}
+
+/// What keeps a worktree from an automatic removal, with the dependency artefacts that decided it.
+pub(crate) struct AutomaticKeep {
+    pub dirty: Vec<String>,
+    pub ignored: Vec<String>,
+    /// [`Unsaid::submodules`].
+    pub submodules: Vec<String>,
+    artefacts: Vec<String>,
 }
 
 fn kept(reason: &str) -> Value {
@@ -264,8 +287,9 @@ impl Worktrees {
 
     // ----- the checkout step ------------------------------------------------------------
 
-    /// Removes the checkout and its registration; what is still present afterwards.
-    async fn remove_checkout(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<Vec<RemovalRemnant>, ScmFailure> {
+    /// Removes the checkout and its registration; what is still present afterwards. With `carried`, the recovery ref of a carry,
+    /// a checkout that holds more than that by now is put together again and kept, `ready`.
+    async fn remove_checkout(&self, record: &mut WorktreeRecord, carried: Option<&str>, cancel: &CancellationToken) -> Result<Vec<RemovalRemnant>, ScmFailure> {
         self.assert_recovery_stores_clear(record, cancel).await?;
         self.assert_managed_path(record, cancel).await?;
         self.assert_no_unrecorded_links(record, cancel).await?;
@@ -279,11 +303,26 @@ impl Worktrees {
             // A built-in fsmonitor daemon holds the folder open (Windows) until stopped.
             self.git_try(cancel, &path, &["fsmonitor--daemon", "stop"]).await?;
         }
-        if self.registration_for(record, cancel).await?.is_some() {
+        let registration = self.registration_for(record, cancel).await?;
+        if registration.is_some() {
             self.git_try(cancel, &cwd, &["worktree", "unlock", &record.path]).await?;
-            if path.exists() {
-                self.git_try(cancel, &cwd, &["worktree", "remove", "--force", &record.path]).await?;
+        }
+        // The last thing before the deletion. That one is forced: git takes the carried changes themselves for a reason to refuse.
+        if let Some(reference) = carried
+            && path.join(".git").is_file()
+        {
+            let more = self.holds_more(record, reference, cancel).await;
+            if !matches!(more, Ok(false)) {
+                let undo = json!({ "links": true, "lock": registration.and_then(|r| r.locked) });
+                let mut left = self.undo_automatic_attempt(record, &undo, cancel).await;
+                more?;
+                left.push(remnant("directory", Some(&record.path), Some("changed")));
+                self.keep_carried(record, cancel).await?;
+                return Ok(left);
             }
+        }
+        if registration.is_some() && path.exists() {
+            self.git_try(cancel, &cwd, &["worktree", "remove", "--force", &record.path]).await?;
         }
         if path.exists() {
             let error = self.remove_tree(&path, cancel).await?;
@@ -383,7 +422,7 @@ impl Worktrees {
         }
         self.assert_managed_path(record, cancel).await?;
         self.assert_recovery_stores_clear(record, cancel).await?;
-        self.assert_removable(record, cancel).await?;
+        self.assert_removable(record, &RemovalConsent::default(), cancel).await?;
         let owned_lock = format!("{MIXDOG_LOCK_PREFIX}{}", record.owner_session_id.as_deref().unwrap_or("undefined"));
         let locked = registration.as_ref().and_then(|r| r.locked.clone());
         if locked.as_deref().is_some_and(|reason| reason != owned_lock) {
@@ -461,7 +500,7 @@ impl Worktrees {
         } else if deleting_flag(record, "safeOnly") {
             self.remove_checkout_safely(record, cancel).await?
         } else {
-            self.remove_checkout(record, cancel).await?
+            self.remove_checkout(record, None, cancel).await?
         };
         remaining.extend(left);
         Ok(())
@@ -666,16 +705,18 @@ impl Worktrees {
     }
 
     /// Undoes an incomplete creation using only the ledger's proof. The record moves to
-    /// `recovery` first, so an interruption stays attributable. `(complete, remaining)`.
+    /// `recovery` first, so an interruption stays attributable. `(complete, remaining)`. `carried` as in
+    /// [`Self::remove_checkout`].
     pub(crate) async fn rollback_record(
         &self,
         record: &mut WorktreeRecord,
         cause: Option<&str>,
+        carried: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(bool, Vec<RemovalRemnant>), ScmFailure> {
         record.state = "recovery".into();
         let tx = record.extra.get("txId").cloned().unwrap_or(Value::Null);
-        record.extra.insert("recovery".into(), json!({ "txId": tx, "reason": cause.unwrap_or("interrupted creation"), "at": now_ms() }));
+        record.extra.insert("recovery".into(), json!({ "txId": tx, "reason": cause.unwrap_or(INTERRUPTED_CREATION), "at": now_ms() }));
         let mut remaining = Vec::new();
         // The filesystem cleanup never waits on the registry: with a full disk this write can
         // fail too, and the checkout must still go.
@@ -692,7 +733,7 @@ impl Worktrees {
                 self.remove_owner_lease(record, cancel).await?;
             }
             if truthy("worktree") {
-                let left = self.remove_checkout(record, cancel).await?;
+                let left = self.remove_checkout(record, carried, cancel).await?;
                 let empty = left.is_empty();
                 remaining.extend(left);
                 let exact_not_created = record.extra.get("exactBranch").and_then(Value::as_bool) == Some(true)
@@ -730,7 +771,10 @@ impl Worktrees {
             }
             .await;
             match done {
-                Ok(()) => return Ok((true, Vec::new())),
+                Ok(()) => {
+                    self.drop_returned_carry(record, cancel).await;
+                    return Ok((true, Vec::new()));
+                }
                 Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
                 Err(error) => remaining.push(remnant("registry", None, Some(&error.to_string()))),
             }
@@ -821,7 +865,7 @@ impl Worktrees {
                 if path == identity_dir {
                     let folder = path.split('/').fold(base.clone(), |p, s| p.join(s));
                     let names: Option<Vec<String>> =
-                        std::fs::read_dir(folder).ok().map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect());
+                        std::fs::read_dir(folder).and_then(|rd| rd.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())).collect()).ok();
                     if names.is_some_and(|n| n.len() == 1 && n[0] == "project.id") {
                         continue;
                     }
@@ -842,13 +886,10 @@ impl Worktrees {
     }
 
     async fn automatic_status(&self, path: &Path, cancel: &CancellationToken) -> Result<(String, Vec<String>), ScmFailure> {
-        let options = no_index_refresh();
-        let git = &self.scm().git;
-        let (status, flags) = tokio::join!(
-            git.text(cancel, path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], &options),
-            git.read(cancel, path, &["ls-files", "-v", "-z"]),
-        );
-        let status = status?;
+        let listing = crate::git::RunOptions::listing();
+        let (status, flags) = tokio::join!(self.full_status(path, cancel), self.scm().git.text(cancel, path, &["ls-files", "-v", "-z"], &listing));
+        let (status, unreadable) = status?;
+        assert_all_seen(&unreadable)?;
         let hidden = match flags {
             Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
             Ok(listing) => hidden_paths(&listing),
@@ -857,25 +898,26 @@ impl Worktrees {
         Ok((status, hidden.ok_or_else(|| errors::busy_text("The index flags could not be verified.".into()))?))
     }
 
-    /// What keeps `record` from an automatic removal: dirty paths and unreproducible ignored
-    /// ones, with the dependency artefacts that decided it.
-    pub(crate) async fn automatic_keep_paths(
-        &self,
-        record: &WorktreeRecord,
-        cancel: &CancellationToken,
-    ) -> Result<(Vec<String>, Vec<String>, Vec<String>), ScmFailure> {
+    /// What keeps `record` from an automatic removal.
+    pub(crate) async fn automatic_keep_paths(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<AutomaticKeep, ScmFailure> {
         let path = PathBuf::from(&record.path);
         if !path.exists() {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok(AutomaticKeep { dirty: Vec::new(), ignored: Vec::new(), submodules: Vec::new(), artefacts: Vec::new() });
         }
-        let ((status, hidden), artefacts) = tokio::try_join!(self.automatic_status(&path, cancel), dependency_artefacts(self.scm(), cancel, &path))?;
-        let (changed, ignored) = split_status(&status);
+        let ((status, hidden), mut artefacts) = tokio::try_join!(self.automatic_status(&path, cancel), dependency_artefacts(self.scm(), cancel, &path))?;
+        let (changed, mut ignored) = split_status(&status);
+        let unsaid = self.unsaid(record, cancel).await?;
+        assert_all_seen(&unsaid.unreadable)?;
+        ignored.extend(unsaid.ignored);
+        artefacts.extend(unsaid.artefacts);
         let roots = self.include_roots(record);
         let mut dirty = Self::user_status_paths(record, changed, &roots);
         dirty.extend(hidden);
+        let inside: Vec<String> = unsaid.edits.into_iter().filter(|edit| !dirty.contains(edit)).collect();
+        dirty.extend(inside);
         dirty.extend(self.modified_include_copies(record, cancel).await?);
         let ignored = self.unreproducible_ignored(record, ignored, artefacts.clone(), cancel).await?;
-        Ok((dirty, ignored, artefacts))
+        Ok(AutomaticKeep { dirty, ignored, submodules: unsaid.submodules, artefacts })
     }
 
     /// The cleanup's last word before a removal, under the folder hold: the full status and
@@ -902,13 +944,25 @@ impl Worktrees {
             return Ok(Some(kept("dirty")));
         }
         let left = timeout.saturating_sub(started.elapsed());
-        let checks = async { (self.modified_include_copies(record, cancel).await, self.unreproducible_ignored(record, ignored, artefacts, cancel).await) };
+        let child = cancel.child_token();
+        let only_here = async {
+            let Unsaid { edits, ignored: inside, artefacts: restorable, submodules, unreadable, .. } = self.unsaid(record, &child).await?;
+            assert_all_seen(&unreadable)?;
+            let ignored = self.unreproducible_ignored(record, [ignored, inside].concat(), [artefacts, restorable].concat(), &child).await?;
+            Ok::<_, ScmFailure>((edits, submodules, ignored))
+        };
+        let checks = async { (self.modified_include_copies(record, &child).await, only_here.await) };
         match mixdog_rt::time::timeout(left, checks).await {
-            Err(_) => Ok(Some(kept("busy"))),
+            Err(_) => {
+                child.cancel();
+                Ok(Some(kept("busy")))
+            }
             Ok((Err(ScmFailure::Cancelled), _)) | Ok((_, Err(ScmFailure::Cancelled))) => Err(ScmFailure::Cancelled),
-            Ok((Ok(modified), Ok(unreproducible))) => {
-                if !modified.is_empty() {
+            Ok((Ok(modified), Ok((edits, submodules, unreproducible)))) => {
+                if !modified.is_empty() || !edits.is_empty() {
                     Ok(Some(kept("dirty")))
+                } else if !submodules.is_empty() {
+                    Ok(Some(kept("unmerged")))
                 } else if !unreproducible.is_empty() {
                     Ok(Some(ignored_keep(&unreproducible)))
                 } else {
@@ -936,12 +990,12 @@ impl Worktrees {
     }
 
     async fn checkout_keep(&self, record: &WorktreeRecord, cancel: &CancellationToken) -> Result<(Option<Value>, Vec<String>), ScmFailure> {
-        let (dirty, ignored, artefacts) = match self.automatic_keep_paths(record, cancel).await {
+        let AutomaticKeep { dirty, ignored, submodules, artefacts } = match self.automatic_keep_paths(record, cancel).await {
             Err(error) if error.code() == Some(errors::WORKTREE_BUSY_JOBS) => return Ok((Some(kept("busy")), Vec::new())),
             other => other?,
         };
         let unmerged = self.checkout_unmerged_count(record, cancel).await?;
-        if !dirty.is_empty() || unmerged > 0 {
+        if !dirty.is_empty() || unmerged > 0 || !submodules.is_empty() {
             return Ok((Some(kept(if dirty.is_empty() { "unmerged" } else { "dirty" })), artefacts));
         }
         // As assert_removable: an operation in progress keeps the checkout.
@@ -1071,8 +1125,13 @@ impl Worktrees {
             Self::assert_not_shared(current, request.session_id.as_deref().or(current.owner_session_id.as_deref()))?;
         }
         if current.state == "creating" || current.state == "recovery" {
-            let (complete, remaining) = self.rollback_record(current, None, cancel).await?;
-            return Ok(if complete { json!({ "removed": true }) } else { json!({ "removed": false, "retryable": true, "remaining": remaining }) });
+            let unasked = request.force && request.found.is_none();
+            let settled = if unasked { Settled::RollBack(None) } else { self.settle_carried(current, cancel).await? };
+            // Kept with the project folder's changes in it, it is a ready worktree: its guards ask before those go.
+            if let Settled::RollBack(carried) = settled {
+                let (complete, remaining) = self.rollback_record(current, None, carried.as_deref(), cancel).await?;
+                return Ok(if complete { json!({ "removed": true }) } else { json!({ "removed": false, "retryable": true, "remaining": remaining }) });
+            }
         }
         // Every deletion attempt of a snapshot, a resumed one included, waits for (refuses on) its consumers.
         let grant = if is_snapshot(current) { self.hold_folder(current).await? } else { None };
@@ -1086,10 +1145,11 @@ impl Worktrees {
         if current.state == "ready" {
             self.assert_recovery_stores_clear(current, cancel).await?;
             self.assert_managed_path(current, cancel).await?;
-            if !request.force {
+            let consent = RemovalConsent { force: request.force, found: request.found.clone() };
+            if !consent.unlimited() {
                 let mut view = current.clone();
                 view.branch = self.checked_out_branch_of(current, cancel).await?;
-                self.assert_removable(&view, cancel).await?;
+                self.assert_removable(&view, &consent, cancel).await?;
             }
             let head = self.checkout_head_commit(current, cancel).await?;
             current.state = "deleting".into();
@@ -1109,12 +1169,13 @@ impl Worktrees {
     pub async fn remove_orphaned(
         &self,
         entry_id: &str,
-        force: bool,
+        consent: impl Into<RemovalConsent>,
         live: &HashSet<String>,
         retained: &HashSet<String>,
         allow_retained: bool,
         cancel: &CancellationToken,
     ) -> Result<Value, ScmFailure> {
+        let RemovalConsent { force, found } = consent.into();
         let record = self.record(cancel, entry_id).await?.ok_or_else(|| errors::missing(Some(entry_id.to_owned()), None, None))?;
         let opened = self.scm().open(&repo_cwd(&record), cancel).await?;
         let _lock = opened.lock_repository().await?;
@@ -1124,7 +1185,7 @@ impl Worktrees {
         if owner_live {
             return Err(errors::busy_with(errors::RefusalReason::WorkspaceLease.wire(), None, Some(entry_id.to_owned()), None));
         }
-        let request = RemoveRequest { entry_id: entry_id.to_owned(), force, session_id: current.owner_session_id.clone(), ..RemoveRequest::default() };
+        let request = RemoveRequest { entry_id: entry_id.to_owned(), force, found, session_id: current.owner_session_id.clone(), ..RemoveRequest::default() };
         if allow_retained {
             self.assert_recovery_stores_clear(&current, cancel).await?;
             return self.remove_locked(&mut current, &request, cancel).await;
@@ -1254,10 +1315,33 @@ pub struct Expected {
     pub holder_session_id: Option<String>,
 }
 
+/// What the person already agreed to lose with the folder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RemovalConsent {
+    /// Everything, whatever it is by then. Counts only without `found`.
+    pub force: bool,
+    /// The `found` of the refusal that was answered: only what was there then.
+    pub found: Option<String>,
+}
+
+impl From<bool> for RemovalConsent {
+    fn from(force: bool) -> Self {
+        Self { force, found: None }
+    }
+}
+
+impl RemovalConsent {
+    pub(crate) fn unlimited(&self) -> bool {
+        self.force && self.found.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoveRequest {
     pub entry_id: String,
     pub force: bool,
+    /// [`RemovalConsent::found`].
+    pub found: Option<String>,
     pub session_id: Option<String>,
     /// The branch-row "Remove worktree folder": the branch stays, nothing is forced.
     pub safe_only: bool,
@@ -1277,6 +1361,411 @@ mod tests {
         assert_eq!(hidden_paths("H ordinary\0s both\0"), Some(vec!["both".to_owned()]));
         assert_eq!(hidden_paths("H ordinary\0H truncated"), None);
         assert_eq!(hidden_paths("H ordinary\0?\0"), None);
+    }
+
+    /// The files only this checkout holds are named before a deletion by hand, beside whatever else it would lose; a cache is not.
+    #[tokio::test]
+    async fn a_removal_by_hand_names_the_ignored_files_it_would_delete() {
+        use mixdog_protocol::DomainErrorDetail as D;
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        std::fs::write(repo.join(".gitignore"), "*.local\n__pycache__/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-qm", "ignore"]);
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        std::fs::create_dir(path.join("__pycache__")).unwrap();
+        std::fs::write(path.join("__pycache__/a.pyc"), "cache").unwrap();
+        wt.assert_worktree_removable(&record.id, false, None, &cancel).await.expect("a cache holds nobody up");
+        std::fs::write(path.join("설정 [1].local"), "secret").unwrap();
+
+        let refusal = async || match wt.remove_orphaned(&record.id, false, &HashSet::new(), &HashSet::new(), true, &cancel).await.unwrap_err() {
+            ScmFailure::Coded { code, detail: Some(detail), .. } => match *detail {
+                D::WorktreeDirty { reason, count, ignored, .. } => (code, reason, count, ignored),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let named = Some(vec!["설정 [1].local".to_owned()]);
+        assert_eq!(refusal().await, (errors::WORKTREE_DIRTY, Some("ignored".into()), Some(0), named.clone()));
+        std::fs::write(path.join("draft.txt"), "draft").unwrap();
+        assert_eq!(refusal().await, (errors::WORKTREE_DIRTY, None, Some(1), named.clone()), "with uncommitted work");
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-qm", "work"]);
+        assert_eq!(refusal().await, (errors::WORKTREE_DIRTY, None, Some(0), named), "with unmerged work");
+        assert!(path.join("설정 [1].local").exists());
+        assert_eq!(wt.remove(&record.id, true, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// Reason, named ignored files, their number and the fingerprint of a refused removal.
+    fn refused(failure: ScmFailure) -> (Option<String>, Vec<String>, Option<u64>, RemovalConsent) {
+        use mixdog_protocol::DomainErrorDetail as D;
+        let ScmFailure::Coded { detail: Some(detail), .. } = failure else { panic!("{failure:?}") };
+        let (reason, ignored, count, found) = match *detail {
+            D::WorktreeDirty { reason, ignored, ignored_count, found, .. } => (reason, ignored, ignored_count, found),
+            D::WorktreeUnmerged { found, .. } => (Some("unmerged".into()), None, None, found),
+            other => panic!("{other:?}"),
+        };
+        assert!(found.as_ref().is_some_and(|found| found.len() == 32), "{found:?}");
+        (reason, ignored.unwrap_or_default(), count, RemovalConsent { force: false, found })
+    }
+
+    /// A yes covers what the answered refusal found: whatever is saved, made or committed after it refuses the same yes, also
+    /// inside an ignored folder Git names as one entry. A plain `force` still takes everything.
+    #[tokio::test]
+    async fn a_yes_to_a_removal_covers_nothing_that_came_later() {
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        std::fs::write(repo.join(".gitignore"), "*.local\ndata/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-qm", "ignore"]);
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        let (none, live) = (HashSet::new(), HashSet::new());
+        let ask = async |consent: RemovalConsent| {
+            let early = refused(wt.assert_worktree_removable(&record.id, consent.clone(), None, &cancel).await.unwrap_err());
+            let late = refused(wt.remove_orphaned(&record.id, consent, &live, &none, true, &cancel).await.unwrap_err());
+            assert_eq!(early, late, "nothing changed in between");
+            late
+        };
+        std::fs::create_dir_all(path.join("data/깊은 곳")).unwrap();
+        std::fs::write(path.join("data/깊은 곳/a.db"), "one").unwrap();
+        let (reason, ignored, count, mut yes) = ask(RemovalConsent::default()).await;
+        assert_eq!((reason.as_deref(), ignored, count), (Some("ignored"), vec!["data".to_owned()], Some(1)));
+
+        type Step<'a> = (&'a str, &'a dyn Fn());
+        let write = |name: &str, text: &str| std::fs::write(path.join(name), text).unwrap();
+        let steps: [Step; 9] = [
+            ("a file made inside the ignored folder", &|| write("data/깊은 곳/b.db", "new")),
+            ("an ignored file changed", &|| write("data/깊은 곳/a.db", "longer than before")),
+            ("another ignored file", &|| write("c.local", "secret")),
+            ("the ignored file staged as it is", &|| {
+                git(&path, &["add", "-f", "c.local"]);
+            }),
+            ("new uncommitted work", &|| write("draft.txt", "draft")),
+            ("uncommitted work saved again", &|| write("draft.txt", "draft, longer")),
+            ("the work staged as it is", &|| {
+                git(&path, &["add", "draft.txt"]);
+            }),
+            ("the work committed", &|| {
+                git(&path, &["add", "-A"]);
+                git(&path, &["commit", "-qm", "work"]);
+            }),
+            ("a further commit", &|| {
+                git(&path, &["commit", "-q", "--allow-empty", "-m", "more"]);
+            }),
+        ];
+        for (what, step) in steps {
+            step();
+            let (.., next) = ask(yes.clone()).await;
+            assert_ne!(next, yes, "{what}");
+            yes = next;
+        }
+        assert_eq!(std::fs::read_to_string(path.join("data/깊은 곳/b.db")).unwrap(), "new");
+        // `force` beside the fingerprint widens nothing.
+        write("c.local", "changed again");
+        let (.., last) = ask(RemovalConsent { force: true, ..yes }).await;
+        assert_eq!(wt.remove_orphaned(&record.id, last, &live, &none, true, &cancel).await.unwrap()["removed"], true);
+        assert!(!path.exists());
+    }
+
+    /// Unmerged commits alone, without any file in the way.
+    #[tokio::test]
+    async fn a_yes_to_unmerged_commits_covers_those_alone() {
+        let (_dir, _repo, wt, request) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        std::fs::write(path.join("work.txt"), "work").unwrap();
+        git(&path, &["add", "-A"]);
+        git(&path, &["commit", "-qm", "work"]);
+        let (reason, .., yes) = refused(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(reason.as_deref(), Some("unmerged"));
+        std::fs::write(path.join("later.txt"), "later").unwrap();
+        let (.., yes) = refused(wt.remove(&record.id, yes, None, &cancel).await.unwrap_err());
+        assert_eq!(wt.remove(&record.id, yes, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// The refusal stays small however many ignored files there are, and the answer covers them all.
+    #[tokio::test]
+    async fn a_refusal_names_fifty_ignored_files_and_counts_the_rest() {
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        std::fs::write(repo.join(".gitignore"), "*.local\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-qm", "ignore"]);
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        for n in 0..60 {
+            std::fs::write(Path::new(&record.path).join(format!("{n}.local")), "x").unwrap();
+        }
+        let (_, ignored, count, yes) = refused(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!((ignored.len(), count), (50, Some(60)));
+        assert_eq!(wt.remove(&record.id, yes, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// `git status` of the checkout never names what an initialized submodule ignores, and the removal takes the submodule too.
+    #[tokio::test]
+    async fn ignored_files_inside_submodules_are_named_and_keep_an_automatic_removal_away() {
+        let (dir, repo, wt, request) = lifecycle_fixture();
+        let (inner, outer) = (submodule_origin(dir.path(), "inner"), submodule_origin(dir.path(), "outer"));
+        add_submodule(&outer, &inner, "안쪽");
+        add_submodule(&repo, &outer, "하위 모듈");
+        let cancel = CancellationToken::new();
+        let mut record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        wt.assert_worktree_removable(&record.id, false, None, &cancel).await.expect("submodules without a checkout hold nothing");
+        check_submodules_out(&path);
+        let module = path.join("하위 모듈");
+        std::fs::create_dir(module.join("__pycache__")).unwrap();
+        std::fs::write(module.join("__pycache__/a.pyc"), "cache").unwrap();
+        wt.assert_worktree_removable(&record.id, false, None, &cancel).await.expect("a cache holds nobody up");
+        std::fs::write(module.join("키.local"), "secret").unwrap();
+        std::fs::write(module.join("안쪽/깊은.local"), "secret").unwrap();
+
+        let (reason, mut ignored, _, yes) = refused(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(reason.as_deref(), Some("ignored"));
+        ignored.sort();
+        assert_eq!(ignored, ["하위 모듈/안쪽/깊은.local", "하위 모듈/키.local"]);
+        let Auto::Kept(verdict) = wt.remove_automatically(&mut record, &AutoOptions::default(), &cancel).await.unwrap() else {
+            panic!("the automatic clean-up deleted them")
+        };
+        assert_eq!(verdict["reason"], "ignored");
+        let last = wt.final_dirty_check(&record, crate::git::GIT_READ_LIMIT, Vec::new(), &cancel).await.unwrap().expect("the last check looks there too");
+        assert_eq!(last["reason"], "ignored");
+        assert!(module.join("키.local").exists());
+        assert_eq!(wt.remove(&record.id, yes, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    fn submodule_origin(dir: &Path, name: &str) -> PathBuf {
+        let folder = dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        git(&folder, &["init", "-q"]);
+        std::fs::write(folder.join(".gitignore"), "*.local\n__pycache__/\n").unwrap();
+        git(&folder, &["add", "-A"]);
+        git(&folder, &["commit", "-qm", "base"]);
+        folder
+    }
+
+    fn add_submodule(into: &Path, from: &Path, at: &str) {
+        git(into, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &from.to_string_lossy(), at]);
+        git(into, &["commit", "-qm", "submodule"]);
+    }
+
+    fn check_submodules_out(path: &Path) {
+        git(path, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "--recursive"]);
+    }
+
+    /// Uncommitted files, submodules, folders nobody could look into and the consent of a refused removal.
+    fn named(failure: ScmFailure) -> (Vec<String>, Vec<String>, Vec<String>, RemovalConsent) {
+        use mixdog_protocol::DomainErrorDetail as D;
+        let ScmFailure::Coded { detail: Some(detail), .. } = failure else { panic!("{failure:?}") };
+        let D::WorktreeDirty { files, submodules, unreadable, found, .. } = *detail else { panic!("{detail:?}") };
+        let files = match files {
+            Some(mixdog_protocol::DirtyFiles::Paths(files)) => files,
+            other => panic!("{other:?}"),
+        };
+        (files, submodules.unwrap_or_default(), unreadable.unwrap_or_default(), RemovalConsent { force: false, found })
+    }
+
+    async fn kept_reason(wt: &Worktrees, record: &WorktreeRecord, cancel: &CancellationToken) -> Value {
+        let Auto::Kept(verdict) = wt.remove_automatically(&mut record.clone(), &AutoOptions::default(), cancel).await.unwrap() else {
+            panic!("the automatic clean-up deleted it")
+        };
+        assert!(Path::new(&record.path).exists());
+        verdict["reason"].clone()
+    }
+
+    /// A folder this user may not list, until it is dropped.
+    struct Locked(PathBuf);
+
+    impl Locked {
+        fn new(folder: PathBuf) -> Self {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("안.txt"), "unseen").unwrap();
+            let locked = Self(folder);
+            locked.set(true);
+            assert!(std::fs::read_dir(&locked.0).is_err(), "the folder must not be listable for this test");
+            locked
+        }
+
+        fn set(&self, on: bool) {
+            #[cfg(windows)]
+            {
+                let rule: &[&str] = if on { &["/deny", "*S-1-1-0:(RD)"] } else { &["/remove:d", "*S-1-1-0"] };
+                assert!(std::process::Command::new("icacls").arg(&self.0).args(rule).output().unwrap().status.success());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(if on { 0 } else { 0o755 })).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            self.set(false);
+        }
+    }
+
+    /// `git status` succeeds and leaves a folder it may not open out of its answer.
+    #[tokio::test]
+    async fn folders_nobody_can_look_into_are_named_and_keep_an_automatic_removal_away() {
+        let (_dir, repo, wt, request) = lifecycle_fixture();
+        std::fs::write(repo.join(".gitignore"), "data/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-qm", "ignore"]);
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+
+        let untracked = Locked::new(path.join("잠긴 폴더"));
+        let (files, _, unreadable, _) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!((files, unreadable), (vec![], vec!["잠긴 폴더".to_owned()]));
+        assert_eq!(kept_reason(&wt, &record, &cancel).await, "busy");
+
+        let ignored = Locked::new(path.join("data/깊은 곳"));
+        let (.., unreadable, yes) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(unreadable, ["data/깊은 곳", "잠긴 폴더"]);
+        wt.assert_worktree_removable(&record.id, yes.clone(), None, &cancel).await.expect("the yes covers what the question named");
+        drop((untracked, ignored));
+        let (.., unreadable, now) = named(wt.remove(&record.id, yes.clone(), None, &cancel).await.unwrap_err());
+        assert!(unreadable.is_empty());
+        assert_ne!(now, yes, "what can be seen now was not in the question");
+        assert_eq!(wt.remove(&record.id, now, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// The git folder of a worktree's submodule goes with the worktree, and the superproject's status says nothing about it.
+    #[tokio::test]
+    async fn history_only_a_submodule_holds_is_named_and_keeps_an_automatic_removal_away() {
+        let (dir, repo, wt, request) = lifecycle_fixture();
+        add_submodule(&repo, &submodule_origin(dir.path(), "origin"), "하위 모듈");
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        check_submodules_out(&path);
+        let module = path.join("하위 모듈");
+        let clean = async |what: &str| wt.assert_worktree_removable(&record.id, false, None, &cancel).await.expect(what);
+        let lost = async |consent: RemovalConsent| {
+            assert_eq!(git(&path, &["status", "--porcelain", "--ignore-submodules=none"]), "");
+            let (files, submodules, _, yes) = named(wt.remove(&record.id, consent, None, &cancel).await.unwrap_err());
+            assert_eq!((files, submodules), (vec![], vec!["하위 모듈".to_owned()]));
+            assert_eq!(kept_reason(&wt, &record, &cancel).await, "unmerged");
+            let last = wt.final_dirty_check(&record, crate::git::GIT_READ_LIMIT, Vec::new(), &cancel).await.unwrap().expect("the last check looks there too");
+            assert_eq!(last["reason"], "unmerged");
+            yes
+        };
+        clean("its remote has everything").await;
+
+        std::fs::write(module.join(".gitignore"), "stashed").unwrap();
+        git(&module, &["stash", "-q"]);
+        lost(RemovalConsent::default()).await;
+        git(&module, &["stash", "drop", "-q"]);
+        clean("the stash is gone").await;
+
+        let pinned = git(&module, &["rev-parse", "HEAD"]);
+        git(&module, &["checkout", "-q", "--detach"]);
+        git(&module, &["commit", "-q", "--allow-empty", "-m", "tagged"]);
+        git(&module, &["tag", "표시"]);
+        git(&module, &["checkout", "-q", "--detach", &pinned]);
+        lost(RemovalConsent::default()).await;
+        git(&module, &["tag", "-d", "표시"]);
+        clean("no tag holds the commit").await;
+
+        git(&module, &["checkout", "-q", "-B", "작업"]);
+        git(&module, &["commit", "-q", "--allow-empty", "-m", "own"]);
+        git(&module, &["checkout", "-q", "--detach", &pinned]);
+        let first = lost(RemovalConsent::default()).await;
+        git(&module, &["branch", "-f", "작업", &git(&module, &["commit-tree", "-p", "작업", "-m", "later", "HEAD^{tree}"])]);
+        let second = lost(first.clone()).await;
+        assert_ne!(second, first, "a commit made after the question");
+
+        git(&path, &["submodule", "deinit", "-f", "-q", "--all"]);
+        assert!(!module.join(".git").exists());
+        lost(RemovalConsent::default()).await;
+        let modules = PathBuf::from(git(&path, &["rev-parse", "--absolute-git-dir"])).join("modules");
+        let locked = Locked::new(modules.clone());
+        let (.., unreadable, _) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert!(matches!(&unreadable[..], [folder] if folder.ends_with("/modules")), "{unreadable:?}");
+        assert_eq!(kept_reason(&wt, &record, &cancel).await, "busy");
+        drop(locked);
+        std::fs::write(modules.join("하위 모듈/HEAD"), "broken").unwrap();
+        let (.., unreadable, yes) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(unreadable, ["하위 모듈"], "git fails in it");
+        assert_eq!(kept_reason(&wt, &record, &cancel).await, "busy");
+        assert_eq!(wt.remove(&record.id, yes, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// Every listing of the check is over the 32,000,000 bytes an ordinary git command may answer.
+    #[tokio::test]
+    async fn a_worktree_with_very_many_files_can_be_checked_and_removed() {
+        let (dir, repo, wt, request) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        let feed = |args: &[&str], text: String| {
+            let file = dir.path().join("names");
+            std::fs::write(&file, text).unwrap();
+            let input = std::fs::File::open(&file).unwrap();
+            assert!(crate::git_launch::std_command().args(args).current_dir(&path).stdin(input).status().unwrap().success());
+        };
+        // Few and long names, never on disk.
+        let folder = (0..12).map(|n| format!("{n:x<250}")).collect::<Vec<_>>().join("/");
+        let names: Vec<String> = (0..11_000).map(|n| format!("{folder}/{n}\0")).collect();
+        let blob = git(&path, &["hash-object", "-w", "a.txt"]);
+        feed(&["update-index", "-z", "--index-info"], names.iter().map(|name| format!("100644 {blob}\t{name}")).collect());
+        feed(&["update-index", "--skip-worktree", "-z", "--stdin"], names.concat());
+
+        assert_eq!(wt.dirty_paths(&record, &cancel).await.unwrap().len(), names.len());
+        let (files, ..) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(files.len(), 50);
+        git(&path, &["commit", "-qm", "many"]);
+        let target = format!("refs/heads/{}", record.merge_target.as_deref().unwrap());
+        git(&repo, &["update-ref", &target, &git(&path, &["rev-parse", "HEAD"])]);
+        assert_eq!(kept_reason(&wt, &record, &cancel).await, "dirty", "the flags could be read");
+        assert_eq!(wt.remove(&record.id, false, None, &cancel).await.unwrap()["removed"], true);
+    }
+
+    /// `submodule.<name>.ignore` quiets `git status`, not the deletion.
+    #[tokio::test]
+    async fn edits_in_a_submodule_status_is_told_to_ignore_are_named() {
+        let (dir, repo, wt, request) = lifecycle_fixture();
+        add_submodule(&repo, &submodule_origin(dir.path(), "origin"), "하위 모듈");
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        check_submodules_out(&path);
+        std::fs::write(path.join("하위 모듈/.gitignore"), "edited").unwrap();
+        for ignore in ["dirty", "all"] {
+            git(&repo, &["config", "submodule.하위 모듈.ignore", ignore]);
+            assert_eq!(git(&path, &["status", "--porcelain"]), "", "{ignore}");
+            assert_eq!(wt.dirty_paths(&record, &cancel).await.unwrap(), ["하위 모듈"], "{ignore}");
+            let (files, ..) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+            assert_eq!(files, ["하위 모듈", "하위 모듈/.gitignore"], "{ignore}");
+            assert_eq!(kept_reason(&wt, &record, &cancel).await, "dirty", "{ignore}");
+        }
+    }
+
+    /// Git reports no edit behind these index flags.
+    #[tokio::test]
+    async fn a_removal_by_hand_names_edits_hidden_behind_index_flags() {
+        let (_dir, _repo, wt, request) = lifecycle_fixture();
+        let cancel = CancellationToken::new();
+        let record = wt.create(request, &cancel).await.unwrap();
+        let path = PathBuf::from(&record.path);
+        git(&path, &["update-index", "--assume-unchanged", "a.txt"]);
+        git(&path, &["update-index", "--skip-worktree", "new.txt"]);
+        wt.assert_worktree_removable(&record.id, false, None, &cancel).await.expect("a flag alone loses nothing");
+        std::fs::write(path.join("a.txt"), "hidden").unwrap();
+        let (files, .., first) = named(wt.remove(&record.id, false, None, &cancel).await.unwrap_err());
+        assert_eq!(files, ["a.txt"]);
+        std::fs::write(path.join("new.txt"), "hidden too").unwrap();
+        assert!(git(&path, &["status", "--porcelain"]).is_empty());
+        let (files, .., second) = named(wt.remove(&record.id, first, None, &cancel).await.unwrap_err());
+        assert_eq!(files, ["a.txt", "new.txt"]);
+        std::fs::write(path.join("new.txt"), "hidden, and saved again").unwrap();
+        let (.., third) = named(wt.remove(&record.id, second, None, &cancel).await.unwrap_err());
+        assert_eq!(wt.remove(&record.id, third, None, &cancel).await.unwrap()["removed"], true);
     }
 
     #[tokio::test]

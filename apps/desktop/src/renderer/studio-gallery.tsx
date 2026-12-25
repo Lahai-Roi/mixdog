@@ -136,8 +136,8 @@ function PendingTile({
             {...(pending.error && !pending.errorWorded
               ? { error: pending.error }
               : { summary: pending.error || t('Generation failed') })}
-            recovery={pending.errorCode === 'MEDIA_CREDIT_LIMIT' ? '' : undefined}
-            onRetry={pending.request ? () => onRetry(pending) : undefined}
+            recovery={pending.errorCode === 'MEDIA_CREDIT_LIMIT' || pending.recoverable ? '' : undefined}
+            onRetry={pending.request && !pending.recoverable ? () => onRetry(pending) : undefined}
             action={
               pending.errorCode === 'MEDIA_CREDIT_LIMIT' ? (
                 <button type="button" onClick={openDreaminaSettings}>

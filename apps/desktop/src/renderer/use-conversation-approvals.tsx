@@ -4,15 +4,15 @@ import { BROWSER_SECRET_SELF_DECISION } from '../shared/contract-browser';
 import { isOtherDevice } from '../shared/session-devices';
 import type { ToolApprovalDecision } from '../shared/contract';
 import {
-  ApprovalCard,
-  approvalCardModel,
-  approvalRecordLabel,
+  LazyApprovalCard as ApprovalCard,
+  LazyQuestionCard as QuestionCard,
+  preloadRequestCards,
   publishHeldSettlements,
   releaseApprovalCardState,
   retainHeldSettlements,
-} from './ApprovalCard';
-import { BrowserApprovalCard, useBrowserApprovals } from './BrowserApprovalHost';
-import { QuestionCard } from './QuestionCard';
+} from './approval-state';
+import { approvalRecordLabel, isApprovalSignIn } from './approval-record-label';
+import { LazyBrowserApprovalCard as BrowserApprovalCard, useBrowserApprovals } from './browser-approval-queue';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
 import { useAgentChatSession } from './agent-chat-mode';
 import { approvalQuestions, buildAnswers, type QuestionDraft, questionDraftAnswered } from './question-card-logic';
@@ -123,6 +123,11 @@ export function useConversationApprovals(
     for (const id of [resolvedApprovalId, shownResultId])
       if (id && id !== pendingApprovalId) releaseApprovalCardState(id);
   }, [resolvedApprovalId, shownResultId, pendingApprovalId]);
+
+  const busy = Boolean(snapshot.busy);
+  useEffect(() => {
+    if (docked && busy) void preloadRequestCards().catch(() => undefined);
+  }, [docked, busy]);
 
   const browserPrompts = useBrowserApprovals(docked ? decidedSessionId : '');
   let approvalDock: ReactNode = null;
@@ -249,7 +254,7 @@ export function useConversationApprovals(
         resolveDecision({
           approved: true,
           answers: buildAnswers(questions, questionDrafts.current),
-          reply,
+          ...(reply ? { reply } : {}),
         });
     } else {
       // Every request waiting for this dock: the shown one, those queued
@@ -275,6 +280,7 @@ export function useConversationApprovals(
   const { answerHint, relay, wrapSubmit } = useRelayedQuestion(snapshot, Boolean(pendingApproval), routeSessionIdRef, {
     dismiss: dismissQuestion,
     answer: answerQuestion,
+    picked: () => questionDrafts.current.some(questionDraftAnswered),
   });
   if (!approvalDock && browserPrompts.length > 0) {
     approvalDock = (
@@ -311,7 +317,7 @@ function retiredOutcomeIcon(outcome: { expired?: boolean; approved?: boolean }) 
 function retiredOutcomeText({ approval, outcome }: RetiredApproval): string {
   if (outcome.expired) return t('Expired');
   const { device } = outcome;
-  if (approvalCardModel(approval).signIn) {
+  if (isApprovalSignIn(approval)) {
     // A sign-in's secret refused on another device may go on there as a takeover of its page.
     if (device && approval.kind === 'secret' && !outcome.approved) return '';
     if (device)
@@ -338,9 +344,10 @@ export function conversationIslandFlash(
     const { approval, outcome } = retiredApproval;
     const result = retiredOutcomeText(retiredApproval);
     if (!result) return null;
+    const label = approvalRecordLabel(approval);
     return {
       key: `retired:${approvalInstanceKey(approval.id)}`,
-      text: `${approvalRecordLabel(approval)} · ${result}`,
+      text: `${label} · ${result}`,
       icon: retiredOutcomeIcon(outcome),
     };
   }

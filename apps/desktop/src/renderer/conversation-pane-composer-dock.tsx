@@ -10,12 +10,22 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { BranchChip } from './BranchChip';
+import type { BranchChip as BranchChipComponent } from './BranchChip';
+
+const branchChipModule = deferredModule(() => import('./BranchChip'));
+
+function BranchChip(props: ComponentProps<typeof BranchChipComponent>) {
+  const needed = Boolean(props.projectPath);
+  const mod = useDeferredModule(branchChipModule, { retry: true, load: needed });
+  if (!needed || !mod) return props.emptyTrigger ?? null;
+  const Impl = mod.BranchChip;
+  return <Impl {...props} />;
+}
 import { Composer, OrchestrationModeSelect, WorkflowSelect } from './Composer';
 import { useSessionRouteChoices } from './model-controls';
 import { ComposerContextChips } from './composer-context-chips';
 import { ProjectContextSelector } from './composer-support';
-import { ComposerDock, preloadTurnReview } from './ComposerDock';
+import { ComposerDock, } from './ComposerDock';
 import { useBranchSwitchLocked } from './ComposerIsland';
 import type { ConversationProps } from './conversation-pane-props';
 import { useComposerUserMessages } from './conversation-pane-user-messages';
@@ -38,10 +48,7 @@ import { groupProjectSessions } from './session-sidebar-sections';
 import { t } from './i18n';
 
 // The panel's categories load with the first panel offered.
-export const sessionRailModule = deferredModule(() => {
-  void preloadTurnReview().catch(() => {});
-  return import('./SessionRail');
-});
+export const sessionRailModule = deferredModule(() => import('./SessionRail'));
 export function preloadSessionRail(): Promise<unknown> {
   return sessionRailModule.load();
 }
@@ -470,7 +477,6 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   const railSlot = useSessionRailSlot(props.paneLeafId ?? '');
   const onScreen = useSurfaceActive();
   const handOver = useContext(PaneHandOverContext);
-  const SessionRail = useDeferredModule(sessionRailModule, { load: Boolean(railSlot.element) })?.default;
   // The slot publishes the new session in a layout effect, one commit after the draft submits.
   const promotingSlot = !draftMode && props.promotedDraftId && railSlot.draftId === props.promotedDraftId;
   const railPlace = sessionRailPlace(railSlot, {
@@ -479,6 +485,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
     onScreen,
     handOver,
   });
+  const SessionRail = useDeferredModule(sessionRailModule, { load: railPlace.taken })?.default;
   const panelShown = Boolean(SessionRail) && railPlace.taken;
   const railHost = SessionRail ? railPlace.host : null;
   // The panel portals into the sibling SessionRailCard outside the inert

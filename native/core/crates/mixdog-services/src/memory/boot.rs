@@ -27,6 +27,7 @@ use crate::memory::cycles::{Cycle1Llm, CycleConfig, CycleScheduler};
 use crate::memory::embed::config::{self, DEFAULT_MODEL_ID};
 use crate::memory::embed::provider::EmbeddingProvider;
 use crate::memory::error::{MemoryError, OpeningPhase, Result};
+use crate::memory::forget::Forgetting;
 use crate::memory::ingest::embed_flush::{RawEmbedFlush, start_root_embed_sweep};
 use crate::memory::ingest::{SessionIngest, system_now};
 use crate::memory::lifecycle::{Owned, Scope};
@@ -386,6 +387,7 @@ pub struct MemoryStack {
     embed_flush: Arc<RawEmbedFlush>,
     reindex: Arc<Reindex>,
     transcripts: Arc<TranscriptIngest>,
+    forgetting: Arc<Forgetting>,
     watch: std::sync::Mutex<Option<TranscriptWatch>>,
     /// The running watcher, published before any of its tasks starts ([`MemoryStack::run_background`]).
     watcher: std::sync::Mutex<Option<Arc<TranscriptWatcher>>>,
@@ -562,8 +564,12 @@ impl MemoryStack {
                 trace: None,
             });
             let ingest = SessionIngest::new(memory_db.clone(), embed_flush.clone(), None, system_now(), lane);
-            let memory = Arc::new(LocalMemory::new(memory_db.clone(), data_dir.clone(), recall, ingest, lane));
+            let memory = Arc::new(LocalMemory::new(memory_db.clone(), data_dir.clone(), recall, ingest.clone(), lane));
             let transcripts = TranscriptIngest::new(memory_db.clone(), TranscriptIo { maintenance, durability: lane }, system_now());
+            // A process beside the one that carries the deletes out leaves the undecided ones to it.
+            let stored = backfill.as_ref().filter(|_| !flags.secondary).map(|backfill| backfill.stored.clone());
+            let forgetting = Forgetting::new(memory_db.clone(), search.clone(), ingest, transcripts.clone(), stored, data_dir.clone(), lane);
+            memory.attach_forgetting(forgetting.clone());
             // The 60 s cycle tick starts unless this is a secondary process or the host left the
             // cycles out (`MIXDOG_MEMORY_DISABLE_CYCLES`); the tick itself re-reads `cycles_enabled`
             // (the recap switch), so recap can be turned on later.
@@ -618,6 +624,7 @@ impl MemoryStack {
                 embed_flush,
                 reindex: Reindex::new(),
                 transcripts,
+                forgetting,
                 watch: std::sync::Mutex::new(watch),
                 watcher: std::sync::Mutex::new(None),
                 cycles,
@@ -912,6 +919,7 @@ impl MemoryStack {
                 start_root_embed_sweep(&memory_db).await?;
                 let search_db = Db::open(&cluster, Schema::SessionSearch, self.scope.clone()).await?;
                 SessionSearchDb::open(search_db.clone()).await?;
+                self.forgetting.settle_opening(&memory_db, &search_db).await;
                 Ok::<_, MemoryError>((memory_db, search_db))
             }),
             async {
@@ -1059,6 +1067,11 @@ impl MemoryStack {
         self.transcripts.clone()
     }
 
+    /// What the user's deletes tell memory to forget (`SessionDeletion.memory`).
+    pub fn forgetting(&self) -> Arc<Forgetting> {
+        self.forgetting.clone()
+    }
+
     /// The database's one embedding flusher: roots, raw rows and the root-text sweep.
     pub fn embed_flush(&self) -> Arc<RawEmbedFlush> {
         self.embed_flush.clone()
@@ -1079,9 +1092,9 @@ impl MemoryStack {
         crate::memory::tool::tools(self.memory.clone(), callers)
     }
 
-    /// The memory domain's `memory/*` routes over the session layer.
-    pub fn service(&self, sessions: Arc<dyn SessionSource>) -> MemoryService {
-        MemoryService::new(self.memory.clone(), sessions)
+    /// The memory domain's `memory/*` routes over the session layer; `callers` are the ones of [`Self::tools`].
+    pub fn service(&self, sessions: Arc<dyn SessionSource>, callers: Arc<dyn MemoryCallers>) -> MemoryService {
+        MemoryService::new(self.memory.clone(), sessions, callers)
     }
 
     /// `SessionDeps.search`: the per-turn search copy's writer (also `forgetSessionSearch`'s).

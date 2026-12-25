@@ -5,15 +5,20 @@
 use mixdog_js::{JsRegex, js_trim, utf16_len};
 use std::sync::LazyLock;
 
-const MIXED_SCRIPT_PARTICLES: &[&str] = &[
+/// Every particle, the longer ones first.
+const PARTICLES: &[&str] = &[
     "으로부터",
     "에게서",
     "한테서",
     "께서는",
     "에서는",
+    "에서도",
     "으로는",
     "에게는",
     "한테는",
+    "에는",
+    "에도",
+    "로는",
     "께서",
     "에서",
     "으로",
@@ -42,13 +47,34 @@ const HADA_ENDINGS: &[&str] =
     &["하셨었던", "하셨던", "하였던", "했었던", "했습니다", "하였다", "했는데", "했지만", "했으며", "했던", "해서", "하고", "하면", "하는", "했다", "했음"];
 
 /// Particles stripped whenever at least two syllables remain.
-const UNCONDITIONAL_PARTICLES: &[&str] =
-    &["으로부터", "에게서", "한테서", "께서는", "에서는", "에게는", "한테는", "께서", "에서", "에게", "한테", "부터", "까지"];
+const UNCONDITIONAL_PARTICLES: &[&str] = &[
+    "으로부터",
+    "에게서",
+    "한테서",
+    "께서는",
+    "에서는",
+    "에서도",
+    "에게는",
+    "한테는",
+    "에는",
+    "에도",
+    "께서",
+    "에서",
+    "에게",
+    "한테",
+    "처럼",
+    "보다",
+    "부터",
+    "까지",
+    "에",
+    "의",
+];
 
 /// Particles whose form depends on the stem's final consonant (batchim).
 type BatchimTest = fn(u32) -> bool;
 const BATCHIM_PARTICLES: &[(&str, BatchimTest)] = &[
     ("으로", |jong| jong != 0 && jong != 8),
+    ("로", |jong| jong == 0 || jong == 8),
     ("은", |jong| jong != 0),
     ("는", |jong| jong == 0),
     ("이", |jong| jong != 0),
@@ -86,12 +112,9 @@ pub fn strip_light_korean_particle(token: &str) -> String {
     }
     if let Some(mixed) = MIXED.captures(value)
         && let (Some(stem), Some(particle)) = (mixed.get(1), mixed.get(2))
-        && MIXED_SCRIPT_PARTICLES.contains(&particle)
+        && PARTICLES.contains(&particle)
     {
         return stem.to_owned();
-    }
-    if !HANGUL_ONLY.is_match(value) {
-        return value.to_owned();
     }
     for suffix in UNCONDITIONAL_PARTICLES {
         if let Some(stem) = without_suffix(value, suffix).filter(|stem| char_len(stem) >= 2) {
@@ -107,6 +130,39 @@ pub fn strip_light_korean_particle(token: &str) -> String {
         }
     }
     value.to_owned()
+}
+
+/// Whether `particle` may follow `stem`, whose last syllable decides between the two forms of a particle.
+fn takes(stem: &str, particle: &str) -> bool {
+    let form = BATCHIM_PARTICLES.iter().find(|(form, _)| particle.starts_with(form));
+    form.is_none_or(|(_, accepts)| final_consonant_index(stem).is_some_and(accepts))
+}
+
+/// `stem` as a word of its own: alone, and with each particle it may have.
+pub fn with_particles(stem: &str) -> Vec<String> {
+    let marked = PARTICLES.iter().filter(|particle| takes(stem, particle)).map(|particle| format!("{stem}{particle}"));
+    std::iter::once(stem.to_owned()).chain(marked).collect()
+}
+
+/// What a Hangul word is without a particle [`strip_light_korean_particle`] leaves on it because the word may as well be whole:
+/// one syllable is left ("앱은", but also "높은"), or the particle ends nouns too ("서버도", but also "정확도").
+pub fn possible_stem(word: &str) -> Option<&str> {
+    if !HANGUL_ONLY.is_match(word) {
+        return None;
+    }
+    let (stem, particle) = PARTICLES.iter().find_map(|particle| Some((word.strip_suffix(*particle)?, *particle)))?;
+    let possible = match char_len(stem) {
+        0 => false,
+        // "회의", "속도", "불만", "경로", "결과" are nouns far more often than one syllable and a particle.
+        1 => !matches!(particle, "의" | "도" | "만" | "로" | "와" | "과"),
+        _ => matches!(particle, "도" | "만"),
+    };
+    (possible && takes(stem, particle)).then_some(stem)
+}
+
+/// "지도", "기만": also how a verb ends before a particle ("하지도 않는다", "보기만 한다"), in nearly any Korean text.
+pub fn ends_verbs(word: &str) -> bool {
+    ['지', '기'].iter().any(|ending| word.strip_prefix(*ending).is_some_and(|particle| PARTICLES.contains(&particle)))
 }
 
 pub fn normalize_light_korean_token(token: &str) -> String {

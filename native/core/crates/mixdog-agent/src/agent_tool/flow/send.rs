@@ -621,6 +621,7 @@ impl SendFlowImpl {
                     queued_task_id: admitted_queued_task_id.clone(),
                     lease: queued_lease.take(),
                     submission: submission.clone(),
+                    sessions: Some(Arc::downgrade(self.starter.sessions())),
                 },
             ))
         } else {

@@ -1407,7 +1407,7 @@
       "expect": {
         "outcome": "ask",
         "kinds": [
-          "submit"
+          "post"
         ],
         "payment": false,
         "receiverOrigin": "",
@@ -1745,6 +1745,272 @@
       "expect": {
         "outcome": "none"
       }
+    },
+    {
+      "name": "Enter in a field whose form publishes asks as post, as the button does",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Enter",
+        "dom": {
+          "resolved": true,
+          "role": "textbox",
+          "submitterName": "댓글 등록"
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "a submitting fill in a form that publishes asks as post",
+      "policy": {},
+      "command": {
+        "action": "fill",
+        "text": "hi",
+        "submit": true,
+        "dom": {
+          "resolved": true,
+          "role": "textbox",
+          "submitterName": "Post comment"
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "a batch fill that submits a publishing form asks as post",
+      "policy": {},
+      "command": {
+        "action": "fill",
+        "submit": true,
+        "fields": [
+          {
+            "text": "hi",
+            "dom": {
+              "resolved": true,
+              "role": "textbox",
+              "submitterName": "등 록"
+            }
+          }
+        ]
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "Enter in a field whose form sends asks as post, as the button does",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Enter",
+        "dom": {
+          "resolved": true,
+          "role": "textbox",
+          "submitterName": "보내기"
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "a click on a native send button asks as post",
+      "policy": {},
+      "command": {
+        "action": "click",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "보내기",
+          "text": "보내기",
+          "isSubmitControl": true,
+          "isButtonLike": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "Enter in a field whose form only submits stays a plain submit",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Enter",
+        "dom": {
+          "resolved": true,
+          "role": "textbox",
+          "submitterName": "제출"
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "submit"
+        ],
+        "submitRisk": "clear",
+        "payment": false
+      }
+    },
+    {
+      "name": "Enter in a search field stays a plain submit",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Enter",
+        "dom": {
+          "resolved": true,
+          "role": "searchbox",
+          "submitterName": "검색"
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "submit"
+        ],
+        "submitRisk": "clear",
+        "payment": false
+      }
+    },
+    {
+      "name": "Enter on a focused send button asks as post, as a click on it does",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Enter",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "보내기",
+          "text": "보내기",
+          "isButtonLike": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "post"
+        ],
+        "payment": false
+      }
+    },
+    {
+      "name": "a page's own sign-in button beside a password asks like a form's",
+      "policy": {},
+      "command": {
+        "action": "click",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "로그인",
+          "text": "로그인",
+          "isButtonLike": true,
+          "hasCredentialField": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "submit"
+        ],
+        "submitRisk": "credential",
+        "payment": false
+      }
+    },
+    {
+      "name": "Space on a page's own sign-in button beside a password asks like a form's",
+      "policy": {},
+      "command": {
+        "action": "press",
+        "key": "Space",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "Sign in",
+          "text": "Sign in",
+          "isButtonLike": true,
+          "hasCredentialField": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "ask",
+        "kinds": [
+          "submit"
+        ],
+        "submitRisk": "credential",
+        "payment": false
+      }
+    },
+    {
+      "name": "a sign-in button that only opens the sign-in asks nothing",
+      "policy": {},
+      "command": {
+        "action": "click",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "로그인",
+          "text": "로그인",
+          "isButtonLike": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "none"
+      }
+    },
+    {
+      "name": "another button beside a password asks nothing",
+      "policy": {},
+      "command": {
+        "action": "click",
+        "dom": {
+          "resolved": true,
+          "role": "button",
+          "label": "비밀번호 표시",
+          "text": "비밀번호 표시",
+          "isButtonLike": true,
+          "hasCredentialField": true
+        }
+      },
+      "paymentEvidence": false,
+      "expect": {
+        "outcome": "none"
+      }
     }
   ],
   "paymentLabelCases": [
@@ -2035,6 +2301,318 @@
       "label": "구매하기",
       "expectCommitLabel": false,
       "expectPayment": false
+    },
+    {
+      "name": "the Korean transfer button sends money",
+      "label": "송금하기",
+      "expectCommitLabel": true,
+      "expectPayment": true
+    },
+    {
+      "name": "a transfer with its amount sends money",
+      "label": "50,000원 이체",
+      "expectCommitLabel": true,
+      "expectPayment": true
+    },
+    {
+      "name": "Korean 즉시 결제 asks without card evidence",
+      "label": "즉시 결제",
+      "expectCommitLabel": true,
+      "expectPayment": true
+    },
+    {
+      "name": "a transfer history is not a payment",
+      "label": "이체 내역",
+      "pageCard": true,
+      "expectCommitLabel": false,
+      "expectPayment": false
+    },
+    {
+      "name": "a Korean buy button beside card fields is payment, as Purchase is",
+      "label": "구매하기",
+      "pageCard": true,
+      "expectCommitLabel": false,
+      "expectPayment": true
+    },
+    {
+      "name": "a Korean donate button beside card fields is payment, as Donate is",
+      "label": "후원하기",
+      "pageCard": true,
+      "expectCommitLabel": false,
+      "expectPayment": true
+    },
+    {
+      "name": "결제 on a plain button pays without card evidence",
+      "label": "결제",
+      "expectCommitLabel": true,
+      "expectPayment": true
+    },
+    {
+      "name": "spaced 결 제 하 기 asks without card evidence",
+      "label": "결 제 하 기",
+      "expectCommitLabel": true,
+      "expectPayment": true
+    },
+    {
+      "name": "a menu entry 결제 opens the payment section",
+      "label": "결제",
+      "role": "menuitem",
+      "expectCommitLabel": false,
+      "expectPayment": false
+    },
+    {
+      "name": "a tab 결제 opens the payment section",
+      "label": "결제",
+      "role": "tab",
+      "expectCommitLabel": false,
+      "expectPayment": false
+    },
+    {
+      "name": "결제 내역 is not a payment",
+      "label": "결제 내역",
+      "expectCommitLabel": false,
+      "expectPayment": false
     }
-  ]
+  ],
+  "controlNames": {
+    "note": "What a click on a control of this name asks. publish and send: post on any control. submit: post, and submit on a native submit control. harmless: nothing, and submit on a native submit control.",
+    "publish": [
+      "게시",
+      "게시하기",
+      "지금 게시",
+      "모두 게시하기",
+      "재게시",
+      "글 게시",
+      "게시 예약",
+      "저장 및 게시",
+      "발행",
+      "발행하기",
+      "공개 발행",
+      "예약 발행",
+      "뉴스레터 발행",
+      "등록",
+      "등록하기",
+      "등록 버튼",
+      "댓글 등록",
+      "댓글등록",
+      "답글 등록",
+      "글 등록",
+      "리뷰 등록하기",
+      "문의 등록",
+      "답변등록",
+      "공지사항 등록",
+      "올리기",
+      "글 올리기",
+      "게시글 올리기",
+      "후기 올리기",
+      "작성 완료",
+      "작성완료",
+      "댓글",
+      "답글",
+      "댓글 달기",
+      "댓글쓰기",
+      "댓글 작성",
+      "답글 달기",
+      "답글 남기기",
+      "출간하기",
+      "트윗하기",
+      "등록 (Ctrl+Enter)",
+      "✔ 등록",
+      "\n  등록\n",
+      "등록 및 공유",
+      "게시 (3)",
+      "게시 하기",
+      "게 시",
+      "\uac8c\uc2dc\u00a0\ud558\uae30",
+      "등 록",
+      "등록 하기",
+      "\ub4f1\u00a0\ub85d",
+      "댓글 등 록",
+      "발행 하기",
+      "게시 예약 하기",
+      "상품 등록",
+      "상품 등록하기",
+      "등록하고 계속 작성",
+      "게시하고 공유"
+    ],
+    "send": [
+      "보내기",
+      "보내기 \u202a(Ctrl-Enter)\u202c",
+      "메일 보내기",
+      "메시지 보내기",
+      "쪽지보내기",
+      "지금 보내기",
+      "보내기 예약",
+      "보내기 버튼",
+      "보내기 및 보관",
+      "보내기+보관처리",
+      "2명에게 보내기",
+      "보내기 2",
+      "전송",
+      "전송하기",
+      "메시지 전송",
+      "파일 전송",
+      "예약 전송",
+      "전송 예약",
+      "발송",
+      "메일 발송",
+      "발송하기",
+      "문자 일괄발송",
+      "발송예약",
+      "보 내 기",
+      "보내 기",
+      "\ubcf4\u00a0\ub0b4\u00a0\uae30",
+      "메일 보 내 기",
+      "전 송",
+      "전송 하기",
+      "전송하고 닫기",
+      "발 송",
+      "발송 하기",
+      "이메일로 보내기",
+      "카카오톡으로 보내기",
+      "로그 전송",
+      "보 내기",
+      "메일 보 내기",
+      "보 내기 예약",
+      "Send",
+      "Send message"
+    ],
+    "submit": [
+      "제출",
+      "제출하기",
+      "과제 제출",
+      "최종 제출",
+      "제 출",
+      "제출 하기",
+      "\uc81c\u00a0\ucd9c",
+      "제출하고 나가기",
+      "제출 하고 닫기",
+      "Submit",
+      "Submit answer"
+    ],
+    "harmless": [
+      "내보내기",
+      "PDF로 내보내기",
+      "맨 뒤로 보내기",
+      "뒤로 보내기",
+      "휴지통으로 보내기",
+      "스팸으로 보내기",
+      "보낸 메일함",
+      "보내기 취소",
+      "보내기 옵션",
+      "보내는 사람",
+      "전송 내역",
+      "전송 완료",
+      "전송 취소",
+      "전송 설정",
+      "재전송",
+      "인증번호 재전송",
+      "미전송",
+      "발송 내역",
+      "오늘발송",
+      "무료 발송",
+      "당일발송 상품",
+      "제출 내역",
+      "제출 서류",
+      "제출 완료",
+      "제출 기한",
+      "미제출",
+      "게시판",
+      "자유게시판",
+      "게시글",
+      "게시글 목록",
+      "게시물 12",
+      "게시물 관리",
+      "게시 취소",
+      "게시 중",
+      "게시 3",
+      "미게시",
+      "발행 취소",
+      "발행인",
+      "발행일",
+      "발행 12",
+      "미발행",
+      "영수증 발행",
+      "증명서 발행하기",
+      "쿠폰 발행",
+      "회원 등록",
+      "회원등록",
+      "카드 등록",
+      "쿠폰 등록하기",
+      "기기 등록",
+      "배송지 등록",
+      "즐겨찾기 등록",
+      "관심상품 등록",
+      "등록 카드",
+      "등록된 카드",
+      "등록순",
+      "등록일순",
+      "등록 취소",
+      "등록 완료",
+      "미등록",
+      "신규 등록",
+      "댓글 12",
+      "댓글 3개",
+      "댓글 (12)",
+      "댓글 보기",
+      "댓글 더보기",
+      "댓글 접기",
+      "댓글창 열기",
+      "댓글 알림",
+      "답글 보기",
+      "답글 2개 더 보기",
+      "최신 댓글순",
+      "글쓰기",
+      "글 목록",
+      "다음 글",
+      "리뷰 쓰기",
+      "작성하기",
+      "작성 가능한 리뷰",
+      "작성 취소",
+      "임시저장",
+      "볼륨 올리기",
+      "위로 올리기",
+      "맨 위로 올리기",
+      "파일 올리기",
+      "끌어올리기",
+      "출간일",
+      "트윗",
+      "확인",
+      "저장",
+      "취소",
+      "검색",
+      "로그인",
+      "로그아웃",
+      "회원가입",
+      "다음",
+      "닫기",
+      "더보기",
+      "삭제",
+      "좋아요",
+      "장바구니 담기",
+      "문의하기",
+      "고객 문의",
+      "의견",
+      "답장",
+      "전체답장",
+      "전달",
+      "공유",
+      "장바구니로 보내기",
+      "폴더로 보내기",
+      "다른 폴더로 보내기",
+      "자동 전송",
+      "자동 게시",
+      "비게시",
+      "관심 상품 등록",
+      "상품 등록일순",
+      "제출하고 있는 과제",
+      "전 송장",
+      "문제 출제",
+      "등 록 완료",
+      "가위바위보 내기",
+      "가위 바위 보 내기",
+      "정보 내기",
+      "폴더로 보 내기"
+    ]
+  }
 }

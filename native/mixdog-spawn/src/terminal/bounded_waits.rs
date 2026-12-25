@@ -59,7 +59,7 @@ async fn wait_gone_ends_when_a_descendant_holds_the_pipe() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiter_on_an_abandoned_spawn_is_released() {
     let (tabs, _manager) = tabs_with(ProcessConfig::default());
-    let Claim::Spawn { guard, .. } = tabs.claim("term_1") else {
+    let Claim::Spawn { guard, .. } = tabs.claim("term_1", None) else {
         panic!("the first claim spawns");
     };
     let waiter = {

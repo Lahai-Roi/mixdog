@@ -242,7 +242,7 @@ function settingsCacheEntry(api: CapabilityApi): CapabilitySettingsCacheEntry {
   return created;
 }
 
-const READ_CAPABILITY_SET = new Set<string>(DESKTOP_READ_CAPABILITIES);
+export const READ_CAPABILITY_SET = new Set<string>(DESKTOP_READ_CAPABILITIES);
 
 /** A settings write resolved (`capability` omitted: one made outside the
  *  capability channel): neither the cached sweep nor one still in flight may

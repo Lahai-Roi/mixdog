@@ -9,7 +9,7 @@ const DRAFT = 'Check the release notes and';
 
 /** The real pane's dock (composer region) and transcript's last row, idle, recording, transcribing and after a failed
  *  transcription, with `DRAFT` typed; each state is checked to be said once (a failure by its error notice), and the
- *  discard beside the mic to show only while a take runs and to end one, recording or transcribing, by pointer, Enter
+ *  discard beside the mic to show only while a take runs or a failed one is kept and to end one, recording or transcribing, by pointer, Enter
  *  or Space, with nothing inserted. */
 async function composerStates(t, mobile) {
   const pane = await mountConversation(t, {
@@ -87,8 +87,10 @@ async function composerStates(t, mobile) {
     toasts.filter((toast) => toast.text.includes('Transcription failed. Try again.')).map((toast) => toast.tone),
     ['error']
   );
-  assert.equal(discard(), undefined, 'and goes once the take ends');
+  assert.ok(discard(), 'and stays while the failed recording is kept');
   states.error = markup('error');
+  await click(discard());
+  await settle(() => !discard(), 'the discard drops the kept recording');
   // The send disc's arrow is a voice wave while the take records, and only then.
   assert.deepEqual(glyphs, { idle: 'svg', recording: 'wave', transcribing: 'svg', error: 'svg' });
   /** A key on the focused discard: the browser's own activation (a click) follows unless something cancelled it. */

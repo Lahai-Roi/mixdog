@@ -622,7 +622,7 @@ class Engine implements ProtocolClient<Json> {
     this.diag = createLinkLog(options.onDiagnostic);
     this.health = new LinkHealth(
       {
-        ready: () => this.status.state === 'ready' && this.writer !== null,
+        ready: () => this.writer !== null,
         pending: () => this.pending.size - this.probing.size,
         connection: () => this.connSeq,
         probe: (sent) => this.probe(sent),
@@ -725,6 +725,7 @@ class Engine implements ProtocolClient<Json> {
       } catch (e) {
         this.writer?.close(1000, 'handshake failed');
         this.writer = null;
+        this.health.stop();
         const delay = ladderDelay(attempt, this.o.random(), this.o.ladder);
         if (
           detailOf(e).kind === 'versionRefused' ||
@@ -753,6 +754,7 @@ class Engine implements ProtocolClient<Json> {
           this.clearInbox();
           const w = this.writer;
           this.writer = null;
+          this.health.stop();
           w?.close(1000, 'connect timed out');
           for (const p of drain(this.pending)) p.reject(fail({ kind: 'connectionLost' }));
           this.retired.clear();
@@ -903,6 +905,7 @@ class Engine implements ProtocolClient<Json> {
         }
         this.writer?.close(1000, 'attempt failed');
         this.writer = null;
+        this.health.stop();
         attempt++;
         continue;
       }
@@ -972,8 +975,12 @@ class Engine implements ProtocolClient<Json> {
         }
         if (d.reason === 'cursorInvalidated' && !this.cursorReset.has(feedId)) this.cursorReset.add(feedId);
         else if (attempt >= 2) {
-          this.dropLink(1000, 'feed restore refused');
-          return 'ended';
+          if (feedId === WIRE.appFeedId) {
+            this.dropLink(1000, 'feed restore refused');
+            return 'ended';
+          }
+          this.cursorReset.delete(feedId);
+          return d;
         }
         await this.o.clock.sleep(ladderDelay(attempt, this.o.random(), this.o.ladder));
       }
@@ -1293,6 +1300,7 @@ class Engine implements ProtocolClient<Json> {
    *  which drops the link when the window passes with no progress from the core (a link that died unseen, as after a machine's
    *  sleep). Whatever state an earlier cycle held is void. False when there was no ready connection. */
   checkLink(): Promise<boolean> {
+    if (this.status.state !== 'ready') return Promise.resolve(false);
     return this.health.check();
   }
   arrivals(): number {
@@ -1400,6 +1408,7 @@ class Engine implements ProtocolClient<Json> {
       return;
     }
     this.pending.delete(m.id as RequestId);
+    this.probing.delete(m.id as RequestId);
     this.health.requestsChanged();
     if ('error' in m) {
       const err = m.error as JsonRpcErrorBody;

@@ -102,6 +102,9 @@ fn only_a_screen_viewer_departure_can_omit_the_peer_reference() {
     let display = json!({ "kind": "screen", "screenId": "1" });
     let mut leave = json!({ "v": 1, "source": display, "type": "close", "reason": "viewer-left", "viewerAttempt": 3 });
     assert_eq!(ClientSignal::parse(&leave).unwrap().to_json(), leave);
+    let mut ack = leave.clone();
+    ack["reason"] = json!("unauthorized");
+    assert_eq!(ClientSignal::parse(&ack).unwrap().to_json(), ack);
     leave["connectionId"] = json!("abcdefghijklmnop");
     assert_eq!(refusal(&leave), "remote webrtc generation is invalid.");
     leave["generation"] = json!(1);

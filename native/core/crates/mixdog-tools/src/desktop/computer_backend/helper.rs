@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -51,12 +52,14 @@ use super::reply::host_exited;
 use super::reply::leading_id;
 use super::sweep::RECEIPT_FILE_ENV;
 use super::sweep::receipt_path;
-use crate::desktop::computer_abort;
+use crate::desktop::computer_authority::RevocationCleanup;
 use crate::desktop::computer_authority::RevocationReport;
 use crate::desktop::computer_budget::LiveProcess;
 use crate::desktop::computer_budget::Tally;
 use crate::desktop::computer_command::text;
 use crate::desktop::computer_env::EnvInputs;
+use crate::desktop::computer_env::READ_ACTIONS;
+use crate::desktop::computer_env::RETAIN_REF_ACTIONS;
 use crate::desktop::computer_feedback;
 use crate::desktop::computer_internal_windows;
 use crate::desktop::computer_lease;
@@ -137,7 +140,6 @@ async fn revoke_process(manager: Arc<dyn ProcessManager>, handle: ProcessHandle,
 /// report said only when that was complete and it exited 0; any other end (no report, a pending one, a crash, a kill, a lost
 /// process) is unconfirmed. Kept on the scope like its other reports, so a wait for the cleanup to settle wakes on it.
 pub(super) fn helper_ended(authority: &Authority, handle: &ProcessHandle, clean: bool) {
-    use super::computer_authority::RevocationCleanup;
     let executor = helper_executor(handle);
     let last = authority.revocation_reports().into_iter().find(|(name, _)| *name == executor).map(|(_, report)| report);
     let mut last = last.unwrap_or_else(|| RevocationReport::from_json(&Value::Null));
@@ -217,21 +219,155 @@ pub(super) async fn run_to_exit(manager: &dyn ProcessManager, request: SpawnRequ
     false
 }
 
+/// How long a helper told to stop has to end before it is killed: it awaits the answer to the message under way for a second, then the
+/// one to its release for three (`REPLY_WAIT`, `RELEASE_ATTEMPTS`, the helper's `platform/windows/background`).
+const STOP_GRACE: Duration = Duration::from_millis(4_000);
+
+/// How long a stopped helper's end is waited for once it is killed (`waitForComputerWorkerExit`, `worker-capacity.ts`).
+const EXIT_WAIT: Duration = Duration::from_millis(5_000);
+
+/// The exit code of a helper that could not let go of everything it held (`host::run` of the helper).
+const INPUT_HELD_EXIT: i32 = 3;
+
+/// How far a helper has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    Running,
+    /// It was revoked, and every release it owed went out.
+    Settled,
+    /// Its process is gone and its waiters are failed. `released`: it is known to have let go of what it alone could release.
+    Gone {
+        released: bool,
+    },
+}
+
+impl End {
+    fn is_gone(&self) -> bool {
+        matches!(self, Self::Gone { .. })
+    }
+}
+
+/// What a command does with the buttons and keys of a background window, whose release only the helper that pressed them can send
+/// (`backgroundPressRelease` in `src/runtime/computer-bridge/actions.mjs`). Those of the foreground are let go of by a cleanup run.
+#[derive(Clone, Copy)]
+enum Press {
+    None,
+    /// Presses, and releases what it pressed before it answers.
+    Stroke,
+    Down,
+    Up,
+    ReleaseAll,
+}
+
+impl Press {
+    fn of(command: &Map<String, Value>) -> Self {
+        let step = command.get("step").and_then(Value::as_object).filter(|_| text(command, "action") == "sequence_step").unwrap_or(command);
+        let given = |key: &str| step.get(key).is_some_and(|value| !value.is_null());
+        match text(step, "action") {
+            "release_held_input" | "release_session" => Self::ReleaseAll,
+            _ if text(command, "delivery") == "foreground" => Self::None,
+            "click" | "double_click" | "right_click" | "middle_click" | "triple_click" | "drag" | "key" => Self::Stroke,
+            "type" if cfg!(target_os = "macos") || (given("x") && given("y")) || text(step, "text").contains('\n') => Self::Stroke,
+            "mouse_down" => Self::Down,
+            "mouse_up" => Self::Up,
+            _ => Self::None,
+        }
+    }
+}
+
+/// The action by which a command acts on the desktop, a step's its own: none for a read, the host's own included, and for what hands
+/// input back, which go on while the person holds the desktop.
+fn act_of(command: &Map<String, Value>) -> Option<&str> {
+    let action = text(command, "action");
+    if READ_ACTIONS.contains(&action) || RETAIN_REF_ACTIONS.contains(&action) {
+        return None;
+    }
+    let step = command.get("step").and_then(Value::as_object).filter(|_| action == "sequence_step");
+    Some(step.map_or(action, |step| text(step, "action")))
+}
+
+/// The presses a helper was sent into background windows and has not said the release of: what it leaves unknown when it ends any
+/// other way than by its own exit (`unconfirmedBackgroundSessions` of `worker-requests.ts`).
+#[derive(Default)]
+pub(super) struct Presses(AtomicUsize);
+
+impl Presses {
+    fn sent(&self, press: Press) {
+        if matches!(press, Press::Stroke | Press::Down) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn let_go(&self) {
+        let _ = self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |out| out.checked_sub(1));
+    }
+
+    /// The command never reached the helper.
+    fn unsent(&self, press: Press) {
+        if matches!(press, Press::Stroke | Press::Down) {
+            self.let_go();
+        }
+    }
+
+    /// Counts the reply, and takes out of it what the helper says for this count alone.
+    fn answered(&self, press: Press, reply: &mut Reply) {
+        let released = button_released(reply);
+        let unknown = matches!(reply, Err(failure) if failure.text == HOST_EXITED_TEXT || failure.text.contains("input_cleanup_unconfirmed"));
+        match press {
+            _ if unknown => {}
+            Press::Stroke => self.let_go(),
+            Press::Down if reply.is_err() => self.let_go(),
+            // An up sent where nothing was held lets go of no press: another window's is still down.
+            Press::Up if released => self.let_go(),
+            Press::ReleaseAll if reply.is_ok() => self.0.store(0, Ordering::SeqCst),
+            Press::None | Press::Down | Press::Up | Press::ReleaseAll => {}
+        }
+    }
+
+    fn none_out(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 0
+    }
+}
+
+/// Whether the helper let go of a button it held in the window it sent an up into (`button_released`, in the `step_result` of a step).
+fn button_released(reply: &mut Reply) -> bool {
+    let Ok(result) = reply else { return false };
+    let of_step = result.get_mut("step_result").and_then(Value::as_object_mut).and_then(|step| step.shift_remove("button_released"));
+    of_step.or_else(|| result.shift_remove("button_released")) == Some(Value::Bool(true))
+}
+
 pub(super) struct Host {
     handle: ProcessHandle,
     /// The helper's operating-system process id (what the spawn answered).
     pub(super) pid: u32,
     pub(super) pending: Pending,
     pub(super) alive: Arc<AtomicBool>,
-    /// Turns true once the process has exited and `pump` has failed its waiters.
-    exited: watch::Receiver<bool>,
+    presses: Arc<Presses>,
+    end: watch::Receiver<End>,
 }
 
 impl Host {
-    /// Kills the helper and waits for its exit, so a cleanup run that follows starts after it.
-    async fn stop(mut self, manager: &dyn ProcessManager) {
-        let _ = manager.kill(&self.handle);
-        let _ = self.exited.wait_for(|exited| *exited).await.is_ok();
+    /// Ends the helper and waits for its exit, so a cleanup run that follows starts after it. A live one is revoked first and lets
+    /// go of what it holds: a button it pressed in a background window has its release with this process alone, so no cleanup run
+    /// could send it. It is killed once it owes nothing more, or when it takes too long. False when it is not known that it let go
+    /// of everything.
+    async fn stop(mut self, manager: &dyn ProcessManager) -> bool {
+        if !self.end.borrow().is_gone() {
+            // What still waits for a reply hears that the helper is gone, not that Computer Use was switched off.
+            fail_waiters(&self.pending, &self.alive);
+            let (handle, end, presses) = (&self.handle, &mut self.end, &self.presses);
+            let ended = async {
+                if manager.write_stdin_whole(handle, REVOKE_LINE.to_vec()).await.is_ok() && manager.close_stdin(handle).is_ok() {
+                    let _ = end.wait_for(|end| end.is_gone() || (*end == End::Settled && presses.none_out())).await;
+                }
+            };
+            let _ = mixdog_rt::time::timeout(STOP_GRACE, ended).await;
+            if !self.end.borrow().is_gone() {
+                let _ = manager.kill(&self.handle);
+            }
+        }
+        let gone = async { self.end.wait_for(End::is_gone).await.is_ok_and(|end| *end == End::Gone { released: true }) };
+        mixdog_rt::time::timeout(EXIT_WAIT, gone).await.unwrap_or(false)
     }
 }
 
@@ -243,6 +379,7 @@ pub(super) struct Readers {
     pub(super) pointer: computer_feedback::Pointer,
     /// Told once the helper's output has ended and its waiters are failed (`ProcessComputerBackend::watch_for_death`).
     pub(super) gone: Arc<tokio::sync::Notify>,
+    pub(super) presses: Arc<Presses>,
     /// The helper counts as a live process until its output has ended.
     pub(super) live: Option<LiveProcess>,
 }
@@ -287,14 +424,20 @@ fn deliver(readers: &Readers, line: &str) {
 }
 
 /// Reads the helper's output events until it exits.
-pub(super) async fn pump(mut events: Box<dyn EventSource<ProcessEvent>>, mut readers: Readers, alive: Arc<AtomicBool>, exited: watch::Sender<bool>) {
+pub(super) async fn pump(mut events: Box<dyn EventSource<ProcessEvent>>, mut readers: Readers, alive: Arc<AtomicBool>, end: watch::Sender<End>) {
     let mut lines = LineSplitter::default();
     let mut reading = true;
+    // A helper that ends by itself lets go of what it holds, or says that it could not.
+    let mut said = None;
     while let Some(event) = events.next().await {
         match event {
             ProcessEvent::Output { stream: OutputStream::Stdout, bytes, .. } if reading => {
                 let (complete, broken) = lines.push(&bytes);
                 for line in complete {
+                    let report = line.strip_prefix(REVOKED_MARKER).map(RevocationReport::from_line);
+                    if report.is_some_and(|report| report.cleanup == RevocationCleanup::Complete) {
+                        let _ = end.send(End::Settled);
+                    }
                     deliver(&readers, &line);
                 }
                 if broken {
@@ -305,7 +448,13 @@ pub(super) async fn pump(mut events: Box<dyn EventSource<ProcessEvent>>, mut rea
                 }
             }
             ProcessEvent::Output { .. } => {}
-            ProcessEvent::Exited { .. } => {
+            ProcessEvent::Exited { exit, .. } => {
+                said = match exit.status {
+                    _ if exit.killed.is_some() => None,
+                    mixdog_core_api::domain::process::ExitStatus::Code(0) => Some(true),
+                    mixdog_core_api::domain::process::ExitStatus::Code(INPUT_HELD_EXIT) => Some(false),
+                    _ => None,
+                };
                 if let Some(line) = reading.then(|| lines.finish()).flatten() {
                     deliver(&readers, &line);
                 }
@@ -316,7 +465,7 @@ pub(super) async fn pump(mut events: Box<dyn EventSource<ProcessEvent>>, mut rea
     fail_waiters(&readers.pending, &alive);
     // Gone before anything that waited for the exit looks at the count.
     drop(readers.live.take());
-    let _ = exited.send(true);
+    let _ = end.send(End::Gone { released: said.unwrap_or_else(|| readers.presses.none_out()) });
     readers.gone.notify_one();
 }
 
@@ -415,10 +564,10 @@ impl ProcessComputerBackend {
         computer_env::desktop_bounds_env(&displays)
     }
 
-    /// `--abort-cleanup`: a fresh process that releases what the helper held and restores the session's restore points.
+    /// `--abort-cleanup`: a fresh process that releases what the helper held. It moves neither the pointer nor the focus: it runs
+    /// once the turn is over or stopped, and nothing it can read tells whether the person used the desktop since.
     fn cleanup(&self) -> Result<SpawnRequest, ComputerError> {
-        let abort = computer_abort::env(&locked(&self.restore_points));
-        self.request(vec!["--abort-cleanup".to_owned()], false, abort)
+        self.request(vec!["--abort-cleanup".to_owned()], false, Vec::new())
     }
 
     async fn spawn(&self) -> Result<Host, ComputerError> {
@@ -449,16 +598,18 @@ impl ProcessComputerBackend {
         };
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
-        let (done, exited) = watch::channel(false);
+        let presses = Arc::<Presses>::default();
+        let (ended, end) = watch::channel(End::Running);
         let readers = Readers {
             pending: pending.clone(),
             relay: computer_lease::Relay::new(self.manager.clone(), handle.clone(), pending.clone(), self.desktop.clone()),
             pointer: computer_feedback::Pointer::new(self.desktop.clone(), &self.config.session_id),
             gone: self.gone.clone(),
+            presses: presses.clone(),
             live: Some(live),
         };
-        tokio::spawn(pump(events, readers, alive.clone(), done));
-        Ok(Host { handle, pid: spawned.pid, pending, alive, exited })
+        tokio::spawn(pump(events, readers, alive.clone(), ended));
+        Ok(Host { handle, pid: spawned.pid, pending, alive, presses, end })
     }
 
     /// Writes one request and returns the channel its reply arrives on.
@@ -476,39 +627,50 @@ impl ProcessComputerBackend {
             computer_feedback::mark(&mut command, self.desktop.as_ref());
         }
         let lifecycle = is_lifecycle(text(&command, "action"));
+        let act = act_of(&command).map(str::to_owned);
+        let press = Press::of(&command);
         let line = Value::Object(command).to_string();
         if line.len() > MAX_REQUEST_BYTES {
             return Err(ComputerError::InvalidInput { reason: "computer request exceeds byte limit; no input was dispatched".into() });
         }
         let (reply, receive) = oneshot::channel();
-        let _turn = self.turn.enter(cancel).await.map_err(|_| ComputerError::Cancelled)?;
-        // The switch may have gone off, or this backend been revoked, while the request waited for the lane or the turn.
-        self.admitted(lifecycle)?;
+        let mut turn = Some(self.turn.enter(cancel).await.map_err(|_| ComputerError::Cancelled)?);
+        // The switch may have gone off, this backend been revoked or the person taken the desktop, while the request waited for the
+        // lane or the turn.
+        self.admitted(lifecycle, act.as_deref())?;
         // The pool's in-flight cap counts dispatched requests, not ones still waiting for the turn, and refuses before a helper
         // is even started (`worker-pool.ts:270`).
         let slot = self.shared.in_flight.begin()?;
-        let live = locked(&self.host).as_ref().filter(|host| host.alive.load(Ordering::SeqCst)).map(|host| (host.handle.clone(), host.pending.clone()));
-        let (handle, pending) = match live {
+        let parts = |host: &Host| (host.handle.clone(), host.pending.clone(), host.presses.clone());
+        let live = locked(&self.host).as_ref().filter(|host| host.alive.load(Ordering::SeqCst)).map(parts);
+        let (handle, pending, presses) = match live {
             Some(live) => live,
             None => {
                 let dead = locked(&self.host).take();
                 if let Some(dead) = dead {
-                    dead.stop(&*self.manager).await;
                     // It exited on its own, maybe holding input: released before a new helper starts.
-                    self.run_cleanup().await;
+                    let (confirmed, held) = self.end(Some(dead), turn).await;
+                    turn = held;
+                    if !self.pause_unless(confirmed) {
+                        let text = "computer_abort_cleanup_unconfirmed: input cleanup did not finish successfully; no input was dispatched";
+                        return Err(ComputerError::Failed { code: "computer_abort_cleanup_unconfirmed".into(), message: text.into() });
+                    }
                 }
                 let host = self.spawn().await?;
-                let live = (host.handle.clone(), host.pending.clone());
+                let live = parts(&host);
                 *locked(&self.host) = Some(host);
                 live
             }
         };
-        // Last look before the request leaves: a start that took time may have outlived the switch. The helper enforces the
-        // revocation itself at each primitive, so a request that leaves just before it commits nothing after it.
-        self.admitted(lifecycle)?;
+        // Last look before the request leaves: a start that took time may have outlived the switch, or a hold begun meanwhile. The
+        // helper enforces the revocation itself at each primitive, so a request that leaves just before it commits nothing after it.
+        self.admitted(lifecycle, act.as_deref())?;
+        presses.sent(press);
+        let answering = presses.clone();
         locked(&pending).insert(
             id,
-            Box::new(move |outcome| {
+            Box::new(move |mut outcome| {
+                answering.answered(press, &mut outcome);
                 drop(slot);
                 drop(reply.send(outcome));
             }),
@@ -516,24 +678,32 @@ impl ProcessComputerBackend {
         let mut bytes = line.into_bytes();
         bytes.push(b'\n');
         if let Err(error) = self.manager.write_stdin(&handle, bytes).await {
-            locked(&pending).remove(&id);
+            if locked(&pending).remove(&id).is_some() {
+                presses.unsent(press);
+            }
             let broken = locked(&self.host).take();
             if let Some(broken) = broken {
-                broken.stop(&*self.manager).await;
-                self.run_cleanup().await;
+                let (confirmed, _turn) = self.end(Some(broken), turn).await;
+                self.pause_unless(confirmed);
             }
             return Err(ComputerError::Failed {
                 code: "computer_host_write_failed".into(),
                 message: format!("the computer host did not take the request: {error:?}"),
             });
         }
+        drop(turn);
         Ok(receive)
     }
 
     /// Whether a command may still be handed over: a lifecycle command while the scope is not revoked (it releases what a live helper
-    /// holds, Computer Use switched off or not), any other while the scope is open.
-    fn admitted(&self, lifecycle: bool) -> Result<(), ComputerError> {
-        if lifecycle { if self.authority.is_revoked() { Err(bridge_unavailable()) } else { Ok(()) } } else { self.authority.check() }
+    /// holds, Computer Use switched off or not), any other while the scope is open, and one that acts (`act_of`) while the person's
+    /// hold lets it.
+    fn admitted(&self, lifecycle: bool, act: Option<&str>) -> Result<(), ComputerError> {
+        if lifecycle {
+            return if self.authority.is_revoked() { Err(bridge_unavailable()) } else { Ok(()) };
+        }
+        self.authority.check()?;
+        act.map_or(Ok(()), |action| self.shared.user_control.admit_step(&self.config.session_id, action))
     }
 
     /// Revokes the scope and every helper process created under it; each lets go of the input it holds and exits, and nothing is
@@ -549,6 +719,7 @@ impl ProcessComputerBackend {
         self.bound.store(false, Ordering::SeqCst);
         let (control, session) = (self.shared.user_control.clone(), self.config.session_id.clone());
         let (hold, observer) = (self.shared.pointer_hold.clone(), self.observer.clone());
+        let presses = locked(&self.host).as_ref().map(|host| host.presses.clone());
         self.cleanup_changed();
         // What a helper did not release stays recorded as the session's unconfirmed cleanup.
         revoke_launched(
@@ -557,6 +728,9 @@ impl ProcessComputerBackend {
             self.cleaning.clone(),
             Arc::new(move |released: bool| {
                 if !released {
+                    if presses.as_ref().is_some_and(|presses| !presses.none_out()) {
+                        control.press_left(&session);
+                    }
                     control.cleanup_unconfirmed(&session);
                     if let Some(hold) = &hold {
                         hold.paused();
@@ -578,36 +752,63 @@ impl ProcessComputerBackend {
         }
         // Under the turn: a request that found no helper cannot start a new one under this marker and ledger while the
         // cleanup still runs.
-        let _turn = self.turn.enter(&CancellationToken::new()).await;
+        let turn = self.turn.enter(&CancellationToken::new()).await.ok();
         if self.authority.is_revoked() {
             return self.revoke_and_stop().await;
         }
         let host = locked(&self.host).take();
-        if let Some(host) = host {
-            host.stop(&*self.manager).await;
-        }
-        self.run_cleanup().await
+        self.end(host, turn).await.0
     }
 
-    /// One `--abort-cleanup` run with this session's restore points and ledger; true when it exited 0.
-    async fn run_cleanup(&self) -> bool {
-        if self.authority.is_revoked() {
-            return self.revoke_and_stop().await;
+    /// Ends `host` (none: no helper runs), then releases what input it held with one `--abort-cleanup` run on this session's ledger.
+    /// True when both confirmed; `turn` comes back with it.
+    async fn end<T: Default + Send + 'static>(&self, host: Option<Host>, turn: T) -> (bool, T) {
+        let (confirmed, turn) = self.ending(host, turn).await.unwrap_or_default();
+        // Revoked meanwhile: the run was refused or stopped, and the revocation's own stop answers instead.
+        if !confirmed && self.authority.is_revoked() {
+            return (self.revoke_and_stop().await, turn);
         }
-        let confirmed = {
-            let (_job, _live) = (Tally::up(&self.cleaning), self.shared.live.hold());
-            self.cleanup_changed();
-            match self.cleanup() {
-                Ok(request) => run_to_exit(&*self.manager, request).await,
-                Err(_) => false,
+        (confirmed, turn)
+    }
+
+    /// `end` in a task of its own, which a caller that is dropped meanwhile (a command given up) does not stop: nobody waits for the
+    /// answer then, and what did not confirm hands the desktop to the user from here.
+    fn ending<T: Send + 'static>(&self, host: Option<Host>, turn: T) -> oneshot::Receiver<(bool, T)> {
+        let (told, answer) = oneshot::channel();
+        let (manager, cleanup, authority) = (self.manager.clone(), self.cleanup(), self.authority.clone());
+        let (live, cleaning, observer) = (self.shared.live.clone(), self.cleaning.clone(), self.observer.clone());
+        let (control, hold, session) = (self.shared.user_control.clone(), self.shared.pointer_hold.clone(), self.config.session_id.clone());
+        let changed = move || {
+            if let Some(observer) = &observer {
+                observer.cleanup_changed();
             }
         };
-        self.cleanup_changed();
-        // Revoked while it was being started or ran: the run was refused or stopped, and the revocation's own stop answers instead.
-        if !confirmed && self.authority.is_revoked() {
-            return self.revoke_and_stop().await;
-        }
-        confirmed
+        tokio::spawn(async move {
+            let released = match host {
+                Some(host) => host.stop(&*manager).await,
+                None => true,
+            };
+            if !released {
+                control.press_left(&session);
+            }
+            let cleaned = {
+                let (_job, _live) = (Tally::up(&cleaning), live.hold());
+                changed();
+                match cleanup {
+                    Ok(request) => run_to_exit(&*manager, request).await,
+                    Err(_) => false,
+                }
+            };
+            changed();
+            let confirmed = released && cleaned && !control.is_press_left(&session);
+            if told.send((confirmed, turn)).is_err() && !confirmed && !authority.is_revoked() {
+                control.cleanup_unconfirmed(&session);
+                if let Some(hold) = &hold {
+                    hold.paused();
+                }
+            }
+        });
+        answer
     }
 
     /// Tells the observer that the cleanup state moved, between two command events.
@@ -617,17 +818,16 @@ impl ProcessComputerBackend {
         }
     }
 
-    /// A helper that exited by itself is stopped and cleaned up as a timeout's is. True when there was none or the cleanup
-    /// confirmed. A live helper (a newer one) is left alone.
+    /// A helper that exited by itself is stopped and cleaned up as a timeout's is. True when the cleanup confirmed, or there was no
+    /// such helper and an earlier one left no press. A live helper (a newer one) is left alone.
     pub(super) async fn recover_dead_host(&self) -> bool {
-        let _turn = self.turn.enter(&CancellationToken::new()).await;
+        let turn = self.turn.enter(&CancellationToken::new()).await.ok();
         let dead = {
             let mut slot = locked(&self.host);
             if slot.as_ref().is_some_and(|host| !host.alive.load(Ordering::SeqCst)) { slot.take() } else { None }
         };
-        let Some(dead) = dead else { return true };
-        dead.stop(&*self.manager).await;
-        self.run_cleanup().await
+        let Some(dead) = dead else { return !self.shared.user_control.is_press_left(&self.config.session_id) };
+        self.end(Some(dead), turn).await.0
     }
 
     /// Counts the replies that report the input observer unresponsive; true at the `UNRESPONSIVE_LIMIT`th in a row. A reply that
@@ -679,14 +879,15 @@ impl ProcessComputerBackend {
         self.exchange(command, timeout, cancel).await?.map_err(HelperFailure::into_error)
     }
 
-    /// One helper round trip within `timeout`: its result, or its failure with the result it carried. Every reply passes the
-    /// restore points, and a window list comes back without Mixdog's own windows.
+    /// One helper round trip within `timeout`: its result, or its failure with the result it carried. A window list comes back
+    /// without Mixdog's own windows, and no field a secret was typed into comes back with its value.
     pub(in crate::desktop) async fn exchange(
         &self,
-        command: Map<String, Value>,
+        mut command: Map<String, Value>,
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Reply, ComputerError> {
+        self.shared.secret_fields.hide_from(&mut command);
         self.exchange_as(command, timeout, true, cancel).await
     }
 
@@ -707,13 +908,6 @@ impl ProcessComputerBackend {
             (text(&command, "action") == "list_windows").then(|| command.get("limit").and_then(Value::as_u64).filter(|&n| n > 0).map(|n| n as usize)).flatten();
         let receive = self.send(command, cancel).await?;
         let mut reply = self.wait_reply(receive, timeout, cancel).await?;
-        let carried = match &reply {
-            Ok(result) => Some(result),
-            Err(failure) => failure.result.as_ref(),
-        };
-        if let Some(result) = carried {
-            locked(&self.restore_points).observe(result);
-        }
         // The observer's hook thread is not restarted by the helper: one that keeps not answering is replaced.
         if self.observer_stuck(&reply) {
             let confirmed = self.retire().await;
@@ -781,21 +975,11 @@ impl Drop for ProcessComputerBackend {
         }
         let held = locked(&self.host).take();
         let Some(host) = held else { return };
-        let manager = self.manager.clone();
-        let cleanup = self.cleanup().ok();
         // A drop cannot await: the stop and the cleanup run on the runtime, if there is one.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    host.stop(&*manager).await;
-                    if let Some(request) = cleanup {
-                        run_to_exit(&*manager, request).await;
-                    }
-                });
-            }
-            Err(_) => {
-                let _ = manager.kill(&host.handle);
-            }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.ending(Some(host), ()));
+        } else {
+            let _ = self.manager.kill(&host.handle);
         }
     }
 }

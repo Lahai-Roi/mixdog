@@ -6,6 +6,7 @@ import { isAbsolutePath } from './session-diff-model';
 import { SetiFileIcon } from './SetiFileIcon';
 import { HeightSeat } from './transcript-height-motion';
 import {
+  changeOriginLabel,
   splitChangePath,
   turnChangesTitle,
   turnChangesTotals,
@@ -48,6 +49,7 @@ export function TurnChangesFileRow({
 }) {
   const { base, directory } = splitChangePath(file.path);
   const outside = isAbsolutePath(file.path);
+  const origin = changeOriginLabel(file);
   return (
     <li
       className="turn-changes-file"
@@ -63,6 +65,7 @@ export function TurnChangesFileRow({
         <SetiFileIcon name={base} className="turn-changes-file-icon" />
         {!outside && directory && <span className="turn-changes-prefix">{directory}</span>}
         <span className="turn-changes-base">{base}</span>
+        {origin && <span className="turn-changes-origin">{origin}</span>}
         <DiffStats additions={file.additions} deletions={file.deletions} />
       </button>
       <span className="turn-changes-file-actions">{action}</span>

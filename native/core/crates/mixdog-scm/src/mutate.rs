@@ -11,7 +11,10 @@ use mixdog_core_api::domain::repo::RepoOperation;
 
 use crate::engine::Repo;
 use crate::error::ScmFailure;
+use crate::git::PATHSPECS_ON_STDIN;
 use crate::git::RunOptions;
+use crate::git::literal;
+use crate::git::literal_list;
 use crate::git::nul_records;
 use crate::locks::RepoGuard;
 use crate::repo::on_lane;
@@ -55,13 +58,39 @@ fn escape_ignore_literal(value: &str) -> String {
 }
 
 fn append_ignore(path: &Path, pattern: &str) -> Result<(), ScmFailure> {
-    let current = std::fs::read_to_string(path).unwrap_or_default();
-    if current.lines().any(|line| line.trim_end_matches('\r') == pattern) {
+    use std::io::Write;
+    // Bytes: a `.gitignore` in another encoding is as valid to git, and its lines stay as they are.
+    let current = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read?,
+    };
+    if current.split(|byte| *byte == b'\n').any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes()) {
         return Ok(());
     }
-    let separator = if !current.is_empty() && !current.ends_with('\n') { "\n" } else { "" };
-    std::fs::write(path, format!("{current}{separator}{pattern}\n"))?;
+    let separator = if !current.is_empty() && !current.ends_with(b"\n") { "\n" } else { "" };
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(format!("{separator}{pattern}\n").as_bytes())?;
     Ok(())
+}
+
+/// The bytes of the hunk the pane shows as `patch`, from git's own `diff` output: the pane's text has U+FFFD for bytes that are
+/// not UTF-8 and no CR of a CRLF line end, so the text itself is not what the file holds.
+fn hunk_bytes(diff: &[u8], patch: &str) -> Option<Vec<u8>> {
+    let shown = |text: &str| {
+        let mut text = text.replace("\r\n", "\n");
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    };
+    let wanted = shown(patch);
+    let line_starts = std::iter::once(0).chain(diff.iter().enumerate().filter(|(_, byte)| **byte == b'\n').map(|(at, _)| at + 1));
+    let starts: Vec<usize> = line_starts.filter(|at| diff[*at..].starts_with(b"@@ ")).collect();
+    let prelude = &diff[..*starts.first()?];
+    starts.iter().enumerate().find_map(|(index, start)| {
+        let end = starts.get(index + 1).copied().unwrap_or(diff.len());
+        let hunk = [prelude, &diff[*start..end]].concat();
+        (shown(&String::from_utf8_lossy(&hunk)) == wanted).then_some(hunk)
+    })
 }
 
 /// The first ten of `paths`, as a refusal names them.
@@ -149,9 +178,13 @@ impl Repo {
             return Ok(());
         }
         let _scope = self.write_scope().await?;
-        let mut args = vec!["add", "-A", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        self.run(&args).await.map(drop)
+        self.run_on_paths(&["add", "-A"], paths).await
+    }
+
+    async fn run_on_paths(&self, command: &[&str], paths: &[String]) -> Result<(), ScmFailure> {
+        let args = [command, &PATHSPECS_ON_STDIN].concat();
+        let options = RunOptions { input: Some(literal_list(paths)), ..RunOptions::default() };
+        self.scm.git.text(&self.cancel, self.root()?, &args, &options).await.map(drop)
     }
 
     pub async fn unstage(&self, paths: &[String]) -> Result<(), ScmFailure> {
@@ -160,16 +193,11 @@ impl Repo {
         }
         let _scope = self.write_scope().await?;
         let with_head = self.has_head().await?;
-        let mut args = if with_head { vec!["restore", "--staged", "--"] } else { vec!["rm", "--cached", "-r", "--ignore-unmatch", "--"] };
-        args.extend(paths.iter().map(String::as_str));
-        match self.run(&args).await {
-            // git-mutations.ts:75-79: a git without `restore` falls back to `reset HEAD`.
-            Err(_) if with_head => {
-                let mut reset = vec!["reset", "HEAD", "--"];
-                reset.extend(paths.iter().map(String::as_str));
-                self.run(&reset).await.map(drop)
-            }
-            other => other.map(drop),
+        let command: &[&str] = if with_head { &["restore", "--staged"] } else { &["rm", "--cached", "-r", "--ignore-unmatch"] };
+        match self.run_on_paths(command, paths).await {
+            // One name `restore` does not know refuses the whole list; `reset` passes over it.
+            Err(_) if with_head => self.run_on_paths(&["reset", "--quiet"], paths).await,
+            other => other,
         }
     }
 
@@ -178,13 +206,23 @@ impl Repo {
             return Err(ScmFailure::invalid("patch", "a Git patch"));
         }
         let _scope = self.write_scope().await?;
-        let include = format!("--include={path}");
+        let raw = crate::inspect::history::diff_bytes(&self.scm.git, &self.cancel, self.root()?, path, if reverse { "--cached" } else { "" }).await?;
+        let input = match hunk_bytes(&raw, patch) {
+            Some(bytes) => bytes,
+            None if patch.contains(char::REPLACEMENT_CHARACTER) => {
+                return Err(ScmFailure::refused("PATCH_STALE", format!("{path} changed since this diff was read. Refresh the diff and try again.")));
+            }
+            None => patch.as_bytes().to_vec(),
+        };
+        // `--include` takes a pattern.
+        let name = if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() };
+        let include = format!("--include={}", escape_ignore_literal(&name));
         let mut args = vec!["apply", "--cached", "--recount", "--whitespace=nowarn"];
         if reverse {
             args.push("--reverse");
         }
         args.extend([include.as_str(), "-"]);
-        let options = RunOptions { input: Some(patch.as_bytes().to_vec()), ..RunOptions::default() };
+        let options = RunOptions { input: Some(input), ..RunOptions::default() };
         self.scm.git.text(&self.cancel, self.root()?, &args, &options).await.map(drop)
     }
 
@@ -294,6 +332,8 @@ impl Repo {
             "worktree" => false,
             _ => return Err(ScmFailure::invalid("mode", "`all` or `worktree`")),
         };
+        let named = path;
+        let path = &literal(path);
         let _scope = self.write_scope().await?;
         if untracked {
             return self.run(&["clean", "-f", "-d", "--", path]).await.map(drop);
@@ -306,10 +346,38 @@ impl Repo {
             };
         }
         if self.has_head().await? {
+            if let Some(old) = self.head_spelling(named).await? {
+                // One file under two names: removing the new one would delete the old one's content.
+                self.run(&["update-index", "--force-remove", "--", named]).await?;
+                return self.run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", &literal(&old)]).await.map(drop);
+            }
             return self.run(&["restore", "--source=HEAD", "--staged", "--worktree", "--", path]).await.map(drop);
         }
         self.run(&["rm", "--cached", "-r", "--ignore-unmatch", "--", path]).await?;
         self.run(&["clean", "-f", "-d", "--", path]).await.map(drop)
+    }
+
+    /// The name HEAD has for the file `path`, when they differ by letter case alone and are one file on this disk.
+    async fn head_spelling(&self, path: &str) -> Result<Option<String>, ScmFailure> {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return Ok(None);
+        }
+        let path = path.replace('\\', "/");
+        let listing = self.run(&["ls-tree", "-r", "-z", "--name-only", "HEAD"]).await?;
+        let lower = path.to_lowercase();
+        let mut old = None;
+        for name in nul_records(&listing) {
+            if name == path {
+                return Ok(None);
+            }
+            if name.to_lowercase() == lower {
+                old = Some(name.to_owned());
+            }
+        }
+        let Some(old) = old else { return Ok(None) };
+        let (first, second) = (self.root()?.join(&old), self.root()?.join(&path));
+        let same = on_lane(self.scm.lane, &self.cancel, move || crate::commit_tx::same_file(&first, &second)).await?;
+        Ok(same.then_some(old))
     }
 
     async fn config_value(&self, key: &str) -> Result<Option<String>, ScmFailure> {
@@ -360,15 +428,19 @@ impl Repo {
     pub async fn push(&self) -> Result<String, ScmFailure> {
         let has_upstream = self.succeeds(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).await?;
         if has_upstream {
-            self.run(&["push"]).await
+            self.push_with(&["push"]).await
         } else {
             let remote = self.resolve_push_remote().await?;
-            self.run(&["push", "-u", &remote, "HEAD"]).await
+            self.push_with(&["push", "-u", &remote, "HEAD"]).await
         }
     }
 
+    async fn push_with(&self, args: &[&str]) -> Result<String, ScmFailure> {
+        if self.attended { self.scm.git.text(&self.cancel, self.root()?, args, &RunOptions::remote(true)).await } else { self.remote(args).await }
+    }
+
     async fn remote(&self, args: &[&str]) -> Result<String, ScmFailure> {
-        self.scm.git.remote(&self.cancel, self.root()?, args).await
+        self.scm.git.remote(&self.cancel, self.root()?, args, self.attended).await
     }
 
     pub async fn fetch(&self) -> Result<String, ScmFailure> {

@@ -11,7 +11,7 @@ use crate::providers::compat::schema::claude_bridge_input_schema;
 use crate::providers::compat::schema::escape_pointer;
 use crate::providers::compat::schema::exclusion;
 use crate::providers::compat::schema::repaired_tool_input_schema;
-use crate::providers::compat::schema::wire_problem;
+use crate::providers::compat::schema::wire_problem_memoized;
 
 /// The Gemini Schema `type` values (`SchemaType`).
 const LEGACY_SCHEMA_TYPES: [&str; 6] = ["string", "number", "integer", "boolean", "array", "object"];
@@ -119,7 +119,7 @@ fn legacy_child_nodes(map: &serde_json::Map<String, Value>, pointer: &str) -> Ve
 fn declaration_problem(fields: &Fields) -> Option<Problem> {
     match fields {
         None => None,
-        Some(("parametersJsonSchema", schema)) => wire_problem(schema, Rule::Gemini),
+        Some(("parametersJsonSchema", schema)) => wire_problem_memoized(schema, Rule::Gemini),
         Some((_, schema)) => legacy_problem(schema, "", true),
     }
 }

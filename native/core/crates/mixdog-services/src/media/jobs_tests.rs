@@ -2002,6 +2002,10 @@ fn charged_before(store: &MediaStore, id: &str, ago: Duration) {
         expected_count: None,
         record_last_used: false,
         started_at: (store.marks().now)() - i64::try_from(ago.as_millis()).unwrap(),
+        payer: None,
+        run: None,
+        billed: false,
+        request_id: None,
     };
     mutate_persisted_jobs(&media, |map| map.insert(id.into(), serde_json::to_value(&record).unwrap()).is_none()).unwrap();
     let run = json!({ "kind": "node", "submitId": format!("submit-{id}"), "projectId": "project-1", "nodeId": "node-1" });
@@ -2137,4 +2141,195 @@ async fn a_start_that_waits_in_line_says_what_it_waits_behind() {
     let first = start_id(&jobs, &request()).await;
     let queued = jobs.start(&request()).await.unwrap();
     assert_eq!((queued["status"].as_str(), &queued["waitingBehind"], queued["queuedAhead"].as_u64()), (Some("queued"), &json!([first]), Some(0)));
+}
+
+/// A lane whose provider can be asked about a run by its id. A start is charged and answered with one; the run answers
+/// once it is `ready`, and until then every status check fails.
+struct Asked {
+    ready: bool,
+    started: Mutex<usize>,
+    followed: Mutex<Vec<String>>,
+}
+
+impl Asked {
+    fn new(ready: bool) -> Arc<Self> {
+        Arc::new(Self { ready, started: Mutex::default(), followed: Mutex::default() })
+    }
+}
+
+#[async_trait]
+impl MediaGenerator for Asked {
+    async fn resolve(&self, lane: &str, kind: &str, model: &str) -> Result<ResolvedMedia, MediaFailure> {
+        Ok(ResolvedMedia { kind: kind.into(), lane: lane.into(), model: model.into(), max_references: 0, request_model: None, controls: json!({}) })
+    }
+    async fn lanes(&self) -> Value {
+        json!([])
+    }
+    async fn generate(&self, request: GenerationRequest) -> Result<GeneratedMedia, MediaFailure> {
+        let run = match request.run.known() {
+            Some(run) => run,
+            None => {
+                *self.started.lock().unwrap() += 1;
+                let run = ProviderRun { id: "run-1".into(), seconds: Some(8.0), resolution: None, paid_in_usd: true };
+                request.run.started(&run).await;
+                run
+            }
+        };
+        self.followed.lock().unwrap().push(run.id);
+        if self.ready {
+            return Ok(GeneratedMedia::single(vec![1, 2, 3], "video/mp4", None, Some(8.0), None));
+        }
+        let mut failure = MediaFailure::new("poll timed out", "MEDIA_TIMEOUT");
+        failure.wait = Some(ProviderWait::For(Duration::from_secs(1)));
+        Err(failure)
+    }
+}
+
+fn video() -> Value {
+    json!({ "lane": "openrouter", "kind": "video", "model": "m", "prompt": "a wave" })
+}
+
+fn store_in(dir: &tempfile::TempDir) -> Arc<MediaStore> {
+    Arc::new(MediaStore::new(dir.path(), mixdog_rt::testing::tokens().durability_io))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_not_collected_is_kept_and_the_next_start_asks_for_it_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let lane = Asked::new(false);
+    let jobs = MediaJobs::new(store.clone(), lane.clone(), Some(4));
+    let id = start_id(&jobs, &video()).await;
+    let failed = settled(&jobs, &id).await;
+    assert_eq!((failed["status"].as_str(), failed["errorCode"].as_str()), (Some("failed"), Some("MEDIA_TIMEOUT")), "{failed}");
+    assert_eq!(failed["recoverable"].as_bool(), Some(true), "a retained paid run is marked recoverable: {failed}");
+    assert!(failed["error"].as_str().unwrap().contains("asks for it again the next time it starts"), "{failed}");
+
+    let lane = Asked::new(true);
+    let next = MediaJobs::new(store_in(&dir), lane.clone(), Some(4));
+    assert_eq!(next.get(&id).unwrap()["status"], "running");
+    let done = settled(&next, &id).await;
+    assert_eq!((done["status"].as_str(), done["recovered"].as_bool()), (Some("done"), Some(true)), "{done}");
+    assert!(done.get("recoverable").is_none(), "a finished run is no longer recoverable: {done}");
+    assert!(read_persisted_jobs(&media_dir_of(&store)).is_empty(), "a collected run is not asked for again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_during_a_request_that_cannot_be_asked_about_says_its_result_is_lost_and_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let jobs = MediaJobs::new(store.clone(), Limited::new(vec![Answer::After(Arc::new(tokio::sync::Semaphore::new(0)))]), Some(4));
+    let mut input = request();
+    input["requestId"] = json!("press-1");
+    let id = start_id(&jobs, &input).await;
+    while read_persisted_jobs(&media_dir_of(&store)).is_empty() {
+        mixdog_rt::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let provider = Limited::new(Vec::new());
+    let next = MediaJobs::new(store_in(&dir), provider.clone(), Some(4));
+    let lost = next.get(&id).unwrap();
+    assert_eq!((lost["status"].as_str(), lost["errorCode"].as_str()), (Some("failed"), Some("MEDIA_RESULT_LOST")), "{lost}");
+    assert!(lost["error"].as_str().unwrap().contains("may have made it and charged for it"), "{lost}");
+    assert_eq!(next.start(&input).await.unwrap()["id"], id.as_str(), "the same press is still that job after a restart");
+    mixdog_rt::time::sleep(Duration::from_secs(1)).await;
+    assert!(provider.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_says_the_provider_may_have_charged_and_a_refusal_does_not() {
+    for (code, may_be_charged) in [("MEDIA_CONNECTION_RESET", true), ("MEDIA_CONNECT_ERROR", false)] {
+        let (_d, _s, jobs, provider) = limited(vec![Answer::Refuse(code, None)]);
+        let failed = settled(&jobs, &start_id(&jobs, &request()).await).await;
+        assert_eq!(failed["error"].as_str().unwrap().contains("charged for it"), may_be_charged, "{failed}");
+        assert!(failed.get("recoverable").is_none(), "a run with no provider id is not recoverable: {failed}");
+        assert_eq!(provider.calls().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_sent_again_with_its_request_id_answers_the_job_it_already_started() {
+    let (_d, _s, jobs, provider) = limited(Vec::new());
+    let mut input = request();
+    input["requestId"] = json!("press-1");
+    let (first, again) = tokio::join!(jobs.start(&input), jobs.start(&input));
+    let id = first.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(again.unwrap()["id"], id.as_str());
+    settled(&jobs, &id).await;
+    assert_eq!(jobs.start(&input).await.unwrap()["id"], id.as_str());
+    input["requestId"] = json!("press-2");
+    let other = start_id(&jobs, &input).await;
+    assert_ne!(other, id);
+    settled(&jobs, &other).await;
+    assert_eq!(provider.calls().len(), 2, "one run per press");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completed_request_id_survives_a_restart_and_is_not_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let jobs = MediaJobs::new(store.clone(), Limited::new(Vec::new()), Some(4));
+    let mut input = request();
+    input["requestId"] = json!("press-1");
+    let id = start_id(&jobs, &input).await;
+    let done = settled(&jobs, &id).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(read_persisted_jobs(&media_dir_of(&store)).is_empty(), "completed job left jobs.json");
+
+    let provider = Limited::new(Vec::new());
+    let next = MediaJobs::new(store_in(&dir), provider.clone(), Some(4));
+    let err = next.start(&input).await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("MEDIA_ALREADY_STARTED"), "{err:?}");
+    assert!(provider.calls().is_empty(), "retrying after restart must not start a second paid run");
+
+    let again = start_id(&next, &input).await;
+    settled(&next, &again).await;
+    assert_eq!(provider.calls().len(), 1, "an explicit press after acknowledgement starts a new run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_held_job_canceled_while_queued_does_not_resurrect_as_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let media_dir = media_dir_of(&store);
+    let now = (store.marks().now)();
+    let mut input = request();
+    input["requestId"] = json!("held-1");
+    let id = "job-held-cancel".to_owned();
+    let held = hold::HeldJob {
+        id: id.clone(),
+        lane: "openai".into(),
+        account: String::new(),
+        payer: None,
+        allow_record: true,
+        until: Some(now + 60_000),
+        send_by: Some(now + 300_000),
+        refusal: None,
+        input: hold::RestartInput { value: Arc::new(input.clone()), clips: Vec::new() },
+        snapshot: json!({
+            "id": id, "status": "queued", "kind": "image", "lane": "openai", "model": "gpt-image-1",
+            "prompt": "a cat", "options": {}, "boardId": "", "progress": 0, "assetId": null,
+            "error": null, "errorCode": null, "startedAt": now, "endedAt": null,
+        }),
+    };
+    hold::write_held(&media_dir, &held).unwrap();
+    let orphan = json!({
+        "id": id, "kind": "image", "lane": "openai", "model": "gpt-image-1",
+        "prompt": "a cat", "options": {}, "startedAt": now, "requestId": "held-1",
+    });
+    mutate_persisted_jobs(&media_dir, |map| {
+        map.insert(id.clone(), orphan);
+        true
+    })
+    .unwrap();
+
+    let jobs = MediaJobs::new(store.clone(), Limited::new(Vec::new()), Some(4));
+    let canceled = jobs.cancel(&id).await;
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert!(read_persisted_jobs(&media_dir).is_empty(), "orphaned jobs.json record was cleared");
+
+    let provider = Limited::new(Vec::new());
+    let next = MediaJobs::new(store_in(&dir), provider.clone(), Some(4));
+    assert!(next.get(&id).is_none(), "canceled held job must not resurrect as MEDIA_RESULT_LOST");
+    assert!(provider.calls().is_empty());
 }

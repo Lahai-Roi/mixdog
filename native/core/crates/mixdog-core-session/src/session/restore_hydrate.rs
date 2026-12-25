@@ -10,12 +10,14 @@ use std::sync::LazyLock;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mixdog_core_api::CoreError;
+use mixdog_core_api::domain::image_overlay::Edit;
 use mixdog_core_base::support::failed;
 use mixdog_js::JsRegex;
 use mixdog_rt::InLane;
 use mixdog_rt::InteractiveIo;
 use serde_json::Map;
 use serde_json::Value;
+use serde_json::json;
 
 use super::prompt_submission::LaneAttachments;
 use super::prompt_submission::pasted_text;
@@ -145,7 +147,7 @@ pub(super) fn restorable_attachments(content: &[Value], row_text: &str) -> (Opti
         .iter()
         .filter(|part| kind(part).as_deref() == Some("text") && reference_of(part).is_some() && matches!(text_kind(part).as_deref(), Some("paste" | "file")))
         .collect();
-    let image_refs: Vec<&Value> = content.iter().filter(|part| kind(part).as_deref() == Some("image") && reference_of(part).is_some()).collect();
+    let image_refs: Vec<&Value> = content.iter().filter(|part| is_image_reference(part)).collect();
 
     let texts = restorable_texts(&text_refs, row_text);
     let images = restorable_images(&image_refs, row_text, &texts);
@@ -163,6 +165,47 @@ fn text_kind(part: &Value) -> Option<String> {
 
 fn truthy_text(part: &Value, key: &str) -> Option<String> {
     part.get(key).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+fn is_image_reference(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("image") && reference_of(part).is_some()
+}
+
+/// The images of [`restorable_attachments`] as the person chose to send them: one left out is not handed back, and the file that
+/// stands in the place of another is, under the id its token in the text names.
+fn chosen_images(images: Value, content: &[Value], edits: &BTreeMap<usize, Edit>) -> Option<Value> {
+    let mut images = match images {
+        Value::Object(images) => images,
+        other => return Some(other),
+    };
+    for (order, (at, _)) in content.iter().enumerate().filter(|(_, part)| is_image_reference(part)).enumerate() {
+        let Some(id) = images.iter().find(|(_, image)| image["order"] == order).map(|(id, _)| id.clone()) else { continue };
+        match edits.get(&at) {
+            Some(Edit::Omit) => {
+                images.shift_remove(&id);
+            }
+            Some(Edit::ReplaceStored { reference, mime_type, name }) => {
+                let chosen =
+                    json!({ "id": images[&id]["id"], "type": "image", "mediaType": mime_type, "attachmentRef": reference, "filename": name, "order": order });
+                images.insert(id, chosen);
+            }
+            Some(Edit::Replace(_)) | None => {}
+        }
+    }
+    (!images.is_empty()).then_some(Value::Object(images))
+}
+
+/// The file parts of `content` as the person chose to send them.
+fn chosen_files(content: &[Value], edits: &BTreeMap<usize, Edit>) -> Value {
+    let files = content.iter().enumerate().filter(|(_, part)| part["type"] == "file");
+    let chosen = files.filter_map(|(at, part)| match edits.get(&at) {
+        Some(Edit::Omit) => None,
+        Some(Edit::ReplaceStored { reference, mime_type, name }) => {
+            Some(json!({ "type": "file", "attachmentRef": reference, "mimeType": mime_type, "filename": name }))
+        }
+        Some(Edit::Replace(_)) | None => Some(part.clone()),
+    });
+    Value::Array(chosen.collect())
 }
 
 /// `Number(text)` of a digit run; an id is used only when it is not zero.
@@ -256,13 +299,15 @@ pub(super) const REWIND_FILES_REFUSAL: &str = "this message has PDF/Office attac
 
 /// The restore payload of a rewind to the stored prompt `content` whose row shows `row_text` (`rewindToItem`,
 /// `rewind.mjs`): refused untouched when the composer cannot hold its file parts, else its pasted texts and images
-/// and its file parts with their bytes (`hydrateTolerantly`). `None` for a prompt that is plain text.
+/// and its file parts with their bytes (`hydrateTolerantly`). `None` for a prompt that is plain text. `edits` are the choices
+/// made for its images, by their part.
 pub(super) fn rewind_restore(
     store: &AttachmentStore,
     lane: &InLane<InteractiveIo>,
     content: &Value,
     row_text: &str,
     restore_files: bool,
+    edits: &BTreeMap<usize, Edit>,
 ) -> Result<Option<Value>, CoreError> {
     let Some(parts) = content.as_array() else { return Ok(None) };
     if !restore_files && parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("file")) {
@@ -270,13 +315,13 @@ pub(super) fn rewind_restore(
     }
     let (texts, images) = restorable_attachments(parts, row_text);
     let mut raw = Map::new();
-    if let Some(images) = images {
+    if let Some(images) = images.and_then(|images| chosen_images(images, parts, edits)) {
         raw.insert("pastedImages".into(), images);
     }
     if let Some(texts) = texts {
         raw.insert("pastedTexts".into(), texts);
     }
-    raw.insert("content".into(), content.clone());
+    raw.insert("content".into(), chosen_files(parts, edits));
     hydrate(store, lane, Value::Object(raw)).map(Some)
 }
 

@@ -86,6 +86,7 @@ impl MessageRow {
 }
 
 /// The catalog stats of the live rows (in context order) of `session`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatsRows {
     pub count: u64,
     pub real: u64,

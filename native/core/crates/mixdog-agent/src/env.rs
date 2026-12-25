@@ -612,7 +612,8 @@ pub trait RunObserver: Send + Sync {
     /// only for a call run again or so answered; it is no settlement to show.
     fn early_result_replaced(&self, _generation: u64, _call_id: &str, _result: Option<AgentMessage>) {}
 
-    /// The answer of a call that a message taking the turn over found running, told after the stop: the closed turn keeps it.
+    /// The answer the closed turn keeps for a call, told after the stop in place of any early result of it: that of a call a
+    /// message taking the turn over found running, or a settled call's as the transcript would have held it.
     fn handed_on(&self, _answer: AgentMessage) {}
 
     /// Whether the owner offers any way to withdraw shown text. Without one, a
@@ -1755,8 +1756,6 @@ pub struct TracedCall {
     pub model: String,
     pub result_kind: &'static str,
     pub result: serde_json::Value,
-    /// The text a failure row is cut from (`toolTraceText(result)`).
-    pub result_text: String,
     pub timing: Option<crate::message::ToolTiming>,
     /// Every run of the call as (started, completed) epoch ms, in run order (`executionIntervals`).
     pub execution_intervals: Vec<(i64, i64)>,
@@ -1764,6 +1763,14 @@ pub struct TracedCall {
     pub result_telemetry: Option<serde_json::Value>,
     /// What the tool reported about its local search (Node's `localSearchTelemetry`).
     pub local_search: Option<serde_json::Value>,
+}
+
+fn traced_result_text(result: serde_json::Value) -> String {
+    match result {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|part| part.get("text").and_then(serde_json::Value::as_str)).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
 }
 
 pub struct CrossTurnReceipt<'a> {
@@ -1819,7 +1826,8 @@ pub trait ToolFailureLog: Send + Sync {
     /// A host without the trace logs only the failure.
     fn tool(&self, call: TracedCall) {
         if call.result_kind == "error" {
-            let TracedCall { iteration, tool_name, tool_kind, tool_ms, tool_args, model, result_text, .. } = call;
+            let TracedCall { iteration, tool_name, tool_kind, tool_ms, tool_args, model, result, .. } = call;
+            let result_text = traced_result_text(result);
             self.failed(FailedCall { iteration, tool_name, tool_kind, tool_ms, tool_args, model, result_text });
         }
     }

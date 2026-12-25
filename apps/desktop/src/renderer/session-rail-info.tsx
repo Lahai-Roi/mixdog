@@ -4,7 +4,6 @@
 import { Activity, CalendarClock, Folder, FoldVertical, GitBranch, ListTree, Users, Workflow, X } from 'lucide-react';
 import {
   type ComponentProps,
-  createContext,
   type ReactNode,
   useContext,
   useEffect,
@@ -40,6 +39,8 @@ import { OpenSelect } from './OpenSelect';
 import { projectIdentity } from './project-catalog-cache';
 import { RendererLruCache } from './renderer-lru-cache';
 import type { RouteSessionChoice } from './route-editor-panes';
+import { ContextPrefetchOwnerContext, registerSessionContextPrefetch } from './session-context-prefetch';
+export { ContextPrefetchOwnerContext };
 import { isSessionRailOpen } from './session-rail-layout';
 import { openOnArrow, RailPickMark, RailSection, useRailSlice } from './session-rail-parts';
 import { getSessionPanelShown } from './side-panel-preferences';
@@ -608,8 +609,6 @@ type PrefetchEntry = {
   cancelled: boolean;
   waiters: Set<(reason: PrefetchSettleReason) => void>;
 };
-
-export const ContextPrefetchOwnerContext = createContext<object | undefined>(undefined);
 
 const ownerBoundaryState = new WeakMap<object, { sessionId: string; reading: number | null; floorGen: number }>();
 
@@ -2518,3 +2517,10 @@ export function ContextSection({
     </RailSection>
   );
 }
+
+registerSessionContextPrefetch({
+  warmSessionContextStatus,
+  prefetchContextStatus,
+  hasDrawableContextStatus,
+  recordContextPrefetchOwnerReading,
+});

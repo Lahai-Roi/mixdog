@@ -139,6 +139,16 @@ pub fn did_not_complete(selected: Option<&str>, timeout_ms: u64) -> String {
     format!("download {} did not complete within {timeout_ms}ms", selected.filter(|id| !id.is_empty()).unwrap_or("(not started)"))
 }
 
+/// A wait in which nothing the last action started showed up; `newest` is an earlier action's, another page's or the person's.
+pub fn none_started(newest: &DownloadItem, timeout_ms: u64) -> String {
+    format!(
+        "no download started within {timeout_ms}ms of the wait. The newest one, {} {} ({}), was not started by the last action: name it with downloadId if it is the one",
+        newest.id,
+        redact_browser_text(&newest.file),
+        newest.state
+    )
+}
+
 /// An attach with nothing completed to attach.
 pub fn none_to_attach() -> &'static str {
     "no completed download is available to attach"
@@ -284,6 +294,10 @@ mod tests {
         assert_eq!(ended_as("d2", "cancelled"), "download d2 ended as cancelled");
         assert_eq!(did_not_complete(None, 10_000), "download (not started) did not complete within 10000ms");
         assert_eq!(did_not_complete(Some("d3"), 500), "download d3 did not complete within 500ms");
+        assert_eq!(
+            none_started(&download(json!({})), 500),
+            "no download started within 500ms of the wait. The newest one, d1 a.csv (completed), was not started by the last action: name it with downloadId if it is the one"
+        );
         assert_eq!(none_to_attach(), "no completed download is available to attach");
         assert_eq!(not_complete_to_attach("d1", "in_progress"), "download d1 is in_progress; wait for completion before attaching");
         assert_eq!(not_a_file("d1"), "download d1 is not a readable file");

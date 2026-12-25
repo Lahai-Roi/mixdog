@@ -9,12 +9,15 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST;
 use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
 use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+use windows_sys::Win32::System::Threading::GetProcessId;
+use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::System::Threading::PROCESS_NAME_WIN32;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
@@ -30,6 +33,24 @@ const MAXIMUM_WAIT_OBJECTS: usize = 64;
 /// client is left, and every client is a member the job shows beside it, so this bounds a host that hangs.
 pub(crate) const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// A process of a job as one look found it.
+pub(crate) struct Program {
+    pub(crate) pid: u32,
+    /// Its creation time, in the system's 100 ns units.
+    pub(crate) started: u64,
+    /// The full path of its image.
+    pub(crate) path: String,
+}
+
+impl Program {
+    /// The file name of its image, without `.exe`.
+    pub(crate) fn name(&self) -> &str {
+        let file = self.path.rsplit('\\').next().unwrap_or(&self.path);
+        let stem = file.len().checked_sub(4).and_then(|at| file.split_at_checked(at)).filter(|(_, end)| end.eq_ignore_ascii_case(".exe"));
+        stem.map_or(file, |(name, _)| name)
+    }
+}
+
 /// An open process of a job: its pid names it until the handle closes.
 pub(crate) struct Member(HANDLE);
 
@@ -42,17 +63,32 @@ impl Member {
         (unsafe { WaitForSingleObject(self.0, 0) }) == WAIT_OBJECT_0
     }
 
-    /// Whether it may be a console host on its way out: its image is `conhost.exe`, or its image can no longer be read,
-    /// which Windows answers for a process already tearing down (access denied, or a device error once its image is
-    /// unmapped). Either is waited on with the hosts; one that is in fact a survivor is still in the job at the deadline.
-    fn may_be_exiting_host(&self) -> bool {
+    /// The full path of its image, `None` when it can no longer be read, which Windows answers for a process already tearing down
+    /// (access denied, or a device error once its image is unmapped).
+    fn image_path(&self) -> Option<String> {
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
         if unsafe { QueryFullProcessImageNameW(self.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) } == 0 {
-            return true;
+            return None;
         }
-        let path = String::from_utf16_lossy(&path[..len as usize]);
-        path.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe"))
+        Some(String::from_utf16_lossy(&path[..len as usize]))
+    }
+
+    /// `None` when it can no longer be read.
+    pub(crate) fn program(&self) -> Option<Program> {
+        const NEVER: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (NEVER, NEVER, NEVER, NEVER);
+        if unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Some(Program { pid: unsafe { GetProcessId(self.0) }, started, path: self.image_path()? })
+    }
+
+    /// Whether it may be a console host on its way out: its image is `conhost.exe`, or can no longer be read.
+    /// Either is waited on with the hosts; one that is in fact a survivor is still in the job at the deadline.
+    fn may_be_exiting_host(&self) -> bool {
+        self.image_path().is_none_or(|path| path.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")))
     }
 }
 

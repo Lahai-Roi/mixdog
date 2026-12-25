@@ -27,6 +27,7 @@ import {
   subscribeRemoteConnectionState,
 } from './remote-connection-state';
 import { useRemoteConnectionLine } from './RemoteConnectionBanner';
+import { RemoteLinkRetry } from './RemoteLinkRetry';
 import { isRemoteBrowserRenderer } from './remote-ui-projection';
 import { desktopConnection } from './desktop-connection';
 import { useConnectionLink } from './connection-link-store';
@@ -393,6 +394,7 @@ export function RemotePcCard({ drawerOpen }: { drawerOpen: boolean }) {
           {head}
         </button>
       )}
+      <RemoteLinkRetry />
       {/* The drawer slides by a transform, which would pin a fixed sheet to the drawer: the sheet goes to the body. */}
       {open && (sheet ? createPortal(pcMenu, document.body) : pcMenu)}
     </div>
@@ -535,6 +537,7 @@ export function RemotePcSwitcher({ placement = 'titlebar' }: { placement?: 'titl
       />
       {open && (
         <div className="remote-pc-menu" role="menu">
+          {!main && <RemoteLinkRetry />}
           <PcMenuItems
             pcs={shownPcs}
             onSwitch={(pc) => {

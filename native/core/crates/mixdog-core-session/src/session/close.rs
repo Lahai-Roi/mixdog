@@ -567,7 +567,7 @@ pub(crate) async fn close_idle(
         return Ok(false);
     }
     let abort = mixdog_agent::cancel::Abort::close_session(id, IDLE_SWEEP_REASON);
-    let Ok(hold) = directory.close_for_delete(&thread, &abort, true, Some(guard)).await? else {
+    let Ok(hold) = directory.close_for_delete(&thread, &abort, super::control::Spare::WorkAndFavorites, Some(guard)).await? else {
         return Ok(false);
     };
     let header = hold.header();

@@ -5,7 +5,8 @@
   // make a non-pay submitter ("Apply coupon", "Update shipping", "Continue to review") a payment.
   // Entering a checkout flow ("Check out", "Proceed to checkout", "Buy now", "장바구니", "주문서 작성", etc.)
   // is not a payment even when card fields or a PayPal/Stripe frame are visible on the page or in the same form;
-  // a hybrid label that also commits ("Checkout and pay $25", "장바구니 결제하기") is a commit.
+  // a hybrid label that also commits ("Checkout and pay $25", "장바구니 결제하기") is a commit. "결제" alone commits on a
+  // plain button; on a link, a tab, a menu entry or an expander it opens the payment section.
   const hosts = __MIXDOG_HOSTS__;
   const mode = __MIXDOG_TARGET__;
   const cardToken = /^cc-(number|exp|exp-month|exp-year|csc|name)$/;
@@ -13,6 +14,7 @@
   const commitControlLabel = new RegExp(__MIXDOG_COMMIT_LABEL__, 'i');
   const cardPagePayLabel = new RegExp(__MIXDOG_CARD_PAGE_PAY_LABEL__, 'i');
   const checkoutEntryLabel = new RegExp(__MIXDOG_CHECKOUT_ENTRY_LABEL__, 'i');
+  const payButtonLabel = new RegExp(__MIXDOG_PAY_BUTTON_LABEL__, 'i');
   const buttonLikeRoles = new Set(['button', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'option']);
   const commitControlRoles = new Set(['button', 'menuitem', 'menuitemcheckbox', 'menuitemradio']);
   const safeRoles = new Set(['textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch']);
@@ -104,6 +106,10 @@ __MIXDOG_ACCNAME__
     if (role && commitControlRoles.has(role)) return true;
     if (tag === 'A') return !isNavigatingLink(el);
     return Boolean(attr(el, 'onclick').trim() || typeof el.onclick === 'function');
+  };
+  const opensSection = (el) => {
+    const role = compact(attr(el, 'role'));
+    return isNavigatingLink(el) || (role && role !== 'button') || Boolean(attr(el, 'aria-expanded') || attr(el, 'aria-haspopup'));
   };
   const payTextOf = (el) => {
     const tag = (el.tagName || '').toUpperCase();
@@ -299,7 +305,9 @@ __MIXDOG_ACCNAME__
           : null;
     const text = labelControl ? payTextOf(labelControl) : '';
     const commitMatch = text ? commitControlLabel.exec(text) : null;
-    const commitLabel = Boolean(commitMatch) && (!navigates || commitMatch.index === 0);
+    const commitLabel =
+      (Boolean(commitMatch) && (!navigates || commitMatch.index === 0)) ||
+      (Boolean(text) && payButtonLabel.test(text) && !opensSection(labelControl));
     const isCheckoutEntry = !commitLabel && Boolean(text) && checkoutEntryLabel.test(text);
     const payLabel = commitLabel || (!navigates && Boolean(text) && !isCheckoutEntry && cardPagePayLabel.test(text));
     return { index: 0, commitLabel, payLabel };

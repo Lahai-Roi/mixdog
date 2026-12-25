@@ -370,7 +370,7 @@ pub(super) fn is_local_quota_refusal(error: &ProviderError) -> bool {
 }
 
 fn epoch_time(ms: Option<i64>) -> Option<std::time::SystemTime> {
-    ms.and_then(|ms| u64::try_from(ms).ok()).map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+    ms.and_then(|ms| u64::try_from(ms).ok()).and_then(|ms| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms)))
 }
 
 /// What a pool that ended without an answer throws (`accountsExhaustedError`, `accountsCoolingDownError`, or the

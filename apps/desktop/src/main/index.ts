@@ -67,7 +67,8 @@ import { AgentAwakeService } from './agent-awake';
 import { createBackgroundWindow } from './background-window';
 import { createDesktopTray, type DesktopTray } from './desktop-tray';
 import { createWindowReload } from './editor-backup-flush';
-import { createDesktopQuitSequence, stopCoreForQuit } from './quit-sequence';
+import { createQuitQuestion, programsEndedWith } from './quit-question';
+import { createDesktopQuitSequence, DESKTOP_DAEMON_STOP_TIMEOUT_MS, stopCoreForQuit } from './quit-sequence';
 import { loginShellOverrides, readLoginShellEnvironment, withHomebrewPath } from './login-shell-environment';
 import { createTurnAttention, type TurnAttention } from './turn-attention';
 import type { InitializeResponse, WindowFocusEntry } from '../../../../packages/protocol/src/index.ts';
@@ -109,6 +110,7 @@ import { scheduleDeferredDesktopServices as scheduleAfterServiceQuiet } from './
 import { installViewportGuard } from './viewport-guard';
 import { computerUseOperates, createUserInputReporter, type UserInputReporter } from './user-input-report';
 import {
+  clearGpuFallbackMarker,
   gpuFallbackDecision,
   readActiveGpuFallbackMarker,
   writeGpuFallbackMarker,
@@ -194,7 +196,7 @@ import type { SecureDesktopInstaller } from './secure-desktop';
 import type { PcAccess } from './pc-access';
 import type { RemoteControllerKeyRecord, RemoteControllerKeysOwed } from '../shared/remote-controller-key';
 import { fileSnapshots } from './file-snapshot';
-import { clampBoundsToWorkArea, persistWindowState, readWindowState } from './window-state';
+import { clampBoundsToWorkArea, keepWindowOnDisplays, persistWindowState, readWindowState } from './window-state';
 import {
   normalizeTranscriptReadDiagnostic,
   setTranscriptReadDiagnosticSink,
@@ -1210,6 +1212,7 @@ onProtocolAttached(localProtocol, () => {
 });
 // The PC user's opt-in for a paired phone to use Ego Lite (Settings → Connection); off until they turn it on.
 const egoRemotePreference = createEgoRemotePreference(join(desktopUserData, 'ego-remote.json'));
+const desktopHostId = readOrCreateHostId(desktopUserData);
 const hostRole = createLocalHostRole({
   showScreenIndicator: async (options) => (await loadBrowserSubsystem()).showRemoteScreenIndicator(options),
   egoRemote: (hooks) =>
@@ -1221,11 +1224,21 @@ const hostRole = createLocalHostRole({
         return mod.normalizePageUrl(raw, mod.browserUrlPolicyFromEnvironment({ remote: false }));
       },
       // The same pill as a phone's screen session; its Stop turns the opt-in off.
-      showIndicator: (onStop) => {
-        const shown = loadBrowserSubsystem().then((mod) =>
-          mod.showRemoteScreenIndicator({ deviceLabel: 'Ego Lite', onStop })
-        );
-        return { close: () => void shown.then((handle) => handle.close()).catch(() => undefined) };
+      showIndicator: (onStop, onUnseen) => {
+        let closed = false;
+        const shown = loadBrowserSubsystem().then((mod) => {
+          if (closed) return null;
+          return mod.showRemoteScreenIndicator({ deviceLabel: 'Ego Lite', onStop, onUnseen });
+        });
+        shown.catch(() => {
+          if (!closed) onUnseen();
+        });
+        return {
+          close: () => {
+            closed = true;
+            void shown.then((handle) => handle?.close()).catch(() => undefined);
+          },
+        };
       },
       disable: () =>
         void setEgoRemoteEnabled(false).catch((error: unknown) =>
@@ -1235,7 +1248,7 @@ const hostRole = createLocalHostRole({
   // Where this desktop keeps what the core launches for ssh (server cores, the askpass helper): sent with host/claim.
   resources: claimResources(app.isPackaged, process.resourcesPath, existsSync),
   protocol: localProtocol,
-  hostId: readOrCreateHostId(desktopUserData),
+  hostId: desktopHostId,
   browser: async () => (await ensureBrowserHost()).hostRole(),
   browserLoaded: () => browserHost?.hostRole() ?? null,
   // The engine lane's record of every host/browser/* call, for the golden replay: a development build only, into the folder
@@ -2200,6 +2213,42 @@ const quitSequence = createDesktopQuitSequence({
   onError: (error) => console.error('Mixdog desktop quit step failed:', error),
 });
 
+const quitQuestion = createQuitQuestion({
+  quitting: appClosing,
+  // A core this app does not own goes on without it.
+  programs: () => programsEndedWith(localCoreProcess, createCoreControl()),
+  timeoutMs: DESKTOP_DAEMON_STOP_TIMEOUT_MS,
+  window: () => {
+    const open = [...connectionWindows.values()].filter((window) => !window.isDestroyed());
+    const window = open.find((candidate) => candidate.isFocused()) ?? mainWindow ?? open[0];
+    if (!window || window.isDestroyed()) return null;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+    return window;
+  },
+  askNatively: async (text) => {
+    const { response } = await dialog.showMessageBox({
+      type: 'warning',
+      message: text.title,
+      detail: text.description,
+      buttons: [text.confirmLabel, text.cancelLabel],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    return response === 0;
+  },
+  nativeT,
+  quit: () => {
+    quitApproved = true;
+    app.quit();
+  },
+  kept: () => {
+    quitCause = null;
+  },
+});
+
 function handleGpuChildCrash(reason: string, exitCode: number): void {
   if (gpuFallbackScheduled || quitAfterDispose) return;
   const decision = gpuFallbackDecision(gpuCrashTimes, {
@@ -2250,6 +2299,12 @@ function handleGpuChildCrash(reason: string, exitCode: number): void {
   void prompt
     .then(({ response }) => {
       if (response !== 0 || quitAfterDispose) {
+        // The marker written above is for an app that dies before the answer; a quit that dismisses the question is none.
+        if (!appQuitting()) {
+          clearGpuFallbackMarker(app.getPath('userData'));
+          gpuFallbackScheduled = false;
+          gpuCrashTimes = [];
+        }
         diagnostics?.write('gpu-fallback-restart-deferred');
         return;
       }
@@ -2937,7 +2992,12 @@ function createBrowserIpcProxy(window: BrowserWindow): BrowserIpcHost {
     browserPageControl: (...args) => ready().then((host) => host.browserPageControl(...args)),
     browserPageMetadata: (...args) => ready().then((host) => host.browserPageMetadata(...args)),
     browserPresentNative: (...args) => ready().then((host) => host.browserPresentNative(...args)),
-    browserPageIdentity: (...args) => ready().then((host) => host.browserPageIdentity(...args)),
+    browserPageIdentity: (url, preview) =>
+      !preview &&
+      hostNeverStarted() &&
+      !existsSync(join(desktopUserData, 'browser-state', 'page-identity.bin'))
+        ? null
+        : ready().then((host) => host.browserPageIdentity(url, preview)),
     browserSignedInSites: () => ready().then((host) => host.browserSignedInSites()),
     browserSignOutSite: (...args) => ready().then((host) => host.browserSignOutSite(...args)),
     browserClearSignIns: () => ready().then((host) => host.browserClearSignIns()),
@@ -3036,7 +3096,7 @@ function createLocalBrowserHost(
   // agent bridge (the runtime's `browser` tool) is opt-in and only serves
   // while the Browser Use setting is on, mirroring Computer Use.
   return mod.createBrowserHost(window, {
-    hostId: readOrCreateHostId(desktopUserData),
+    hostId: desktopHostId,
     // Route loopback browser-bridge.json commands through the core (`browser/bridge/run|turn|abort`) so approvals
     // travel on `item/browser/requestApproval` to both this PC and paired phones.
     forwardBridgeCommand: (method, params) => localProtocol.call(method, params),
@@ -3282,6 +3342,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   });
   if (savedState?.maximized) window.maximize();
   const windowState = persistWindowState(window, statePath);
+  keepWindowOnDisplays(window, screen);
   windowStates.set(window, windowState);
   // A person's input on a Browser Use page counts; the agent's (and a paired
   // phone's) CDP input raises the same events and is excluded while in flight,
@@ -3553,6 +3614,10 @@ function installWindowCloseCleanup(
   presentation: ReturnType<typeof createWindowPresentation>,
   onRendererDiagnostic: ReturnType<typeof rendererDiagnosticListener>
 ): void {
+  window.on('close', (event) => {
+    const last = connectionWindows.size === 1 && connectionWindows.get(connection.id) === window;
+    if (last && quitsWithoutWindows()) quitQuestion.onLastClose(event, window);
+  });
   window.on('closed', () => {
     presentation.cancelShowDeadline();
     diagnostics?.write('window-closed');
@@ -3583,6 +3648,8 @@ function installWindowCloseCleanup(
         serverWindowTokens.get(window)
       );
     }
+    // The desktop pet and the overlays have windows of their own, which keep `window-all-closed` from coming.
+    if (connectionWindows.size === 0) quitWithoutWindows();
   });
 }
 
@@ -3813,6 +3880,9 @@ if (holdsSingleInstanceLock) {
 
 let quitRequestLogged = false;
 app.on('before-quit', (event) => {
+  // Only a person's quit (menu, tray, Cmd+Q) is asked about. One without a person to answer (a deploy's request, the end of the OS
+  // session, a relaunch, a failed start, an update's install) is under way before it comes here.
+  if (quitQuestion.holdsQuit(event)) return;
   // The first before-quit of this run names its cause; the one after the
   // disposal (quitAfterDispose) is the same quit finishing.
   if (!quitRequestLogged) {
@@ -3825,8 +3895,7 @@ app.on('before-quit', (event) => {
       uptimeMs: Math.round(process.uptime() * 1000),
     });
   }
-  // Every quit entry (menu, tray, Cmd+Q, last window) quits without asking;
-  // the flag lets a window hidden to the tray close for real.
+  // The flag lets a window hidden to the tray close for real.
   quitApproved = true;
   stopQuitRequestWatch?.();
   stopQuitRequestWatch = null;
@@ -3842,9 +3911,14 @@ app.on('before-quit', (event) => {
   void quitSequence.begin();
 });
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' || !runInBackground) {
+function quitsWithoutWindows(): boolean {
+  return process.platform !== 'darwin' || !runInBackground;
+}
+/** The app's last window is closed for real. */
+function quitWithoutWindows(): void {
+  if (quitsWithoutWindows()) {
     noteQuitCause('window-all-closed');
     app.quit();
   }
-});
+}
+app.on('window-all-closed', quitWithoutWindows);

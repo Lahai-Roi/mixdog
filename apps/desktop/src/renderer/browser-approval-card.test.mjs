@@ -35,7 +35,7 @@ const { useConversationApprovals } = await import('./use-conversation-approvals.
 const { browserApprovalSessionIds } = await import('./browser-approval-marks.ts');
 const { sessionAttentionIndex, sessionAttentionOf } = await import('./session-attention-index.ts');
 
-// A card takes no key for 400 ms after it appears or after any decision, timed by Date.now(): stepping the clock
+// A card takes no key and no click for 400 ms after it appears or after any decision, timed by Date.now(): stepping the clock
 // past that is waiting it out.
 let clockSkew = 0;
 const realNow = Date.now;
@@ -46,8 +46,12 @@ const settle = () =>
   });
 const doc = dom.window.document;
 // A pointer click (detail 1); keyboard activation clicks with detail 0.
-const click = (node, detail = 1) =>
+const clickAtOnce = (node, detail = 1) =>
   act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail })));
+const click = async (node, detail = 1) => {
+  await settle();
+  await clickAtOnce(node, detail);
+};
 const key = (name, target = doc.activeElement || doc.body) =>
   act(async () =>
     target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
@@ -112,11 +116,10 @@ test('a browser approval docks in its top-level chat; with no such chat open it 
     assert.equal(docked.querySelector('.approval-plate-address').textContent, 'staging.example/signup');
     assert.match(docked.querySelector('.approval-rows').textContent, /Create account/);
     assert.deepEqual(labels(docked), ['Deny', 'Always allow', 'Allow just once']);
-    // No text lines under the card: what "Always allow" changes is its tooltip.
     assert.equal(docked.querySelector('.approval-note, .approval-scope, .approval-reason'), null);
     assert.equal(
       button(docked, 'Always allow').title,
-      "With Always allow, Marketer › Worker's Submit a form in the browser won't ask again"
+      "Marketer › Worker's Submit a form in the browser won't ask again, on any site and in any conversation"
     );
     assert.equal(button(docked, 'Allow just once').title, 'Allow just once');
     await api.send(prompt({ id: 'b2' }));
@@ -224,6 +227,39 @@ test('one click on deny sends the denial with no reason; Enter allows once', asy
     section.focus();
     await key('Enter', section);
     assert.deepEqual(api.decisions.at(-1), ['c2', 'once', undefined]);
+  } finally {
+    await act(async () => chat.unmount());
+    await act(async () => host.unmount());
+  }
+});
+
+test('a double click answers the card it was made on, never the next one that takes its place', async () => {
+  const api = desktop();
+  const host = createRoot(doc.getElementById('host'));
+  const chat = createRoot(doc.getElementById('chat'));
+  await act(async () => host.render(React.createElement(BrowserApprovalHost)));
+  await act(async () => chat.render(React.createElement(Dock, { sessionId: 'nowhere' })));
+  const root = doc.getElementById('chat');
+  try {
+    for (const [label, decision] of [
+      ['Allow just once', 'once'],
+      ['Always allow', 'always'],
+      ['Deny', 'deny'],
+    ]) {
+      api.decisions.length = 0;
+      await api.send(prompt({ id: `first-${decision}`, surfaceSessionId: 'nowhere' }));
+      await api.send(prompt({ id: `next-${decision}`, surfaceSessionId: 'nowhere', target: 'button "Delete it"' }));
+      await clickAtOnce(button(root, label));
+      assert.deepEqual(api.decisions, [], 'a click that lands as the card appears was not made on it');
+      await click(button(root, label));
+      await clickAtOnce(button(root, label), 2);
+      assert.deepEqual(
+        api.decisions.map(([id, answer]) => [id, answer]),
+        [[`first-${decision}`, decision]]
+      );
+      await click(button(root, 'Deny'));
+      assert.deepEqual(api.decisions.at(-1).slice(0, 2), [`next-${decision}`, 'deny'], 'read, it is answered');
+    }
   } finally {
     await act(async () => chat.unmount());
     await act(async () => host.unmount());
@@ -799,7 +835,7 @@ test('every browser card offers 거부 · 항상 허용 · 이번만 허용; a p
     assert.equal(button(docked, 'Always allow').disabled, false);
     assert.equal(
       button(docked, 'Always allow').title,
-      "With Always allow, Marketer › Worker's Click a send or post button in the browser won't ask again"
+      "Marketer › Worker's Click a send or post button in the browser won't ask again, on any site and in any conversation"
     );
     assert.equal(docked.querySelector('.approval-title').textContent, 'Send or post this?');
     await api.send({ id: 'u1', closed: true });

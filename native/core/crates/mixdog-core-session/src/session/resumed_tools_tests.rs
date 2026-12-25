@@ -906,9 +906,8 @@ async fn failed_delete_rearms_resumed_tools_and_repairs_scope_before_next_turn()
                 ctx: CallContext::internal("test"),
             },
         )
-        .await
-        .expect("delete request");
-        assert!(matches!(reply, mixdog_core_api::Reply::Value(serde_json::Value::Bool(false))));
+        .await;
+        assert!(matches!(&reply, Err(mixdog_core_api::CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED"), "{reply:?}");
         assert!(lock(&rig.store.fail_when).is_none(), "delete mark write must have been attempted and failed");
         reopened.send(()).expect("the cancelled refresh waits");
         eventually_on!(&[&live.discarded_notify], || (!runtime.is_open("minted-cancelled-del")).then_some(())).await;

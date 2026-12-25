@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { DesktopApi, DesktopBrowserImportProfile, DesktopCookieAutoImportStatus } from '../../shared/contract';
 import { ErrorNotice } from '../ErrorNotice';
 import { t, uiFormatLocale } from '../i18n';
-import { ActionButton, Group, SelectRow, ToggleRow } from './capability-controls';
+import { ActionButton, Group, SelectRow, ToggleRow, trackSwitchSave } from './capability-controls';
 import { watchSettingsRead } from './read-recovery';
 
 type CookieAutoImportApi = Partial<
@@ -120,16 +120,19 @@ export function CookieAutoImportGroup({
     version.current += 1;
     setBusy(true);
     setError('');
-    void Promise.resolve()
+    const save = Promise.resolve()
       .then(work)
       .then((next) => {
         if (next) setStatus(next);
       })
-      .catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)))
+      .catch((reason) => {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      })
       .finally(() => {
         writing.current = false;
         setBusy(false);
       });
+    void trackSwitchSave(save);
   };
   // The profile the runs use, even when Chrome no longer lists it (shown as missing, never replaced).
   // Until one is bound, the first listed is what a toggle or choice here binds.

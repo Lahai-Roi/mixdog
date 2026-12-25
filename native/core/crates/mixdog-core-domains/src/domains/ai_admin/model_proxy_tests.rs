@@ -617,11 +617,13 @@ impl ProviderLookup for Mock {
 struct Quota;
 #[async_trait]
 impl QuotaProbe for Quota {
-    async fn usable(&self, _: &str, model: &str) -> Result<bool, String> {
-        if model == "broken" {
-            return Err("usage fetch failed".into());
+    async fn usable(&self, _: &str, model: &str, account: Option<&str>) -> Result<bool, Unread> {
+        match model {
+            "broken" => Err(Unread::Unreached("usage fetch failed".into())),
+            "dead" => Err(Unread::SignedOut("invalid_grant".into())),
+            "refused" => Err(Unread::Refused("usage 404".into())),
+            _ => Ok(model == "ok" && account != Some("spent")),
         }
-        Ok(model == "ok")
     }
 }
 
@@ -824,8 +826,15 @@ fn a_manifest_crosses_the_wire_whole_and_a_malformed_one_is_refused() {
 async fn the_other_calls_are_answered_on_the_pc() {
     let pc = loopback([]).await;
     let ask = |call| async { pc.0.run(call, None, &Collect(&Mutex::new(Vec::new())), &CancellationToken::new()).await };
-    let w::ProxyAnswer::Usable { usable } = ask(w::ProxyCall::QuotaUsable { provider: "mock".into(), model: "ok".into() }).await.unwrap() else { panic!() };
-    assert!(usable);
+    let quota = |provider: &str, model: &str, account: Option<&str>| w::ProxyCall::QuotaUsable {
+        provider: provider.into(),
+        model: model.into(),
+        account: account.map(str::to_owned),
+    };
+    assert_eq!(ask(quota("mock", "ok", None)).await.unwrap(), w::ProxyAnswer::Usable { usable: true });
+    assert_eq!(ask(quota("mock", "ok", Some("spent"))).await.unwrap(), w::ProxyAnswer::Usable { usable: false }, "the pinned account answers");
+    let older = serde_json::to_value(quota("mock", "ok", None)).unwrap();
+    assert_eq!(older, json!({ "method": "quotaUsable", "provider": "mock", "model": "ok" }), "a peer without pins reads the call as before");
     let route =
         ask(w::ProxyCall::ResolveWireRoute { provider: "mock".into(), model: "m".into(), context: w::ProxyRouteContext { agent: true, legacy: false } })
             .await
@@ -837,17 +846,20 @@ async fn the_other_calls_are_answered_on_the_pc() {
         }
     );
     assert!(matches!(ask(w::ProxyCall::ProviderConfig).await.unwrap(), w::ProxyAnswer::ProviderConfig { ready: Some(true), .. }));
-    assert!(ask(w::ProxyCall::QuotaUsable { provider: "absent".into(), model: "x".into() }).await.is_err());
+    assert!(ask(quota("absent", "x", None)).await.is_err());
     // A measurement that failed fails the call with its message, as a plain error with no code.
-    let failure = ask(w::ProxyCall::QuotaUsable { provider: "mock".into(), model: "broken".into() }).await.unwrap_err();
+    let failure = ask(quota("mock", "broken", None)).await.unwrap_err();
     assert_eq!((failure.message.as_str(), failure.code, failure.kind), ("usage fetch failed", None, w::ProxyErrorKind::Unknown));
+    assert_eq!((failure.reauth_required, failure.should_retry), (false, None));
+    // One that failed on a dead sign-in, or on an answer that stands, says so.
+    let dead = ask(quota("mock", "dead", None)).await.unwrap_err();
+    assert_eq!((dead.message.as_str(), dead.reauth_required), ("invalid_grant", true));
+    let refused = ask(quota("mock", "refused", None)).await.unwrap_err();
+    assert_eq!((refused.message.as_str(), refused.reauth_required, refused.should_retry), ("usage 404", false, Some(false)));
     // A call the server gave up reads nothing of the PC's.
     let given_up = CancellationToken::new();
     given_up.cancel();
-    let failure =
-        pc.0.run(w::ProxyCall::QuotaUsable { provider: "mock".into(), model: "ok".into() }, None, &Collect(&Mutex::new(Vec::new())), &given_up)
-            .await
-            .unwrap_err();
+    let failure = pc.0.run(quota("mock", "ok", None), None, &Collect(&Mutex::new(Vec::new())), &given_up).await.unwrap_err();
     assert_eq!(failure.message, "The remote session cancelled the model call.");
     // A cached listing answers from the PC's catalog.
     let w::ProxyAnswer::Models { models, .. } = ask(w::ProxyCall::ListModels { provider: "mock".into(), refresh: false }).await.unwrap() else { panic!() };

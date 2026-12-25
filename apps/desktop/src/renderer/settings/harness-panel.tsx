@@ -74,6 +74,51 @@ const NO_BLOCKS: HarnessBlock[] = [];
 const NO_BODIES: Record<string, string | null> = {};
 const NO_DIFF: DiffLine[] = [];
 
+/** The preset state a draft was written over: tells an imported preset under the same id apart. */
+interface DraftOrigin {
+  label: string;
+  base: string;
+  presetRevision: string;
+  contentRevision: string;
+}
+
+const sameOrigin = (a: DraftOrigin, b: DraftOrigin) =>
+  a.label === b.label &&
+  a.base === b.base &&
+  a.presetRevision === b.presetRevision &&
+  a.contentRevision === b.contentRevision;
+
+const originOf = (preset: HarnessPreset | undefined): DraftOrigin => ({
+  label: preset?.label ?? '',
+  base: preset?.base ?? '',
+  presetRevision: preset?.revision ?? '',
+  contentRevision: preset?.contentRevision ?? '',
+});
+
+/** An unsaved draft of one block, with the rule and preset it was written over. */
+interface KeptDraft {
+  rule: HarnessRule;
+  text: string;
+  origin: DraftOrigin;
+}
+
+// Unsaved drafts outlive the page: Settings unmounts it on a page change and when it opens again. By rule id, the
+// latest last; only a save, a revert or a confirmed discard drops one.
+const keptDrafts = new WeakMap<object, Map<string, KeptDraft>>();
+
+function keptDraftsOf(api: object): Map<string, KeptDraft> {
+  let drafts = keptDrafts.get(api);
+  if (!drafts) {
+    drafts = new Map();
+    keptDrafts.set(api, drafts);
+  }
+  return drafts;
+}
+
+/** Whether the core stores both texts alike: it trims a saved text and its line ends. */
+const storedAlike = (left: string, right: string) =>
+  left.replace(/\r\n/g, '\n').trim() === right.replace(/\r\n/g, '\n').trim();
+
 const shortRevision = (revision?: string) => (revision ? revision.slice(0, 8) : '—');
 
 function formatBytes(bytes: number): string {
@@ -368,6 +413,7 @@ const LivePreview = memo(function LivePreview({
   sessionId,
   live,
   presets,
+  archivedIds,
   selected,
   onRefresh,
 }: {
@@ -375,6 +421,7 @@ const LivePreview = memo(function LivePreview({
   sessionId: string;
   live: LiveState;
   presets: readonly HarnessPreset[];
+  archivedIds: readonly string[];
   selected?: HarnessPreset;
   onRefresh(): void;
 }) {
@@ -418,6 +465,9 @@ const LivePreview = memo(function LivePreview({
               ? t('This conversation uses the {{preset}} preset.', { preset: pinned?.label ?? pinnedId })
               : t('This core does not report which preset this conversation uses.')}
         </p>
+        {pinnedId && !pinned && archivedIds.includes(pinnedId) && (
+          <p>{t('This preset is archived; the conversation keeps its rules.')}</p>
+        )}
         {pinnedId && selected && selected.id !== pinnedId && (
           <p>
             {t(
@@ -430,7 +480,7 @@ const LivePreview = memo(function LivePreview({
         {drift === 'behind' && (
           <p>
             {t(
-              'This conversation still uses an earlier version of the preset; edits reach it at the next compaction or in a new session.'
+              'This conversation still uses an earlier version of the preset; edits reach it after a pause, at the next compaction or in a new session.'
             )}
           </p>
         )}
@@ -626,7 +676,11 @@ const RoleAssignment = memo(function RoleAssignment({
 export function HarnessPanel(context: PanelContext) {
   const { api, data, pending, run, confirm, notice } = context;
   const shown = context.active !== false;
-  const listing = useMemo(() => parseHarnessListing(data.instructionFiles), [data.instructionFiles]);
+  // A failed refresh answers an error in place of the list: the last list read stays, and the editor with it.
+  const lastFiles = useRef<unknown>(undefined);
+  if (Array.isArray(data.instructionFiles)) lastFiles.current = data.instructionFiles;
+  const files = lastFiles.current ?? data.instructionFiles;
+  const listing = useMemo(() => parseHarnessListing(files), [files]);
   const loaded = sectionLoaded(data, 'instructionFiles');
   const loadError = sectionError(data, 'instructionFiles');
   const busy = Boolean(pending);
@@ -641,10 +695,10 @@ export function HarnessPanel(context: PanelContext) {
     saved: boolean;
   }>();
   const listedActive = listing.active?.revision ?? '';
-  const listingNow = useRef({ from: listedActive, source: data.instructionFiles as unknown });
-  listingNow.current = { from: listedActive, source: data.instructionFiles };
+  const listingNow = useRef({ from: listedActive, source: files });
+  listingNow.current = { from: listedActive, source: files };
   const seenCurrent = Boolean(
-    activeSeen && activeSeen.from === listedActive && activeSeen.source === data.instructionFiles
+    activeSeen && activeSeen.from === listedActive && activeSeen.source === files
   );
   const active = seenCurrent ? activeSeen?.value : listing.active;
   useEffect(() => {
@@ -710,7 +764,9 @@ export function HarnessPanel(context: PanelContext) {
     return rows;
   }, [roster, saved, assignment]);
 
-  const [chosenPreset, setChosenPreset] = useState('');
+  const drafts = keptDraftsOf(api);
+  const [reopened] = useState(() => [...drafts.values()].at(-1)?.rule);
+  const [chosenPreset, setChosenPreset] = useState(reopened?.presetId ?? '');
   const selected =
     listing.presets.find((entry) => entry.id === chosenPreset) ?? listing.presets.find(isActive) ?? listing.presets[0];
   const selectedId = selected?.id ?? '';
@@ -759,7 +815,7 @@ export function HarnessPanel(context: PanelContext) {
   const blocks = preset?.blocks ?? NO_BLOCKS;
   const presetError = detailError?.id === selectedId ? detailError.error : '';
 
-  const [blockId, setBlockId] = useState('');
+  const [blockId, setBlockId] = useState(reopened?.blockId ?? '');
   const block = blocks.find((entry) => entry.id === blockId) ?? blocks[0];
   const ruleId = preset && block ? ruleIdFor(preset.id, block.id) : '';
   const [rule, setRule] = useState<HarnessRule>();
@@ -778,21 +834,48 @@ export function HarnessPanel(context: PanelContext) {
     latest?: HarnessRule;
     readAt?: string;
   }>();
+  const presetOrigin = useMemo(() => originOf(selected), [selected]);
+  const presetOriginRef = useRef(presetOrigin);
+  presetOriginRef.current = presetOrigin;
   const contentRevision = preset?.contentRevision ?? '';
-  const contentRevisionRef = useRef(contentRevision);
-  contentRevisionRef.current = contentRevision;
-  // The preset content the loaded rule was last read under: a change made elsewhere reads it again. A read is stamped
-  // with the content current when it was asked for, never when it answers, so a change landing meanwhile is read too.
+  const ruleStamp = `${contentRevision}\n${presetOrigin.presetRevision}`;
+  const ruleStampRef = useRef(ruleStamp);
+  ruleStampRef.current = ruleStamp;
+  // The preset content and revision the loaded rule was last read under: a change made elsewhere reads it again. A read
+  // is stamped when it is asked for, never when it answers, so a change landing meanwhile is read too.
   const ruleReadAt = useRef({ id: '', contentRevision: '' });
-  const adoptRule = useCallback((next: HarnessRule | undefined, readAt: string = contentRevisionRef.current) => {
-    if (!next) return;
-    refreshRequest.current += 1;
-    ruleReadAt.current = { id: next.id, contentRevision: readAt };
-    setRule(next);
-    setDraft(next.body);
-    setBase(next.revision);
-    setRuleRefresh((current) => (current?.id === next.id ? undefined : current));
-  }, []);
+  const ruleOriginRef = useRef<{ id: string; origin: DraftOrigin } | undefined>(undefined);
+  const adoptRule = useCallback(
+    (
+      next: HarnessRule | undefined,
+      readAt: string = ruleStampRef.current,
+      origin: DraftOrigin = presetOriginRef.current
+    ) => {
+      if (!next) return;
+      refreshRequest.current += 1;
+      ruleReadAt.current = { id: next.id, contentRevision: readAt };
+      ruleOriginRef.current = { id: next.id, origin };
+      setRule(next);
+      setDraft(next.body);
+      setBase(next.revision);
+      setRuleRefresh((current) => (current?.id === next.id ? undefined : current));
+    },
+    []
+  );
+  // The draft kept for the rule comes back over it. A text saved elsewhere meanwhile waits behind the reload prompt, as
+  // does the rule of another preset an import put under the same id.
+  const reopenRule = useStableEvent((next: HarnessRule, readAt: string) => {
+    const kept = drafts.get(next.id);
+    if (!kept || storedAlike(kept.text, next.body)) {
+      drafts.delete(next.id);
+      adoptRule(next, readAt);
+      return;
+    }
+    const moved = next.body !== kept.rule.body || !sameOrigin(presetOriginRef.current, kept.origin);
+    adoptRule(moved ? kept.rule : next, readAt, moved ? kept.origin : presetOriginRef.current);
+    setDraft(kept.text);
+    if (moved) setRuleRefresh({ id: next.id, cause: 'change', latest: next, readAt });
+  });
   const [ruleAttempt, setRuleAttempt] = useState(0);
   const [ruleError, setRuleError] = useState<ReadError>();
   const ruleRequest = ruleId ? `${ruleId}\n${ruleAttempt}` : '';
@@ -801,7 +884,7 @@ export function HarnessPanel(context: PanelContext) {
     setRuleRefresh(undefined);
     if (!ruleRequest) return undefined;
     const [id] = ruleRequest.split('\n');
-    const readAt = contentRevisionRef.current;
+    const readAt = ruleStampRef.current;
     let live = true;
     setRuleError(undefined);
     // Another block's rule is dropped, so choosing it again never shows its earlier text or discarded draft.
@@ -810,7 +893,7 @@ export function HarnessPanel(context: PanelContext) {
       (value) => {
         if (!live || value === undefined) return;
         const next = parseHarnessRule(value);
-        if (next) adoptRule(next, readAt);
+        if (next) reopenRule(next, readAt);
         else {
           setRuleError({ id, error: t('The core did not answer with this block.') });
           setBodies((previous) => {
@@ -837,11 +920,38 @@ export function HarnessPanel(context: PanelContext) {
     return () => {
       live = false;
     };
-  }, [run, ruleRequest, adoptRule]);
+  }, [run, ruleRequest, reopenRule]);
   const blockError = ruleError?.id === ruleId ? ruleError.error : '';
   // A block whose read failed has no rule in the editor: neither the editor nor the draft preview shows older text.
   const currentRule = rule?.id === ruleId && !blockError ? rule : undefined;
   const dirty = Boolean(currentRule && draft !== currentRule.body);
+  const reloadPending = Boolean(currentRule && ruleRefresh?.id === currentRule.id && ruleRefresh.latest);
+  useEffect(() => {
+    if (!currentRule) return;
+    if (!dirty) {
+      drafts.delete(currentRule.id);
+      return;
+    }
+    const held = drafts.get(currentRule.id);
+    // Keep the draft's original preset identity while a reload prompt waits on it, so reopening keeps the guard.
+    if (reloadPending && held) {
+      drafts.set(currentRule.id, { ...held, text: draft });
+      return;
+    }
+    const origin = ruleOriginRef.current?.id === currentRule.id ? ruleOriginRef.current.origin : presetOriginRef.current;
+    drafts.set(currentRule.id, { rule: currentRule, text: draft, origin });
+  }, [drafts, currentRule, dirty, draft, reloadPending]);
+  const [, showDrafts] = useState(0);
+  const dropDraft = (id: string) => {
+    drafts.delete(id);
+    showDrafts((count) => count + 1);
+  };
+  // Kept drafts whose preset or block is gone (archived or removed elsewhere): their text has no editor to return to.
+  const strandedDrafts = [...drafts.values()].filter(
+    ({ rule: { presetId, blockId: id } }) =>
+      !listing.presets.some((entry) => entry.id === presetId) ||
+      (preset?.id === presetId && blocksKnown && !blocks.some((entry) => entry.id === id))
+  );
   // An unsaved draft keeps its preset in the editor when the default changes here or elsewhere.
   useEffect(() => {
     if (dirty && !chosenPreset && selectedId) setChosenPreset(selectedId);
@@ -855,7 +965,12 @@ export function HarnessPanel(context: PanelContext) {
   // unsaved draft. A body changed elsewhere under a draft keeps Save off until the user reloads the saved text.
   // Only the last refresh asked for lands, so an older answer never replaces a newer one.
   const refreshRuleKeepingDraft = useStableEvent(
-    async (id: string, cause: RefreshCause, readAt: string = contentRevisionRef.current) => {
+    async (
+      id: string,
+      cause: RefreshCause,
+      readAt: string = ruleStampRef.current,
+      switchOrigin?: DraftOrigin
+    ) => {
       const request = ++refreshRequest.current;
       setRuleRefresh({ id, cause });
       let value: unknown;
@@ -875,31 +990,44 @@ export function HarnessPanel(context: PanelContext) {
         return;
       }
       const previous = ruleRef.current;
+      const previousOrigin = ruleOriginRef.current?.id === id ? ruleOriginRef.current.origin : undefined;
+      const nowOrigin = presetOriginRef.current;
       if (previous?.id === id) ruleReadAt.current = { id, contentRevision: readAt };
-      const edited = previous?.id === id && draftRef.current !== previous.body;
-      if (edited && next.body !== previous.body) {
+      const bodyMoved = previous?.id === id && next.body !== previous.body;
+      const originMoved =
+        !switchOrigin &&
+        previousOrigin !== undefined &&
+        Boolean(nowOrigin.presetRevision) &&
+        !sameOrigin(nowOrigin, previousOrigin);
+      const moved = bodyMoved || originMoved;
+      const edited =
+        previous?.id === id &&
+        draftRef.current !== previous.body &&
+        !(bodyMoved && storedAlike(draftRef.current, next.body));
+      if (edited && moved) {
         setRuleRefresh((current) => (current?.id === id ? { id, cause, latest: next, readAt } : current));
         return;
       }
       setRuleRefresh((current) => (current?.id === id ? undefined : current));
       if (previous?.id !== id) return;
+      ruleOriginRef.current = { id, origin: switchOrigin ?? nowOrigin };
       setRule(next);
       setBase(next.revision);
       if (!edited) setDraft(next.body);
     }
   );
-  // The preset's content changed after its rule was read (another window, device or a save of another block): read
-  // the rule again, so a clean editor shows the latest text and a draft gets the reload prompt. Only a read under way
-  // waits; a shown reload prompt or failure is read again, so it always offers the newest text.
+  // The preset's content or revision changed after its rule was read (another window, device or a save of another block):
+  // read the rule again, so a clean editor shows the latest text and a draft gets the reload prompt. Only a read under
+  // way waits; a shown reload prompt or failure is read again, so it always offers the newest text.
   const ruleLoaded = Boolean(currentRule);
   const refreshInFlight = Boolean(ruleRefresh?.id === ruleId && !ruleRefresh.latest && !ruleRefresh.error);
   useEffect(() => {
     if (!ruleLoaded || refreshInFlight) return;
     const seen = ruleReadAt.current;
-    if (seen.id !== ruleId || seen.contentRevision === contentRevision) return;
-    ruleReadAt.current = { id: ruleId, contentRevision };
-    void refreshRuleKeepingDraft(ruleId, 'change', contentRevision);
-  }, [ruleId, contentRevision, ruleLoaded, refreshInFlight, refreshRuleKeepingDraft]);
+    if (seen.id !== ruleId || seen.contentRevision === ruleStamp) return;
+    ruleReadAt.current = { id: ruleId, contentRevision: ruleStamp };
+    void refreshRuleKeepingDraft(ruleId, 'change', ruleStamp);
+  }, [ruleId, ruleStamp, ruleLoaded, refreshInFlight, refreshRuleKeepingDraft]);
 
   const liveAvailable = Boolean(api.invokeCapability) && !isRemoteHostRenderer() && !isSshConnectionWindow();
   const [leadSessions, setLeadSessions] = useState<SessionChoice[]>([]);
@@ -1086,7 +1214,13 @@ export function HarnessPanel(context: PanelContext) {
       description: t('Your changes to {{block}} are not saved.', { block: currentRule?.blockId ?? '' }),
       confirmLabel: t('Discard'),
       danger: true,
-      onConfirm: action,
+      onConfirm: () => {
+        if (currentRule) {
+          dropDraft(currentRule.id);
+          setDraft(currentRule.body);
+        }
+        action();
+      },
     });
   };
   const selectPreset = (id: string) =>
@@ -1117,7 +1251,7 @@ export function HarnessPanel(context: PanelContext) {
         if (!name) return;
         const id = presetIdFor(
           name,
-          listing.presets.map((entry) => entry.id)
+          [...listing.presets.map((entry) => entry.id), ...listing.archivedIds]
         );
         const result = await write<unknown>(
           { group: 'harness', id },
@@ -1125,6 +1259,7 @@ export function HarnessPanel(context: PanelContext) {
           () => notice(t('A preset with the id {{id}} already exists. Choose another name.', { id }), 'warn')
         );
         if (result.status !== 'saved' || result.value === undefined) return;
+        if (currentRule) dropDraft(currentRule.id);
         setChosenPreset(id);
         setBlockId('');
         adoptPreset(result.value);
@@ -1142,13 +1277,23 @@ export function HarnessPanel(context: PanelContext) {
       onConfirm: async (value) => {
         const name = (value ?? '').trim();
         if (!name || name === target.label) return;
-        adoptPreset(
-          writtenOrLatest(
-            await write<unknown>(target, [
-              { group: 'harness', id: target.id, preset: { label: name }, expectedRevision: target.revision },
-            ])
-          )
-        );
+        const result = await write<unknown>(target, [
+          { group: 'harness', id: target.id, preset: { label: name }, expectedRevision: target.revision },
+        ]);
+        const adopted = adoptPreset(writtenOrLatest(result));
+        if (result.status === 'saved' && adopted) {
+          const nextOrigin = originOf(adopted);
+          for (const [keptId, held] of drafts) {
+            if (held.rule.presetId === target.id && !(ruleRefresh?.id === keptId && ruleRefresh.latest)) {
+              drafts.set(keptId, { ...held, origin: nextOrigin });
+            }
+          }
+          if (ruleOriginRef.current?.id.startsWith(`${target.id}/`)) {
+            if (!(ruleRefresh?.id === ruleOriginRef.current.id && ruleRefresh.latest)) {
+              ruleOriginRef.current = { id: ruleOriginRef.current.id, origin: nextOrigin };
+            }
+          }
+        }
       },
     });
   };
@@ -1160,12 +1305,15 @@ export function HarnessPanel(context: PanelContext) {
       title: t('Archive {{name}}', { name: target.label }),
       description: discarded
         ? t(
-            'Your changes to {{block}} are not saved and will be discarded. {{preset}} and its saved blocks move to the harness archive; they are not deleted.',
+            'Your changes to {{block}} are not saved and will be discarded. {{preset}} and its saved blocks move to the harness archive; they are not deleted. Conversations that use it keep its rules.',
             { block: discarded, preset: target.label }
           )
-        : t('{{preset}} and its edited blocks move to the harness archive; they are not deleted.', {
-            preset: target.label,
-          }),
+        : t(
+            '{{preset}} and its edited blocks move to the harness archive; they are not deleted. Conversations that use it keep its rules.',
+            {
+              preset: target.label,
+            }
+          ),
       confirmLabel: t('Archive'),
       danger: true,
       onConfirm: async () => {
@@ -1178,6 +1326,7 @@ export function HarnessPanel(context: PanelContext) {
         );
         if (result.status === 'conflict') adoptPreset(result.latest);
         if (result.status !== 'saved') return;
+        if (currentRule) dropDraft(currentRule.id);
         setChosenPreset((current) => (current === target.id ? '' : current));
         setBlockId('');
       },
@@ -1235,7 +1384,7 @@ export function HarnessPanel(context: PanelContext) {
     );
   });
   const toggleBlock = async (enabled: boolean) => {
-    if (!preset || !block) return;
+    if (!preset || !block || ruleRefresh?.id === ruleId) return;
     const toggled = ruleId;
     const disabled = enabled
       ? preset.disabled.filter((id) => id !== block.id)
@@ -1246,7 +1395,8 @@ export function HarnessPanel(context: PanelContext) {
     const adopted = adoptPreset(writtenOrLatest(result));
     // The rule is read after the write answered, so it reflects at least the content that answer names.
     if (result.status !== 'refused' && ruleRef.current?.id === toggled) {
-      await refreshRuleKeepingDraft(toggled, 'switch', adopted?.contentRevision || undefined);
+      const switchOrigin = result.status === 'saved' && adopted ? originOf(adopted) : undefined;
+      await refreshRuleKeepingDraft(toggled, 'switch', undefined, switchOrigin);
     }
   };
   // A write refused as stale keeps the draft: the latest text waits behind the reload prompt, Save off until then.
@@ -1254,19 +1404,22 @@ export function HarnessPanel(context: PanelContext) {
     const next = parseHarnessRule(latest);
     if (next?.id === id) {
       refreshRequest.current += 1;
-      setRuleRefresh({ id, cause: 'change', latest: next, readAt: contentRevisionRef.current });
+      setRuleRefresh({ id, cause: 'change', latest: next, readAt: ruleStampRef.current });
     } else void refreshRuleKeepingDraft(id, 'change');
   };
   const saveRule = async () => {
     if (!currentRule) return;
     const { id } = currentRule;
+    const sent = draft;
     const result = await write<unknown>(
       currentRule,
-      [{ group: 'rule', id, body: draft, expectedRevision: base }],
+      [{ group: 'rule', id, body: sent, expectedRevision: base }],
       () => {}
     );
-    if (result.status === 'saved') adoptRule(parseHarnessRule(result.value));
-    else if (result.status === 'conflict') holdDraftOnConflict(id, result.latest);
+    if (result.status === 'saved') {
+      if (drafts.get(id)?.text === sent) drafts.delete(id);
+      adoptRule(parseHarnessRule(result.value));
+    } else if (result.status === 'conflict') holdDraftOnConflict(id, result.latest);
   };
   const resetRule = () => {
     if (!currentRule) return;
@@ -1296,17 +1449,19 @@ export function HarnessPanel(context: PanelContext) {
         }
         if (result.status !== 'saved') return;
         if (record(result.value).archived === true) {
+          dropDraft(target.id);
           setRule(undefined);
           setBlockId('');
           setDetailAttempt((attempt) => attempt + 1);
           return;
         }
+        drafts.delete(target.id);
         adoptRule(parseHarnessRule(result.value));
       },
     });
   };
 
-  if (!loaded && !loadError) return <p className="settings-loading">{t('Loading…')}</p>;
+  if (!loaded && !loadError && !listing.presets.length) return <p className="settings-loading">{t('Loading…')}</p>;
   if (!listing.presets.length) {
     return (
       <Group title={t('Freedog presets')} description={t('Which instruction blocks the Lead gets, saved as presets.')}>
@@ -1402,10 +1557,10 @@ export function HarnessPanel(context: PanelContext) {
         <p className="harness-badge">
           {supportsRoles
             ? t(
-                'Role assignment applies from new conversations and newly started agents · edits to a preset apply at the next compaction or new session'
+                'Role assignment applies from new conversations and newly started agents · edits to a preset also reach open conversations after a pause or at the next compaction'
               )
             : t(
-                'Switching presets applies from new conversations · edits to the same preset apply at the next compaction or new session'
+                'Switching presets applies from new conversations · edits to the same preset also reach open conversations after a pause or at the next compaction'
               )}
         </p>
         {assignedRoles.length > 0 && (
@@ -1414,6 +1569,7 @@ export function HarnessPanel(context: PanelContext) {
         {preset?.readOnly && (
           <p className="harness-note">{t('Shipped presets are read-only. Clone one to edit it.')}</p>
         )}
+        {loadError && <p className="harness-note harness-note--warn">{loadError}</p>}
         {preset?.problem && (
           <div className="harness-note harness-note--warn">
             <p>
@@ -1425,6 +1581,13 @@ export function HarnessPanel(context: PanelContext) {
               <p key={line}>{line}</p>
             ))}
           </div>
+        )}
+        {preset && preset.unknownDisabled.length > 0 && (
+          <p className="harness-note">
+            {t('Switched-off rules this app no longer has: {{names}}. The preset works without them.', {
+              names: preset.unknownDisabled.join(', '),
+            })}
+          </p>
         )}
         {active?.problem && (
           <p className="harness-note harness-note--warn">
@@ -1447,6 +1610,21 @@ export function HarnessPanel(context: PanelContext) {
         roleLabel={roleLabel}
         onChoose={chooseSession}
       />
+
+      {strandedDrafts.map(({ rule: { id, blockId: name }, text, origin: { label: from } }) => (
+        <div key={id} className="harness-pane harness-stranded-draft">
+          <p className="harness-note harness-note--warn">
+            {t(
+              'You have an unsaved draft of {{block}} in {{preset}}, which is no longer there. Copy the text if you need it.',
+              { block: name, preset: from }
+            )}
+          </p>
+          <pre className="harness-pre">{text}</pre>
+          <ActionButton danger onClick={() => dropDraft(id)}>
+            {t('Discard')}
+          </ActionButton>
+        </div>
+      ))}
 
       <div className="harness-main">
         <section className="harness-pane harness-pane--tree" aria-label={t('Instruction blocks')}>
@@ -1486,7 +1664,7 @@ export function HarnessPanel(context: PanelContext) {
                     <CompactSwitch
                       label={t('Block on')}
                       checked={!block.disabled}
-                      disabled={busy || readOnly}
+                      disabled={busy || readOnly || stale}
                       optimistic={false}
                       onChange={(value) => void toggleBlock(value)}
                     />
@@ -1627,6 +1805,7 @@ export function HarnessPanel(context: PanelContext) {
               sessionId={sessionId}
               live={live}
               presets={listing.presets}
+              archivedIds={listing.archivedIds}
               selected={preset}
               onRefresh={refreshLive}
             />

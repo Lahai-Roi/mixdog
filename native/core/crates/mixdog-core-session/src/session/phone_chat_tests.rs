@@ -161,6 +161,75 @@ async fn an_idle_stop_hands_back_the_queued_submission_it_names() {
     assert_eq!(reply["restoredSubmissionIds"], json!(["sub1"]));
     let left: Vec<String> = handle.cell.queue.load().iter().map(|queued| queued.qid.clone()).collect();
     assert_eq!(left, ["sub2"]);
+    caught_up(&handle).await;
+    assert!(prompt_restores(&rig, &handle).is_empty(), "the reply is the one hand-back");
+}
+
+async fn take_back(handle: &SessionHandle, connection: u64, op: &str, queued: &Value) -> Result<Value, CoreError> {
+    let reply = handle
+        .request(CoreRequest {
+            method: Method("thread/queue/delete"),
+            params: json!({ "threadId": handle.id, "opId": op, "queuedId": queued["queuedId"], "currentText": "", "restore": true }),
+            op: Some(OpId::from(op)),
+            ctx: from(connection),
+        })
+        .await?;
+    let Reply::Value(value) = reply else { panic!("thread/queue/delete answers a value") };
+    Ok(value)
+}
+
+/// A queued message taken back goes to the composer that asked for it, by the reply alone: offered in the session state as well,
+/// the composer that sent it would hold its text twice, or hold what another device took.
+#[tokio::test(start_paused = true)]
+async fn a_queued_message_taken_back_is_returned_by_the_reply_alone() {
+    let rig = Rig::new();
+    let (_directory, handle) = running(&rig).await;
+    submit(&handle, 1, "op-1", "busy", "sub1").await.expect("started");
+    for (connection, op) in [(1, "own"), (2, "other")] {
+        let queued = submit(&handle, 1, &format!("send-{op}"), "take me back", &format!("sub-{op}")).await.expect("queued");
+        let reply = take_back(&handle, connection, &format!("back-{op}"), &queued).await.expect("taken back");
+        assert_eq!((&reply["count"], &reply["text"]), (&json!(1), &json!("take me back")), "{op}");
+        assert_eq!(reply["ids"], json!([queued["queuedId"]]), "{op}: ids keeps the core queue id");
+        assert_eq!(reply["submissionIds"], json!([format!("sub-{op}")]), "{op}: submissionIds returns clientSubmissionId");
+        assert_ne!(reply["ids"], reply["submissionIds"], "{op}: queue id and submission id must stay distinct");
+        caught_up(&handle).await;
+        assert!(handle.cell.queue.load().is_empty(), "{op}: it left the queue");
+        assert_eq!(prompt_restores(&rig, &handle), Vec::<Value>::new(), "{op}");
+        assert!(handle.cell.view.load_full().state.prompt_restore.is_none(), "{op}");
+    }
+}
+
+/// A queued message whose attachment cannot be read at the moment is not taken: it stays queued whole, and a later press gets it.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the test makes the stored paste unreadable for a while")]
+#[tokio::test(start_paused = true)]
+async fn a_queued_message_whose_attachment_cannot_be_read_now_stays_queued() {
+    let rig = Rig::new();
+    let (_directory, handle) = running(&rig).await;
+    submit(&handle, 1, "op-1", "busy", "sub1").await.expect("started");
+    let options = json!({
+        "clientSubmissionId": "sub2", "displayText": "read [Pasted text #1]",
+        "pastedTexts": { "1": { "id": 1, "source": "paste", "text": "the pasted lines" } },
+    });
+    let queued = submit_with(&handle, 1, "op-2", json!("read [Pasted text #1]"), options).await.expect("queued");
+    let reference = handle.cell.queue.load()[0].entry.pointer("/options/pastedTexts/1/attachmentRef").and_then(Value::as_str).expect("stored").to_owned();
+    let digest = mixdog_store::schema::bounded::Digest::try_from(format!("sha256:{reference}")).expect("a digest");
+    let blob = handle.deps.attachments.0.path(&digest);
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&blob).unwrap()
+    };
+    #[cfg(unix)]
+    std::fs::set_permissions(&blob, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    assert!(take_back(&handle, 1, "back-1", &queued).await.is_err(), "the paste cannot be read");
+    caught_up(&handle).await;
+    assert_eq!(handle.cell.queue.load().len(), 1, "nothing was taken");
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(unix)]
+    std::fs::set_permissions(&blob, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let reply = take_back(&handle, 1, "back-2", &queued).await.expect("taken back");
+    assert_eq!((&reply["text"], &reply["pastedTexts"]["1"]["text"]), (&json!("read [Pasted text #1]"), &json!("the pasted lines")));
 }
 
 fn refused(result: Result<Value, CoreError>, text: &str) {

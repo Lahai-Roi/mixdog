@@ -123,6 +123,7 @@ export function createBrowserGuestLifecycle(host: BrowserGuestLifecycleHost) {
       ...host,
       beforePopupInit: (opener, popup, selected) => {
         if (selected) return;
+        state.for(popup).agentAction = state.peek(opener)?.agentAction;
         host.cdp.inheritDrive?.(opener, popup);
         if (state.peek(opener)?.actor === 'agent') state.for(popup).actor = 'agent';
       },

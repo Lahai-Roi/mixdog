@@ -16,6 +16,7 @@ use mixdog_office_author::pptx_html_runner::{HTML_DRIFT_PX, RunOptions, measure_
 use mixdog_office_author::receipt::{DeliveredReceipt, PageRead, attach_rendered_air, composition_receipt, receipt_for_delivery};
 use mixdog_office_author::review_artifacts::Receipts;
 use mixdog_office_author::xlsx_html_runner::{XlsxRunOptions, run_xlsx_html_authoring};
+use mixdog_office_base::working_copy::{Earlier, fingerprint, move_over, move_to_new};
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_office_design::library::iso_string;
 use mixdog_office_pdf::adapter::{SnapshotOptions, snapshot_pdf};
@@ -27,6 +28,7 @@ use mixdog_rt::{CancellationToken, LaneTokens};
 use serde_json::{Value, json};
 
 use super::html_document::comparison_sheet;
+use super::sidecars::Sidecars;
 use super::{AuthorHost, StageHost};
 use crate::inline_audit::inline_office_audit;
 use crate::inspect::InspectContext;
@@ -135,10 +137,34 @@ impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> 
         .await?
     }
 
-    async fn copy_file(&self, from: &Path, to: &Path) -> Result<(), String> {
-        let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        lane_job(self.lanes.durability_io, move |lane| mixdog_fsio::copy(lane, &from, &to).map(drop).map_err(|error| format!("{}: {error}", to.display())))
-            .await?
+    async fn move_file(&self, from: &Path, to: &Path, over: Option<&str>) -> std::io::Result<()> {
+        let (from, to, over) = (from.to_path_buf(), to.to_path_buf(), over.map(str::to_owned));
+        lane_job(self.lanes.durability_io, move |lane| match over {
+            Some(expected) => move_over(lane, &from, &to, &expected),
+            None => move_to_new(lane, &from, &to),
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    async fn fingerprint(&self, path: &Path) -> Option<String> {
+        let path = path.to_path_buf();
+        lane_job(self.lanes.interactive_io, move |lane| fingerprint(lane, &path)).await.ok().flatten()
+    }
+
+    async fn keep_earlier(&self, path: &Path) -> Result<Earlier, String> {
+        let path = path.to_path_buf();
+        lane_job(self.lanes.durability_io, move |lane| Earlier::keep(lane, &path).map_err(|error| format!("{}: {error}", path.display()))).await?
+    }
+
+    async fn let_go(&self, earlier: &Earlier) {
+        let earlier = earlier.clone();
+        let _ = lane_job(self.lanes.durability_io, move |lane| earlier.let_go(lane)).await;
+    }
+
+    async fn put_back(&self, earlier: &Earlier, written: Option<&str>) -> Result<bool, String> {
+        let (earlier, written) = (earlier.clone(), written.map(str::to_owned));
+        lane_job(self.lanes.durability_io, move |lane| earlier.put_back(lane, written.as_deref())).await?
     }
 
     async fn remove_file(&self, path: &Path) {
@@ -171,6 +197,14 @@ impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> 
 impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> AuthorHost for SystemAuthor<'_, P, H, C, R> {
     fn note_write(&self, path: &Path) {
         self.note.note_write(path);
+    }
+
+    fn own_file(&self, path: &Path) -> Option<String> {
+        self.env.registry.own_file(self.env.design.env, &path.to_string_lossy())
+    }
+
+    fn note_own_file(&self, path: &Path, written: String) {
+        self.env.registry.note_own_file(self.env.design.env, &path.to_string_lossy(), written);
     }
 
     fn now_iso(&self) -> String {
@@ -215,10 +249,12 @@ impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> 
         output: &Path,
         target: &Path,
         pictures: &Path,
+        sidecars: &Sidecars,
         signal: Option<&CancellationToken>,
         frame: bool,
     ) -> Result<Value, RunError> {
         let mut options = RunOptions::new(target, pictures);
+        options.source = sidecars.source().to_path_buf();
         options.cancel = signal.cloned().unwrap_or_default();
         if frame {
             // A PDF's designed pages: the sheet the document declared is the canvas.
@@ -228,14 +264,32 @@ impl<P: WriteProof, H: OfficeHost + ComHost, C: SessionCloser, R: RenderEngine> 
         run_pptx_html_authoring(self.endpoint, self.lanes, self.svg_fonts, self.note.as_ref(), html, output, options).await
     }
 
-    async fn run_docx_html(&self, html: &str, output: &Path, target: &Path, pictures: &Path, signal: Option<&CancellationToken>) -> Result<Value, RunError> {
+    async fn run_docx_html(
+        &self,
+        html: &str,
+        output: &Path,
+        target: &Path,
+        pictures: &Path,
+        sidecars: &Sidecars,
+        signal: Option<&CancellationToken>,
+    ) -> Result<Value, RunError> {
         let mut options = DocxRunOptions::new(target, pictures);
+        (options.source, options.print) = (sidecars.source().to_path_buf(), sidecars.print().to_path_buf());
         options.cancel = signal.cloned().unwrap_or_default();
         run_docx_html_authoring(self.endpoint, self.lanes, Arc::clone(&self.fonts), Arc::clone(&self.note), html, output, options).await
     }
 
-    async fn run_xlsx_html(&self, html: &str, output: &Path, target: &Path, pictures: &Path, signal: Option<&CancellationToken>) -> Result<Value, RunError> {
+    async fn run_xlsx_html(
+        &self,
+        html: &str,
+        output: &Path,
+        target: &Path,
+        pictures: &Path,
+        sidecars: &Sidecars,
+        signal: Option<&CancellationToken>,
+    ) -> Result<Value, RunError> {
         let mut options = XlsxRunOptions::new(target, pictures);
+        options.source = sidecars.source().to_path_buf();
         options.cancel = signal.cloned().unwrap_or_default();
         run_xlsx_html_authoring(self.endpoint, self.lanes, Arc::clone(&self.fonts), Arc::clone(&self.note), html, output, options).await
     }

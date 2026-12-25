@@ -29,6 +29,7 @@ use mixdog_core_config::harness::LEAD_IDENTITY_BLOCK;
 use mixdog_core_config::harness::Layout;
 use mixdog_core_config::harness::Loaded;
 use mixdog_core_config::harness::PROTECTED_BLOCKS;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_config::harness::RULE_DIRS;
 use mixdog_core_prompt::prompt::source_files::Entry;
 use mixdog_core_prompt::prompt::source_files::EntryKind;
@@ -61,7 +62,21 @@ impl HarnessFiles for Via<'_> {
     }
 
     fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
-        Ok(self.0.entries(dir).map(|entries| entries.into_iter().filter_map(|entry| entry.name.into_string().ok()).collect()))
+        match self.0.entries(dir) {
+            Some(entries) => Ok(Some(entries.into_iter().filter_map(|entry| entry.name.into_string().ok()).collect())),
+            None if self.0.exists(dir) => Err(format!("{} cannot be listed", dir.display())),
+            None => Ok(None),
+        }
+    }
+
+    fn dirs(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        match self.0.entries(dir) {
+            Some(entries) => Ok(Some(
+                entries.into_iter().filter(|entry| entry.kind.is_none_or(|kind| !kind.file)).filter_map(|entry| entry.name.into_string().ok()).collect(),
+            )),
+            None if self.0.exists(dir) => Err(format!("{} cannot be listed", dir.display())),
+            None => Ok(None),
+        }
     }
 }
 
@@ -69,6 +84,13 @@ fn load(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &s
     let rules = plugin_root.join("rules");
     let shipped = harness::shipped_presets_dir(plugin_root);
     harness::load(&Via(files), &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir }, preset)
+}
+
+/// [`load`] for a conversation that already runs on the preset ([`harness::load_pinned`]).
+fn load_pinned(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, pin: &PresetPin) -> Result<Loaded, Failure> {
+    let rules = plugin_root.join("rules");
+    let shipped = harness::shipped_presets_dir(plugin_root);
+    harness::load_pinned(&Via(files), &Layout { upstream_rules: &rules, shipped_presets: &shipped, data_dir }, pin)
 }
 
 /// What an overlaid rule file reads as: a block's file, or a text the overlay composed from one.
@@ -117,12 +139,13 @@ pub(super) struct OverlayFiles<'a> {
 }
 
 impl<'a> OverlayFiles<'a> {
-    /// Preset `preset` over `inner`. A preset that cannot be resolved lays nothing over the shipped rules, and says so
+    /// The preset of `pin` over `inner`. A preset that cannot be resolved lays nothing over the shipped rules, and says so
     /// once in the log.
-    pub(super) fn new(inner: &'a dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &str) -> Self {
+    pub(super) fn new(inner: &'a dyn PromptFiles, plugin_root: &Path, data_dir: &Path, pin: &PresetPin) -> Self {
+        let preset = &pin.preset;
         let rules = plugin_root.join("rules");
         let meta = harness_meta_path(data_dir);
-        match load(inner, plugin_root, data_dir, preset) {
+        match load_pinned(inner, plugin_root, data_dir, pin) {
             Ok(loaded) => {
                 if let Some(failure) = &loaded.fallback {
                     warn_once(format!("preset {preset} is composed from its last good copy: {}", described(failure)));
@@ -296,16 +319,27 @@ pub(super) fn harness_pin(files: &dyn PromptFiles, plugin_root: &Path, data_dir:
     }
 }
 
-/// Whether preset `preset`, pinned already, applies to `model`: what an empty thread asks of the route its first turn starts
-/// on. The preset is read as a composition reads it, its last good copy standing in, so the `appliesTo` weighed is the one
-/// that would be composed. A preset that cannot be used applies to none.
-pub(super) fn harness_applies(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, preset: &str, model: &str) -> bool {
-    match load(files, plugin_root, data_dir, preset) {
+/// Whether the preset of `pin` applies to `model`: what an empty thread asks of the route its first turn starts on. The
+/// preset is read as a composition reads it, its last good copy standing in, so the `appliesTo` weighed is the one that
+/// would be composed. A preset that cannot be used applies to none.
+pub(super) fn harness_applies(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, pin: &PresetPin, model: &str) -> bool {
+    match load_pinned(files, plugin_root, data_dir, pin) {
         Ok(loaded) => model_matches(&loaded.applies_to(), model),
         Err(failure) => {
-            warn_once(format!("preset {preset} cannot be used, the session takes mixdog: {}", described(&failure)));
+            warn_once(format!("preset {} cannot be used, the session takes mixdog: {}", pin.preset, described(&failure)));
             false
         }
+    }
+}
+
+/// Whether the preset of `pin` can no longer be read or used, neither in place nor from the archive.
+pub(super) fn harness_lost(files: &dyn PromptFiles, plugin_root: &Path, data_dir: &Path, pin: &PresetPin) -> bool {
+    match load_pinned(files, plugin_root, data_dir, pin) {
+        Err(failure) => {
+            warn_once(format!("preset {} cannot be read, its conversations keep the prompt they have: {}", pin.preset, described(&failure)));
+            true
+        }
+        Ok(_) => false,
     }
 }
 

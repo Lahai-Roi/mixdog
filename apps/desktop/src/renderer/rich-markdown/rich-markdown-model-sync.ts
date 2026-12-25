@@ -53,6 +53,12 @@ interface BlockEntry {
   end: number;
 }
 
+/** What an edit is written over: the body (LF) and its blocks. */
+interface WrittenState {
+  lf: string;
+  blocks: BlockEntry[] | null;
+}
+
 type LoadVerdict = (RichMarkdownRoundTrip | { ok: false; reason: string }) & {
   /** The body's block spans (LF), when loadable. */
   spans?: ReturnType<typeof markdownBlockSpans>;
@@ -102,6 +108,16 @@ const isEmptyParagraph = (node: ProseMirrorNode) => node.type.name === 'paragrap
 function joinFrontMatter(frontMatter: string, body: string): string {
   if (!frontMatter || !body || frontMatter.endsWith('\n')) return frontMatter + body;
   return frontMatter + dominantEol(frontMatter) + body;
+}
+
+function countLineWraps(nodes: ProseMirrorNode[]): number {
+  let count = 0;
+  for (const block of nodes) {
+    block.descendants((node) => {
+      if (node.attrs.soft) count++;
+    });
+  }
+  return count;
 }
 
 function childrenOf(doc: ProseMirrorNode, from = 0, to = doc.childCount): ProseMirrorNode[] {
@@ -154,6 +170,10 @@ export class RichMarkdownModelSync {
   /** The editor's top-level blocks and their spans in `lf`, or null when
    *  unknown (the next edit is then written over the whole document). */
   private blocks: BlockEntry[] | null = null;
+  /** The state from before edits that left the text with fewer line wraps
+   *  than the editor (one cannot follow two spaces). The next edit is written
+   *  over it, so a wrap that comes back does so with its own indent. */
+  private wrapped: WrittenState | null = null;
   private writing = false;
   /** Model text last found unsupported. */
   private rejected: string | null = null;
@@ -307,7 +327,7 @@ export class RichMarkdownModelSync {
     }
     let lf: string;
     try {
-      lf = toLf(reconcileMarkdown(this.lf, fresh));
+      lf = toLf(reconcileMarkdown(this.lf, fresh, this.canonicalBody(this.lf)));
     } catch {
       lf = fresh;
     }
@@ -327,6 +347,7 @@ export class RichMarkdownModelSync {
     this.body = body;
     this.lf = toLf(body);
     this.eol = dominantEol(body);
+    this.wrapped = null;
   }
 
   private load(text: string): boolean {
@@ -346,13 +367,15 @@ export class RichMarkdownModelSync {
     return true;
   }
 
-  /** Whether `markdown` reads back as `nodes` (Markdown meaning). */
-  private readsBackAs(markdown: string, nodes: ProseMirrorNode[]): boolean {
+  /** Whether `markdown` reads back as `nodes` (Markdown meaning), and then
+   *  whether it has all their line wraps. */
+  private readBack(markdown: string, nodes: ProseMirrorNode[]): { allWraps: boolean } | null {
     try {
-      const parsed = this.codec.schema.nodeFromJSON(this.codec.parse(markdown));
-      return richMarkdownBlocksMeaning(childrenOf(parsed)) === richMarkdownBlocksMeaning(nodes);
+      const parsed = childrenOf(this.codec.schema.nodeFromJSON(this.codec.parse(markdown)));
+      if (richMarkdownBlocksMeaning(parsed) !== richMarkdownBlocksMeaning(nodes)) return null;
+      return { allWraps: countLineWraps(parsed) >= countLineWraps(nodes) };
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -360,8 +383,32 @@ export class RichMarkdownModelSync {
     return this.codec.serialize({ type: 'doc', content: nodes.map((node) => node.toJSON()) });
   }
 
-  private spliceChangedBlocks(doc: ProseMirrorNode): { lf: string; blocks: BlockEntry[] | null } | null {
-    const old = this.blocks;
+  /** The body as the serializer writes it. */
+  private canonicalBody(lf: string): string {
+    return this.codec.serialize(this.codec.parse(lf));
+  }
+
+  /** Blocks separated as the serializer separates them: a blank line between
+   *  blocks and one more per empty paragraph. */
+  private serializeRun(run: ProseMirrorNode[], afterBlock: boolean, beforeBlock: boolean): string {
+    let markdown = '';
+    let pending = 0;
+    for (const node of run) {
+      if (isEmptyParagraph(node)) {
+        pending++;
+        continue;
+      }
+      markdown += '\n\n'.repeat(pending + (afterBlock ? 1 : 0)) + this.serializeBlocks([node]);
+      afterBlock = true;
+      pending = 0;
+    }
+    return beforeBlock ? markdown + '\n\n'.repeat(pending + (afterBlock ? 1 : 0)) : markdown;
+  }
+
+  private spliceChangedBlocks(
+    doc: ProseMirrorNode,
+    { lf, blocks: old }: WrittenState
+  ): (WrittenState & { allWraps: boolean }) | null {
     if (!old) return null;
     const n = old.length;
     const m = doc.childCount;
@@ -375,42 +422,28 @@ export class RichMarkdownModelSync {
     while (p < n && p < m && same(old[p], doc.child(p))) p++;
     let s = 0;
     while (s < n - p && s < m - p && same(old[n - 1 - s], doc.child(m - 1 - s))) s++;
-    if (p === n && p === m) return { lf: this.lf, blocks: old };
+    if (p === n && p === m) return { lf, blocks: old, allWraps: true };
     let prev = p - 1;
     while (prev >= 0 && isEmptyParagraph(old[prev].node)) prev--;
     let next = n - s;
     while (next < n && isEmptyParagraph(old[next].node)) next++;
     if (next === n) next = -1;
-    const lf = this.lf;
     const lo = prev >= 0 ? old[prev].end : 0;
     const hi = next >= 0 ? old[next].start : lf.length - (/\n*$/.exec(lf)?.[0].length ?? 0);
     const run = childrenOf(doc, p, m - s);
-    // The run's blocks separated as the serializer separates them: a blank
-    // line between blocks and one more per empty paragraph.
-    let fresh = '';
-    let pending = 0;
-    let afterBlock = prev >= 0;
-    for (const node of run) {
-      if (isEmptyParagraph(node)) {
-        pending++;
-        continue;
-      }
-      fresh += '\n\n'.repeat(pending + (afterBlock ? 1 : 0)) + this.serializeBlocks([node]);
-      afterBlock = true;
-      pending = 0;
-    }
-    if (next >= 0) fresh += '\n\n'.repeat(pending + (afterBlock ? 1 : 0));
-    const oldRun = old.slice(p, n - s);
+    const fresh = this.serializeRun(run, prev >= 0, next >= 0);
+    const oldRun = old.slice(p, n - s).map((entry) => entry.node);
     // Unchanged parts inside the changed blocks keep their bytes.
-    const region = oldRun.some((entry) => !isEmptyParagraph(entry.node))
-      ? toLf(reconcileMarkdown(lf.slice(lo, hi), fresh))
+    const region = oldRun.some((node) => !isEmptyParagraph(node))
+      ? toLf(reconcileMarkdown(lf.slice(lo, hi), fresh, this.serializeRun(oldRun, prev >= 0, next >= 0)))
       : fresh;
     const nextLf = lf.slice(0, lo) + region + lf.slice(hi);
     const delta = region.length - (hi - lo);
     const windowStart = prev >= 0 ? old[prev].start : 0;
     const windowEnd = next >= 0 ? old[next].end + delta : nextLf.length;
     const windowNodes = childrenOf(doc, Math.max(prev, 0), next >= 0 ? next + m - n + 1 : m);
-    if (!this.readsBackAs(nextLf.slice(windowStart, windowEnd), windowNodes)) return null;
+    const read = this.readBack(nextLf.slice(windowStart, windowEnd), windowNodes);
+    if (!read) return null;
     const mapped = mapBlocks(region, run, lo);
     const blocks = mapped
       ? [
@@ -423,21 +456,21 @@ export class RichMarkdownModelSync {
       : null;
     // Suffix blocks are the document's own nodes from here on.
     if (blocks) for (let index = m - s; index < m; index++) blocks[index].node = doc.child(index);
-    return { lf: nextLf, blocks };
+    return { lf: nextLf, blocks, ...read };
   }
 
   /** The new body (LF) with the whole document serialized and reconciled
    *  against the old one; null when it would not read back as `doc`. */
-  private spliceWholeDocument(doc: ProseMirrorNode): { lf: string; blocks: BlockEntry[] | null } | null {
+  private spliceWholeDocument(doc: ProseMirrorNode, lf: string): (WrittenState & { allWraps: boolean }) | null {
     const nodes = childrenOf(doc);
     let next: string;
     try {
-      next = toLf(reconcileMarkdown(this.lf, this.serializeBlocks(nodes)));
+      next = toLf(reconcileMarkdown(lf, this.serializeBlocks(nodes), this.canonicalBody(lf)));
     } catch {
       return null;
     }
-    if (!this.readsBackAs(next, nodes)) return null;
-    return { lf: next, blocks: mapBlocks(next, nodes) };
+    const read = this.readBack(next, nodes);
+    return read && { lf: next, blocks: mapBlocks(next, nodes), ...read };
   }
 
   /**
@@ -466,7 +499,8 @@ export class RichMarkdownModelSync {
       this.setBody(body);
       this.blocks = null;
     }
-    const result = this.spliceChangedBlocks(doc) ?? this.spliceWholeDocument(doc);
+    const from = this.wrapped ?? { lf: this.lf, blocks: this.blocks };
+    const result = this.spliceChangedBlocks(doc, from) ?? this.spliceWholeDocument(doc, from.lf);
     if (!result) {
       this.heldDoc = doc;
       this.hold(
@@ -479,6 +513,7 @@ export class RichMarkdownModelSync {
     this.release();
     this.frontMatter = frontMatter;
     this.blocks = result.blocks;
+    this.wrapped = result.allWraps ? null : from;
     const nextBody = this.eol === '\r\n' ? result.lf.replace(/\n/g, '\r\n') : result.lf;
     const edit = minimalTextEdit(text, joinFrontMatter(frontMatter, nextBody));
     if (!edit) return false;
@@ -509,7 +544,9 @@ export class RichMarkdownModelSync {
     }
     // The model may normalize line endings of the inserted text; what it now
     // holds is what the editor reflects.
+    const { wrapped } = this;
     this.setBody(splitFrontMatter(this.model.getValue()).body);
+    this.wrapped = wrapped;
     if (this.lf !== result.lf) this.blocks = null;
     return true;
   }

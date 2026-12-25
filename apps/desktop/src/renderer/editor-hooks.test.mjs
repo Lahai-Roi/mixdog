@@ -306,6 +306,7 @@ function heldBackupHarness(api, { active = false } = {}) {
     session: null,
     dirty,
     setText: (value) => model.setValue(value),
+    text: () => model.getValue(),
     // The first dirty report is the load's.
     loaded: new Promise((resolve) => (loaded = resolve)),
   };
@@ -419,6 +420,75 @@ test('disk watching treats a held edit as unsaved and does not reload over it', 
     await act(async () => root.unmount());
     delete window.mixdogDesktop;
   }
+});
+
+for (const [name, mtime] of [
+  ['older', 3],
+  ['newer', 9],
+]) {
+  test(`a file put back with an ${name} time is reloaded into a clean editor`, async () => {
+    let disk = { content: 'saved', mtimeMs: 5 };
+    const listeners = new Set();
+    const watches = [];
+    const { state, Harness } = heldBackupHarness(
+      {
+        sections: {
+          call: async (method, params) => void watches.push([method, params]),
+          subscribeFsChanged: (listener) => {
+            listeners.add(listener);
+            return () => void listeners.delete(listener);
+          },
+        },
+        readProjectFile: async () => ({ ...disk, binary: false, tooLarge: false }),
+        statProjectFile: async () => ({ mtimeMs: disk.mtimeMs }),
+        writeEditorBackup: async () => undefined,
+        deleteEditorBackup: async () => undefined,
+      },
+      { active: true }
+    );
+    const root = createRoot(document.querySelector('main'));
+    try {
+      await act(async () => root.render(React.createElement(Harness)));
+      await flush();
+      disk = { content: 'put back', mtimeMs: mtime };
+      const watchId = watches.find(([method]) => method === 'fs/watch')?.[1].watchId;
+      await act(async () => {
+        for (const listener of [...listeners]) listener({ watchId, changedPaths: ['C:/Project/demo/held.md'] });
+        await new Promise((resolve) => setImmediate(resolve));
+      });
+      await flush();
+      assert.equal(state.text(), 'put back');
+    } finally {
+      await act(async () => root.unmount());
+      delete window.mixdogDesktop;
+    }
+  });
+}
+
+test('an offered draft of another device is not taken by opening the file, and is discarded as offered', async () => {
+  const deleted = [];
+  const draft = { content: 'from the phone', expectedContent: 'saved', updatedAt: 7, otherDevice: true };
+  const { state, Harness } = heldBackupHarness({
+    readEditorBackup: async () => draft,
+    writeEditorBackup: async () => undefined,
+    deleteEditorBackup: async (...args) => void deleted.push(args),
+  });
+  const root = createRoot(document.querySelector('main'));
+  try {
+    await act(async () => root.render(React.createElement(Harness)));
+    await flush();
+    assert.equal(state.text(), 'saved', 'not taken by opening the file');
+    assert.equal(state.session.recovery?.content, 'from the phone');
+    assert.deepEqual(deleted, []);
+    await act(async () => state.session.discardPendingBackup());
+    await flush();
+    assert.equal(state.text(), 'saved');
+    assert.equal(state.session.recovery, null);
+  } finally {
+    await act(async () => root.unmount());
+    delete window.mixdogDesktop;
+  }
+  assert.deepEqual(deleted, [['C:/Project/demo', 'held.md', undefined, 7]]);
 });
 
 test('a save settling its backup after a held edit is discarded does not recreate the backup', async (t) => {

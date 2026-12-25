@@ -9,8 +9,8 @@ import { t } from './i18n';
 import type { NavigationSelection } from './nav-types';
 import { RowOverflowMenu } from './RowOverflowMenu';
 import { openSessionSearch } from './session-search';
-import { groupForkRows, type ForkRowRole } from './session-fork-groups';
-import { isOpen } from './sidebar-open-state';
+import { groupAllForkRows, type ForkRowRole } from './session-fork-groups';
+import { isOpen, type OpenMap } from './sidebar-open-state';
 import { listOrderId, type SessionOrderPrefs } from './session-order';
 import { SessionSidebarRow, type SessionRowReorder } from './session-sidebar-rows';
 import { RECENT_SESSION_INITIAL_ROWS } from './session-sidebar-scroll';
@@ -143,12 +143,17 @@ export function renderSessionRow(
   const { editor, selection } = ctx;
   // The row's drag tells the folders which session travels; in an ordered list
   // it is also the row's own reorder drag.
+  const endSessionDrag = () => {
+    ctx.setDraggedSession('');
+    ctx.setSessionDropKey('');
+  };
   const sessionDrag: Pick<SessionRowReorder, 'onDragStart' | 'onDragEnd'> = {
-    onDragStart: () => ctx.setDraggedSession(session.id, listKey),
-    onDragEnd: () => {
-      ctx.setDraggedSession('');
-      ctx.setSessionDropKey('');
+    onDragStart: (event) => {
+      // A row taken out of the document mid-drag still gets the native dragend, which never reaches React's root listener.
+      event.currentTarget.addEventListener('dragend', endSessionDrag, { once: true });
+      ctx.setDraggedSession(session.id, listKey);
     },
+    onDragEnd: endSessionDrag,
   };
   const withSessionDrag = (base: SessionRowReorder): SessionRowReorder => ({
     ...base,
@@ -178,6 +183,9 @@ export function renderSessionRow(
       : base;
   };
   const rowKey = session.id;
+  const isEditing = editor.editingRowKey === rowKey;
+  const isConfirming = editor.confirmingSessionId === session.id;
+  const isDeleting = editor.deletingSessionId === session.id;
   return (
     <SessionSidebarRow
       key={session.id}
@@ -187,11 +195,11 @@ export function renderSessionRow(
       working={ctx.workingSessionIds?.has(session.id) === true}
       attention={ctx.attentionOf(session.id)}
       rowKey={rowKey}
-      editingRowKey={editor.editingRowKey}
-      sessionTitleDraft={editor.sessionTitleDraft}
-      sessionTitleInvalid={editor.sessionTitleInvalid}
-      confirmingSessionId={editor.confirmingSessionId}
-      deletingSessionId={editor.deletingSessionId}
+      editing={isEditing}
+      sessionTitleDraft={isEditing ? editor.sessionTitleDraft : ''}
+      sessionTitleInvalid={isEditing && editor.sessionTitleInvalid}
+      confirmingDelete={isConfirming}
+      deleting={isDeleting}
       onTitleDraftChange={editor.setSessionTitleDraft}
       onStartRename={editor.openSessionEditor}
       onCancelRename={editor.closeSessionEditor}
@@ -214,6 +222,66 @@ export function renderSessionRow(
   );
 }
 
+/** One rendered row of a session list: the session and its fork role. */
+interface SessionRowItem extends VirtualRowItem {
+  session: DesktopSessionSummary;
+  fork?: ForkRowRole;
+}
+
+interface ForkRowView {
+  items: SessionRowItem[];
+  unrevealedCount: number;
+}
+
+const FORK_ROW_VIEWS = new WeakMap<
+  readonly DesktopSessionSummary[],
+  { limit: number | undefined; forkOpen: OpenMap; view: ForkRowView }
+>();
+
+/** `rows` flattened once into visible fork-group items (covering at most `limit`
+ *  rows, whole groups) plus the unrevealed item count past `limit`. Keeps only
+ *  the latest `(limit, forkOpen)` view per `rows` list so paging drops prior prefixes. */
+export function forkRowView(
+  rows: readonly DesktopSessionSummary[],
+  limit: number | undefined,
+  forkOpen: OpenMap
+): ForkRowView {
+  const cached = FORK_ROW_VIEWS.get(rows);
+  if (cached && cached.limit === limit && cached.forkOpen === forkOpen) return cached.view;
+  const groups = groupAllForkRows(rows);
+  const cap = limit ?? rows.length;
+  const items: SessionRowItem[] = [];
+  let covered = 0;
+  let unrevealedCount = 0;
+  for (const { session, forks } of groups) {
+    const expanded = forks.length > 0 && isOpen(forkOpen, session.id);
+    if (covered < cap) {
+      covered += 1 + forks.length;
+      if (forks.length === 0) {
+        items.push({ key: session.id, sessionId: session.id, session });
+      } else {
+        items.push({ key: session.id, sessionId: session.id, session, fork: { kind: 'root', expanded } });
+        if (expanded) {
+          for (let index = 0; index < forks.length; index += 1) {
+            const fork = forks[index];
+            items.push({
+              key: fork.id,
+              sessionId: fork.id,
+              session: fork,
+              fork: { kind: 'child', n: index + 1, rootId: session.id, last: index === forks.length - 1 },
+            });
+          }
+        }
+      }
+    } else {
+      unrevealedCount += 1 + (expanded ? forks.length : 0);
+    }
+  }
+  const view: ForkRowView = { items, unrevealedCount };
+  FORK_ROW_VIEWS.set(rows, { limit, forkOpen, view });
+  return view;
+}
+
 /** `rows` as fork groups: each original with its forks beneath it while the
  *  group is expanded. Rows stay keyed by session, so toggling keeps them mounted.
  *  A paged list's sentinel stands in for the rows past `limit`. */
@@ -224,44 +292,9 @@ function renderForkRows(
   listKey?: string,
   sentinelRef?: React.Ref<HTMLDivElement>
 ) {
-  const items = forkRowItems(ctx, rows, limit);
-  const unrevealed = sentinelRef
-    ? { count: forkRowItems(ctx, rows, undefined).length - items.length, sentinelRef }
-    : undefined;
+  const { items, unrevealedCount } = forkRowView(rows, limit, ctx.openState.forkOpen);
+  const unrevealed = sentinelRef ? { count: unrevealedCount, sentinelRef } : undefined;
   return renderSessionItems(ctx, items, listKey, unrevealed);
-}
-
-/** One rendered row of a session list: the session and its fork role. */
-interface SessionRowItem extends VirtualRowItem {
-  session: DesktopSessionSummary;
-  fork?: ForkRowRole;
-}
-
-/** `rows` flattened into the rows they render as fork groups (whole groups,
- *  covering at most `limit` rows): each original, then its forks while expanded. */
-function forkRowItems(
-  ctx: SidebarSectionContext,
-  rows: readonly DesktopSessionSummary[],
-  limit: number | undefined
-): SessionRowItem[] {
-  return groupForkRows(rows, limit).flatMap(({ session, forks }): SessionRowItem[] => {
-    const item = (row: DesktopSessionSummary, fork?: ForkRowRole) => ({
-      key: row.id,
-      sessionId: row.id,
-      session: row,
-      fork,
-    });
-    if (forks.length === 0) return [item(session)];
-    const expanded = isOpen(ctx.openState.forkOpen, session.id);
-    return [
-      item(session, { kind: 'root', expanded }),
-      ...(expanded
-        ? forks.map((fork, index) =>
-            item(fork, { kind: 'child', n: index + 1, rootId: session.id, last: index === forks.length - 1 })
-          )
-        : []),
-    ];
-  });
 }
 
 /** A session list's rows, windowed to the scroller viewport once it is long. */

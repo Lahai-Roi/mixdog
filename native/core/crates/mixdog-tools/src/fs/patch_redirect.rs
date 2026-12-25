@@ -11,6 +11,7 @@ use mixdog_core_api::domain::common::AbsPath;
 use mixdog_core_api::domain::fs::EntryKind;
 use mixdog_core_api::domain::tool::ToolContext;
 use mixdog_core_api::domain::tool::ToolError;
+use unicode_normalization::UnicodeNormalization;
 
 use super::common::*;
 use super::patch_hunk::Kind;
@@ -60,10 +61,14 @@ pub(super) fn relative_inside(base: &Path, full: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Node `patchHeaderPathForResolved`: the header spelling of a resolved path.
+/// Node `patchHeaderPathForResolved`: the header spelling of a resolved path. A folder of the base named `~` is spelled so that
+/// it is not read as the home folder.
 fn header_path(base: &Path, full: &Path) -> String {
     match relative_inside(base, full) {
-        Some(rel) if !rel.as_os_str().is_empty() => fwd(&rel),
+        Some(rel) if !rel.as_os_str().is_empty() => {
+            let rel = fwd(&rel);
+            if super::read_paths::from_home(&rel) { format!("./{rel}") } else { rel }
+        }
         _ => full.to_string_lossy().into_owned(),
     }
 }
@@ -80,7 +85,7 @@ async fn is_file(ctx: &ToolContext, base: &AbsPath, path: &Path) -> Option<AbsPa
 }
 
 /// `findBySuffixStrip`: peels leading segments off the requested path and stats the tail under the
-/// root; a tail of fewer than two segments never counts.
+/// root, in its other Unicode form too; a tail of fewer than two segments never counts.
 async fn suffix_strip(ctx: &ToolContext, base: &AbsPath, requested: &Path) -> Option<PathBuf> {
     let text = fwd(requested);
     let segments: Vec<&str> = text
@@ -95,21 +100,26 @@ async fn suffix_strip(ctx: &ToolContext, base: &AbsPath, requested: &Path) -> Op
         }
         let candidate = tail.iter().fold(base.as_path().to_path_buf(), |acc, part| acc.join(part));
         let Some(abs) = admitted(ctx, base, &candidate).await else { continue };
-        if let Ok(stat) = ctx.files.stat(ctx.io.interactive, abs).await
+        let found = match ctx.files.stat(ctx.io.interactive, abs.clone()).await {
+            Ok(stat) => Some((abs, stat)),
+            Err(_) => existing_form(ctx, "apply_patch", base, &abs.as_path().to_string_lossy(), Access::Write).await.ok().flatten(),
+        };
+        if let Some((abs, stat)) = found
             && matches!(stat.kind, EntryKind::File | EntryKind::Dir)
         {
-            return Some(tail.iter().collect());
+            return Some(abs.as_path().to_path_buf());
         }
     }
     None
 }
 
 /// `findFileByBasename` with `limit: 2`: a breadth-first scan, shallow hits first, of at most
-/// 6000 directories within 750 ms, skipping hidden and vendor directories. What was found when
-/// it stops still counts.
+/// 6000 directories within 750 ms, skipping hidden and vendor directories. A name is the same in
+/// any case and either Unicode form. What was found when it stops still counts.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn basename_hits(ctx: &ToolContext, base: &AbsPath, requested: &Path) -> Result<Vec<PathBuf>, ToolError> {
-    let Some(target) = requested.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(Vec::new()) };
+    let fold = |name: &std::ffi::OsStr| name.to_string_lossy().nfc().collect::<String>().to_lowercase();
+    let Some(target) = requested.file_name().map(fold) else { return Ok(Vec::new()) };
     let stop = std::time::Instant::now() + BASENAME_SCAN_DEADLINE;
     let mut queue = std::collections::VecDeque::from([base.clone()]);
     let mut hits: Vec<PathBuf> = Vec::new();
@@ -136,7 +146,7 @@ async fn basename_hits(ctx: &ToolContext, base: &AbsPath, requested: &Path) -> R
                         queue.push_back(entry.path.clone());
                     }
                 }
-                EntryKind::File if name.to_lowercase() == target && path != requested => {
+                EntryKind::File if path.file_name().map(fold).as_ref() == Some(&target) && path != requested => {
                     hits.push(path.to_path_buf());
                     if hits.len() >= 2 {
                         break;
@@ -155,8 +165,8 @@ async fn unique_existing_target(ctx: &ToolContext, base: &AbsPath, requested: &A
     if relative_inside(base.as_path(), requested.as_path()).is_none() {
         return Ok(None);
     }
-    if let Some(rel) = suffix_strip(ctx, base, requested.as_path()).await
-        && let Some(found) = is_file(ctx, base, &base.as_path().join(rel)).await
+    if let Some(path) = suffix_strip(ctx, base, requested.as_path()).await
+        && let Some(found) = is_file(ctx, base, &path).await
     {
         return Ok(Some(found));
     }
@@ -167,15 +177,19 @@ async fn unique_existing_target(ctx: &ToolContext, base: &AbsPath, requested: &A
     }
 }
 
-/// The header spelling of the one relocated twin of `requested` when that path is missing and has
-/// exactly one candidate; `None` when it exists or no twin is found.
+/// The header spelling of the file meant by `named`, resolved to `requested`, when that path is missing: the one in the
+/// name's other Unicode form, else its one relocated twin; `None` when it exists or no twin is found.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
-pub(super) async fn relocated_header(ctx: &ToolContext, base: &AbsPath, requested: &AbsPath) -> Result<Option<String>, ToolError> {
+pub(super) async fn relocated_header(ctx: &ToolContext, base: &AbsPath, named: &str, requested: &AbsPath) -> Result<Option<String>, ToolError> {
     admit(ctx, base, &requested.as_path().to_string_lossy(), Access::Write).await?.map_err(|text| crate::orch::util::refused("write-path-guard", text))?;
     if ctx.files.stat(ctx.io.interactive, requested.clone()).await.is_ok() {
         return Ok(None);
     }
-    let Some(found) = unique_existing_target(ctx, base, requested).await? else { return Ok(None) };
+    let found = match existing_form(ctx, "apply_patch", base, named, Access::Write).await? {
+        Some((found, _)) => Some(found),
+        None => unique_existing_target(ctx, base, requested).await?,
+    };
+    let Some(found) = found else { return Ok(None) };
     Ok((key(found.as_path()) != key(requested.as_path())).then(|| header_path(base.as_path(), found.as_path())))
 }
 
@@ -187,7 +201,7 @@ pub(super) async fn redirect_sections(ctx: &ToolContext, base: &AbsPath, section
     for mut section in sections {
         if section.kind != Kind::Add && !section.path.is_empty() {
             let requested = resolve_path(base, &section.path)?;
-            if let Some(header) = relocated_header(ctx, base, &requested).await? {
+            if let Some(header) = relocated_header(ctx, base, &section.path, &requested).await? {
                 section.path = header;
             }
         }

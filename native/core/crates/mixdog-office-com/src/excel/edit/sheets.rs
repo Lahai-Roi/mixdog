@@ -4,8 +4,10 @@
 use crate::com::Error;
 use crate::com::Result;
 use crate::com::Value as Com;
+use crate::excel::cells::copied_sheet;
 use crate::excel::cells::get_with;
 use crate::excel::cells::items_of;
+use crate::excel::cells::sheets_by_name;
 use crate::ps::Value;
 use crate::ps::convert;
 use crate::ps::text;
@@ -93,8 +95,9 @@ pub(super) fn copy_sheet(book: &Com, op: &Value) -> Result<Value> {
     }
     let source = excel_sheet(book, op)?;
     let after = last_sheet(book)?;
+    let known: Vec<String> = sheets_by_name(&book.member("Worksheets")?)?.into_iter().map(|(name, _)| name).collect();
     source.call_member("Copy", &[Com::Missing, after])?;
-    let copy = last_sheet(book)?;
+    let (_, copy) = copied_sheet(&book.member("Worksheets")?, &known)?;
     if flag(op, "name") {
         copy.set_member("Name", com_text(text_of(op, "name")))?;
     }

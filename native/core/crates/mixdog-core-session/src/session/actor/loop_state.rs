@@ -1,4 +1,7 @@
+use mixdog_core_api::work_provenance::LaunchProvenance;
+use mixdog_core_api::work_provenance::WorkLease;
 use mixdog_core_api::work_provenance::WorkProvenance;
+use mixdog_core_api::work_provenance::WorkState;
 
 use super::*;
 
@@ -39,6 +42,62 @@ impl SessionActor {
                 run.sends.push((qid, hold));
             }
         }
+    }
+
+    /// Of the sends `turn` took, those an earlier runtime queued on this worker: whoever watched them for their sender died with
+    /// that runtime, so the turn's end settles them itself ([`Self::report_unwatched`]). With each, whether its sender is told by
+    /// it: one that the turn's own report, a watched send's or another of these reaches hears of the turn once.
+    pub(super) fn unwatched_sends(&self, turn: &TurnId, taken: &[(String, WorkLease)]) -> Vec<(LaunchProvenance, bool)> {
+        let Some(provenance) = self.provenance().filter(|_| !taken.is_empty()) else { return Vec::new() };
+        let sends = taken.iter().filter_map(|(_, hold)| provenance.get(hold.task_id()));
+        let (watched, earlier): (Vec<_>, Vec<_>) = sends.partition(|send| send.runtime_id == provenance.runtime_id());
+        let own = provenance.parent_task_for_turn(self.id.as_str(), turn.as_str()).and_then(|task| provenance.get(&task));
+        let mut told: std::collections::HashSet<String> = watched.into_iter().chain(own).map(|work| work.origin_thread).collect();
+        let unsettled = earlier.into_iter().filter(|send| !send.state.is_terminal());
+        unsettled
+            .map(|send| {
+                let tells = told.insert(send.origin_thread.clone());
+                (send, tells)
+            })
+            .collect()
+    }
+
+    /// Settles `sends` ([`Self::unwatched_sends`]) with the turn that took them, at `at`, and tells the senders to be told how it
+    /// ended, as a watched follow-up's report does. Each of those keeps its hold (`holds`) until its report is in its sender's
+    /// inbox, whose own hold goes on from there.
+    pub(super) fn report_unwatched(&self, sends: Vec<(LaunchProvenance, bool)>, holds: Vec<WorkLease>, outcome: &TurnOutcome, at: u64) {
+        use mixdog_agent::agent_tool::flow::worker_turns::UNFINISHED_FOLLOWUP_ERROR;
+        use mixdog_tools::exec::TaskNotifier;
+        let Some(directory) = self.ch.directory.upgrade().map(super::super::directory::SessionDirectory::over) else { return };
+        let Some(provenance) = self.provenance().filter(|_| !sends.is_empty()) else { return };
+        let header = |key: &str| self.projected.header.get(key).and_then(Value::as_str).unwrap_or_default();
+        let report = outcome.result.as_ref().map(TurnResult::report_text).unwrap_or_default();
+        let error = match &outcome.result {
+            Some(result) => mixdog_agent::agent_tool::flow::result::abnormal_empty_finish_error(result, header("agent")),
+            None => Some(outcome.error.clone().unwrap_or_else(|| UNFINISHED_FOLLOWUP_ERROR.to_owned())),
+        };
+        let (status, state) = if error.is_some() { ("failed", WorkState::Failed) } else { ("completed", WorkState::Completed) };
+        let settled: Vec<String> = sends.iter().map(|(send, _)| send.task_id.clone()).collect();
+        let texts: Vec<(ThreadId, String, String)> = sends
+            .into_iter()
+            .filter(|(_, tells)| *tells)
+            .map(|(send, _)| {
+                let error = error.as_deref().unwrap_or_default();
+                let text = mixdog_agent::agent_tool::board::render_agent_completion(&send.task_id, header("agentTag"), status, report, error, "");
+                (ThreadId::from(send.origin_thread), send.task_id, self.deps.sensitive.redact_text(&self.id, &text))
+            })
+            .collect();
+        drop(mixdog_rt::spawn("earlier-send-report", TaskClass::Work, async move {
+            for (sender, task, text) in &texts {
+                directory.finished(sender, "agent", task, status, text.clone()).await;
+            }
+            for hold in holds {
+                hold.end_at(at);
+            }
+            for task in &settled {
+                provenance.mark_settled(task, state, at).await;
+            }
+        }));
     }
 
     /// `left` (id, submission) were in the stored queue before the record just stored took entries out of it: the loops that waited

@@ -91,16 +91,16 @@ fn device_authorization(reply: &Reply) -> Result<DeviceAuthorization, LoginFailu
         device_code: device_code.to_owned(),
         user_code: user_code.to_owned(),
         verification_uri: if complete.is_empty() { uri } else { complete }.to_owned(),
-        interval: Duration::from_secs_f64(seconds("interval").unwrap_or(DEFAULT_INTERVAL_S).max(MIN_INTERVAL_S)),
+        interval: device::seconds(seconds("interval").unwrap_or(DEFAULT_INTERVAL_S).max(MIN_INTERVAL_S)),
         // A supplied expiry, even zero, is a deadline; only an absent one means none.
-        expires_in: seconds("expires_in").map(|s| Duration::from_secs_f64(s.max(0.0))),
+        expires_in: seconds("expires_in").map(device::seconds),
     })
 }
 
 /// `Retry-After` as delta-seconds; absent or unusable gives `None`.
 fn retry_after(reply: &Reply) -> Option<Duration> {
     let seconds = mixdog_js::string_to_number(reply.header("retry-after").filter(|raw| !raw.is_empty())?);
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    (seconds.is_finite() && seconds >= 0.0).then(|| device::seconds(seconds))
 }
 
 fn classify_poll(reply: &Reply, device_code: &str) -> Poll<String> {
@@ -421,12 +421,12 @@ impl LoginFlow for MuseCodeLogin {
         .map_err(|error| LoginError::Failed(request_error(DEVICE_AUTH_URL, "device-auth", &error)))?;
         let device = device_authorization(&reply).map_err(LoginError::Failed)?;
         let now_ms = self.pace.now_ms();
-        let expires_at = device.expires_in.map(|d| UNIX_EPOCH + Duration::from_millis(now_ms) + d).filter(|at| *at > SystemTime::UNIX_EPOCH);
+        let expires_at = device.expires_in.and_then(|d| (UNIX_EPOCH + Duration::from_millis(now_ms)).checked_add(d)).filter(|at| *at > SystemTime::UNIX_EPOCH);
         let first = LoginState::DeviceCode { user_code: device.user_code.clone(), verification_uri: device.verification_uri.clone(), expires_at };
         let (http, pace, file) = (self.http.clone(), self.pace.clone(), self.file.clone());
         Ok(start_session(guard, first, false, move |ctx, _| async move {
             ctx.set(LoginState::Waiting);
-            let deadline_ms = device.expires_in.map(|d| now_ms + d.as_millis() as u64);
+            let deadline_ms = device.expires_in.map(|d| device::deadline_ms(now_ms, d));
             let schedule = Schedule { interval: device.interval, deadline_ms, back_off_on_network: true, ..Schedule::default() };
             let token = device::run(pace.as_ref(), schedule, || async {
                 // The in-flight request dies with the device code (`muse-code-oauth-login.mjs:138-143`), inside the

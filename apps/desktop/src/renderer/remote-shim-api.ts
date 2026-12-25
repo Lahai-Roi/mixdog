@@ -16,14 +16,9 @@ import { LEGACY_HOST_FALLBACKS, REMOTE_BROWSER_FALLBACKS, probeNativeExternalOpe
 import { recoverableCreation } from './recoverable-creation';
 import type { SendAttempt, SendLink } from './remote-shim-call-watch';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
-import {
-  REMOTE_VISUALIZE_LANE,
-  VISUALIZE_PANELS_EVENT,
-  type VisualizeCommandResult,
-  type VisualizeSessionState,
-} from '../shared/visualize';
+import { REMOTE_VISUALIZE_LANE, VISUALIZE_PANELS_EVENT } from '../shared/visualize-light';
+import type { VisualizeCommandResult, VisualizeSessionState } from '../shared/visualize';
 import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
-import { createRemotePreviewApi, readRemoteVisualizePane, readRemoteVisualizePaneText } from './remote-file-preview';
 import { storedGrantSources, withFileGrantRefresh } from './remote-file-grant-refresh';
 import { openRemoteExternalLink } from './remote-external-link';
 import { detachTerminal } from './remote-protocol-terminal';
@@ -34,7 +29,7 @@ import {
   REMOTE_WEBRTC_SCREEN_DISPLAYS_METHOD,
   REMOTE_WEBRTC_SIGNAL_METHOD,
   REMOTE_WEBRTC_VERSION,
-} from '../shared/remote-webrtc';
+} from '../shared/remote-webrtc-version';
 import type { RemoteWebrtcBridge } from './remote-webrtc-bridge';
 
 type GatedKey =
@@ -249,8 +244,8 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
       call('readEditorBackup', [projectPath, relPath, accessToken ?? null]),
     writeEditorBackup: (projectPath, relPath, content, expectedContent, accessToken) =>
       call('writeEditorBackup', [projectPath, relPath, content, expectedContent, accessToken ?? null]),
-    deleteEditorBackup: (projectPath, relPath, accessToken) =>
-      call('deleteEditorBackup', [projectPath, relPath, accessToken ?? null]),
+    deleteEditorBackup: (projectPath, relPath, accessToken, offeredAt) =>
+      call('deleteEditorBackup', [projectPath, relPath, accessToken ?? null, offeredAt ?? null]),
     codeGraphQuery: (projectPath, mode, query) => call('codeGraphQuery', [projectPath, mode, query]),
     searchWorkspaceText: (projectPath, options) => call('searchWorkspaceText', [projectPath, options]),
     replaceWorkspaceText: (projectPath, options, replacement, relPaths) =>
@@ -301,7 +296,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     agentRoomAction: (action: string, args: unknown[]) => call('agentRoomAction', [action, args]),
     setSessionFavorite: (sessionId: string, favorite: boolean) => call('setSessionFavorite', [sessionId, favorite]),
     setSessionProject: (sessionId: string, projectPath: string) => call('setSessionProject', [sessionId, projectPath]),
-    deleteSession: (sessionId) => call('deleteSession', [sessionId]),
+    deleteSession: (sessionId, options) => call('deleteSession', options ? [sessionId, options] : [sessionId]),
     // Cold session lanes fill through a host-side read; the replay frame
     // arrives on the broadcast sessionState event like any live push.
     prefetchSession: (sessionId, transcriptItemLimit, readTraceId, options) =>
@@ -552,6 +547,7 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     setFast: (enabled, sessionId) => call('setFast', [enabled, sessionId]),
     readSettings: () => call('readSettings'),
     updateSetting: (key, enabled) => call('updateSetting', [key, enabled]),
+    readMarkdownDefaultView: () => call('readMarkdownDefaultView'),
     readActivityRailPins: () => call('readActivityRailPins'),
     updateActivityRailPins: (pins) => call('updateActivityRailPins', [pins]),
     subscribeActivityRailPins: (listener) => listenOn(ctx.activityRailPinsListeners, listener),
@@ -609,11 +605,13 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     },
     visualizePaneText: async (sessionId, tabId, index) => {
       await visualizeServed();
+      const { readRemoteVisualizePaneText } = await import('./remote-file-preview');
       return readRemoteVisualizePaneText(call, sessionId, tabId, index);
     },
     visualizePaneSource: async (sessionId, tabId, index, download) => {
       await visualizeServed();
       // Media panes stream on the encrypted media lane when it answers.
+      const { readRemoteVisualizePane } = await import('./remote-file-preview');
       return readRemoteVisualizePane(call, sessionId, tabId, index, laneUrl, ctx.visualizePages, download);
     },
     visualizePanePages: async (sessionId, tabId, index, options) => {
@@ -630,6 +628,17 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // '' unless the host serves the encrypted HTTP lane and the service worker that decrypts it controls this page.
     mediaUrl: (assetId, variant) => laneUrl(assetId, variant),
   };
+  let previewApiPromise: Promise<ReturnType<typeof import('./remote-file-preview').createRemotePreviewApi>> | null =
+    null;
+  const loadPreviewApi = () => {
+    previewApiPromise ||= import('./remote-file-preview')
+      .then((module) => module.createRemotePreviewApi(call, laneUrl, ctx.visualizePages))
+      .catch((error) => {
+        previewApiPromise = null;
+        throw error;
+      });
+    return previewApiPromise;
+  };
   // Presence-checked members: read as absent unless the CURRENT host
   // advertised remoteParity. Evaluated per read, because this object exists
   // before any handshake and a reconnect may land on a different host.
@@ -637,7 +646,12 @@ export const createRemoteApi = (ctx: RemoteShimContext): DesktopApi => {
     // Image/audio/video previews stream over the encrypted media lane when
     // the host offers it; otherwise they ride the RPC lane as ranged reads
     // into blob: URLs. Local pages become a srcdoc document.
-    ...createRemotePreviewApi(call, laneUrl, ctx.visualizePages),
+    captureFileSnapshot: (projectPath, relPath, accessToken) =>
+      call('captureFileSnapshot', [projectPath, relPath, accessToken ?? null]),
+    previewProjectFile: async (projectPath, relPath, accessToken, download) =>
+      (await loadPreviewApi()).previewProjectFile!(projectPath, relPath, accessToken, download),
+    localPageSource: async (projectPath, relPath, accessToken) =>
+      (await loadPreviewApi()).localPageSource!(projectPath, relPath, accessToken),
     // The PC's loopback address of a local page, for the PC's own browser pane
     // (a host that predates the method answers `unknown method`).
     localPageUrl: (projectPath, relPath, accessToken) =>

@@ -237,6 +237,40 @@ pub struct AppState {
     pub(crate) zoom_clock: Option<std::rc::Rc<std::cell::Cell<std::time::Instant>>>,
     /// The pastes waiting for a read that blocks.
     pub(crate) paste: paste_jobs::PasteJobs,
+    /// Submissions sent by this client (submission id -> (prompt, wire options)) for matching `PromptRestore` and attachments.
+    pub(crate) own_submits: std::collections::HashMap<String, (Value, Value)>,
+    pub(crate) own_submits_session: String,
+    /// `PromptRestore` ids already applied on this client.
+    pub(crate) seen_prompt_restores: std::collections::HashSet<String>,
+    pub(crate) next_submit_seq: u64,
+    /// Prompt restores deferred until pending pastes finish.
+    pub(crate) pending_restores: VecDeque<PendingRestore>,
+}
+
+/// A prompt hand-back waiting to be applied once no paste is in flight.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingRestore {
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<(Value, Value)>,
+}
+
+fn submitted_display_text(prompt: &Value, options: &Value) -> String {
+    options
+        .get("displayText")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .or_else(|| prompt.as_str().map(str::to_owned))
+        .or_else(|| {
+            let parts = prompt.as_array()?;
+            let joined = parts
+                .iter()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<String>();
+            (!joined.is_empty()).then_some(joined)
+        })
+        .unwrap_or_default()
 }
 
 impl AppState {
@@ -323,6 +357,11 @@ impl AppState {
             #[cfg(test)]
             zoom_clock: None,
             paste: paste_jobs::PasteJobs::default(),
+            own_submits: std::collections::HashMap::new(),
+            own_submits_session: String::new(),
+            seen_prompt_restores: std::collections::HashSet::new(),
+            next_submit_seq: 0,
+            pending_restores: VecDeque::new(),
         }
     }
 
@@ -364,6 +403,168 @@ impl AppState {
     /// `store.pushNotice(text, tone)`.
     pub(crate) fn notice(&mut self, text: &str, tone: Tone) {
         self.store.push_notice(text, tone.as_str());
+    }
+
+    /// Displays a store notice in the prompt hint band.
+    pub(crate) fn show_notice(&mut self, text: &str, level: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let tone = crate::editor::helpers::HintTone::parse(level);
+        self.prompt.hint.show(text, tone, None, now);
+        self.frame_requested = true;
+    }
+
+    /// Whether a paste job or editor ticket is still waiting for its async reply.
+    fn paste_is_pending(&self) -> bool {
+        self.paste_pending() || self.editor.as_ref().is_some_and(PromptEditor::has_pending_pastes)
+    }
+
+    /// Queues a restore and flushes immediately unless a paste is pending.
+    fn enqueue_restore(&mut self, restore: PendingRestore) {
+        if restore.text.is_empty() && restore.attachments.is_empty() {
+            return;
+        }
+        self.pending_restores.push_back(restore);
+        self.flush_pending_restores();
+    }
+
+    /// Applies deferred restores in reverse queue order so prepending preserves chronological order (`A` then `B` -> `A\nB`).
+    pub(crate) fn flush_pending_restores(&mut self) {
+        if self.paste_is_pending() {
+            return;
+        }
+        while let Some(restore) = self.pending_restores.pop_back() {
+            for (prompt, options) in &restore.attachments {
+                self.install_submit_attachments(prompt, options);
+            }
+            self.apply_restore_text(&restore.text);
+        }
+    }
+
+    /// Restores prompt text handed back by the core or a failed async submit without clobbering newer typing.
+    pub(crate) fn restore_prompt_text(&mut self, text: &str) {
+        self.enqueue_restore(PendingRestore { text: text.to_owned(), attachments: Vec::new() });
+    }
+
+    fn apply_restore_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let current = self.live_draft.as_ref().map_or(self.draft.value.as_str(), |draft| draft.value.as_str());
+        let next = if current.is_empty() { text.to_owned() } else { format!("{text}\n{current}") };
+        let id = self.clock.now();
+        self.prompt.publish_override(id, crate::editor::prompt::DraftOverride { value: next, cursor: None, selection_anchor: None });
+        self.apply_published_override();
+        self.frame_requested = true;
+    }
+
+    /// Applies a `PromptRestore` only once per restore id and only when at least one submission id belongs to this client.
+    pub(crate) fn on_prompt_restore(&mut self, value: &Value) {
+        let restore_id = value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        if let Some(rid) = restore_id
+            && self.seen_prompt_restores.contains(rid)
+        {
+            return;
+        }
+        let Some(ids) = value.get("ids").and_then(Value::as_array) else { return };
+        let mut attachments = Vec::new();
+        for id in ids.iter().filter_map(Value::as_str) {
+            if let Some(entry) = self.own_submits.remove(id) {
+                attachments.push(entry);
+            }
+        }
+        if attachments.is_empty() {
+            return;
+        }
+        if let Some(rid) = restore_id {
+            self.seen_prompt_restores.insert(rid.to_owned());
+        }
+        let text = value.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+            attachments.iter().map(|(prompt, options)| submitted_display_text(prompt, options)).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
+        });
+        self.enqueue_restore(PendingRestore { text, attachments });
+    }
+
+    /// Releases `own_submits` entries that can no longer be reclaimed (on session switch, once a `turndone` row names
+    /// the submission, or once the session is idle and the prompt has already entered `items` outside `queued`).
+    pub(crate) fn prune_own_submits(&mut self, state: &Value) {
+        let session_id = state.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        if !session_id.is_empty() && session_id != self.own_submits_session {
+            if !self.own_submits_session.is_empty() {
+                self.own_submits.clear();
+                self.seen_prompt_restores.clear();
+            }
+            self.own_submits_session = session_id.to_owned();
+        }
+        if self.own_submits.is_empty() {
+            return;
+        }
+        let busy = state.get("busy") == Some(&Value::Bool(true));
+        let queued: std::collections::HashSet<&str> =
+            state.get("queued").and_then(Value::as_array).into_iter().flatten().filter_map(|entry| entry.get("id").and_then(Value::as_str)).collect();
+        let mut settled = std::collections::HashSet::new();
+        let mut in_items = std::collections::HashSet::new();
+        for row in state.get("items").and_then(Value::as_array).into_iter().flatten() {
+            if row.get("kind").and_then(Value::as_str) == Some("turndone")
+                && let Some(id) = row.get("checkpointId").and_then(Value::as_str)
+            {
+                settled.insert(id);
+            }
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                in_items.insert(id);
+            }
+        }
+        self.own_submits.retain(|id, _| {
+            let id = id.as_str();
+            !settled.contains(id) && (busy || queued.contains(id) || !in_items.contains(id))
+        });
+    }
+
+    /// Drains async submits rejected or failed by the store and restores their text and attachments in chronological order.
+    pub(crate) fn restore_failed_submits(&mut self) {
+        let failed = self.store.take_failed_submits();
+        if failed.is_empty() {
+            return;
+        }
+        for (prompt, options) in failed {
+            if let Some(id) = options.get("id").and_then(Value::as_str) {
+                self.own_submits.remove(id);
+            }
+            let text = submitted_display_text(&prompt, &options);
+            self.pending_restores.push_back(PendingRestore { text, attachments: vec![(prompt, options)] });
+        }
+        self.flush_pending_restores();
+    }
+
+    fn install_submit_attachments(&mut self, prompt: &Value, options: &Value) {
+        if let Some(map) = options.get("pastedTexts").and_then(Value::as_object) {
+            let texts: std::collections::BTreeMap<u64, String> =
+                map.iter().filter_map(|(id, text)| Some((id.parse().ok()?, text.as_str()?.to_owned()))).collect();
+            self.prompt.buffers.texts.install(&texts, true);
+        }
+        if let Some(parts) = prompt.as_array() {
+            let meta_map = options.get("pastedImages").and_then(Value::as_object);
+            let images: std::collections::BTreeMap<u64, mixdog_term::paste::PastedImage> = parts
+                .iter()
+                .filter_map(|part| {
+                    if part.get("type").and_then(Value::as_str) != Some("image") {
+                        return None;
+                    }
+                    let id = part.get("pasteId").and_then(Value::as_u64)?;
+                    let content = part.get("data").and_then(Value::as_str)?.to_owned();
+                    let media_type = part.get("mimeType").and_then(Value::as_str).map(str::to_owned);
+                    let metadata_text = meta_map
+                        .and_then(|map| map.get(&id.to_string()))
+                        .and_then(|entry| entry.get("metadataText"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Some((id, mixdog_term::paste::PastedImage { id, content, media_type, metadata_text }))
+                })
+                .collect();
+            self.prompt.buffers.images.install(&images, true);
+        }
     }
 
     /// `store.<action>(...args)` with the three theme methods answered locally (see [`theme`]); `args` is the JSON array of the
@@ -437,5 +638,185 @@ impl AppState {
         } else {
             self.settings_prompt = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::editor::prompt::{PasteReply, PasteSource};
+
+    struct QueueStore {
+        state: Arc<Value>,
+        failed: Rc<RefCell<Vec<(Value, Value)>>>,
+    }
+
+    impl AppStore for QueueStore {
+        fn call(&mut self, _action: &str, _args: &[Value]) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn has_method(&self, _name: &str) -> bool {
+            true
+        }
+        fn state(&self) -> Arc<Value> {
+            Arc::clone(&self.state)
+        }
+        fn tick(&mut self) -> bool {
+            false
+        }
+        fn push_notice(&mut self, _text: &str, _level: &str) {}
+        fn submit(&mut self, _prompt: &Value, _options: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn take_failed_submits(&mut self) -> Vec<(Value, Value)> {
+            std::mem::take(&mut *self.failed.borrow_mut())
+        }
+        fn abort(&mut self, _options: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn restore_queued(&mut self, _current_text: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn resolve_tool_approval(&mut self, _id: &str, _decision: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn onboarding_completed(&mut self) -> bool {
+            true
+        }
+        fn dispose(&mut self, _reason: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn failed_submits_preserve_order_and_wait_for_pending_paste() {
+        let failed = Rc::new(RefCell::new(vec![(json!("A"), json!({})), (json!("B"), json!({}))]));
+        let state = Arc::new(json!({ "items": [{ "id": "u0", "kind": "user", "text": "hi" }], "cwd": "C:/work" }));
+        let options = AppOptions { cwd: "C:/work".to_owned(), version: "1.2.3".to_owned(), force_onboarding: false, onboarding_completed: Some(true) };
+        let mut app = AppState::new(Box::new(QueueStore { state, failed: Rc::clone(&failed) }), Clock::new(1_000), options);
+        app.mount();
+
+        // Start a pending paste directly on the editor and verify restores wait instead of bumping paste_generation.
+        struct PendingCb;
+        impl crate::editor::prompt::PromptCallbacks for PendingCb {
+            fn on_paste_text(&mut self, _text: &str, _source: PasteSource) -> PasteReply {
+                PasteReply::Pending
+            }
+        }
+        let mut editor = app.editor.take().expect("editor");
+        editor.handle_external_paste("/tmp/shot.png", PasteSource::Paste, &mut PendingCb);
+        let ticket = editor.take_pending_pastes().into_iter().next().expect("pending ticket");
+        app.editor = Some(editor);
+
+        app.restore_failed_submits();
+        assert_eq!(app.draft.value, "", "restore must wait while paste is pending");
+
+        let mut editor = app.editor.take().expect("editor");
+        editor.finish_paste(ticket, PasteReply::Insert("[Image #1]".to_owned()), &mut input::Bridge(&mut app));
+        app.after_editor(&mut editor);
+        app.editor = Some(editor);
+        app.flush_pending_restores();
+
+        assert_eq!(app.draft.value, "A\nB\n[Image #1]");
+    }
+
+    #[test]
+    fn prune_own_submits_releases_settled_idle_and_switched_sessions_but_keeps_active() {
+        let failed = Rc::new(RefCell::new(Vec::new()));
+        let state = Arc::new(json!({ "sessionId": "s1", "items": [], "cwd": "C:/work" }));
+        let options = AppOptions { cwd: "C:/work".to_owned(), version: "1.2.3".to_owned(), force_onboarding: false, onboarding_completed: Some(true) };
+        let mut app = AppState::new(Box::new(QueueStore { state, failed }), Clock::new(1_000), options);
+        for id in ["settled", "idle-seen", "running", "queued", "fresh"] {
+            app.own_submits.insert(id.to_owned(), (json!(id), json!({ "id": id })));
+        }
+
+        // While busy, running/queued/fresh/idle-seen stay; settled (turndone) is released.
+        app.prune_own_submits(&json!({
+            "sessionId": "s1",
+            "busy": true,
+            "queued": [{ "id": "queued" }],
+            "items": [
+                { "id": "settled", "kind": "user" },
+                { "id": "td-1", "kind": "turndone", "checkpointId": "settled" },
+                { "id": "idle-seen", "kind": "user" },
+                { "id": "running", "kind": "user" }
+            ]
+        }));
+        assert!(!app.own_submits.contains_key("settled"));
+        for id in ["idle-seen", "running", "queued", "fresh"] {
+            assert!(app.own_submits.contains_key(id), "{id} must stay while busy");
+        }
+
+        // Once idle, an accepted row in items (outputless completed prompt) is released; queued and fresh stay.
+        app.prune_own_submits(&json!({
+            "sessionId": "s1",
+            "busy": false,
+            "queued": [{ "id": "queued" }],
+            "items": [{ "id": "idle-seen", "kind": "user" }]
+        }));
+        assert!(!app.own_submits.contains_key("idle-seen"));
+        for id in ["running", "queued", "fresh"] {
+            assert!(app.own_submits.contains_key(id), "{id} must stay");
+        }
+
+        // Switching sessions clears remaining entries and seen restore ids.
+        app.seen_prompt_restores.insert("r1".to_owned());
+        app.prune_own_submits(&json!({ "sessionId": "s2", "busy": false, "items": [] }));
+        assert!(app.own_submits.is_empty());
+        assert!(app.seen_prompt_restores.is_empty());
+    }
+
+    #[test]
+    fn direct_queue_restore_releases_restored_submission_ids_from_own_submits() {
+        struct RestoreStore(Arc<Value>);
+        impl AppStore for RestoreStore {
+            fn call(&mut self, _action: &str, _args: &[Value]) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn has_method(&self, _name: &str) -> bool {
+                true
+            }
+            fn state(&self) -> Arc<Value> {
+                Arc::clone(&self.0)
+            }
+            fn tick(&mut self) -> bool {
+                false
+            }
+            fn push_notice(&mut self, _text: &str, _level: &str) {}
+            fn submit(&mut self, _prompt: &Value, _options: &Value) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn abort(&mut self, _options: &Value) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn restore_queued(&mut self, _current_text: &str) -> Result<Value, String> {
+                Ok(json!({ "count": 1, "ids": ["queue-1"], "submissionIds": ["queued-img"], "text": "look [Image #1]" }))
+            }
+            fn resolve_tool_approval(&mut self, _id: &str, _decision: &Value) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn onboarding_completed(&mut self) -> bool {
+                true
+            }
+            fn dispose(&mut self, _reason: &str) -> bool {
+                true
+            }
+        }
+
+        let state = Arc::new(json!({ "sessionId": "s1", "items": [], "cwd": "C:/work" }));
+        let options = AppOptions { cwd: "C:/work".to_owned(), version: "1.2.3".to_owned(), force_onboarding: false, onboarding_completed: Some(true) };
+        let mut app = AppState::new(Box::new(RestoreStore(state)), Clock::new(1_000), options);
+        app.own_submits.insert("queued-img".to_owned(), (json!("look"), json!({ "id": "queued-img" })));
+        app.own_submits.insert("other".to_owned(), (json!("stay"), json!({ "id": "other" })));
+
+        let reply = crate::handlers::host::PromptHost::restore_queued(&mut app);
+        assert!(matches!(reply, crate::handlers::host::Reply::Ready(Ok(Some(_)))));
+        assert!(!app.own_submits.contains_key("queued-img"));
+        assert!(app.own_submits.contains_key("other"));
     }
 }

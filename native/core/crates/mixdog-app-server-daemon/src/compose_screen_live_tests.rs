@@ -423,6 +423,8 @@ struct Released {
     capture: Arc<AtomicBool>,
     input: Arc<AtomicBool>,
     pill: Arc<AtomicBool>,
+    /// The pill's Stop, while a session shows one.
+    stop: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl Released {
@@ -477,15 +479,17 @@ impl ScreenInputHost for InputHost {
     }
 }
 
-struct Pill(Arc<AtomicBool>);
+struct Pill(Released);
 
 impl ScreenIndicatorPort for Pill {
-    fn show(&self, _state: IndicatorState) {}
+    fn show(&self, state: IndicatorState) {
+        *lock(&self.0.stop) = Some(state.on_stop);
+    }
 
     fn update(&self, _controlling: bool) {}
 
     fn hide(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.pill.store(true, Ordering::SeqCst);
     }
 }
 
@@ -571,7 +575,7 @@ fn sessions() -> Arc<Sessions> {
     mixdog_rt::testing::tokens();
     let sink = Arc::new(Bound::default());
     let released = Released::default();
-    let (input, pill) = (released.input.clone(), released.pill.clone());
+    let (input, pill) = (released.input.clone(), released.clone());
     let sources = ScreenSources::new(ScreenSourcesDeps {
         backend: Arc::new(MockComputerBackend::default()),
         displays: None,
@@ -839,4 +843,46 @@ async fn a_phone_that_vanished_while_its_view_came_up_gets_its_picture_by_itself
     until(|| viewing.screens.released.all().then_some(())).await;
     viewing.comes_back().await;
     viewing.has_a_new_view().await;
+}
+
+#[tokio::test]
+async fn a_stop_at_the_pc_while_the_phone_still_connects_reaches_the_phone_as_a_refusal() {
+    let viewing = Viewing::start().await;
+    let stop = until(|| lock(&viewing.screens.released.stop).clone()).await;
+    stop();
+    viewing.ended().await;
+    let close = viewing.sent("close").await;
+    assert_eq!((close["reason"].as_str(), close.get("retryAfterMs")), (Some("unauthorized"), None), "{close}");
+}
+
+/// The pill's Stop frees the display before the worker applies it: the phone's own `ready` handled in between (a signal is handled before it awaits)
+/// opens nothing, and the one its user makes after the refusal does.
+#[tokio::test]
+async fn a_ready_handled_before_a_stop_at_the_pc_is_applied_opens_nothing() {
+    let (live, env, screens) = phone().await;
+    let client = PHONE.0.to_string();
+    let ready = |attempt| ClientSignal::Ready {
+        source: Source::Screen { screen_id: "0".into() },
+        receive_codecs: vec!["video/VP8".into()],
+        video_limit: None,
+        viewer_attempt: Some(attempt),
+    };
+    live.core.host.signal(&client, &ready(1), &[]).await.expect("the ready is taken");
+    let stop = until(|| lock(&screens.released.stop).clone()).await;
+    stop();
+    assert!(screens.sources.resolve("0", &client, false).is_none(), "the display is free at once");
+    live.core.host.signal(&client, &ready(2), &[]).await.expect("the ready is answered by a refusal");
+    until(|| screens.sources.resolve("0", &client, false).is_none().then_some(())).await;
+    assert_eq!(lock(&env.opened).len(), 1, "the overtaking ready opened no peer");
+    let leave =
+        ClientSignal::CancelScreen { source: Source::Screen { screen_id: "0".into() }, viewer_attempt: 2, reason: CloseReason::ViewerLeft, connection: None };
+    live.core.host.signal(&client, &leave, &[]).await.expect("ordinary departure leaves refusal standing");
+    live.core.host.signal(&client, &ready(3), &[]).await.expect("the ready is still refused");
+    until(|| screens.sources.resolve("0", &client, false).is_none().then_some(())).await;
+    assert_eq!(lock(&env.opened).len(), 1, "viewer-left did not clear the refusal");
+    let ack =
+        ClientSignal::CancelScreen { source: Source::Screen { screen_id: "0".into() }, viewer_attempt: 3, reason: CloseReason::Unauthorized, connection: None };
+    live.core.host.signal(&client, &ack, &[]).await.expect("the phone confirms the refusal");
+    live.core.host.signal(&client, &ready(4), &[]).await.expect("the ready is taken");
+    assert_eq!(lock(&env.opened).len(), 2, "the user asked again");
 }

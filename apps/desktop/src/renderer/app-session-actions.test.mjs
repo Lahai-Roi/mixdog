@@ -22,7 +22,7 @@ const { clearSurfaceDataCache, readSurfaceDataCache, writeSurfaceDataCache } = a
   './command-surface-cache.ts'
 );
 
-async function fixture(t, api) {
+async function fixture(t, api, { refreshSessions } = {}) {
   window.mixdogDesktop = api;
   const host = document.createElement('main');
   document.body.append(host);
@@ -79,7 +79,10 @@ async function fixture(t, api) {
       pendingDeletes,
       navigationEpoch,
       setRequestedSessionId,
-      refreshSessions: async () => sessions,
+      refreshSessions: async () => {
+        refreshSessions?.();
+        return sessions;
+      },
       invalidateSessionListings() {},
       applySnapshot: (value) => snapshots.push(value),
       activateSelection: setSelection,
@@ -205,6 +208,151 @@ test('favoriteSession applies optimistically, calls the bridge and rolls back on
   assert.deepEqual(calls, [['session-a', true]]);
   assert.notEqual(f.state().sessions.find((entry) => entry.id === 'session-a').favorite, true);
   assert.equal(f.state().error, 'favorite failed');
+});
+
+for (const [field, call, api, value] of [
+  ['title', 'renameSession', 'renameSession', ['First', 'Second']],
+  ['archived', 'archiveSession', 'setSessionArchived', [true, false]],
+  ['favorite', 'favoriteSession', 'setSessionFavorite', [true, false]],
+]) {
+  test(`two refused changes of ${field} in a row go back to the saved value; an accepted first one is what is left`, async (t) => {
+    const gates = [];
+    const f = await fixture(t, {
+      [api]: () => {
+        gates.push(Promise.withResolvers());
+        return gates.at(-1).promise;
+      },
+    });
+    const shown = () => f.state().sessions.find((entry) => entry.id === 'session-a')[field];
+    const change = async () => {
+      gates.length = 0;
+      const pending = [];
+      for (const next of value) {
+        await act(async () => {
+          pending.push(
+            f
+              .state()
+              [call]('session-a', next)
+              .catch(() => {})
+          );
+        });
+      }
+      assert.equal(gates.length, 2);
+      assert.equal(shown(), value[1]);
+      return pending;
+    };
+    const saved = shown();
+    let pending = await change();
+    await act(async () => {
+      gates[0].reject(new Error('refused'));
+      gates[1].reject(new Error('refused'));
+      await Promise.all(pending);
+    });
+    assert.equal(shown(), saved);
+    if (field === 'title') assert.equal(f.state().tabs[0].title, saved);
+
+    pending = await change();
+    await act(async () => {
+      gates[0].resolve();
+      await pending[0];
+      gates[1].reject(new Error('refused'));
+      await Promise.all(pending);
+    });
+    assert.equal(shown(), value[0]);
+    if (field === 'title') assert.equal(f.state().tabs[0].title, value[0]);
+  });
+}
+
+test('a session that was not deleted says so, keeps its draft and tab, and is listed again', async (t) => {
+  const { stashComposerDraft, stashedComposerDraft } = await import('./composer-draft.ts');
+  let listed = 0;
+  const f = await fixture(
+    t,
+    {
+      deleteSession: async () => {
+        throw Object.assign(new Error('The conversation could not be deleted.'), { code: 'SESSION_NOT_DELETED' });
+      },
+    },
+    { refreshSessions: () => (listed += 1) }
+  );
+  stashComposerDraft('session-b', 'unsent words');
+  await act(async () => assert.rejects(f.state().deleteSession('session-b')));
+  assert.equal(f.state().error, '"Another session" could not be deleted. Try again.');
+  assert.equal(stashedComposerDraft('session-b'), 'unsent words');
+  assert.deepEqual(f.deleted, []);
+  assert.deepEqual(f.closedPaneKeys, []);
+  assert.equal(listed, 1, 'a push during the delete left the row out');
+});
+
+test('a delete of archived sessions leaves out one that is not archived, here or in the core', async (t) => {
+  const calls = [];
+  const f = await fixture(t, {
+    deleteSession: async (...args) => {
+      calls.push(args);
+      throw Object.assign(new Error('The conversation is not archived.'), { code: 'SESSION_NOT_ARCHIVED' });
+    },
+  });
+  await act(async () => f.state().deleteArchivedSessions(['session-b']));
+  assert.deepEqual(calls, [], 'not archived in this window: not even asked');
+  await act(async () =>
+    f.state().setSessions((rows) => rows.map((row) => (row.id === 'session-b' ? { ...row, archived: true } : row)))
+  );
+  await act(async () => f.state().deleteArchivedSessions(['session-b']));
+  assert.deepEqual(calls, [['session-b', { ifArchived: true }]]);
+  assert.equal(f.state().error, '', 'the restore is what the user wanted');
+  assert.ok(f.state().sessions.some(({ id }) => id === 'session-b'));
+  assert.deepEqual(f.deleted, []);
+});
+
+test('a bulk delete tells at its end what stayed, also when a later one succeeded, and keeps what is at work', async (t) => {
+  const { stashComposerDraft, stashedComposerDraft } = await import('./composer-draft.ts');
+  const answers = {
+    'session-a': () => Promise.reject(Object.assign(new Error('no'), { code: 'SESSION_NOT_DELETED' })),
+    'session-c': () => Promise.reject(Object.assign(new Error('no'), { code: 'SESSION_AT_WORK' })),
+    'session-b': () => Promise.resolve({ sessionId: '' }),
+  };
+  const f = await fixture(t, { deleteSession: (id) => answers[id]() });
+  await act(async () =>
+    f
+      .state()
+      .setSessions((rows) => [
+        ...rows.map((row) => ({ ...row, archived: true })),
+        { id: 'session-c', title: 'Night build', archived: true },
+      ])
+  );
+  stashComposerDraft('session-a', 'unsent words');
+  await act(async () => f.state().deleteArchivedSessions(['session-a', 'session-c', 'session-b']));
+  assert.equal(f.state().error, 'Not deleted: Original. Try again. Kept because work is in progress: Night build.');
+  assert.deepEqual(f.deleted, ['session-b']);
+  assert.equal(stashedComposerDraft('session-a'), 'unsent words');
+  assert.deepEqual(
+    f.state().sessions.map(({ id }) => id),
+    ['session-a', 'session-c']
+  );
+});
+
+test('a deleted bot restored before its chat is deleted stays, and the notice says so', async (t) => {
+  const { stashComposerDraft, stashedComposerDraft } = await import('./composer-draft.ts');
+  const calls = [];
+  const answers = { 'session-a': 'SESSION_BOT_RESTORED', 'session-b': 'SESSION_NOT_ARCHIVED' };
+  const f = await fixture(t, {
+    deleteSession: async (id, options) => {
+      calls.push([id, options]);
+      throw Object.assign(new Error('no'), { code: answers[id] });
+    },
+  });
+  await act(async () =>
+    f.state().setSessions((rows) => rows.map((row) => ({ ...row, archived: true, agentDeleted: true })))
+  );
+  stashComposerDraft('session-a', 'unsent words');
+  await act(async () => assert.rejects(f.state().deleteSession('session-a', { ifRetired: true })));
+  assert.equal(f.state().error, '"Original" was not deleted: the bot was restored.');
+  assert.deepEqual(calls, [['session-a', { ifRetired: true }]]);
+  assert.equal(stashedComposerDraft('session-a'), 'unsent words');
+
+  await act(async () => f.state().deleteArchivedSessions(['session-a', 'session-b']));
+  assert.equal(f.state().error, 'Kept because the bot was restored: Original, Another session.');
+  assert.deepEqual(f.deleted, []);
 });
 
 for (const navigate of [false, true]) {

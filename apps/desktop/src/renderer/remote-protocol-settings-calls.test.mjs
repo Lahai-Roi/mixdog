@@ -78,6 +78,17 @@ test('the saved rail pins are read from the held desktop config', async () => {
   assert.deepEqual(await call('readActivityRailPins', []), { pins: ['skills'], revision: 2 });
 });
 
+test("the PC's Markdown default view is read from the desktop config, asked for when it is not held", async () => {
+  const held = scripted({ sections: { 'config:desktop': { value: { editor: { markdownDefaultView: 'rich' } } } } });
+  assert.equal(await held.call('readMarkdownDefaultView', []), 'rich');
+  const cold = scripted({
+    replies: { 'config/read': { config: { desktop: { editor: { markdownDefaultView: 'source' } } } } },
+  });
+  assert.equal(await cold.call('readMarkdownDefaultView', []), 'source');
+  const unset = scripted({ sections: { 'config:desktop': { value: {} } } });
+  assert.equal(await unset.call('readMarkdownDefaultView', []), 'preview');
+});
+
 test('a paired phone reads and saves notification preferences using the limited roster', async () => {
   const notifications = { migratedAt: 10, devices: {} };
   const { sent, call } = scripted({

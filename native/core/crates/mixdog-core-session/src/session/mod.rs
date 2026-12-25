@@ -150,6 +150,7 @@ pub use self::live_end::BuiltinSkills;
 pub use self::live_end::done_verb;
 pub mod read_trace;
 mod reads;
+mod recovery_mark;
 mod routine_turn;
 pub mod turn_warm;
 pub use routine_turn::SendSettle;
@@ -165,6 +166,7 @@ mod durability_invariant_tests;
 pub mod gateway_usage;
 pub mod goal_recovery_host;
 pub mod handoff_questions;
+mod image_choices;
 pub use mixdog_core_session_input::image_gate;
 pub mod image_overlay_store;
 pub mod image_recovery;
@@ -232,6 +234,8 @@ pub mod worktree;
 
 #[cfg(test)]
 mod assembly_tests;
+#[cfg(test)]
+mod damaged_log_tests;
 #[cfg(test)]
 mod delete_idle_tests;
 #[cfg(test)]

@@ -486,6 +486,16 @@ html[data-mixdog-mobile-tabs] .approval-rows-scroll[data-open] {
   overflow-wrap: break-word;
   word-break: keep-all;
 }
+/* A call's arguments: names and values as they are passed, never cut. */
+.approval-fields[data-args] dt {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.approval-fields[data-args] dd {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: normal;
+}
 .approval-fields > [data-sentence] > dd {
   grid-column: 1 / -1;
 }
@@ -818,6 +828,27 @@ html[data-mixdog-mobile-tabs] .approval-rows-scroll[data-open] {
   box-shadow: inset 0 0 0 var(--mx-hairline, 1px) rgb(0 0 0 / 18%);
 }
 
+/* How far the lasting allow reaches, and the narrower ones as links. */
+.approval-reach {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  margin: 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta, 13px);
+  line-height: var(--mx-line-meta, 18px);
+  overflow-wrap: break-word;
+  word-break: keep-all;
+}
+.approval-reach b {
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium, 500);
+}
+.approval-reach > .approval-link {
+  margin-left: -4px;
+}
 /* ── actions: what waits and who asks on the left, the buttons on the right ── */
 .approval-actions {
   min-width: 0;
@@ -967,6 +998,9 @@ html[data-mixdog-mobile-tabs] .approval-button-label {
 }
 html[data-mixdog-mobile-tabs] .approval-control {
   height: 44px;
+}
+html[data-mixdog-mobile-tabs] .approval-reach > .approval-link {
+  min-height: var(--mx-touch-min, 40px);
 }
 /* A finger's height for what is picked in a card. */
 html[data-mixdog-mobile-tabs]

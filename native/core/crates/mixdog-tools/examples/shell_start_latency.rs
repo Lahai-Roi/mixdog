@@ -175,6 +175,7 @@ fn exec_runtime(root: &std::path::Path, tokens: LaneTokens) -> Arc<ExecRuntime> 
         windows,
         powershell: windows,
         warm_standby: false,
+        task_id: |_, call| format!("task-{call}"),
         now_ms: Arc::new(|| 0),
     })
 }

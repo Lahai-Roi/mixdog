@@ -702,6 +702,30 @@ const FALLBACK_AGENT_PLACES = new Map<string, AgentPlace>();
 const HOST_KIND_PLACES = new WeakMap<object, Map<string, number>>();
 const FALLBACK_KIND_PLACES = new Map<string, number>();
 let nextAgentPlaceSeq = 0;
+let nextPlaceOwnerEpoch = 0;
+const PLACE_RESET_LISTENERS = new Map<string, Set<() => void>>();
+
+function notifyPlaceReset(ownerSessionId: string): void {
+  const listeners = PLACE_RESET_LISTENERS.get(ownerSessionId);
+  if (!listeners) return;
+  for (const listener of [...listeners]) listener();
+}
+
+/** Subscribes to explicit place releases (e.g. `/clear`) for one owner session. */
+export function subscribeAgentPlaceReset(ownerSessionId: string, listener: () => void): () => void {
+  const clean = String(ownerSessionId || '').trim();
+  if (!clean) return () => {};
+  let listeners = PLACE_RESET_LISTENERS.get(clean);
+  if (!listeners) {
+    listeners = new Set();
+    PLACE_RESET_LISTENERS.set(clean, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) PLACE_RESET_LISTENERS.delete(clean);
+  };
+}
 
 function hostPlaces<T>(byHost: WeakMap<object, Map<string, T>>, fallback: Map<string, T>): Map<string, T> {
   const host = globalThis.window?.mixdogDesktop;
@@ -717,13 +741,14 @@ function hostPlaces<T>(byHost: WeakMap<object, Map<string, T>>, fallback: Map<st
 /** Conversations whose agents keep their places, the least recently listed going first, whole. A place cannot be worked out
  *  again (it is the order the rows are shown in), so no idle reclaim drops one; a conversation's are a few KB. */
 const AGENT_PLACE_OWNERS_LIMIT = 64;
-const HOST_PLACE_OWNERS = new WeakMap<object, Map<string, true>>();
-const FALLBACK_PLACE_OWNERS = new Map<string, true>();
+const HOST_PLACE_OWNERS = new WeakMap<object, Map<string, number>>();
+const FALLBACK_PLACE_OWNERS = new Map<string, number>();
 
 function touchPlaceOwner(ownerSessionId: string): void {
   const owners = hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS);
+  const epoch = owners.get(ownerSessionId) ?? ++nextPlaceOwnerEpoch;
   owners.delete(ownerSessionId);
-  owners.set(ownerSessionId, true);
+  owners.set(ownerSessionId, epoch);
   while (owners.size > AGENT_PLACE_OWNERS_LIMIT) {
     const oldest = owners.keys().next().value as string;
     owners.delete(oldest);
@@ -731,11 +756,38 @@ function touchPlaceOwner(ownerSessionId: string): void {
   }
 }
 
-function dropOwnedPlaces(ownerSessionId: string): void {
-  const prefix = `${ownerSessionId}\0`;
-  for (const places of [agentPlacesMap(), kindPlacesMap()]) {
-    for (const key of [...places.keys()]) if (key.startsWith(prefix)) places.delete(key);
+/** Renews a mounted session's slot in the 64-conversation place LRU without rebuilding its rows. */
+export function touchAgentPlaceOwner(ownerSessionId: string): void {
+  const owners = hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS);
+  const epoch = owners.get(ownerSessionId);
+  if (epoch !== undefined) {
+    owners.delete(ownerSessionId);
+    owners.set(ownerSessionId, epoch);
   }
+  const clears = CLEARS_SEEN.get(ownerSessionId);
+  if (clears !== undefined) {
+    CLEARS_SEEN.delete(ownerSessionId);
+    CLEARS_SEEN.set(ownerSessionId, clears);
+  }
+}
+
+function dropOwnedPlaces(ownerSessionId: string): boolean {
+  const prefix = `${ownerSessionId}\0`;
+  let dropped = false;
+  for (const places of [agentPlacesMap(), kindPlacesMap()]) {
+    for (const key of [...places.keys()]) {
+      if (key.startsWith(prefix)) {
+        places.delete(key);
+        dropped = true;
+      }
+    }
+  }
+  return dropped;
+}
+
+/** Per-owner place epoch: 0 when unplaced or released, a fresh positive integer once placed. */
+export function agentPlaceGeneration(ownerSessionId: string): number {
+  return hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS).get(ownerSessionId) ?? 0;
 }
 
 export function agentPlaceStats(): { owners: number; places: number; kinds: number; clears: number } {
@@ -755,11 +807,24 @@ export function releaseAgentPlaces(sessionId: string): void {
   const clean = String(sessionId || '').trim();
   if (!clean) return;
   CLEARS_SEEN.delete(clean);
-  hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS).delete(clean);
-  dropOwnedPlaces(clean);
+  const owners = hostPlaces(HOST_PLACE_OWNERS, FALLBACK_PLACE_OWNERS);
+  const owned = owners.delete(clean);
+  const droppedOwn = dropOwnedPlaces(clean);
   const places = agentPlacesMap();
   const suffix = `\0${clean}`;
-  for (const key of [...places.keys()]) if (key.endsWith(suffix)) places.delete(key);
+  const affectedOwners = new Set<string>();
+  for (const key of [...places.keys()]) {
+    if (key.endsWith(suffix)) {
+      places.delete(key);
+      const sep = key.indexOf('\0');
+      if (sep > 0) affectedOwners.add(key.slice(0, sep));
+    }
+  }
+  for (const owner of affectedOwners) {
+    if (owners.has(owner)) owners.set(owner, ++nextPlaceOwnerEpoch);
+    notifyPlaceReset(owner);
+  }
+  if (owned || droppedOwn) notifyPlaceReset(clean);
 }
 
 const CLEARS_SEEN = new Map<string, number>();
@@ -858,7 +923,61 @@ export function descendantsHavePendingWork(node: AgentActivityNode): boolean {
   return node.children.some((child) => hasPendingDesktopAgentWork(child.agent) || descendantsHavePendingWork(child));
 }
 
-const ISLAND_ROWS = new WeakMap<readonly DesktopAgentPoolRow[], Map<string, IslandAgentRow[]>>();
+const POOL_OWNER_ROWS = new WeakMap<readonly DesktopAgentPoolRow[], Map<string, DesktopAgentPoolRow[]>>();
+const NO_OWNER_ROWS: DesktopAgentPoolRow[] = [];
+
+function indexOwnerPoolRows(pool: readonly DesktopAgentPoolRow[]): Map<string, DesktopAgentPoolRow[]> {
+  let byOwner = POOL_OWNER_ROWS.get(pool);
+  if (byOwner) return byOwner;
+  byOwner = new Map();
+  const visible = pool.filter(visibleAgentActivityRow);
+  const bySessionId = new Map<string, DesktopAgentPoolRow>();
+  for (const agent of visible) {
+    const sessionId = poolSessionId(agent);
+    if (sessionId && !bySessionId.has(sessionId)) bySessionId.set(sessionId, agent);
+  }
+  for (const agent of visible) {
+    const matched = new Set<string>();
+    const owner = String(agent.ownerSessionId || '').trim();
+    if (owner) matched.add(owner);
+    const sessionId = poolSessionId(agent);
+    if (sessionId) matched.add(sessionId);
+    let current = agent;
+    const seen = new Set<string>(sessionId ? [sessionId] : []);
+    for (let step = 0; step < MAX_AGENT_TREE_DEPTH; step += 1) {
+      const parent = poolParentId(current);
+      if (!parent || seen.has(parent)) break;
+      matched.add(parent);
+      const parentRow = bySessionId.get(parent);
+      if (!parentRow) break;
+      const parentOwner = String(parentRow.ownerSessionId || '').trim();
+      if (parentOwner) matched.add(parentOwner);
+      seen.add(parent);
+      current = parentRow;
+    }
+    for (const id of matched) {
+      const list = byOwner.get(id);
+      if (list) list.push(agent);
+      else byOwner.set(id, [agent]);
+    }
+  }
+  POOL_OWNER_ROWS.set(pool, byOwner);
+  return byOwner;
+}
+
+/** The visible pool rows belonging to `ownerSessionId`, indexed once per pool list. */
+export function ownerAgentPoolRows(
+  pool: readonly DesktopAgentPoolRow[] | null | undefined,
+  ownerSessionId: string
+): readonly DesktopAgentPoolRow[] {
+  if (!pool || !ownerSessionId) return NO_OWNER_ROWS;
+  return indexOwnerPoolRows(pool).get(ownerSessionId) ?? NO_OWNER_ROWS;
+}
+
+const ISLAND_ROWS = new WeakMap<
+  readonly DesktopAgentPoolRow[],
+  Map<string, { ownerEpoch: number; rows: IslandAgentRow[] }>
+>();
 const NO_ISLAND_ROWS: IslandAgentRow[] = [];
 
 /** The agents the composer island lists for one session: its group in the
@@ -880,11 +999,11 @@ export function islandAgentRows(
     ISLAND_ROWS.set(pool, bySession);
   }
   const key = hideReleased ? ownerSessionId : `${ownerSessionId}\0released`;
-  let rows = bySession.get(key);
-  if (!rows) {
-    rows = buildIslandAgentRows(pool, ownerSessionId, hideReleased);
-    bySession.set(key, rows);
-  }
+  const epoch = agentPlaceGeneration(ownerSessionId);
+  const cached = bySession.get(key);
+  if (cached && cached.ownerEpoch === epoch) return cached.rows;
+  const rows = buildIslandAgentRows(pool, ownerSessionId, hideReleased);
+  bySession.set(key, { ownerEpoch: agentPlaceGeneration(ownerSessionId), rows });
   return rows;
 }
 
@@ -893,10 +1012,9 @@ function buildIslandAgentRows(
   ownerSessionId: string,
   hideReleased: boolean
 ): IslandAgentRow[] {
-  const group = agentActivityGroups(pool, (id) => id === ownerSessionId).find(
-    (candidate) => candidate.ownerId === ownerSessionId
-  );
-  if (!group) return NO_ISLAND_ROWS;
+  const ownerRows = ownerAgentPoolRows(pool, ownerSessionId);
+  if (ownerRows.length === 0) return NO_ISLAND_ROWS;
+  const groupNodes = agentTreeNodes(ownerSessionId, ownerRows);
   const placed = (nodes: readonly AgentActivityNode[]) => {
     placeNewAgents(
       ownerSessionId,
@@ -916,7 +1034,7 @@ function buildIslandAgentRows(
       return [...(unlisted ? [] : [row]), ...walk(node.children)];
     });
   // The Lead's children are the units under a Lead row; otherwise the top rows.
-  return walk(group.nodes.flatMap((node) => (node.sessionId === ownerSessionId ? node.children : [node])));
+  return walk(groupNodes.flatMap((node) => (node.sessionId === ownerSessionId ? node.children : [node])));
 }
 
 /** Depth-first render order: a parent is immediately followed by its subtree. */

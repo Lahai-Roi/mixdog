@@ -135,7 +135,10 @@ enum MetadataFetch {
 pub enum TokenError {
     /// The server answered with an OAuth error code (`invalid_grant`, `invalid_client`, …).
     Oauth(String),
-    /// Anything else: network, malformed answer, no endpoint.
+    /// The server refused the request (a `4xx`) without an OAuth error code.
+    Refused,
+    /// Anything else: network, a server fault, a request to try again later, malformed answer, no endpoint. Says nothing
+    /// about the grant.
     Failed,
 }
 
@@ -342,12 +345,16 @@ impl Protocol {
         let response = request.form(&form).send().await.map_err(|_| TokenError::Failed)?;
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
-        if status.is_success() {
-            return body.get("access_token").is_some_and(Value::is_string).then_some(body).ok_or(TokenError::Failed);
+        if status.is_success() && body.get("access_token").is_some_and(Value::is_string) {
+            return Ok(body);
         }
+        // A server fault, or a request to come back later, says nothing about the sign-in, unless the answer says it ended.
+        let passing = status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429);
         match body.get("error").and_then(Value::as_str) {
-            Some(code) => Err(TokenError::Oauth(code.to_owned())),
-            None => Err(TokenError::Failed),
+            // GitHub refuses with a 200 (`bad_refresh_token`).
+            Some(code) if !passing || matches!(code, "invalid_grant" | "invalid_client" | "unauthorized_client") => Err(TokenError::Oauth(code.to_owned())),
+            None if !passing && status.is_client_error() => Err(TokenError::Refused),
+            _ => Err(TokenError::Failed),
         }
     }
 

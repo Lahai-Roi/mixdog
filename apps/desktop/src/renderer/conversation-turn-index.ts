@@ -2,7 +2,7 @@ import type { TranscriptItem } from './desktop-types';
 import { carriedFrom } from './list-carry';
 import type { TranscriptRowModel } from './transcript-rows';
 import type { TurnChangesRef } from './turn-changes-model';
-import { visualizeTurnEndAt } from './visualize-card-model';
+import { visualizeTurnEndAt } from './visualize-card-bridge';
 
 /** What the rows say about one turn. */
 export type TurnIndexEntry = {

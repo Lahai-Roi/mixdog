@@ -166,23 +166,30 @@ export function useTabRunWidth(
   const [stripAvailable, setStripAvailable] = useState(0);
   // The cells hold widths a drag wrote, which React does not know of.
   const sized = useRef(false);
-  const measureWidths = useCallback(() => {
-    const shell = shellNode.current;
-    if (!shell) return;
+  const readAvailable = useCallback((shell: HTMLDivElement): number => {
     const width = shell.clientWidth;
     const homeButton = shell.querySelector<HTMLElement>(':scope > .workspace-tab-home');
     const newButton = shell.querySelector<HTMLElement>(':scope > .workspace-tab-new');
     const trailingBox = shell.querySelector<HTMLElement>(':scope > .workspace-tabs-trailing');
-    const available =
-      width - (homeButton?.offsetWidth ?? 0) - (newButton?.offsetWidth ?? 0) - (trailingBox?.offsetWidth ?? 0);
-    const dragging = isActiveResize();
-    if (dragging || sized.current) {
-      const done = sizeRun.current(available);
-      sized.current = dragging && done;
-      if (sized.current) return;
-    }
-    setStripAvailable(available);
-  }, [shellNode, sizeRun]);
+    return width - (homeButton?.offsetWidth ?? 0) - (newButton?.offsetWidth ?? 0) - (trailingBox?.offsetWidth ?? 0);
+  }, []);
+  const applyAvailable = useCallback(
+    (available: number) => {
+      const dragging = isActiveResize();
+      if (dragging || sized.current) {
+        const done = sizeRun.current(available);
+        sized.current = dragging && done;
+        if (sized.current) return;
+      }
+      setStripAvailable(available);
+    },
+    [sizeRun]
+  );
+  const measureWidths = useCallback(() => {
+    const shell = shellNode.current;
+    if (!shell) return;
+    applyAvailable(readAvailable(shell));
+  }, [applyAvailable, readAvailable, shellNode]);
   // On the next frame: the drag's own commit has laid the panes out by then.
   useEffect(() => {
     const settleKey = {};
@@ -198,17 +205,19 @@ export function useTabRunWidth(
   const observeWidths = useCallback(() => {
     const shell = shellNode.current;
     if (!shell) return;
+    // Read layout before writing data-geometry-snap so the attribute change cannot force a synchronous reflow.
+    const available = readAvailable(shell);
     shell.dataset.geometrySnap = 'true';
-    window.cancelAnimationFrame(geometrySnapFrame.current);
+    window.cancelAnimationFrame?.(geometrySnapFrame.current);
     geometrySnapFrame.current = window.requestAnimationFrame(() => {
       geometrySnapFrame.current = window.requestAnimationFrame(() => {
         geometrySnapFrame.current = 0;
         delete shell.dataset.geometrySnap;
       });
     });
-    flushSync(measureWidths);
-  }, [measureWidths, shellNode]);
-  useEffect(() => () => window.cancelAnimationFrame(geometrySnapFrame.current), []);
+    flushSync(() => applyAvailable(available));
+  }, [applyAvailable, readAvailable, shellNode]);
+  useEffect(() => () => window.cancelAnimationFrame?.(geometrySnapFrame.current), []);
   // Shell width drives the Chrome tab-width ladder.
   // biome-ignore lint/correctness/useExhaustiveDependencies: hasTrailing re-attaches the observer when the trailing box mounts or unmounts
   useLayoutEffect(() => {

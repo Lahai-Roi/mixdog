@@ -636,10 +636,6 @@ pub struct CursorUsage {
     provider: String,
 }
 
-fn failure(error: ProviderError) -> UsageError {
-    UsageError { status: error.status, message: error.into_message() }
-}
-
 fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     for byte in input.bytes() {
@@ -765,7 +761,7 @@ impl CursorUsage {
 
     /// `getUsageSnapshot()`. `sent` is the access the reading's requests go out on, once the tokens handed it out.
     pub async fn read(&self, sent: &mut Option<Access>) -> Result<Value, UsageError> {
-        let access = self.tokens.access_token().await.map_err(failure)?;
+        let access = self.tokens.access_token().await.map_err(UsageError::from)?;
         *sent = Some(access.clone());
         let token = access.token.clone();
         let summary_user = (self.provider == PROVIDER_ID && self.api_url == API_URL).then(|| cursor_user_id(&token)).flatten();
@@ -784,20 +780,17 @@ impl CursorUsage {
             // The refusal is of the sign-in this reading was sent on, as a send's is: that one is renewed, or marked for a
             // new sign-in when its renewal is refused too.
             Err(error) if is_sign_in_refusal(&error) => {
-                return Err(failure(match self.tokens.after_rejection(&access).await {
+                return Err(UsageError::from(match self.tokens.after_rejection(&access).await {
                     Err(renewal) if renewal.reauth_required => renewal,
                     _ => error,
                 }));
             }
-            Err(error) => return Err(failure(error)),
+            Err(error) => return Err(error.into()),
         };
         let unwrapped = unwrap_unary_body(&usage_body);
-        let usage = decode_message(unwrapped, 0, unwrapped.len(), CURRENT_PERIOD_USAGE).map_err(UsageError::new)?;
-        // The plan call may fail; its answer, once received, must decode.
-        let plan = match plan {
-            Ok(body) => decode_plan_response(&body).map_err(UsageError::new)?,
-            Err(_) => Map::new(),
-        };
+        let usage = decode_message(unwrapped, 0, unwrapped.len(), CURRENT_PERIOD_USAGE).map_err(UsageError::unparsable)?;
+        // The usage stands without the plan, whether its call failed or its answer cannot be read.
+        let plan = plan.ok().and_then(|body| decode_plan_response(&body).ok()).unwrap_or_default();
         let Value::Object(mut snapshot) = normalize_cursor_usage_with_summary(&usage, &plan, summary.as_ref(), None) else {
             unreachable!("a snapshot is an object")
         };

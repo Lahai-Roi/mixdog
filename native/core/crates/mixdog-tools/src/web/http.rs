@@ -35,6 +35,8 @@ use super::ssrf::PolicyResolver;
 
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// How far into a page its `<meta>` tags are looked for.
+const HEAD_BYTES: usize = 8192;
 const SAFE_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const ACCEPT_VALUE: &str = "text/html, application/xhtml+xml, text/markdown, text/plain, application/json;q=0.9, */*;q=0.5";
 const ACCEPT_LANGUAGE_VALUE: &str = "en, ko;q=0.9";
@@ -101,20 +103,22 @@ fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> String
     headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
 }
 
+/// The wait a `Retry-After` names; one no `Duration` can hold is `Duration::MAX`.
 pub fn parse_retry_after(value: &str) -> Duration {
     let value = mixdog_js::js_trim(value);
     if value.is_empty() {
         return Duration::ZERO;
     }
+    let wait = |seconds: f64| Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX);
     if let Ok(seconds) = value.parse::<f64>() {
-        return Duration::from_secs_f64(seconds.max(0.0));
+        return wait(seconds);
     }
     let at = mixdog_js::time::date_parse(value);
     if !at.is_finite() {
         return Duration::ZERO;
     }
     let wait_ms = at - chrono::Utc::now().timestamp_millis() as f64;
-    Duration::from_secs_f64(wait_ms.max(0.0) / 1000.0)
+    wait(wait_ms / 1000.0)
 }
 
 pub fn assert_document_response(status: u16, headers: &HeaderMap) -> Result<(), FetchError> {
@@ -205,10 +209,111 @@ async fn read_document_body(response: Response) -> Result<(DocumentBody, bool), 
     Ok((DocumentBody::Text(decode(&content_type, &bytes)), truncated))
 }
 
-/// `bytes` decoded by the charset `content_type` names, UTF-8 without one.
+/// The WHATWG labels, and the names Korean servers use for windows-949 that are not among them.
+fn encoding_of(label: &str) -> Option<&'static encoding_rs::Encoding> {
+    let label = label.trim();
+    if ["cp949", "ms949", "uhc"].iter().any(|name| label.eq_ignore_ascii_case(name)) {
+        return Some(encoding_rs::EUC_KR);
+    }
+    encoding_rs::Encoding::for_label(label.as_bytes())
+}
+
+/// The encoding a page names in its own first bytes: `<meta charset>`, `<meta http-equiv content="…; charset=">` or
+/// the XML declaration.
+fn encoding_in_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    static DECLARED: LazyLock<[JsRegex; 2]> = LazyLock::new(|| {
+        [
+            JsRegex::new_static(r#"^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)"#, "i"),
+            JsRegex::new_static(r#"<meta\b[^>]*\bcharset\s*=\s*["']?\s*([\w.:-]+)"#, "i"),
+        ]
+    });
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(HEAD_BYTES)]);
+    DECLARED
+        .iter()
+        .find_map(|re| re.captures(&head))
+        .and_then(|found| encoding_of(found.get(1)?))
+        // A declaration that could be read as ASCII is not in an encoding that ASCII cannot be read in.
+        .filter(|encoding| encoding.is_ascii_compatible())
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+fn is_hanja(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{f900}'..='\u{fa0b}').contains(&c)
+}
+
+/// Whether `text` pairs Hangul with a parenthesized Hanja gloss (`한국(韓國)`) or the reverse.
+fn has_korean_hanja_gloss(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let head_is_hangul = is_hangul(chars[i]);
+        let head_is_hanja = is_hanja(chars[i]);
+        if !head_is_hangul && !head_is_hanja {
+            i += 1;
+            continue;
+        }
+        while i < chars.len() && if head_is_hangul { is_hangul(chars[i]) } else { is_hanja(chars[i]) } {
+            i += 1;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        if j < chars.len() && matches!(chars[j], '(' | '（') {
+            let mut k = j + 1;
+            let mut matched = false;
+            let mut clean = true;
+            while k < chars.len() && !matches!(chars[k], ')' | '）') {
+                let c = chars[k];
+                if if head_is_hangul { is_hanja(c) } else { is_hangul(c) } {
+                    matched = true;
+                } else if !c.is_whitespace() && !matches!(c, ',' | '·' | '/') {
+                    clean = false;
+                    break;
+                }
+                k += 1;
+            }
+            if matched && clean && k < chars.len() && matches!(chars[k], ')' | '）') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `text`, read as windows-949, is Korean: Hangul clearly outnumbers Hanja, or mixed
+/// Hangul and Hanja keeps Hanja at most equal with a parenthesized gloss (`한국(韓國)`).
+pub(super) fn reads_as_korean(text: &str) -> bool {
+    let hangul = text.chars().filter(|&c| is_hangul(c)).count();
+    let hanja = text.chars().filter(|&c| is_hanja(c)).count();
+    hangul > 0 && (hanja * 4 < hangul || (hanja <= hangul && has_korean_hanja_gloss(text)))
+}
+
+/// `bytes` as text, by the byte order mark, the charset `content_type` names, or the one the page names. A page's own
+/// word counts only where it reads the bytes with fewer errors than UTF-8 does; without any, bytes that are not UTF-8
+/// but faultless Korean windows-949 are that.
 fn decode(content_type: &str, bytes: &[u8]) -> String {
-    let encoding = charset_of(content_type).and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes())).unwrap_or(encoding_rs::UTF_8);
-    encoding.decode_with_bom_removal(bytes).0.into_owned()
+    if let Some((encoding, mark)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_without_bom_handling(&bytes[mark..]).0.into_owned();
+    }
+    if let Some(encoding) = charset_of(content_type).and_then(encoding_of) {
+        return encoding.decode_without_bom_handling(bytes).0.into_owned();
+    }
+    let (utf8, faulty) = encoding_rs::UTF_8.decode_without_bom_handling(bytes);
+    if !faulty {
+        return utf8.into_owned();
+    }
+    let faults = |text: &str| text.matches('\u{fffd}').count();
+    let marked_up = content_type.is_empty() || content_type.contains("html") || content_type.contains("xml");
+    if let Some(encoding) = marked_up.then(|| encoding_in_page(bytes)).flatten() {
+        let named = encoding.decode_without_bom_handling(bytes).0;
+        return if faults(&named) < faults(&utf8) { named } else { utf8 }.into_owned();
+    }
+    let (korean, faulty) = encoding_rs::EUC_KR.decode_without_bom_handling(bytes);
+    if !faulty && reads_as_korean(&korean) { korean } else { utf8 }.into_owned()
 }
 
 async fn read_text(response: Response) -> Result<String, FetchError> {
@@ -381,7 +486,7 @@ pub fn meta_refresh_target(html: &str, base: &Url) -> Option<Url> {
         ]
     });
     static DIRECTIVE: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"^\s*(\d+(?:\.\d+)?)\s*[;,]\s*url\s*=\s*['"]?([^'"]+?)['"]?\s*$"#, "i"));
-    let mut end = html.len().min(8192);
+    let mut end = html.len().min(HEAD_BYTES);
     while !html.is_char_boundary(end) {
         end -= 1;
     }

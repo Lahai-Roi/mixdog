@@ -122,6 +122,9 @@ test('a pending question with a pick keeps the conversation', async (t) => {
   const option = c.doc.querySelector('.question-option');
   assert.ok(option, 'the question card is shown');
   assert.equal(c.gate.mayRelease(), true, 'an untouched question holds nothing');
+  // A question takes no click for a moment after it came up (SETTLE_MS, approval-prompt.tsx).
+  const settled = Date.now() + 450;
+  t.mock.method(Date, 'now', () => settled);
   await act(async () => option.click());
   assert.equal(c.gate.mayRelease(), false);
 });

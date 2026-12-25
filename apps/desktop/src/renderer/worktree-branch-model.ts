@@ -12,7 +12,8 @@ import type {
   DesktopWorktreeErrorCode,
   DesktopWorktreeRefusalReason,
 } from '../shared/contract';
-import { DESKTOP_WORKTREE_ERROR_CODES } from '../shared/contract';
+import { DESKTOP_WORKTREE_ERROR_CODES } from '../shared/contract-worktree';
+import { registerWorktreeDraftBridge } from './worktree-draft-bridge';
 import { splitErrorTrailer } from '../shared/error-trailer';
 import { anchoredPanelGeometry, anchoredPanelStyle, paneBounds, rectFrom } from './anchored-panel';
 import { confirmAction } from './app-confirm';
@@ -163,6 +164,41 @@ function carryRefusedText(): string {
   );
 }
 
+/** The first files Git ignores that a refused removal named: no install or rebuild restores them. */
+function ignoredWorktreeFiles(failure: WorktreeFailure, limit: number): string[] {
+  return firstNames(failure.details.ignored, limit, Number(failure.details.ignoredCount) || 0);
+}
+
+function firstNames(value: unknown, limit: number, count = 0): string[] {
+  const named = Array.isArray(value) ? value.map(String) : [];
+  const names = named.slice(0, limit);
+  const more = Math.max(count, named.length) - names.length;
+  return more > 0 ? [...names, `… (+${more})`] : names;
+}
+
+/** What a yes to a refused removal sends back: it covers what the refusal found and nothing that came later. */
+export function removalFound(failure: WorktreeFailure): string {
+  return typeof failure.details.found === 'string' ? failure.details.found : '';
+}
+
+const submodulesLost = () =>
+  t('These submodules hold commits or stashes that exist only here. Removing the worktree loses them:');
+const unreadableLost = () =>
+  t('These folders could not be looked into. Removing the worktree deletes whatever they hold:');
+
+/** The part of a second removal question that names what goes beside uncommitted and unmerged work, or ''. */
+export function removalLossWarning(failure: WorktreeFailure): string {
+  const parts: [string, string[]][] = [
+    [t('These files Git ignores are deleted too and cannot be restored:'), ignoredWorktreeFiles(failure, 10)],
+    [submodulesLost(), firstNames(failure.details.submodules, 10)],
+    [unreadableLost(), firstNames(failure.details.unreadable, 10)],
+  ];
+  return parts
+    .filter(([, names]) => names.length)
+    .map(([text, names]) => `${text}\n${names.join('\n')}`)
+    .join('\n\n');
+}
+
 /** The shared meaning of a refusal reason: each English source string is the
  *  runtime's own text for that reason (WORKTREE_REFUSAL_REASONS), so the
  *  desktop, remote and TUI say the same. Null for any other reason. */
@@ -238,6 +274,24 @@ export function worktreeFailureText(
       return t('This folder does not support worktrees.');
     case 'WORKTREE_DIRTY': {
       const reason = failure.details.reason;
+      const ignored = ignoredWorktreeFiles(failure, 5).join(', ');
+      const submodules = firstNames(failure.details.submodules, 5).join(', ');
+      const unreadable = firstNames(failure.details.unreadable, 5).join(', ');
+      if (ignored || submodules || unreadable) {
+        const held = [
+          ignored && t('Only this worktree holds these files Git ignores: {{files}}', { files: ignored }),
+          submodules && `${submodulesLost()} ${submodules}`,
+          unreadable && `${unreadableLost()} ${unreadable}`,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        if (reason === 'ignored' || (submodules && failure.details.count === 0)) return held;
+        const work =
+          failure.details.count === 0
+            ? t('The worktree branch has commits that are not merged.')
+            : t('The worktree has uncommitted changes.');
+        return `${work} ${held}`;
+      }
       if (reason && reason !== 'project-dirty') return carryRefusalText(failure);
       if (carry && !reason) return carryRefusedText();
       if (checkout || reason === 'project-dirty') {
@@ -670,3 +724,5 @@ export const invokeWorktree: WorktreeInvoker = async (capability, args = [], ses
   });
   return result.value as never;
 };
+
+registerWorktreeDraftBridge({ sendDraftWithWorktreeIntent, releaseWorktreeDraft });

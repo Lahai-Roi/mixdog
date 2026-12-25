@@ -1,6 +1,6 @@
 import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import type { BrowserSiteChange } from '../shared/remote-browser';
-import { rpc } from './remote-protocol-files';
+import { rpc } from './remote-rpc-helpers';
 import type { PhoneProtocolAdapter } from './remote-shim-protocol';
 
 type Client = ProtocolClient<SessionFold>;

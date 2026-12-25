@@ -578,6 +578,18 @@ pub enum DomainErrorDetail {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional))]
         ignored: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional, type = "number"))]
+        ignored_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        submodules: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        unreadable: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        found: Option<String>,
     },
     /// `WORKTREE_DIRTY_CHOICE`: the pending changes to carry or leave.
     #[serde(rename_all = "camelCase")]
@@ -620,6 +632,9 @@ pub enum DomainErrorDetail {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "codegen", ts(optional, type = "number"))]
         commits: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        found: Option<String>,
     },
     /// `WORKTREE_PROJECT_UNKNOWN`.
     #[serde(rename_all = "camelCase")]

@@ -151,7 +151,19 @@ test("a dialog answer is admitted for the shown document only, bounded like the 
     }),
     { type: 'answer-dialog', documentId, requestId: 'prompt_1', accept: true, promptText: 'name', keepDefault: true }
   );
+  assert.deepEqual(
+    normalizeRemoteBrowserControl({
+      ...{ type: 'answer-dialog', documentId, requestId: 'sign_in_1', accept: true },
+      ...{ username: 'admin', password: '' },
+    }),
+    {
+      ...{ type: 'answer-dialog', documentId, requestId: 'sign_in_1', accept: true, promptText: undefined },
+      ...{ username: 'admin', password: '' },
+    }
+  );
   for (const bad of [
+    { username: 1 },
+    { password: 'x'.repeat(2_001) },
     { documentId: undefined },
     { requestId: '' },
     { accept: 'yes' },

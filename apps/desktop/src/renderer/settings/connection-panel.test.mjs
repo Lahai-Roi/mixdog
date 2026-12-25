@@ -825,6 +825,56 @@ test('Escape denies a visible approval; Tab stays inside the dialog', async (t) 
   assert.deepEqual(answers, [['k1', false]]);
 });
 
+test('after an Allow that failed, Escape only closes and the request waits; Deny says what it ends', async (t) => {
+  const { document, window } = await mount(t);
+  const answers = [];
+  window.mixdogDesktop = {
+    resolveRemoteClientClaim: (id, approved) => {
+      answers.push([id, approved]);
+      return approved ? Promise.reject(new Error('Relay device request timed out.')) : Promise.resolve(true);
+    },
+  };
+  const warning = 'This device may already be connected.';
+  await act(async () => updateClaimQueue(() => [claim()]));
+  await click(buttonNamed(document, 'Connect a device'));
+  assert.ok(!document.querySelector('.conn-claim').textContent.includes(warning));
+  await click(buttonNamed(document, 'Allow'));
+  await settle();
+  assert.ok(document.querySelector('.conn-dialog .error-notice'));
+  await pressEscape(document, window);
+  await settle();
+  assert.equal(document.querySelector('.conn-dialog'), null, 'closed before the host said more, too');
+
+  await act(async () => updateClaimQueue(() => [claim({ approvalUnconfirmed: true })]));
+  await click(buttonNamed(document, 'Connect a device'));
+  assert.ok(document.querySelector('.conn-claim').textContent.includes(warning));
+  await pressEscape(document, window);
+  await settle();
+  assert.equal(document.querySelector('.conn-dialog'), null);
+  assert.deepEqual(answers, [['k1', true]], 'closing answers nothing');
+
+  await click(buttonNamed(document, 'Connect a device'));
+  await click(buttonNamed(document, 'Deny'));
+  await settle();
+  assert.deepEqual(answers.at(-1), ['k1', false]);
+});
+
+test('a Deny of a request the host has already closed says that it changed nothing', async (t) => {
+  const { document, window } = await mount(t);
+  const handled = [false, true];
+  window.mixdogDesktop = { resolveRemoteClientClaim: () => Promise.resolve(handled.shift()) };
+  await act(async () => updateClaimQueue(() => [claim(), claim({ claimId: 'k2', clientId: 'k2', name: 'Tablet' })]));
+  await click(buttonNamed(document, 'Connect a device'));
+  await click(buttonNamed(document, 'Deny'));
+  await settle();
+  const note = () => document.querySelector('.conn-dialog [role="status"].conn-note')?.textContent ?? '';
+  assert.match(note(), /Galaxy Z Fold7 was already closed, so your answer had no effect/);
+  assert.equal(document.querySelector('.conn-device b').textContent, 'Tablet');
+  await click(buttonNamed(document, 'Deny'));
+  await settle();
+  assert.equal(note(), '', 'a Deny that counted says nothing of the kind');
+});
+
 test('a request that lands while the dialog is closed leaves the dialog alone; View opens it in the approval state', async (t) => {
   const { document, window } = await mount(t);
   window.mixdogDesktop = { resolveRemoteClientClaim: () => Promise.resolve(true) };

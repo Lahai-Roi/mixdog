@@ -264,6 +264,7 @@ pub(crate) const MAP_BY_ID_SQL: &str = "SELECT id, worker, created_at, EXISTS (S
 /// Whether `id` is currently listed as a worker row (primary-key seek).
 pub(crate) const LISTED_WORKER_ID_SQL: &str = "SELECT 1 FROM sessions WHERE id = ?1 AND worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> ''";
 
+#[cfg(test)]
 macro_rules! terminal_words_sql {
     () => {
         "'idle','completed','complete','done','success','failed','fail','error','cancelled','canceled','killed','closed','timeout'"
@@ -271,6 +272,7 @@ macro_rules! terminal_words_sql {
 }
 
 /// Strictly two-valued SQLite predicate that is true only when `is_active_worker_row` is provably false.
+#[cfg(test)]
 macro_rules! provably_inactive_sql {
     () => {
         concat!(
@@ -288,6 +290,7 @@ macro_rules! provably_inactive_sql {
 }
 
 /// Strictly two-valued SQLite predicate matching `mixdog_js::truthy` on a JSON field of `worker`.
+#[cfg(test)]
 macro_rules! js_truthy_sql {
     ($path:literal) => {
         concat!("(COALESCE(json_extract(worker, '", $path, "'), 0) NOT IN (0, ''))")
@@ -295,6 +298,7 @@ macro_rules! js_truthy_sql {
 }
 
 /// Strictly two-valued SQLite predicate matching `!mixdog_js::truthy` on a JSON field of `worker`.
+#[cfg(test)]
 macro_rules! js_falsy_sql {
     ($path:literal) => {
         concat!("(COALESCE(json_extract(worker, '", $path, "'), 0) IN (0, ''))")
@@ -302,6 +306,7 @@ macro_rules! js_falsy_sql {
 }
 
 /// Conservative superset of `!Liveness::alive(row.get("runtimePid"))`; `?1` is `own_pid` when exact in `f64`, else `NULL`.
+#[cfg(test)]
 macro_rules! foreign_runtime_pid_sql {
     () => {
         "(COALESCE(json_extract(worker, '$.runtimePid'), 0) NOT IN (0, '') \
@@ -312,6 +317,7 @@ macro_rules! foreign_runtime_pid_sql {
 }
 
 /// Strictly two-valued SQLite predicate that is true for a cancelled row whose stage still reads `cancelling`.
+#[cfg(test)]
 macro_rules! unwinding_cancel_sql {
     () => {
         "(COALESCE(lower(json_extract(worker, '$.status')), '') IN ('cancelled', 'canceled', 'killed') \
@@ -321,6 +327,7 @@ macro_rules! unwinding_cancel_sql {
 
 /// Candidate worker maps for dead-only settlement (`?1`: `own_pid` or `NULL`).
 /// Withheld rows have `runtimePid` and `awaitingUser` stripped so they cannot settle under `dead_only`.
+#[cfg(test)]
 pub(crate) const SETTLE_DEAD_MAPS_SQL: &str = concat!(
     "SELECT id, worker, 0 FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
     "AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
@@ -336,6 +343,7 @@ pub(crate) const SETTLE_DEAD_MAPS_SQL: &str = concat!(
 );
 
 /// Candidate worker maps for full (`dead_only == false`) settlement (`?1`: `own_pid` or `NULL`).
+#[cfg(test)]
 pub(crate) const SETTLE_ALL_MAPS_SQL: &str = concat!(
     "SELECT id, worker, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
     "FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
@@ -351,6 +359,7 @@ pub(crate) const SETTLE_ALL_MAPS_SQL: &str = concat!(
 );
 
 /// Worker maps failed with `process-restart` (`failureReason` is non-structural, so withheld rows cannot match).
+#[cfg(test)]
 pub(crate) const RESTART_FAILURE_MAPS_SQL: &str = "SELECT id, worker, 0 FROM sessions \
     WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' \
     AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) \
@@ -360,6 +369,7 @@ pub(crate) const RESTART_FAILURE_MAPS_SQL: &str = "SELECT id, worker, 0 FROM ses
     ORDER BY created_at DESC, id";
 
 /// Worker maps failed with `process-restart` whose restart notice is still unnotified.
+#[cfg(test)]
 pub(crate) const PENDING_RESTART_FAILURE_MAPS_SQL: &str = concat!(
     "SELECT id, worker, 0 FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
     "AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
@@ -373,6 +383,7 @@ pub(crate) const PENDING_RESTART_FAILURE_MAPS_SQL: &str = concat!(
 );
 
 /// Worker maps whose `ownerSessionId` may match non-empty `?1` and whose `restartNotified` is unset (or stripped because withheld).
+#[cfg(test)]
 pub(crate) const OWNER_NOTICE_MAPS_SQL: &str = concat!(
     "SELECT id, worker, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
     "FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",
@@ -386,6 +397,7 @@ pub(crate) const OWNER_NOTICE_MAPS_SQL: &str = concat!(
 );
 
 /// Fallback of [`OWNER_NOTICE_MAPS_SQL`] when `owner` is empty.
+#[cfg(test)]
 pub(crate) const OWNER_NOTICE_EMPTY_MAPS_SQL: &str = concat!(
     "SELECT id, worker, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) ",
     "FROM sessions WHERE worker_tag IS NOT NULL AND +deleted = 0 AND log_id <> '' ",

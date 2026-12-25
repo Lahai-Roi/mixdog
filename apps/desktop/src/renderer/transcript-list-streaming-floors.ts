@@ -168,7 +168,13 @@ export function useStreamingFloors({
   // `settleLater`: a hold that has ended is let go by the settle timer, not here (a resize pass cannot take the row's
   // own change in the frame it makes it).
   const syncStreamingShrinkHold = useCallback(
-    (key: unknown, el: HTMLDivElement, content?: number, settleLater = false): boolean => {
+    (
+      key: unknown,
+      el: HTMLDivElement,
+      content?: number,
+      settleLater = false,
+      deferGrowthWrites?: (() => void)[]
+    ): boolean => {
       if (!followingRef.current || heldEndRef.current || !el.isConnected) return releaseStreamingFloor(key, el);
       // The arriving row still clips its first line. Its natural height is not a floor until it lands.
       if (el.dataset.disclosureAnimating === 'true') return false;
@@ -193,7 +199,16 @@ export function useStreamingFloors({
         streamingPeaksRef.current.set(key, natural);
         const released = streamingShrinkHoldsRef.current.delete(key);
         if (pending) el.style.minHeight = '';
-        else if (height > floor) el.style.minHeight = `${height}px`;
+        else if (height > floor) {
+          const nextMin = `${height}px`;
+          if (deferGrowthWrites) {
+            deferGrowthWrites.push(() => {
+              el.style.minHeight = nextMin;
+            });
+          } else {
+            el.style.minHeight = nextMin;
+          }
+        }
         return released;
       }
       const now = Date.now();

@@ -6,6 +6,7 @@ import type { BrowserCdpPort } from './cdp';
 import type { BrowserCommand } from './host-types';
 import type { BrowserGuestStateStore } from './host-state';
 import { redactBrowserText } from './redaction';
+import { HREF_SHOWN_CHARS } from './snapshot-format';
 import type { AccessibilityRefSnapshot } from './snapshot-ref-calls';
 import { timedBrowserOperation } from './timing';
 
@@ -93,7 +94,7 @@ function candidateLine(element: BrowserSnapshotElement): string {
     redactBrowserText(element.role),
     JSON.stringify(redactBrowserText(element.name || '')),
   ];
-  if (element.href) parts.push(`href=${redactBrowserText(element.href)}`);
+  if (element.href) parts.push(`href=${redactBrowserText(element.href.slice(0, HREF_SHOWN_CHARS))}`);
   if (element.value) parts.push(`value=${JSON.stringify(redactBrowserText(element.value))}`);
   if (element.states?.length) parts.push(redactBrowserText(element.states.join(',')));
   return parts.join(' ');

@@ -155,12 +155,7 @@ pub(super) fn stalled_results(turn: &[Arc<AgentMessage>], early: &[AgentMessage]
             continue;
         }
         results.push(match early.iter().find(|result| result.tool_call_id() == Some(call.as_str())) {
-            Some(result) => {
-                let kind = result.tool_kind.or(result.message.is_error.then_some(ToolKind::Error));
-                let mut kept = AgentMessage::tool_result(call, result.message.content.clone(), kind.unwrap_or(ToolKind::Normal));
-                kept.tool_kind = kind;
-                kept
-            }
+            Some(result) => mixdog_agent::interrupt::kept_result(&call, result),
             None => AgentMessage::tool_text(call, mixdog_agent::agent_tool::watchdog::WATCHDOG_STOP_ERROR, ToolKind::Error),
         });
     }

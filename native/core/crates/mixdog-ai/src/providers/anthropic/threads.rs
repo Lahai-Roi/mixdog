@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -33,6 +35,9 @@ use futures::future::select;
 use mixdog_protocol::ProviderId;
 use mixdog_rt::TaskClass;
 use regex::Regex;
+use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::ser::SerializeSeq;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -122,18 +127,120 @@ fn blocks_without_breakpoints(content: &Value) -> Value {
     )
 }
 
-/// One wire message as the server stores it, minus breakpoints.
-fn message_key(message: &Value) -> String {
-    let mut keyed = message.as_object().cloned().unwrap_or_default();
-    if let Some(content) = message.get("content") {
-        keyed.insert("content".into(), blocks_without_breakpoints(content));
+#[cfg(test)]
+static THREADS_HASHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Streams serialized JSON bytes directly into a SHA-256 hasher without intermediate buffers.
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        THREADS_HASHED_BYTES.fetch_add(buf.len(), Ordering::SeqCst);
+        self.0.update(buf);
+        Ok(buf.len())
     }
-    Value::Object(keyed).to_string()
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
+struct TextBlockRef<'a>(&'a str);
+
+impl Serialize for TextBlockRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("type", "text")?;
+        map.serialize_entry("text", self.0)?;
+        map.end()
+    }
+}
+
+struct BlockWithoutMarkerRef<'a> {
+    block: &'a Value,
+    strip_tool_result_inner: bool,
+}
+
+impl Serialize for BlockWithoutMarkerRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Value::Object(map) = self.block else {
+            return self.block.serialize(serializer);
+        };
+        let is_tool_result = self.strip_tool_result_inner && map.get("type").and_then(Value::as_str) == Some("tool_result");
+        let mut out = serializer.serialize_map(None)?;
+        for (k, v) in map {
+            if k == "cache_control" {
+                continue;
+            }
+            if is_tool_result
+                && k == "content"
+                && let Value::Array(inner) = v
+            {
+                struct InnerBlocks<'a>(&'a [Value]);
+                impl Serialize for InnerBlocks<'_> {
+                    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                        for item in self.0 {
+                            seq.serialize_element(&BlockWithoutMarkerRef { block: item, strip_tool_result_inner: false })?;
+                        }
+                        seq.end()
+                    }
+                }
+                out.serialize_entry(k, &InnerBlocks(inner))?;
+            } else {
+                out.serialize_entry(k, v)?;
+            }
+        }
+        out.end()
+    }
+}
+
+struct BlocksWithoutBreakpointsRef<'a>(&'a Value);
+
+impl Serialize for BlocksWithoutBreakpointsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::String(text) if !text.is_empty() => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&TextBlockRef(text))?;
+                seq.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for block in items {
+                    seq.serialize_element(&BlockWithoutMarkerRef { block, strip_tool_result_inner: true })?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+struct MessageKeyRef<'a>(&'a Value);
+
+impl Serialize for MessageKeyRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(map) = self.0.as_object() else {
+            return serializer.serialize_map(Some(0))?.end();
+        };
+        let mut out = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            if k == "content" {
+                out.serialize_entry(k, &BlocksWithoutBreakpointsRef(v))?;
+            } else {
+                out.serialize_entry(k, v)?;
+            }
+        }
+        out.end()
+    }
+}
+
+/// Streams one wire message as the server stores it, minus breakpoints, directly into `hash`.
 fn update_prefix_hash(hash: &mut Sha256, messages: &[Value]) {
     for message in messages {
-        hash.update(message_key(message).as_bytes());
+        let _ = serde_json::to_writer(Sha256Writer(hash), &MessageKeyRef(message));
         hash.update(b"\n");
     }
 }
@@ -305,45 +412,76 @@ pub struct PlanInput<'a> {
     pub send_group: Option<&'a str>,
 }
 
+struct McpServerRef<'a>(&'a Value);
+
+impl Serialize for McpServerRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Value::Object(map) = self.0 else {
+            return self.0.serialize(serializer);
+        };
+        let mut out = serializer.serialize_map(None)?;
+        for (k, v) in map {
+            if k != "authorization_token" {
+                out.serialize_entry(k, v)?;
+            }
+        }
+        out.end()
+    }
+}
+
+struct McpServersRef<'a>(Option<&'a Value>);
+
+impl Serialize for McpServersRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Some(Value::Array(servers)) => {
+                let mut seq = serializer.serialize_seq(Some(servers.len()))?;
+                for server in servers {
+                    seq.serialize_element(&McpServerRef(server))?;
+                }
+                seq.end()
+            }
+            Some(other) => other.serialize(serializer),
+            None => Value::Null.serialize(serializer),
+        }
+    }
+}
+
+struct FingerprintRef<'a> {
+    body: &'a Value,
+    betas: &'a [&'a str],
+    cache_ttls: &'a str,
+}
+
+impl Serialize for FingerprintRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let field = |name: &str| self.body.get(name).unwrap_or(&Value::Null);
+        let mut out = serializer.serialize_map(Some(13))?;
+        out.serialize_entry("model", field("model"))?;
+        out.serialize_entry("system", field("system"))?;
+        out.serialize_entry("tools", field("tools"))?;
+        out.serialize_entry("tool_choice", field("tool_choice"))?;
+        out.serialize_entry("thinking", field("thinking"))?;
+        out.serialize_entry("mcp_servers", &McpServersRef(self.body.get("mcp_servers")))?;
+        out.serialize_entry("context_management", field("context_management"))?;
+        out.serialize_entry("output_config", field("output_config"))?;
+        out.serialize_entry("container_skills", self.body.get("container").and_then(|c| c.get("skills")).unwrap_or(&Value::Null))?;
+        out.serialize_entry("cache_control", field("cache_control"))?;
+        out.serialize_entry("fallbacks", &self.body.get("fallbacks").is_some())?;
+        out.serialize_entry("betas", self.betas)?;
+        out.serialize_entry("cacheTtls", self.cache_ttls)?;
+        out.end()
+    }
+}
+
 /// Hash of every create-only and fixed field, the beta set and the per-layer cache TTLs.
 fn fingerprint(body: &Value, betas: &[String], cache_ttls: &str) -> String {
-    let field = |name: &str| body.get(name).cloned().unwrap_or(Value::Null);
-    let mcp = match body.get("mcp_servers") {
-        Some(Value::Array(servers)) => Value::Array(
-            servers
-                .iter()
-                .map(|server| match server {
-                    Value::Object(map) => {
-                        let mut rest = map.clone();
-                        rest.shift_remove("authorization_token");
-                        Value::Object(rest)
-                    }
-                    other => other.clone(),
-                })
-                .collect(),
-        ),
-        Some(other) => other.clone(),
-        None => Value::Null,
-    };
     let mut names: Vec<&str> = betas.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
-    sha(&json!({
-        "model": field("model"),
-        "system": field("system"),
-        "tools": field("tools"),
-        "tool_choice": field("tool_choice"),
-        "thinking": field("thinking"),
-        "mcp_servers": mcp,
-        "context_management": field("context_management"),
-        "output_config": field("output_config"),
-        "container_skills": body.get("container").and_then(|c| c.get("skills")).cloned().unwrap_or(Value::Null),
-        "cache_control": field("cache_control"),
-        "fallbacks": body.get("fallbacks").is_some(),
-        "betas": names,
-        "cacheTtls": cache_ttls,
-    })
-    .to_string())
+    let mut hash = Sha256::new();
+    let _ = serde_json::to_writer(Sha256Writer(&mut hash), &FingerprintRef { body, betas: &names, cache_ttls });
+    finish_hex(hash)
 }
 
 /// Why a continue is not possible for `messages` (`None` when it is), along with the in-progress SHA-256
@@ -505,21 +643,25 @@ impl Threads {
         };
 
         // Lock-free phase: compute fingerprint, continue check, delta/create wire form, and full prefix hash.
+        let messages: &[Value] = input.body.get("messages").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+        let fixed_breakpoints = input.body.as_object().map_or(0, fixed_breakpoint_count);
+        let over_limit = |sent: &[Value]| fixed_breakpoints + sent.iter().map(count_controls).sum::<usize>() > MAX_BREAKPOINTS;
+        let forced_create = input.directive.is_some_and(|d| d.force == Force::Create);
+        if (prior.is_none() || forced_create) && over_limit(messages) {
+            return Plan::unthreaded(input.betas);
+        }
         let betas = with_beta(input.betas);
         let fingerprint = fingerprint(input.body, &betas, input.cache_ttls);
-        let messages: &[Value] = input.body.get("messages").and_then(Value::as_array).map_or(&[], Vec::as_slice);
         let mut mode = Mode::Create;
         let mut replayed = retry.as_ref().is_some_and(|r| r.replayed);
         let resends = retry.as_ref().map_or(0, |r| r.resends);
-        let (blocker, prefix_state) = if input.directive.is_some_and(|d| d.force == Force::Create) {
+        let (blocker, prefix_state) = if forced_create {
             (Some("forced"), None)
         } else {
             // The attempt after a cut stream is checked like any send: its messages may have been rebuilt (a
             // compaction between the attempts) and no longer extend what the stored response followed.
             continue_blocker(prior.as_ref(), input.account, &fingerprint, messages, input.now)
         };
-        let fixed_breakpoints = input.body.as_object().map_or(0, fixed_breakpoint_count);
-        let over_limit = |sent: &[Value]| fixed_breakpoints + sent.iter().map(count_controls).sum::<usize>() > MAX_BREAKPOINTS;
         let mut form = Form::Create;
         if let (None, Some(state)) = (blocker, prior.as_ref()) {
             let from = state.prefix_count + 1;
@@ -1212,5 +1354,137 @@ mod tests {
         assert_eq!(plan.mode, Mode::None, "first-use plan racing with forget must fall back to unthreaded");
         assert!(plan.session.is_none());
         assert!(!threads.has_scope("scope-first-use"), "forgotten scope must not be resurrected in Threads");
+    }
+
+    #[test]
+    fn streaming_prefix_hash_and_fingerprint_match_legacy_clone_stringify_byte_for_byte() {
+        fn legacy_message_key(message: &Value) -> String {
+            let mut keyed = message.as_object().cloned().unwrap_or_default();
+            if let Some(content) = message.get("content") {
+                keyed.insert("content".into(), blocks_without_breakpoints(content));
+            }
+            Value::Object(keyed).to_string()
+        }
+
+        fn legacy_fingerprint(body: &Value, betas: &[String], cache_ttls: &str) -> String {
+            let field = |name: &str| body.get(name).cloned().unwrap_or(Value::Null);
+            let mcp = match body.get("mcp_servers") {
+                Some(Value::Array(servers)) => Value::Array(
+                    servers
+                        .iter()
+                        .map(|server| match server {
+                            Value::Object(map) => {
+                                let mut rest = map.clone();
+                                rest.shift_remove("authorization_token");
+                                Value::Object(rest)
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                ),
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let mut names: Vec<&str> = betas.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            names.dedup();
+            sha(&json!({
+                "model": field("model"),
+                "system": field("system"),
+                "tools": field("tools"),
+                "tool_choice": field("tool_choice"),
+                "thinking": field("thinking"),
+                "mcp_servers": mcp,
+                "context_management": field("context_management"),
+                "output_config": field("output_config"),
+                "container_skills": body.get("container").and_then(|c| c.get("skills")).cloned().unwrap_or(Value::Null),
+                "cache_control": field("cache_control"),
+                "fallbacks": body.get("fallbacks").is_some(),
+                "betas": names,
+                "cacheTtls": cache_ttls,
+            })
+            .to_string())
+        }
+
+        let messages = vec![
+            json!({"role": "user", "content": "plain string"}),
+            json!({"role": "user", "content": ""}),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.rs"}}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "cache_control": {"type": "ephemeral"},
+                    "content": [
+                        {"type": "text", "text": "result", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUFB"}}
+                    ]
+                }]
+            }),
+            json!({"role": "user"}),
+            json!("non-object"),
+        ];
+
+        let mut legacy_hash = Sha256::new();
+        for m in &messages {
+            legacy_hash.update(legacy_message_key(m).as_bytes());
+            legacy_hash.update(b"\n");
+        }
+        assert_eq!(prefix_hash(&messages, messages.len()), finish_hex(legacy_hash));
+
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "tools": [{"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"p": {"type": "string"}}}}],
+            "tool_choice": {"type": "auto"},
+            "thinking": {"type": "adaptive"},
+            "mcp_servers": [
+                {"name": "s1", "url": "https://example.invalid", "authorization_token": "secret-tok"},
+                "non-object"
+            ],
+            "context_management": {"edits": []},
+            "output_config": {"effort": "high"},
+            "container": {"skills": [{"id": "sk1"}]},
+            "cache_control": {"type": "ephemeral"},
+            "fallbacks": "default",
+            "messages": messages,
+        });
+        let betas = vec!["b2".to_owned(), "b1".to_owned(), "b2".to_owned()];
+        assert_eq!(fingerprint(&body, &betas, "1h|5m"), legacy_fingerprint(&body, &betas, "1h|5m"));
+
+        // Over-limit request on first use must short-circuit without hashing messages.
+        let over_limit_body = json!({
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "s1", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "s2", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "s3", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "s4", "cache_control": {"type": "ephemeral"}},
+            ],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "m1", "cache_control": {"type": "ephemeral"}}]}]
+        });
+        let threads = Arc::new(Threads::default());
+        let h0 = THREADS_HASHED_BYTES.load(Ordering::SeqCst);
+        let plan = threads.plan(PlanInput {
+            scope: "over-limit",
+            provider: "anthropic",
+            account: "acct",
+            body: &over_limit_body,
+            betas: &[],
+            cache_ttls: "",
+            now: 1_000,
+            directive: None,
+            send_group: None,
+        });
+        let h1 = THREADS_HASHED_BYTES.load(Ordering::SeqCst);
+        assert_eq!(plan.mode, Mode::None);
+        assert_eq!(h1 - h0, 0, "over-limit unthreaded create must hash 0 bytes");
     }
 }

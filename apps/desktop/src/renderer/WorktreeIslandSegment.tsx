@@ -22,13 +22,22 @@ import { ProgressSpinner } from './ProgressSpinner';
 import { RendererLruCache } from './renderer-lru-cache';
 import { usePaneKey } from './pane-key-context';
 import { useSurfaceActive } from './surface-activity';
-import { prefetchSessionChanges } from './session-changes-store';
-import { SettingsConfirmDialog } from './settings/capability-controls';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import type { SettingsConfirmation } from './settings/capability-data';
+
+const settingsConfirmDialogModule = deferredModule(() => import('./settings/capability-controls'));
+function LazySettingsConfirmDialog(props: { options: SettingsConfirmation; portal?: boolean; onClose(): void }) {
+  const mod = useDeferredModule(settingsConfirmDialogModule, { retry: true });
+  if (!mod) return null;
+  const Dialog = mod.SettingsConfirmDialog;
+  return <Dialog {...props} />;
+}
 import {
   branchRows,
   invokeWorktree,
   projectFolderBranch,
+  removalFound,
+  removalLossWarning,
   worktreeFailure,
   worktreeFailureText,
 } from './worktree-branch-model';
@@ -190,9 +199,27 @@ function useWorktreeSessionActions({
       }
       onFlash?.({ key: `worktree-merge:${result.commit ?? ''}:${revision}`, text }, sessionId);
     });
-  const remove = (revision: number) =>
+  const remove = (revision: number, confirmedFound?: string) =>
     run(t("Couldn't remove the worktree"), async () => {
-      await invokeWorktree('removeWorktree', [{ expectedRevision: revision }], sessionId);
+      try {
+        await invokeWorktree(
+          'removeWorktree',
+          [{ expectedRevision: revision, ...(confirmedFound ? { confirmedFound } : {}) }],
+          sessionId
+        );
+      } catch (reason) {
+        const failure = worktreeFailure(reason);
+        const found = removalFound(failure);
+        if (failure.details.reason !== 'ignored' || !found) throw reason;
+        // Nothing but these files is in the way: the user decides over them by name.
+        setDialog({
+          title: t('Remove this worktree?'),
+          description: removalLossWarning(failure),
+          confirmLabel: t('Delete anyway'),
+          danger: true,
+          onConfirm: () => remove(revision, found),
+        });
+      }
     });
   const askMerge = (branch: string, mergeInto: string, revision: number) =>
     setDialog({
@@ -217,7 +244,7 @@ function useWorktreeSessionActions({
     dialogShown: Boolean(dialog),
     askMerge,
     askRemove,
-    dialog: dialog && <SettingsConfirmDialog options={dialog} portal onClose={() => setDialog(null)} />,
+    dialog: dialog && <LazySettingsConfirmDialog options={dialog} portal onClose={() => setDialog(null)} />,
   };
 }
 
@@ -352,7 +379,11 @@ export function BranchIslandSegment({
   const offersChanges = !recovery && Boolean(onViewChanges);
   const paneKey = usePaneKey();
   useEffect(() => {
-    if (open && offersChanges) prefetchSessionChanges(sessionId, { paneKey });
+    if (open && offersChanges) {
+      void import('./session-changes-store')
+        .then(({ prefetchSessionChanges }) => prefetchSessionChanges(sessionId, { paneKey }))
+        .catch(() => undefined);
+    }
   }, [open, offersChanges, sessionId, paneKey]);
 
   // Nothing read or cached for the session yet: the segment keeps its room.
@@ -402,7 +433,11 @@ export function BranchIslandSegment({
         label: t('View changes'),
         short: t('View changes'),
         icon: FileDiff,
-        onIntent: () => prefetchSessionChanges(sessionId, { paneKey }),
+        onIntent: () => {
+          void import('./session-changes-store')
+            .then(({ prefetchSessionChanges }) => prefetchSessionChanges(sessionId, { paneKey }))
+            .catch(() => undefined);
+        },
         onSelect: () => {
           close();
           onViewChanges();

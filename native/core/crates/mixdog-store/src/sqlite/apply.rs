@@ -40,9 +40,84 @@ pub(super) fn serde_name<T: serde::Serialize>(v: &T) -> String {
 pub(crate) const AMEND_TARGET_SQL: &str = "SELECT ordinal FROM history INDEXED BY history_iid
      WHERE session = ?1 AND iid = ?2 AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 1";
 
+/// Deferred `sessions` cursor columns accumulated across frames of one session so `frame_tail`
+/// and `write_row` collapse into a single `UPDATE sessions` per transaction.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CursorPatch {
+    pub(super) file_no: i64,
+    pub(super) offset_end: i64,
+    pub(super) ordinal_next: i64,
+    pub(super) history_rev: i64,
+    pub(super) rows: i64,
+    pub(super) visible_rows: i64,
+    pub(super) max_file_no: i64,
+}
+
+impl CursorPatch {
+    pub(super) fn from_frame(frame: &ProjectedFrame) -> Self {
+        let (ordinal, file_no, offset) = pos_params(&frame.pos);
+        let len = frame.frame_len as i64;
+        Self {
+            file_no,
+            offset_end: offset + len,
+            ordinal_next: ordinal + 1,
+            history_rev: frame.history_rev as i64,
+            rows: frame.rows as i64,
+            visible_rows: frame.visible_rows as i64,
+            max_file_no: file_no,
+        }
+    }
+
+    pub(super) fn merge(&mut self, next: Self) {
+        self.file_no = next.file_no;
+        self.offset_end = next.offset_end;
+        self.ordinal_next = next.ordinal_next;
+        self.history_rev = next.history_rev;
+        self.rows = next.rows;
+        self.visible_rows = next.visible_rows;
+        self.max_file_no = self.max_file_no.max(next.max_file_no);
+    }
+
+    /// The session's cursor once these columns are in.
+    pub(super) fn next(&self) -> FramePos {
+        FramePos { ordinal: self.ordinal_next as u64, file_no: self.file_no as u32, offset: self.offset_end as u64 }
+    }
+
+    pub(super) fn flush(&self, tx: &Transaction<'_>, session: &str) -> rusqlite::Result<()> {
+        tx.prepare_cached(
+            "UPDATE sessions SET projected_file_no = ?2, projected_offset = ?3, projected_ordinal = ?4,
+             newest_file_no = max(newest_file_no, ?5), history_rev = ?6, row_count = ?7, visible_count = ?8
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            session,
+            self.file_no,
+            self.offset_end,
+            self.ordinal_next,
+            self.max_file_no,
+            self.history_rev,
+            self.rows,
+            self.visible_rows,
+        ])?;
+        Ok(())
+    }
+}
+
 /// Applies one frame within `budget` rows: `(rows written, frame complete)`. Only a
 /// rewind can be incomplete; it resumes where it stopped (its updates are idempotent).
 pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame, budget: usize, cap: usize) -> rusqlite::Result<(usize, bool)> {
+    apply_frame_hot(tx, session, frame, budget, cap, None, None)
+}
+
+pub(super) fn apply_frame_hot(
+    tx: &Transaction<'_>,
+    session: &str,
+    frame: &ProjectedFrame,
+    budget: usize,
+    cap: usize,
+    deferred_cursor: Option<&mut HashMap<String, CursorPatch>>,
+    mut hot: Option<&mut super::hot::WriterHotState>,
+) -> rusqlite::Result<(usize, bool)> {
     let need = frame.rows();
     if need > budget && need <= cap {
         return Ok((0, false));
@@ -56,37 +131,81 @@ pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &Projected
                 tx.prepare_cached("INSERT OR IGNORE INTO fork_edges (base, child) VALUES (?1, ?2)")?.execute(params![base.session.as_str(), session])?;
                 let end = base.end_ordinal_exclusive as i64;
                 crate::message_index::open_view(tx, session, ordinal, base.session.as_str(), end, end)?;
+                if let Some(h) = hot.as_deref_mut() {
+                    h.has_pending_views = Some(true);
+                    h.drop_stats_and_epoch(session);
+                }
             }
         }
         FrameKind::Item { iid, turn, form, model, visible, prompt, msg, facets, aliases } => {
             if let Some(msg) = msg {
-                crate::message_index::add_item(tx, session, ordinal, (file_no, offset, len), iid, msg)?;
+                if let Some(h) = hot.as_deref_mut() {
+                    let s = h.session_mut(session);
+                    crate::message_index::add_item_cached(tx, session, ordinal, (file_no, offset, len), iid, msg, &mut s.epoch)?;
+                    if let Some((with_incoming, stats)) = s.stats.as_mut() {
+                        crate::message_index::apply_item_to_stats(stats, *with_incoming, msg);
+                    }
+                } else {
+                    crate::message_index::add_item(tx, session, ordinal, (file_no, offset, len), iid, msg)?;
+                }
             }
             if let Some(text) = prompt {
                 write_prompt(tx, session, ordinal, text)?;
             }
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO history (session, ordinal, iid, turn, form, model, visible, file_no,
-                 frame_offset, frame_len, amend_ordinal, superseded_rev, facets, end_form)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11,
-                 coalesce((SELECT end_form FROM turns WHERE session = ?1 AND rid = ?4), 0))",
-            )?
-            .execute(params![
-                session,
-                ordinal,
-                iid,
-                turn,
-                i64::from(*form == Form::Display),
-                model,
-                visible,
-                file_no,
-                offset,
-                len,
-                facets.as_ref().map(|f| serde_json::to_string(f).expect("facets are plain data"))
-            ])?;
+            let known_end_form = match turn.as_deref() {
+                None => Some(0i64),
+                Some(t) => {
+                    hot.as_deref().and_then(|h| h.session(session)).and_then(|s| s.turn_end_form.as_ref()).filter(|(rid, _)| rid == t).map(|(_, ef)| *ef)
+                }
+            };
+            let facets_json = facets.as_ref().map(|f| serde_json::to_string(f).expect("facets are plain data"));
+            if let Some(ef) = known_end_form {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO history (session, ordinal, iid, turn, form, model, visible, file_no,
+                     frame_offset, frame_len, amend_ordinal, superseded_rev, facets, end_form)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11, ?12)",
+                )?
+                .execute(params![
+                    session,
+                    ordinal,
+                    iid,
+                    turn,
+                    i64::from(*form == Form::Display),
+                    model,
+                    visible,
+                    file_no,
+                    offset,
+                    len,
+                    facets_json,
+                    ef
+                ])?;
+            } else {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO history (session, ordinal, iid, turn, form, model, visible, file_no,
+                     frame_offset, frame_len, amend_ordinal, superseded_rev, facets, end_form)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11,
+                     coalesce((SELECT end_form FROM turns WHERE session = ?1 AND rid = ?4), 0))",
+                )?
+                .execute(params![
+                    session,
+                    ordinal,
+                    iid,
+                    turn,
+                    i64::from(*form == Form::Display),
+                    model,
+                    visible,
+                    file_no,
+                    offset,
+                    len,
+                    facets_json
+                ])?;
+            }
             write_aliases(tx, session, aliases, ordinal)?;
         }
         FrameKind::Amend { iid, msg, aliases } => {
+            if let Some(h) = hot.as_deref_mut() {
+                h.drop_stats_and_epoch(session);
+            }
             if let Some(msg) = msg {
                 crate::message_index::amend(tx, session, iid, ordinal, (file_no, offset, len), msg)?;
             }
@@ -102,6 +221,10 @@ pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &Projected
             }
         }
         FrameKind::Rewind { to_ordinal } => {
+            if let Some(h) = hot.as_deref_mut() {
+                h.has_pending_views = Some(true);
+                h.drop_stats_and_epoch(session);
+            }
             let (rewound, complete) = apply_rewind(tx, session, *to_ordinal as i64, ordinal, budget)?;
             if !complete {
                 return Ok((rewound, false));
@@ -109,6 +232,9 @@ pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &Projected
             used = rewound;
         }
         FrameKind::Compacted { rows, dropped, .. } => {
+            if let Some(h) = hot.as_deref_mut() {
+                h.drop_stats_and_epoch(session);
+            }
             write_compaction_row(tx, session, frame)?;
             if let Some(dropped) = dropped {
                 let mut put = tx.prepare_cached("INSERT OR IGNORE INTO compaction_dropped (session, kind, id, ordinal) VALUES (?1, ?2, ?3, ?4)")?;
@@ -124,11 +250,15 @@ pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &Projected
         }
         FrameKind::Run { rid, phase, end } => match phase {
             RunPhase::Started => {
+                let ef = i64::from(*end == Some(TurnEndForm::Display));
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO turns (session, rid, started_ordinal, end_ordinal, phase, superseded_rev, end_form)
                      VALUES (?1, ?2, ?3, NULL, 'started', NULL, ?4)",
                 )?
-                .execute(params![session, rid, ordinal, i64::from(*end == Some(TurnEndForm::Display))])?;
+                .execute(params![session, rid, ordinal, ef])?;
+                if let Some(h) = hot.as_deref_mut() {
+                    h.session_mut(session).turn_end_form = Some((rid.clone(), ef));
+                }
                 // The turn's input row is written before this frame: it holds the turn's form too.
                 if *end == Some(TurnEndForm::Display) {
                     tx.prepare_cached("UPDATE history INDEXED BY history_turn SET end_form = 1 WHERE session = ?1 AND turn = ?2 AND model = 1")?
@@ -175,12 +305,21 @@ pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &Projected
         }
         FrameKind::Other => {}
     }
-    frame_tail(tx, session, frame)?;
+    frame_tail_with_cursor(tx, session, frame, deferred_cursor)?;
     Ok((used, true))
 }
 
 /// What every frame ends with, once its own rows are in: its op, its receipt, and the session's cursor past it.
 pub(super) fn frame_tail(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame) -> rusqlite::Result<()> {
+    frame_tail_with_cursor(tx, session, frame, None)
+}
+
+fn frame_tail_with_cursor(
+    tx: &Transaction<'_>,
+    session: &str,
+    frame: &ProjectedFrame,
+    deferred_cursor: Option<&mut HashMap<String, CursorPatch>>,
+) -> rusqlite::Result<()> {
     let (ordinal, file_no, offset) = pos_params(&frame.pos);
     let len = frame.frame_len as i64;
     if let Some(op) = &frame.op {
@@ -200,13 +339,12 @@ pub(super) fn frame_tail(tx: &Transaction<'_>, session: &str, frame: &ProjectedF
             receipt.answer.to_string()
         ])?;
     }
-    tx.prepare_cached(
-        "UPDATE sessions SET projected_file_no = ?2, projected_offset = ?3, projected_ordinal = ?4,
-         newest_file_no = max(newest_file_no, ?2), history_rev = ?5, row_count = ?6, visible_count = ?7
-         WHERE id = ?1",
-    )?
-    .execute(params![session, file_no, offset + len, ordinal + 1, frame.history_rev as i64, frame.rows as i64, frame.visible_rows as i64])?;
-    Ok(())
+    let patch = CursorPatch::from_frame(frame);
+    if let Some(map) = deferred_cursor {
+        map.entry(session.to_owned()).and_modify(|cur| cur.merge(patch)).or_insert(patch);
+        return Ok(());
+    }
+    patch.flush(tx, session)
 }
 
 /// One frame within what is left of `budget`, from the `done` parts of it already in: `(parts in now, frame complete)`.

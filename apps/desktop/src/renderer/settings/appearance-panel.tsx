@@ -365,6 +365,7 @@ export function FontsGroup() {
         <ActionButton
           onClick={() => {
             resetFontSettings();
+            setChatTextSize('default');
           }}
         >
           {t('Reset to defaults')}

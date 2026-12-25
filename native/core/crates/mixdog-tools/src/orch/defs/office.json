@@ -140,7 +140,7 @@
       },
       "output": {
         "type": "string",
-        "description": "Output copy; render: optional PDF path (else previews stay in session data dir)."
+        "description": "Output copy (an existing file needs overwrite:true); render: optional PDF path (else previews stay in session data dir)."
       },
       "target": {
         "type": "string",
@@ -314,7 +314,7 @@
       },
       "overwrite": {
         "type": "boolean",
-        "description": "create: replace an existing target."
+        "description": "create/author: replace an existing target. open/batch/save: replace an existing output. Without it an existing file is refused; the old one is kept until the call succeeds."
       },
       "maxChars": {
         "type": "integer",

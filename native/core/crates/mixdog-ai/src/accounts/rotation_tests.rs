@@ -1118,3 +1118,58 @@ async fn quota_exhaustion_info_carries_earliest_reset_time_and_scope() {
         })
     );
 }
+
+/// A refusal of one model that names no limit covers the models on that model's own meter, whatever the age of the
+/// reading that names the meter: the numbers of a reading grow old, what a meter covers does not.
+#[tokio::test]
+async fn a_models_limit_does_not_grow_to_the_whole_account_as_its_reading_ages() {
+    const AGY: &str = "acp-antigravity";
+    mixdog_rt::testing::tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let pace = clock();
+    let now = pace.now_ms() as i64;
+    let s = store(&dir).with_clock(pace.clone());
+    s.register(AGY, ID_A, "A", false).await.unwrap();
+    let sign_in = serde_json::json!({ "access_token": "tok", "refresh_token": "ref", "email": "a@example.test", "expires_at": now + 86_400_000 });
+    s.credential_file(AGY, ID_A).unwrap().save(&sign_in).await.unwrap();
+    let stamp = s.quota_credential(AGY, ID_A).await.expect("signed in");
+    let window = |label: &str, models: &[&str], used: f64| QuotaWindowInput {
+        label: label.into(),
+        used_pct: Some(used),
+        reset_at: Some(now + 5 * 3_600_000),
+        models: Some(models.iter().map(|m| (*m).to_owned()).collect()),
+        credential: Some(stamp.clone()),
+        ..QuotaWindowInput::default()
+    };
+    s.record_usage(AGY, ID_A, vec![window("5H", &["gemini"], 100.0), window("5H Claude/GPT", &["claude", "gpt"], 10.0)]).await.unwrap();
+    let refused = BlockOptions { quota: true, server_scheduled: true, reset: true, ..BlockOptions::default() };
+    s.block(AGY, ID_A, now + 5 * 3_600_000, "gemini-3-pro", refused).await.unwrap();
+
+    let rotation = AccountRotation::new(s, Arc::new(NoProbe), pace.clone());
+    let of = |model: &str| SendContext { model: model.into(), ..ctx() };
+    for age in [0, 61 * 60_000] {
+        pace.now.store((now + age) as u64, std::sync::atomic::Ordering::SeqCst);
+        let script = Script::new(vec![(ID_A, vec![Ok("answer")])]);
+        assert_eq!(rotation.pool_send(AGY, &of("claude-opus-4-6"), &script).await.expect("the other family serves"), "answer@11/11", "{age}");
+        assert_ne!(rotation.quota_eligibility(AGY, &of("claude-opus-4-6")).await, Some(false), "{age}");
+        assert_eq!(rotation.quota_eligibility(AGY, &of("gemini-3-flash")).await, Some(false), "{age}: the refused family stays held");
+        let spent = Script::new(vec![]);
+        assert!(rotation.pool_send(AGY, &of("gemini-3-pro"), &spent).await.unwrap_err().quota_exhausted.is_some(), "{age}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_past_i64_max_does_not_overflow_rotation_cooldown() {
+    mixdog_rt::testing::tokens();
+    let dir = tempfile::tempdir().unwrap();
+    let pace = clock();
+    let now = pace.now_ms() as i64;
+    let (rotation, s) = rotation(&dir, pace).await;
+    let mut huge = refusal(ErrorKind::QuotaExhausted, 429);
+    huge.error.retry_after = Some(std::time::Duration::from_millis(u64::MAX));
+    let script = Script::new(vec![(ID_A, vec![Err(huge)]), (ID_B, vec![Ok("ok")])]);
+    let got = rotation.pool_send(PROVIDER, &ctx(), &script).await.unwrap();
+    assert_eq!(got, "ok@22/22");
+    let a = s.pool(PROVIDER).await.unwrap().account(ID_A).unwrap().clone();
+    assert_eq!(a.blocks()[0].blocked_until, now + MAX_BLOCK_MS, "overflowed or uncapped cooldown");
+}

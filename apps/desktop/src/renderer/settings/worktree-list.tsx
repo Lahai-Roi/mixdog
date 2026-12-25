@@ -4,7 +4,11 @@
 import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-import type { DesktopManagedWorktreeRow, DesktopWorktreeSettings } from '../../shared/contract';
+import type {
+  DesktopDeleteWorktreeInput,
+  DesktopManagedWorktreeRow,
+  DesktopWorktreeSettings,
+} from '../../shared/contract';
 import { confirmAction } from '../app-confirm';
 import { ErrorNotice } from '../ErrorNotice';
 import { createGitRefreshScheduler } from '../git-refresh-scheduler';
@@ -15,6 +19,8 @@ import {
   formatByteSize,
   invokeWorktree,
   pruneReportText,
+  removalFound,
+  removalLossWarning,
   worktreeFailure,
   worktreeFailureText,
 } from '../worktree-branch-model';
@@ -233,24 +239,35 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
       ) {
         return null;
       }
-      let deleted: DeletedWorktree;
-      try {
-        deleted = await invokeWorktree<DeletedWorktree>('deleteWorktree', [{ entryId: row.id }]);
-      } catch (reason) {
-        const failure = worktreeFailure(reason);
-        if (failure.code !== 'WORKTREE_DIRTY' && failure.code !== 'WORKTREE_UNMERGED') throw reason;
+      // Each yes covers what its refusal found: anything that came later is refused and asked about again.
+      let input: DesktopDeleteWorktreeInput = { entryId: row.id };
+      for (;;) {
+        let refusal: unknown;
+        try {
+          return deletedWorktreeMessage(await invokeWorktree<DeletedWorktree>('deleteWorktree', [input]), name);
+        } catch (reason) {
+          refusal = reason;
+        }
+        const failure = worktreeFailure(refusal);
+        if (failure.code !== 'WORKTREE_DIRTY' && failure.code !== 'WORKTREE_UNMERGED') throw refusal;
         if (signal.aborted) return null;
+        const alsoLost = removalLossWarning(failure);
+        const work = t(
+          'Delete anyway?\n{{branch}} has uncommitted or unmerged work. Uncommitted changes are lost. A branch created by the app is deleted once git considers it merged, and its commits stay reachable; any other branch is kept.',
+          { branch: name }
+        );
+        const onlyIgnored = failure.details.reason === 'ignored';
         const forced = await confirmAction(
-          t(
-            'Delete anyway?\n{{branch}} has uncommitted or unmerged work. Uncommitted changes are lost. A branch created by the app is deleted once git considers it merged, and its commits stay reachable; any other branch is kept.',
-            { branch: name }
-          ),
+          alsoLost
+            ? `${onlyIgnored ? t('Delete worktree {{branch}}?\nIts folder is deleted.', { branch: name }) : work}\n\n${alsoLost}`
+            : work,
           { danger: true, confirmLabel: t('Delete anyway'), key: `worktree-force-delete:${row.id}`, signal }
         );
         if (!forced || signal.aborted) return null;
-        deleted = await invokeWorktree<DeletedWorktree>('deleteWorktree', [{ entryId: row.id, force: true }]);
+        const found = removalFound(failure);
+        // A core from before `found` knows only the plain force.
+        input = { entryId: row.id, ...(found ? { confirmedFound: found } : { force: true }) };
       }
-      return deletedWorktreeMessage(deleted, name);
     });
 
   const projects = [...new Set((rows ?? []).map((row) => row.projectPath))];

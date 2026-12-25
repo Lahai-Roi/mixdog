@@ -1,6 +1,6 @@
 //! The actions between the request loop and the application code, against the replaying fake dispatch object and the
 //! scripted platform: detect, the live and background one-shot paths, the batch transaction (Word's undo record, the
-//! refusal of a batch that changed nothing, the undo of a failed one), the Excel checkpoint restore, the render wait, the
+//! refusal of a batch that changed nothing, the undo of a failed one), the report of a workbook not put back, the render wait, the
 //! session actions of an owned background Word session, and the DPI repair on the bytes of a package.
 //!
 //! The call logs are written by hand from `office-com-host.ps1` and `office-com-session-host.ps1`; the logs recorded from the
@@ -17,13 +17,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use mixdog_fsio::Unlaned;
+use mixdog_office_com::Ownership;
 use mixdog_office_com::actions::Actions;
 use mixdog_office_com::actions::OneShotEntry;
 use mixdog_office_com::actions::document::render_document;
-use mixdog_office_com::actions::document::restore_excel_checkpoint;
 use mixdog_office_com::actions::dpi::repair_excel_page_setup_dpi;
 use mixdog_office_com::actions::preview::PASSWORD_PROTECTED;
 use mixdog_office_com::actions::preview::assert_preview_not_encrypted;
+use mixdog_office_com::actions::preview::validate_native_document;
 use mixdog_office_com::actions::session_actions::invoke_session_action;
 use mixdog_office_com::com::Error;
 use mixdog_office_com::com::Obj;
@@ -36,14 +37,18 @@ use mixdog_office_com::format::FormatReader;
 use mixdog_office_com::host::Emitter;
 use mixdog_office_com::host::OneShotHandler;
 use mixdog_office_com::office::Env;
+use mixdog_office_com::office::NEEDS_PASSWORD;
 use mixdog_office_com::office::ScriptedApplications;
 use mixdog_office_com::platform::FakePlatform;
 use mixdog_office_com::platform::FakeWindow;
+use mixdog_office_com::platform::Platform;
 use mixdog_office_com::ps::ObjectKind;
 use mixdog_office_com::ps::Value;
 use mixdog_office_com::ps::convert;
+use mixdog_office_com::ps::fingerprint::text_sha256;
 use mixdog_office_com::ps::json::emit_json;
 use mixdog_office_com::ps::payload;
+use mixdog_office_com::state::Mode;
 use mixdog_office_com::state::SessionState;
 use mixdog_office_com::state::open_session_state;
 use serde_json::Value as Json;
@@ -78,10 +83,6 @@ fn empty() -> Json {
     json!({"t": "empty"})
 }
 
-fn missing() -> Json {
-    json!({"t": "missing"})
-}
-
 #[derive(Default)]
 struct Log {
     lines: Vec<Json>,
@@ -97,16 +98,24 @@ impl Log {
         self.push(json!({"obj": id, "kind": "get", "member": member, "flags": 2, "args": [], "result": result}));
     }
 
-    fn get_with(&mut self, id: u64, member: &str, args: Vec<Json>, result: Json) {
-        self.push(json!({"obj": id, "kind": "get", "member": member, "flags": 3, "args": args, "result": result}));
-    }
-
     fn call(&mut self, id: u64, member: &str, args: Vec<Json>, result: Json) {
         self.push(json!({"obj": id, "kind": "call", "member": member, "flags": 3, "args": args, "result": result}));
     }
 
     fn put(&mut self, id: u64, member: &str, value: Json) {
         self.push(json!({"obj": id, "kind": "put", "member": member, "flags": 4, "args": [], "value": value, "result": empty()}));
+    }
+
+    fn failure(message: &str) -> Json {
+        json!({"hresult": -2_146_827_284, "inner_hresult": -2_146_827_284, "message": message, "inner_message": message, "unknown_member": false})
+    }
+
+    fn call_error(&mut self, id: u64, member: &str, args: Vec<Json>, message: &str) {
+        self.push(json!({"obj": id, "kind": "call", "member": member, "flags": 3, "args": args, "error": Self::failure(message)}));
+    }
+
+    fn get_error(&mut self, id: u64, member: &str, message: &str) {
+        self.push(json!({"obj": id, "kind": "get", "member": member, "flags": 2, "args": [], "error": Self::failure(message)}));
     }
 
     fn end_of_enumeration(&mut self, id: u64) {
@@ -149,22 +158,17 @@ impl FormatReader for Reader {
     }
 }
 
-/// An editor whose operations are named for what they answer: `ok` changes the document, `same` changes nothing, `boom` fails
-/// and `none` answers nothing structured.
+/// An editor whose operations are named for what they answer: `ok` changes the document, `same` changes nothing, `boom` fails,
+/// `look` fails after a read and `half` after a call, and `none` answers nothing structured.
 struct Editor;
 
 impl FormatEditor for Editor {
-    fn apply_operation(
-        &self,
-        _context: &mut EditContext<'_>,
-        _document: &Obj,
-        op: &Value,
-        _live: bool,
-        _allow_ui_activation: bool,
-    ) -> ComResult<Option<Value>> {
+    fn apply_operation(&self, _context: &mut EditContext<'_>, document: &Obj, op: &Value, _live: bool, _allow_ui_activation: bool) -> ComResult<Option<Value>> {
         let name = convert::to_ps_string(&payload::property(op, "op"));
         match name.as_str() {
             "boom" => Err(Error::host("boom")),
+            "look" => document.get("Name").and_then(|_| Err(Error::host("look"))),
+            "half" => document.call("Copy", &[]).and_then(|_| Err(Error::host("half"))),
             "none" => Ok(None),
             "same" | "replace_text" => Ok(Some(Value::object(ObjectKind::Ordered, vec![("op", Value::String(name.clone())), ("changed", Value::Bool(false))]))),
             _ => Ok(Some(Value::object(ObjectKind::Ordered, vec![("op", Value::String(name.clone())), ("changed", Value::Bool(true))]))),
@@ -172,7 +176,7 @@ impl FormatEditor for Editor {
     }
 
     fn operation_names(&self) -> &'static [&'static str] {
-        &["ok", "same", "boom", "none", "replace_text"]
+        &["ok", "same", "boom", "look", "half", "none", "replace_text"]
     }
 }
 
@@ -275,41 +279,115 @@ fn actions<'a>(platform: &'a FakePlatform, apps: &'a ScriptedApplications, drive
     Actions { env: Env { platform, applications: apps }, proof: &Unlaned, drivers }
 }
 
-#[test]
-fn a_workbook_is_restored_from_its_checkpoint_sheet_by_sheet_with_alerts_put_back() {
+/// A failed live batch on the workbook at `path` (object 3 of application 1): how the batch answers, and whether its checkpoint is
+/// still there. `after` goes on where the batch has failed.
+fn failed_live_workbook_batch(name: &str, operations: Json, saved_before: bool, after: impl FnOnce(&mut Log)) -> (String, String, bool) {
+    let dir = scratch(name);
+    let path = dir.join("book.xlsx").to_string_lossy().into_owned();
+    let platform = FakePlatform::new();
+    platform.install("Excel.Application");
+    platform.set_temp_dir(&dir.to_string_lossy());
+    // The first name of the scripted platform, whose names repeat.
+    let checkpoint = dir.join(format!("mixdog-excel-batch-{}.xlsx", FakePlatform::new().new_guid_n())).to_string_lossy().into_owned();
+    mixdog_fsio::write(&Unlaned, &checkpoint, b"before the batch").expect("the copy Excel saves");
     let mut log = Log::default();
-    // The book is object 3; its application 1; the checkpoint opens as 11.
-    log.get(3, "Application", obj(1));
-    log.get(1, "DisplayAlerts", b(true));
-    log.put(1, "DisplayAlerts", b(false));
-    log.get(1, "Workbooks", obj(10));
-    log.call(10, "Open", vec![s("C:\\cp.xlsx"), null(), b(true)], obj(11));
-    log.get(3, "Worksheets", obj(20));
-    log.next(20, obj(21));
-    log.next(20, obj(22));
-    log.end_of_enumeration(20);
-    log.get(3, "Worksheets", obj(20));
-    log.call(20, "Add", vec![], obj(23));
-    log.put(23, "Name", s("__MixdogRestoref4c30000"));
-    log.call(21, "Delete", vec![], empty());
-    log.call(22, "Delete", vec![], empty());
-    log.get(11, "Worksheets", obj(30));
-    log.next(30, obj(31));
-    log.end_of_enumeration(30);
-    log.get(3, "Worksheets", obj(20));
-    log.get(3, "Worksheets", obj(20));
-    log.get(20, "Count", i4(1));
-    log.get_with(20, "Item", vec![i4(1)], obj(24));
-    log.call(31, "Copy", vec![missing(), obj(24)], empty());
-    log.call(23, "Delete", vec![], empty());
-    log.put(3, "Saved", b(false));
-    log.call(11, "Close", vec![b(false)], empty());
-    log.put(1, "DisplayAlerts", b(true));
+    log.get(1, "Workbooks", obj(2));
+    log.next(2, obj(3));
+    log.end_of_enumeration(2);
+    log.get(3, "FullName", s(&path));
+    log.get(3, "Saved", b(saved_before));
+    log.call(3, "SaveCopyAs", vec![s(&checkpoint)], empty());
+    after(&mut log);
     let fake = log.fake();
-    let (platform, apps) = (FakePlatform::new(), ScriptedApplications::new());
-    let actions = actions(&platform, &apps, word_drivers(&[], &[]));
-    restore_excel_checkpoint(&actions, &fake.object(3), "C:\\cp.xlsx").expect("restored");
+    let apps = ScriptedApplications::new();
+    apps.set_active("Excel.Application", fake.object(1));
+    let editors: [(&str, &dyn FormatEditor); 1] = [("xlsx", &Editor)];
+    let mut handler = OneShotEntry::new(&Unlaned, Box::new(platform), Box::new(apps), word_drivers(&[], &editors));
+    let (mut out, _, _) = emitter();
+    let body = json!({"action": "batch", "format": "xlsx", "path": path, "mode": "live", "operations": operations});
+    let failure = handler.handle(&mut out, &request(body)).unwrap_err();
     fake.finish();
+    let kept = mixdog_fsio::exists(&Unlaned, &checkpoint).unwrap_or(false);
+    let _ = mixdog_fsio::remove_dir_all(&Unlaned, &dir);
+    (failure, checkpoint, kept)
+}
+
+#[test]
+fn a_failed_batch_that_never_touched_the_users_workbook_leaves_its_sheets_alone() {
+    let (failure, _, kept) = failed_live_workbook_batch("workbook-untouched", json!([{"op": "boom"}]), true, |log| log.get(3, "Saved", b(true)));
+    assert!(failure.starts_with("boom failed at apply.rs:") && failure.ends_with(": boom"), "{failure}");
+    assert!(!kept, "the checkpoint is removed");
+    let (failure, _, kept) = failed_live_workbook_batch("workbook-looked-at", json!([{"op": "look"}]), true, |log| {
+        log.get(3, "Name", s("book.xlsx"));
+        log.get(3, "Saved", b(true));
+    });
+    assert!(failure.ends_with(": look") && !kept, "{failure}");
+}
+
+#[test]
+fn a_first_operation_that_failed_halfway_is_taken_back_whatever_saved_says() {
+    let busy = "Call was rejected by callee.";
+    let (failure, _, kept) = failed_live_workbook_batch("workbook-halfway", json!([{"op": "half"}]), true, |log| {
+        log.call(3, "Copy", Vec::new(), empty());
+        log.get_error(3, "Application", busy);
+    });
+    assert!(failure.contains(&format!(": half; the document could not be put back to what it was before this batch: {busy}")), "{failure}");
+    assert!(kept);
+}
+
+#[test]
+fn a_workbook_that_cannot_be_put_back_is_reported_and_its_checkpoint_is_kept() {
+    let busy = "Call was rejected by callee.";
+    for saved_before in [true, false] {
+        // An operation has changed it, whatever `Saved` says now: AutoSave sets it again.
+        let (failure, checkpoint, kept) = failed_live_workbook_batch("workbook-stuck", json!([{"op": "ok"}, {"op": "boom"}]), saved_before, |log| {
+            log.get_error(3, "Application", busy);
+        });
+        assert!(failure.starts_with("boom failed at apply.rs:"), "{failure}");
+        assert!(failure.contains(&format!("; the document could not be put back to what it was before this batch: {busy}")), "{failure}");
+        assert!(failure.ends_with(&format!("; a copy from before it is kept at {checkpoint}")), "{failure}");
+        assert!(kept);
+    }
+}
+
+#[test]
+fn a_session_reports_a_workbook_it_could_not_put_back_and_keeps_its_checkpoint() {
+    let busy = "Call was rejected by callee.";
+    for (name, owned) in [("workbook-reopen", true), ("workbook-restore", false)] {
+        let (mut world, path) = word_world(name);
+        let mut log = Log::default();
+        word_background_open(&mut log, &path);
+        let (mut state, _opened) = world.word_session(&log, &path);
+        // The session goes on as one of a workbook: the host's own in the background, or the one in the user's Excel. No editor is
+        // registered, so its batch fails at the first operation.
+        state.format = "xlsx".to_owned();
+        if !owned {
+            state.mode = Mode::Attach;
+            state.ownership = Ownership::Attached;
+        }
+        world.platform.set_temp_dir(&world.dir.to_string_lossy());
+        let checkpoint = world.dir.join(format!("mixdog-excel-batch-{}.docx", FakePlatform::new().new_guid_n())).to_string_lossy().into_owned();
+        mixdog_fsio::write(&Unlaned, &checkpoint, b"before the batch").expect("the copy Excel saves");
+        let mut more = Log::default();
+        if !owned {
+            more.get(3, "Saved", b(true));
+        }
+        more.call(3, "SaveCopyAs", vec![s(&checkpoint)], empty());
+        if owned {
+            more.call_error(3, "Close", vec![b(false)], busy);
+        } else {
+            more.get(3, "Saved", b(false));
+            more.get_error(3, "Application", busy);
+        }
+        let fake = more.fake();
+        state.document = Some(fake.object(3));
+        let failure = world.act(&[], &mut state, json!({"action": "batch", "operations": [{"op": "set_cell"}]})).unwrap_err();
+        fake.finish();
+        assert!(failure.starts_with("set_cell failed at apply.rs:"), "{failure}");
+        let expected = format!("; the document could not be put back to what it was before this batch: {busy}; a copy from before it is kept at {checkpoint}");
+        assert!(failure.ends_with(&expected), "{failure}");
+        assert!(mixdog_fsio::exists(&Unlaned, &checkpoint).unwrap_or(false));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -395,6 +473,35 @@ fn an_unknown_session_action_and_the_background_only_actions_are_refused_with_th
 }
 
 #[test]
+fn a_reload_leaves_a_target_another_program_saved() {
+    reload_refused(|path, _| mixdog_fsio::write(&Unlaned, path, b"saved by the user").expect("saved"));
+    // While the staged deck is copied beside the target.
+    reload_refused(|path, platform| {
+        let path = path.to_owned();
+        platform.on_next_guid(move || mixdog_fsio::write(&Unlaned, &path, b"saved by the user").expect("saved"));
+    });
+}
+
+fn reload_refused(another_program: impl FnOnce(&str, &FakePlatform)) {
+    let (mut world, path) = word_world("session-reload-changed");
+    let mut log = Log::default();
+    word_background_open(&mut log, &path);
+    let (mut state, _opened) = world.word_session(&log, &path);
+    // A deck whose document is closed, as it is when the new file takes its place.
+    state.format = "pptx".to_owned();
+    state.document = None;
+    let source = world.dir.join("staged.pptx").to_string_lossy().into_owned();
+    mixdog_fsio::write(&Unlaned, &source, b"staged").expect("a file");
+    another_program(&path, &world.platform);
+    let request = json!({"action": "reload_document", "session": "s1", "source": source, "replaces": text_sha256("document")});
+    let refused = world.act(&[], &mut state, request).unwrap_err();
+    assert!(refused.contains("saved by another program meanwhile"), "{refused}");
+    let read = |path: &str| mixdog_fsio::read(&Unlaned, path).expect("read");
+    assert_eq!((read(&path), read(&source)), (b"saved by the user".to_vec(), b"staged".to_vec()));
+    assert_eq!(mixdog_fsio::read_dir(&Unlaned, &world.dir).expect("dir").count(), 2, "the copy beside the target is gone");
+}
+
+#[test]
 fn post_save_validate_reopens_an_owned_background_word_document_and_reads_it_back() {
     let (mut world, path) = word_world("session-psv");
     let mut log = Log::default();
@@ -466,6 +573,35 @@ fn an_ole_container_with_a_package_extension_is_refused_as_password_protected_an
     assert_eq!(assert_preview_not_encrypted(&actions, &path("plain.xlsx")), Ok(()));
     // A legacy extension is not a package: it is not read at all, so a file that does not exist passes.
     assert_eq!(assert_preview_not_encrypted(&actions, &path("absent.doc")), Ok(()));
+}
+
+#[test]
+fn no_hidden_application_is_started_for_a_document_that_asks_for_a_password() {
+    let dir = scratch("password-one-shot");
+    let path = dir.join("locked.docx").to_string_lossy().into_owned();
+    mixdog_fsio::write(&Unlaned, &path, [0xD0_u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]).expect("write");
+    let mut handler = one_shot(word_drivers(&[], &[]), None);
+    let (mut out, _, _) = emitter();
+    let refused = handler.handle(&mut out, &request(json!({"action": "snapshot", "format": "docx", "path": path}))).unwrap_err();
+    assert_eq!(refused, NEEDS_PASSWORD);
+    let _ = mixdog_fsio::remove_dir_all(&Unlaned, &dir);
+}
+
+#[test]
+fn the_check_in_a_second_application_is_refused_for_a_document_that_asks_for_the_password_to_change_it() {
+    let (platform, apps) = (FakePlatform::new(), ScriptedApplications::new());
+    let actions = actions(&platform, &apps, word_drivers(&[], &[]));
+    let dir = scratch("password-validate");
+    let word = package(&[("word/settings.xml", br#"<w:settings><w:writeProtection w:hashValue="x"/></w:settings>"#)]);
+    let excel = package(&[("xl/workbook.xml", br#"<workbook><fileSharing hashValue="x"/></workbook>"#)]);
+    for (name, bytes, format) in [("reserved.docx", word, "docx"), ("reserved.xlsx", excel, "xlsx")] {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        mixdog_fsio::write(&Unlaned, &path, bytes).expect("write");
+        let (mut out, _, _) = emitter();
+        let answer = validate_native_document(&actions, &mut out, &path, format);
+        assert_eq!(payload::property(&answer, "error"), Value::string(NEEDS_PASSWORD), "{name}");
+    }
+    let _ = mixdog_fsio::remove_dir_all(&Unlaned, &dir);
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -588,6 +724,23 @@ fn a_failed_word_batch_that_changed_something_is_undone_and_named_for_the_failin
     let (mut out, _, _) = emitter();
     let failure = handler.handle(&mut out, &live_batch(&path, json!([{"op": "ok"}, {"op": "boom"}]), json!({}))).unwrap_err();
     assert!(failure.starts_with("boom failed at apply.rs:") && failure.ends_with(": boom"), "{failure}");
+    fake.finish();
+}
+#[test]
+fn a_failed_word_batch_that_word_did_not_undo_says_so() {
+    let path = full_path_in_temp("stuck.docx");
+    let mut log = Log::default();
+    log.find_word_document(&path);
+    word_batch_start(&mut log);
+    log.call(5, "EndCustomRecord", vec![], empty());
+    log.call(3, "Undo", vec![i4(1)], b(false));
+    let fake = log.fake();
+    let editors: [(&str, &dyn FormatEditor); 1] = [("docx", &Editor)];
+    let mut handler = one_shot(word_drivers(&[], &editors), Some(fake.object(1)));
+    let (mut out, _, _) = emitter();
+    let failure = handler.handle(&mut out, &live_batch(&path, json!([{"op": "ok"}, {"op": "boom"}]), json!({}))).unwrap_err();
+    let expected = ": boom; the document could not be put back to what it was before this batch: Word undid nothing";
+    assert!(failure.starts_with("boom failed at apply.rs:") && failure.ends_with(expected), "{failure}");
     fake.finish();
 }
 #[test]

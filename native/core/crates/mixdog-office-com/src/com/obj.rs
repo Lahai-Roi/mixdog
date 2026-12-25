@@ -11,6 +11,7 @@
 //! method or a parameterized property (`Item(n)`, `Cells.Item(r, c)`) goes out with both method and property-get set,
 //! which both kinds of member accept.
 
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -40,6 +41,16 @@ pub const PUT_REF_FLAGS: u32 = DISPATCH_PROPERTYPUTREF;
 
 /// The type name PowerShell prints for a COM object in "Method invocation failed because [...]".
 const COM_TYPE_NAME: &str = "System.__ComObject";
+
+thread_local! {
+    static CHANGES_SENT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many accesses that may change a document this thread has made: every method call and property set, refused ones too, as Office may
+/// have done a part of what it refuses. A property read changes nothing.
+pub fn changes_sent() -> u64 {
+    CHANGES_SENT.get()
+}
 
 /// A COM object. Cloning the handle shares the object; the object is released when the last handle is dropped.
 #[derive(Clone)]
@@ -73,6 +84,9 @@ impl Obj {
         named: &[(&str, Value)],
         value: Option<&Value>,
     ) -> std::result::Result<Value, super::ComError> {
+        if matches!(kind, Kind::Put | Kind::PutRef | Kind::Call) {
+            CHANGES_SENT.set(CHANGES_SENT.get() + 1);
+        }
         self.inner.invoke(&Call { member, kind, flags, args, named, value })
     }
 

@@ -1,5 +1,8 @@
 import type { DesktopBootContext } from '../shared/contract';
 
+/** Upper bound on how long a non-phone boot cover waits for optional chrome to settle. */
+export const DESKTOP_BOOT_COVER_MAX_MS = 4_000;
+
 /** The desktop updater's state is no prerequisite: its rail slot fills in when it answers. */
 export function desktopBootPrerequisitesReady({
   snapshotHydrated,
@@ -34,6 +37,8 @@ interface BootSurfaceBarrierSnapshot {
 interface BootSurfaceBarrier {
   subscribe(listener: () => void): () => void;
   getSnapshot(): BootSurfaceBarrierSnapshot;
+  /** True while any unpainted surface is pending or still queued in the microtask registration batch. */
+  hasPending(): boolean;
   seal(): void;
   dispose(): void;
 }
@@ -138,6 +143,15 @@ export function createBootSurfaceBarrier(): BootSurfaceBarrier {
       return () => state.listeners.delete(listener);
     },
     getSnapshot: () => state.snapshot,
+    hasPending() {
+      if (state.sealed) return false;
+      if (state.pending.size > 0) return true;
+      for (const id of queuedBarrierRegistrations) {
+        const metric = surfaceMetrics.get(id);
+        if (metric && !metric.stages.has('paint')) return true;
+      }
+      return false;
+    },
     seal,
     dispose() {
       seal();
@@ -211,7 +225,7 @@ export function markBootStage(stage: string, details = ''): boolean {
   return true;
 }
 
-export function beginBootSurface(surface: string, rawKey: string): string {
+function ensureBootSurface(surface: string, rawKey: string, sync: boolean): string {
   const cleanSurface = cleanToken(surface);
   const key = hashKey(rawKey || cleanSurface);
   const id = `${cleanSurface}:${key}`;
@@ -219,13 +233,24 @@ export function beginBootSurface(surface: string, rawKey: string): string {
   if (existing) {
     surfaceMetrics.delete(id);
     surfaceMetrics.set(id, existing);
-    if (!existing.stages.has('ready')) queueBarrierRegistration(id);
+    if (!existing.stages.has('ready')) {
+      if (sync) {
+        const painted = existing.stages.has('paint');
+        for (const barrier of activeSurfaceBarriers) registerBarrierSurface(barrier, id, painted);
+      } else {
+        queueBarrierRegistration(id);
+      }
+    }
     return id;
   }
   const startedAt = totalMs();
   surfaceMetrics.set(id, { startedAt, stages: new Set(['request']) });
   pruneSurfaceMetrics();
-  queueBarrierRegistration(id);
+  if (sync) {
+    for (const barrier of activeSurfaceBarriers) registerBarrierSurface(barrier, id, false);
+  } else {
+    queueBarrierRegistration(id);
+  }
   append({
     ...contextFields,
     category: 'surface',
@@ -236,6 +261,10 @@ export function beginBootSurface(surface: string, rawKey: string): string {
     durationMs: 0,
   });
   return id;
+}
+
+export function beginBootSurface(surface: string, rawKey: string): string {
+  return ensureBootSurface(surface, rawKey, false);
 }
 
 export function reportBootSurfaceStage(surface: string, rawKey: string, stage: string, details = ''): boolean {
@@ -270,6 +299,32 @@ export function reportBootSurfaceStage(surface: string, rawKey: string, stage: s
 }
 
 const surfaceHolds = new Map<string, number>();
+const barrierHolds = new Map<string, number>();
+
+/** Whether any unsealed boot barrier is still open (before the cover has revealed). */
+export function bootBarrierOpen(): boolean {
+  return activeSurfaceBarriers.size > 0;
+}
+
+/** Holds active boot barriers across a synchronous portal-attach commit without logging a boot surface. */
+export function holdBootBarrier(rawKey: string): () => void {
+  if (activeSurfaceBarriers.size === 0) return () => {};
+  const id = `barrier:${hashKey(rawKey)}`;
+  barrierHolds.set(id, (barrierHolds.get(id) ?? 0) + 1);
+  for (const barrier of activeSurfaceBarriers) registerBarrierSurface(barrier, id, false);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (barrierHolds.get(id) ?? 1) - 1;
+    if (left > 0) {
+      barrierHolds.set(id, left);
+      return;
+    }
+    barrierHolds.delete(id);
+    for (const barrier of activeSurfaceBarriers) resolveBarrierSurface(barrier, id);
+  };
+}
 
 /** Holds a surface whose key can change while it is mounted (the composer's
  *  model controls key on the route, which a restored session only learns
@@ -277,9 +332,12 @@ const surfaceHolds = new Map<string, number>();
  *  left, a surface that never painted stops blocking the boot cover — no
  *  component will ever report it ready. */
 export function holdBootSurface(surface: string, rawKey: string): () => void {
-  const id = beginBootSurface(surface, rawKey);
+  const id = ensureBootSurface(surface, rawKey, true);
   surfaceHolds.set(id, (surfaceHolds.get(id) ?? 0) + 1);
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     const left = (surfaceHolds.get(id) ?? 1) - 1;
     if (left > 0) {
       surfaceHolds.set(id, left);
@@ -310,35 +368,61 @@ export function onFirstConversationPaint(listener: () => void): () => void {
   };
 }
 
-/** Whether the first conversation paint can still come: a conversation surface has begun and is not ready yet. */
+/** Whether the first conversation paint is in flight between its paint and ready frames. */
 export function conversationPaintAwaited(): boolean {
   if (conversationPainted) return false;
   for (const [id, metric] of surfaceMetrics) {
-    if (id.startsWith('conversation:') && !metric.stages.has('ready')) return true;
+    if (id.startsWith('conversation:') && metric.stages.has('paint') && !metric.stages.has('ready')) return true;
   }
   return false;
 }
 
-export function reportBootSurfaceReady(surface: string, rawKey: string, details = ''): void {
+export function reportBootSurfaceReady(surface: string, rawKey: string, details = ''): () => void {
   // Shell gates may have already recorded DOM readiness. That must not suppress
   // the later data-complete paint/ready handshake.
   reportBootSurfaceStage(surface, rawKey, 'dom', details);
+  let cancelled = false;
+  let painted = false;
+  let frame = 0;
+  let timer: number | undefined;
   if (typeof window.requestAnimationFrame === 'function') {
-    window.requestAnimationFrame(() => {
+    frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      if (cancelled) return;
+      painted = true;
       reportBootSurfaceStage(surface, rawKey, 'paint');
-      window.requestAnimationFrame(() => reportBootSurfaceStage(surface, rawKey, 'ready'));
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        reportBootSurfaceStage(surface, rawKey, 'ready');
+      });
     });
   } else {
-    window.setTimeout(() => {
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      if (cancelled) return;
+      painted = true;
       reportBootSurfaceStage(surface, rawKey, 'paint');
       reportBootSurfaceStage(surface, rawKey, 'ready');
     }, 0);
   }
+  return () => {
+    if (painted) return;
+    cancelled = true;
+    if (frame) {
+      window.cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timer = undefined;
+    }
+  };
 }
 
 export function _resetBootMetricsForTest() {
   surfaceMetrics.clear();
   surfaceHolds.clear();
+  barrierHolds.clear();
   conversationPainted = false;
   conversationPaintListeners.clear();
   queuedBarrierRegistrations.clear();

@@ -186,7 +186,9 @@ export function VirtualSessionRows<T extends VirtualRowItem>({
   const renderedRef = useRef(rendered);
   renderedRef.current = rendered;
   const measured = windowed || Boolean(unrevealed?.count);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: items marks a sidebar render; geometry is read, not a trigger
+  const live = useRef({ items, indexById, windowed, origin: geometry.origin, gap: geometry.gap, pitch });
+  live.current = { items, indexById, windowed, origin: geometry.origin, gap: geometry.gap, pitch };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: renderItem marks a sidebar render and pitch re-measures once after a pitch commit; origin is read, not a trigger
   useLayoutEffect(() => {
     if (!measured) return;
     const scroller = scrollerRef.current;
@@ -208,8 +210,10 @@ export function VirtualSessionRows<T extends VirtualRowItem>({
         rows[1] && indexes[1] === indexes[0] + 1
           ? Math.max(0, rows[1].getBoundingClientRect().top - firstRect.bottom)
           : learnedRow.gap;
-      const origin =
-        firstRect.top - scroller.getBoundingClientRect().top + scroller.scrollTop - indexes[0] * (height + gap);
+      // Leading spacer in the committed DOM still holds live.current.pitch until the new pitch commits.
+      const leading =
+        indexes[0] > 0 ? Math.max(0, indexes[0] * live.current.pitch - live.current.gap) + gap : 0;
+      const origin = firstRect.top - scroller.getBoundingClientRect().top + scroller.scrollTop - leading;
       learnedRow.height = height;
       learnedRow.gap = gap;
       setGeometry((current) =>
@@ -227,9 +231,7 @@ export function VirtualSessionRows<T extends VirtualRowItem>({
     };
     scroller.addEventListener(SIDEBAR_MOTION_SETTLED_EVENT, onSettled, { once: true });
     return () => scroller.removeEventListener(SIDEBAR_MOTION_SETTLED_EVENT, onSettled);
-  }, [items, indexById, windowed, measured, scrollerRef]);
-  const live = useRef({ items, indexById, windowed, origin: geometry.origin, pitch });
-  live.current = { items, indexById, windowed, origin: geometry.origin, pitch };
+  }, [items, renderItem, indexById, windowed, measured, scrollerRef, pitch]);
   // Focus tracking and Tab across the window edge. The listeners sit on the
   // list's own container, ahead of the row handlers (the rename input stops
   // its key events from reaching the sidebar).

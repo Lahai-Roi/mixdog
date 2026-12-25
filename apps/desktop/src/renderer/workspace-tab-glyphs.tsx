@@ -5,7 +5,7 @@ import { SessionAttentionGlyph } from './session-status-mark';
 import { t } from './i18n';
 import { ProgressSpinner } from './ProgressSpinner';
 import { isAgentChatSession } from './agent-chat-mode';
-import { AgentChatTabFace } from './agent-chat-header';
+import { LazyAgentChatTabFace as AgentChatTabFace } from './agent-chat-lazy';
 
 export function TabStatusMark({
   tab,

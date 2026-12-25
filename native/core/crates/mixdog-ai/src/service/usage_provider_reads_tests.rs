@@ -760,9 +760,13 @@ fn world_without_muse_creds() -> World {
 }
 
 #[tokio::test]
-async fn a_muse_code_answer_that_is_not_a_valid_payload_reads_as_the_last_good_one_or_nothing() {
+async fn a_muse_code_answer_that_is_not_a_valid_payload_is_a_failed_read_without_a_last_good_one() {
     let world = muse(json!([{ "url": KEY, "body": { "is_subs_active": "yes" } }]));
-    assert_eq!(world.source.provider_snapshot(usage_muse_code::PROVIDER_ID, "default", &mut None).await.unwrap(), None);
+    for when in ["read", "cooling down"] {
+        let error = world.source.provider_snapshot(usage_muse_code::PROVIDER_ID, "default", &mut None).await.unwrap_err();
+        assert_eq!((error.status, error.message.as_str()), (None, "Muse Code usage could not be read"), "{when}");
+    }
+    assert_eq!(requests(&world), 1);
 }
 
 // Cursor
@@ -877,11 +881,13 @@ async fn cursor_reads_the_usage_and_plan_calls_and_reports_a_window_per_lane() {
 }
 
 #[tokio::test]
-async fn a_cursor_plan_call_that_fails_costs_only_the_plan_block_but_a_failed_usage_call_fails_the_read() {
-    let (reading, _) = dashboard((200, period()), (500, Vec::new()));
-    let snapshot = reading.read(&mut None).await.unwrap();
-    assert_eq!(snapshot["plan"]["name"], "");
-    assert_eq!(snapshot["quotaWindows"].as_array().unwrap().len(), 2);
+async fn a_cursor_plan_that_fails_or_cannot_be_read_costs_only_the_plan_block_but_a_failed_usage_call_fails_the_read() {
+    for plan in [(500, Vec::new()), (200, vec![0x0a, 0x09, 0x08]), (200, b"{half".to_vec())] {
+        let (reading, _) = dashboard((200, period()), plan.clone());
+        let snapshot = reading.read(&mut None).await.unwrap_or_else(|error| panic!("{plan:?}: {error}"));
+        assert_eq!(snapshot["plan"]["name"], "", "{plan:?}");
+        assert_eq!(snapshot["quotaWindows"].as_array().unwrap().len(), 2, "{plan:?}");
+    }
 
     let (reading, _) = dashboard((503, Vec::new()), (200, plan_info()));
     let error = reading.read(&mut None).await.unwrap_err();
@@ -895,8 +901,6 @@ async fn a_malformed_cursor_answer_fails_with_the_decoders_own_text() {
         let (reading, _) = dashboard((200, body), (200, plan_info()));
         assert_eq!(reading.read(&mut None).await.unwrap_err().message, text);
     }
-    let (reading, _) = dashboard((200, period()), (200, vec![0x0a, 0x09, 0x08]));
-    assert_eq!(reading.read(&mut None).await.unwrap_err().message, "Truncated Cursor protobuf field", "a plan answer, once received, must decode");
 }
 
 fn normalized(usage: Value, plan: Value) -> Value {

@@ -7,7 +7,7 @@ import {
   isSessionRetentionDays,
   isSessionRetentionSettingKey,
   type SessionRetentionSettingKey,
-} from './contract';
+} from './contract-settings';
 import { type BrowserPermissionPolicy, normalizeBrowserPermissionPolicy } from './browser-permission-policy';
 import {
   type ConversationNotificationSetting,

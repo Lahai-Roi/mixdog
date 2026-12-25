@@ -11,6 +11,10 @@ type Ticker = {
 const tickers = new Set<Ticker>();
 /** The tickers their last tick passed over, their place being out of sight. */
 const owed = new Set<Ticker>();
+const pendingSight = new Set<Ticker>();
+let pendingAllSight = false;
+let sightFrame: ReturnType<typeof requestAnimationFrame> | null = null;
+let watchingSight = false;
 let timer = 0;
 
 /** An ancestor's box where it scrolls its content, null where it does not; `fixed` ends the walk up. */
@@ -41,7 +45,7 @@ function inSight(place: Element, ancestors: Map<Element, Ancestor>): boolean {
   return true;
 }
 
-function tickInSight(due: ReadonlySet<Ticker>): void {
+function tickInSight(due: Iterable<Ticker>): void {
   const now = Date.now();
   const ancestors = new Map<Element, Ancestor>();
   for (const ticker of [...due]) {
@@ -56,15 +60,79 @@ function tickInSight(due: ReadonlySet<Ticker>): void {
   watchSight();
 }
 
+function cancelSightFlush(): void {
+  if (sightFrame !== null) {
+    cancelAnimationFrame(sightFrame);
+    sightFrame = null;
+  }
+  pendingSight.clear();
+  pendingAllSight = false;
+}
+
+function flushSight(): void {
+  sightFrame = null;
+  if (!pendingAllSight && pendingSight.size === 0) return;
+  const due = pendingAllSight ? [...owed] : [...pendingSight].filter((ticker) => owed.has(ticker));
+  pendingSight.clear();
+  pendingAllSight = false;
+  if (due.length > 0) tickInSight(due);
+}
+
+function scheduleSightCooldown(): void {
+  if (sightFrame !== null || owed.size === 0) return;
+  sightFrame = requestAnimationFrame(flushSight);
+}
+
+function onScrollSight(event: Event): void {
+  if (owed.size === 0) return;
+  const target = event.target as (EventTarget & { contains?: (node: Node | null) => boolean }) | null;
+  if (target && typeof target.contains === 'function') {
+    const matched: Ticker[] = [];
+    for (const ticker of owed) {
+      const place = ticker.place?.current;
+      if (!place || target.contains(place)) matched.push(ticker);
+    }
+    if (matched.length === 0) return;
+    if (sightFrame === null) {
+      tickInSight(matched);
+      scheduleSightCooldown();
+      return;
+    }
+    for (const ticker of matched) pendingSight.add(ticker);
+    return;
+  }
+  if (sightFrame === null) {
+    tickInSight(owed);
+    scheduleSightCooldown();
+    return;
+  }
+  pendingAllSight = true;
+}
+
+function onResizeSight(): void {
+  if (owed.size === 0) return;
+  if (sightFrame === null) {
+    tickInSight(owed);
+    scheduleSightCooldown();
+    return;
+  }
+  pendingAllSight = true;
+}
+
 /** Gives the times that came into sight since their last tick the present one, without waiting for the next. */
 export function catchUpClocks(): void {
+  cancelSightFlush();
   if (owed.size > 0) tickInSight(owed);
 }
 
 function watchSight(): void {
-  const change = owed.size > 0 ? 'addEventListener' : 'removeEventListener';
-  document[change]('scroll', catchUpClocks, { capture: true, passive: true });
-  window[change]('resize', catchUpClocks);
+  const shouldWatch = owed.size > 0;
+  if (!shouldWatch) cancelSightFlush();
+  if (shouldWatch === watchingSight) return;
+  watchingSight = shouldWatch;
+  const change = shouldWatch ? 'addEventListener' : 'removeEventListener';
+  document[change]('scroll', onScrollSight, { capture: true, passive: true });
+  window[change]('resize', onResizeSight);
 }
 
 function subscribeSecond(ticker: Ticker): () => void {
@@ -72,6 +140,7 @@ function subscribeSecond(ticker: Ticker): () => void {
   if (!timer) timer = window.setInterval(() => tickInSight(tickers), 1_000);
   return () => {
     tickers.delete(ticker);
+    pendingSight.delete(ticker);
     if (owed.delete(ticker)) watchSight();
     if (tickers.size > 0 || !timer) return;
     window.clearInterval(timer);

@@ -81,10 +81,6 @@ impl ScheduleStore for StateScheduleStore {
         Ok(all)
     }
 
-    async fn mark_fired(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
-        self.edit(name, move |s| s.last_fired_at = Some(at)).await.map(drop)
-    }
-
     async fn set_next_fire(&self, name: &str, at: Option<Ts>) -> Result<(), ScheduleError> {
         self.edit(name, move |s| s.next_fire_at = at).await.map(drop)
     }
@@ -109,8 +105,16 @@ impl ScheduleStore for StateScheduleStore {
         self.edit(name, move |s| s.last_skipped_at = Some(at)).await.map(drop)
     }
 
-    async fn mark_done(&self, name: &str) -> Result<(), ScheduleError> {
-        self.edit(name, rows::done).await.map(drop)
+    async fn claim_one_shot(&self, name: &str, when_at: Ts, started_at: Option<Ts>) -> Result<Option<Schedule>, ScheduleError> {
+        Ok(self.edit(name, move |s| rows::claim_one_shot(s, when_at, started_at).then(|| s.clone())).await?.flatten())
+    }
+
+    async fn settle_one_shot(&self, name: &str, started_at: Ts, at: Ts, ok: bool) -> Result<(), ScheduleError> {
+        self.edit(name, move |s| rows::settle_one_shot(s, started_at, at, ok)).await.map(drop)
+    }
+
+    async fn record_missed(&self, name: &str, at: Ts, count: u32, next: Option<Ts>) -> Result<(), ScheduleError> {
+        self.edit(name, move |s| rows::missed(s, at, count, next)).await.map(drop)
     }
 
     async fn set_deferred(&self, name: &str, until: Option<Ts>) -> Result<(), ScheduleError> {
@@ -231,6 +235,32 @@ mod tests {
         });
         let wins = futures::future::join_all(claims).await.into_iter().filter(|w| *w.as_ref().unwrap()).count();
         assert_eq!(wins, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_claimed_one_shot_stays_finished_over_a_restart_before_its_run_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        let when = Utc::now();
+        let once = |when| Schedule { name: "once".into(), prompt: "p".into(), when_at: Some(when), ..Default::default() };
+        store.upsert(&once(when)).await.unwrap();
+        let claimed = store.claim_one_shot("once", when, Some(when)).await.unwrap().expect("claimed");
+        assert_eq!((claimed.prompt.as_str(), claimed.last_started_at), ("p", Some(when)));
+        drop(store);
+
+        let store = open(dir.path()).await;
+        assert!(store.claim_one_shot("once", when, Some(when)).await.unwrap().is_none());
+        assert!(!rows::armed(&store.get("once").await.unwrap().unwrap()));
+        assert!(store.claim_one_shot("missing", when, None).await.unwrap().is_none());
+
+        let later = when + chrono::Duration::hours(1);
+        store.upsert(&once(later)).await.unwrap();
+        store.settle_one_shot("once", when, Utc::now(), false).await.unwrap();
+        let row = store.get("once").await.unwrap().unwrap();
+        assert!(rows::armed(&row) && row.consecutive_failures == 0, "the save made during the run holds");
+        store.record_missed("once", later, 1, None).await.unwrap();
+        let row = store.get("once").await.unwrap().unwrap();
+        assert_eq!((row.last_missed_at, row.missed_count), (Some(later), 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

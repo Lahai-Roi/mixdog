@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from 'react';
 
 import type { CorePortBridge } from './core-direct/port-connector';
+import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
 import { isRemoteHostRenderer } from './remote-ui-projection';
+
+/** What a phone announces when its link is back, in its order. This window announces the same when its core is back (restarted, or only
+ *  out of reach for a while): its shells and what it missed are gone either way. Never at the first open, which everything reads for. */
+const CORE_BACK_EVENTS = [REMOTE_CONNECTION_READY_EVENT, 'mixdog:remote-reconnected'];
 
 /** The window's own link to its local core, as the first screen needs it: the cover's end belongs to it. `failed`: the first open
  *  ended for good (the client's first-connect ladder gave up) before the link ever opened. */
@@ -46,8 +51,10 @@ function createLocalCoreLinkStore(bridge: unknown): LocalCoreLinkStore {
       if (!bridge) return;
       const follow = (): void => {
         if (connection.status === 'ready') {
+          const back = everOpen && link !== 'open';
           everOpen = true;
           set('open');
+          if (back) for (const name of CORE_BACK_EVENTS) window.dispatchEvent(new window.Event(name));
         } else if (!everOpen && connection.status === 'closed') {
           set('failed', connection.link?.().closed?.message ?? '');
         } else {

@@ -18,6 +18,13 @@ test('an unknown outcome tells the person the Git action may have run', () => {
   assert.doesNotMatch(text, /opOutcomeUnknown/);
 });
 
+test('a Git action the core has no record of may have run: the core records none', () => {
+  const fenced = Object.assign(new Error('nothing changed. Try it again.'), {
+    detail: { kind: 'opNotApplied', opId: 'op-1' },
+  });
+  assert.equal(gitActionFailureText(fenced), gitActionFailureText(unknown()));
+});
+
 test('any other failure keeps its own message', () => {
   assert.equal(gitActionFailureText(new Error('fatal: not a git repository')), 'fatal: not a git repository');
   assert.equal(gitActionFailureText('plain'), 'plain');

@@ -155,7 +155,7 @@ export function useEditorSideChrome({
       ? undefined
       : () => void openEditorFileExternally(projectPath, relPath, accessToken, sessionId, true),
     download: remote
-      ? () => void startProjectFileDownload(sessionId, relPath, undefined, accessToken ? projectPath : undefined)
+      ? () => void startProjectFileDownload(sessionId, projectPath, relPath, { granted: Boolean(accessToken) })
       : undefined,
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: fileChrome is rebuilt every render; the listed primitives are its change signature, so the dock is told only when something it shows changed.

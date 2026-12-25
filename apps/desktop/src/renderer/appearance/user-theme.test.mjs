@@ -65,6 +65,32 @@ test('a {dark, light} theme follows the app setting and repaints when it flips',
   assert.match(sheet(), /--mx-bg-deep: #0f1720;/);
 });
 
+test('a full storage still applies a theme choice until the app closes', async (t) => {
+  const { root, theme, desktopTheme, sheet, window } = await themeDom(t);
+  const proto = window.Storage.prototype;
+  const realSet = proto.setItem;
+  t.after(() => {
+    proto.setItem = realSet;
+  });
+  proto.setItem = () => {
+    throw new Error('QuotaExceededError');
+  };
+  desktopTheme.setDesktopThemePreference('white');
+  assert.equal(root.dataset.mixdogTheme, 'light');
+  assert.equal(desktopTheme.getDesktopThemePreference(), 'white');
+  const result = theme.importUserTheme(PAIR_THEME);
+  assert.equal(theme.getActiveUserThemeId(), result.id);
+  assert.match(sheet(), /--mx-bg-deep: #f6f3ea;/);
+  theme.setActiveUserTheme(null);
+  assert.equal(sheet(), '');
+  // Writes that land end what this window held, which the next tests share.
+  proto.setItem = realSet;
+  theme.removeUserTheme(result.id);
+  assert.deepEqual(JSON.parse(window.localStorage.getItem('mixdog.desktop.user-themes.v1')), []);
+  desktopTheme.setDesktopThemePreference('dark');
+  assert.equal(desktopTheme.getDesktopThemePreference(), 'dark');
+});
+
 test('a single-appearance theme switches the app to its appearance while on, and back when off', async (t) => {
   const { root, theme, sheet } = await themeDom(t);
   const dark = root.dataset.mixdogTheme;

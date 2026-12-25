@@ -513,17 +513,7 @@ pub fn move_entry(root: &Path, rel: &str, target_dir_rel: &str) -> WsResult<()> 
 fn copy_tree(from: &Path, to: &Path) -> WsResult<()> {
     let meta = fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(from)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, to)?;
-        #[cfg(windows)]
-        {
-            if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
-                std::os::windows::fs::symlink_dir(target, to)?;
-            } else {
-                std::os::windows::fs::symlink_file(target, to)?;
-            }
-        }
+        crate::links::copy_link(from, to)?;
     } else if meta.is_dir() {
         fs::create_dir(to)?;
         for entry in fs::read_dir(from)? {
@@ -780,6 +770,26 @@ mod tests {
         assert_eq!(copy_entry(&root, "crlf.txt", "dir").unwrap(), "crlf copy.txt");
         let names: Vec<_> = list_dir(&root, "dir").unwrap().into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["sub", "crlf copy.txt", "crlf.txt"]);
+    }
+
+    /// A junction (what pnpm and npm links make) needs no privilege, so a folder holding some is copied whole, each link
+    /// still leading where it led.
+    #[cfg(windows)]
+    #[test]
+    fn copying_a_folder_copies_its_junctions() {
+        let (_d, root, _fs) = fixture();
+        fs::create_dir_all(root.join("app").join("node_modules")).unwrap();
+        fs::write(root.join("app").join("zz.txt"), "last").unwrap();
+        let link = root.join("app").join("node_modules").join("pkg");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(root.join("dir")).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert_eq!(copy_entry(&root, "app", "").unwrap(), "app copy");
+        let copied = root.join("app copy").join("node_modules").join("pkg");
+        let junction = crate::links::mount_point(&link).unwrap();
+        assert!(junction.is_some());
+        assert_eq!(crate::links::mount_point(&copied).unwrap(), junction, "a junction, not a symlink that would need the privilege");
+        assert_eq!(fs::read_to_string(copied.join("inner.txt")).unwrap(), fs::read_to_string(root.join("dir").join("inner.txt")).unwrap());
+        assert_eq!(fs::read_to_string(root.join("app copy").join("zz.txt")).unwrap(), "last");
     }
 
     /// A batch whose second file fails at any step, and one a copy-on-write disk has no room to undo, leave both files as they were.

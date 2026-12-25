@@ -143,7 +143,8 @@ async fn a_scheduled_compaction_that_changed_nothing_tells_nobody() {
 }
 
 /// An inheritance whose rows were being fitted while its heir took a conversation of its own (the user sent there) writes none
-/// of them: the carry fails with the answer its caller sees, the heir keeps its own conversation alone and loses its copy mark.
+/// of them: the carry fails with the answer its caller sees, the heir keeps its own conversation alone with the image choices
+/// made for it, and loses its copy mark.
 #[tokio::test(start_paused = true)]
 async fn a_carry_into_an_heir_that_took_a_conversation_meanwhile_is_refused() {
     let rig = Rig::new();
@@ -157,7 +158,19 @@ async fn a_carry_into_an_heir_that_took_a_conversation_meanwhile_is_refused() {
     }
     let source = directory.open_handle(&ThreadId::from("sess_source"), &CallContext::internal("test")).await.expect("source");
     let heir = directory.open_handle(&ThreadId::from("sess_heir"), &CallContext::internal("test")).await.expect("heir");
-    let rows = json!([{ "role": "user", "content": "carry me" }, { "role": "assistant", "content": "carried" }]);
+    let rows = json!([
+        { "role": "user", "content": "carry me", "meta": { "transcript": { "messageId": "theirs" } } },
+        { "role": "assistant", "content": "carried" },
+    ]);
+    let choice = |message: &str| {
+        let mut choices = mixdog_core_api::domain::image_overlay::ImageOverlay::default();
+        choices.omit(mixdog_core_api::domain::image_overlay::PartKey { message_id: message.into(), part: 0 });
+        choices
+    };
+    let data_dir = directory.deps().user_cwd.data_dir();
+    for (id, message) in [("sess_source", "theirs"), ("sess_heir", "mine")] {
+        crate::session::image_overlay_store::save(data_dir, id, &choice(message)).expect("saved");
+    }
     let append =
         CoreRequest { method: Method("thread/inheritedRows/append"), params: json!({ "messages": rows }), op: None, ctx: CallContext::internal("test") };
     source.request(append).await.expect("the source's conversation");
@@ -184,6 +197,8 @@ async fn a_carry_into_an_heir_that_took_a_conversation_meanwhile_is_refused() {
     let stored = rig.store.stored_header(&heir.id).expect("heir header");
     assert!(stored.get("inheritedFromSessionId").is_none(), "{stored:?}");
     assert!(stored.get(mixdog_store::offload_sources::INHERITING).is_none(), "the copy mark is taken off: {stored:?}");
+    let kept = crate::session::image_overlay_store::load(data_dir, "sess_heir").expect("the heir's image choices");
+    assert_eq!(kept, choice("mine"), "the refused carry leaves the heir its own image choices");
 }
 
 /// A prune's scan (the stored transcript, every copy's) and its deletes run off the actor: while the engine holds the prune, the

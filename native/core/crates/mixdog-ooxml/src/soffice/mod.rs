@@ -29,6 +29,7 @@ use mixdog_fonts::discovery::{HostEnv, Os};
 use mixdog_fonts::provision::mac_office_font_dir;
 use mixdog_fsio::{OpenOptions, WriteProof};
 use mixdog_js::{JsRegex, js_trim};
+use mixdog_office_base::working_copy::replace_file;
 use serde_json::{Map, Value, json};
 
 pub use self::args::Host;
@@ -245,6 +246,12 @@ fn workbook_formula_counts(zip: &Package) -> (usize, usize) {
         }
     }
     (formulas, missing)
+}
+
+/// Whether the workbook waits to be calculated: it has formulas, and one of them has no value or an edit marked them all stale.
+pub fn awaits_calculation(zip: &Package) -> bool {
+    let (formulas, missing) = workbook_formula_counts(zip);
+    formulas > 0 && (missing > 0 || workbook_calculation(&zip.text("xl/workbook.xml")).full_calc_on_load)
 }
 
 /// The mark an edit leaves says the values are stale. Once they have been calculated it comes off, or every later read pays for a
@@ -590,8 +597,8 @@ impl Soffice {
             Ok(None) => return Ok(unavailable(false, "LibreOffice is unavailable for portable XLSX recalculation.".to_owned())),
             Err(Cancelled) => return Ok(unavailable(true, "Portable XLSX recalculation was cancelled".to_owned())),
         };
-        let handed = if stale || force { without_formula_cache(source)? } else { source };
-        let recalculated = match self.convert_workbook(proof, &program, path, &handed, cancel)? {
+        let stripped = if stale || force { Some(without_formula_cache(source.clone())?) } else { None };
+        let recalculated = match self.convert_workbook(proof, &program, path, stripped.as_deref().unwrap_or(&source), cancel)? {
             Ok(done) => done,
             Err(reason) => return Ok(unavailable(true, reason)),
         };
@@ -600,7 +607,11 @@ impl Soffice {
         // told apart.
         let errors = workbook_formula_errors(&produced);
         let bytes = with_computed_values(&mut zip, &produced)?;
-        mixdog_fsio::write(proof, path, &bytes).map_err(|error| read_error(&error, path))?;
+        // The conversion takes seconds: what somebody saved into the workbook meanwhile is not written over.
+        if mixdog_fsio::read(proof, path).map_err(|error| read_error(&error, path))? != source {
+            return Ok(unavailable(true, "The workbook was changed by another program while it was calculated; try again.".to_owned()));
+        }
+        replace_file(proof, path, &bytes).map_err(|error| read_error(&error, path))?;
         let mut report = Map::new();
         report.insert("needed".to_owned(), Value::Bool(true));
         report.insert("available".to_owned(), Value::Bool(true));
@@ -736,26 +747,45 @@ impl Soffice {
     }
 
     /// `renderPortableOoxml(path, output, { signal })`: renders the document to a PDF (or its first page to a PNG) at `output`.
+    /// LibreOffice names what it writes after the document, so it writes into a scratch folder: in the folder of `output` that name
+    /// may be another file's.
     pub fn render<P: WriteProof>(&self, proof: &P, path: &Path, output: &Path, format: RenderFormat, cancel: Option<&AtomicBool>) -> Result<PathBuf, String> {
         let program = match self.program(proof, cancel) {
             Ok(Some(program)) => program,
             Ok(None) => return Err("Portable Office rendering requires LibreOffice; install LibreOffice or open the document in background mode to render through Microsoft Office".to_owned()),
             Err(Cancelled) => return Err("Office rendering was cancelled".to_owned()),
         };
-        let output_dir = output.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let scratch = make_temp_dir(proof, &self.host.temp_dir, "mixdog-office-render-").map_err(|error| os_message(&error, "mkdtemp", &self.host.temp_dir))?;
+        let outcome = self.render_in(proof, &program, path, output, format, cancel, &scratch);
+        remove_scratch(proof, &scratch);
+        // The scratch folder is this function's own: no error leaves naming it.
+        outcome.map_err(|error| redact_directories(&error, &[&scratch]))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one conversion's own facts")]
+    fn render_in<P: WriteProof>(
+        &self,
+        proof: &P,
+        program: &str,
+        path: &Path,
+        output: &Path,
+        format: RenderFormat,
+        cancel: Option<&AtomicBool>,
+        scratch: &Path,
+    ) -> Result<PathBuf, String> {
         let extension = format.extension();
         let job = Conversion {
             to: extension,
-            out_dir: output_dir,
+            out_dir: scratch,
             cancel,
             timeout: RENDER_TIMEOUT,
             timeout_message: format!("LibreOffice rendering timed out after {} seconds", RENDER_TIMEOUT.as_secs()),
             cancelled_message: "Office rendering was cancelled",
         };
-        if let RunResult::Failed(error) = self.convert(proof, &program, path, &job)? {
+        if let RunResult::Failed(error) = self.convert(proof, program, path, &job)? {
             return Err(error);
         }
-        let generated = converted_output_path(output_dir, path, extension);
+        let generated = converted_output_path(scratch, path, extension);
         // LibreOffice can exit 0 without writing anything (a missing or unreadable source).
         if produced_file_size(proof, &generated) == 0 {
             return Err(format!(
@@ -764,9 +794,7 @@ impl Soffice {
                 path.display()
             ));
         }
-        if generated != output {
-            mixdog_fsio::rename(proof, &generated, output).map_err(|error| os_message(&error, "rename", &generated))?;
-        }
+        mixdog_fsio::copy(proof, &generated, output).map_err(|error| os_message(&error, "open", output))?;
         Ok(output.to_path_buf())
     }
 }
@@ -831,6 +859,17 @@ mod tests {
             <c r=\"A4\"><v>7</v></c>\
             </row></sheetData></worksheet>";
         assert_eq!(workbook_formula_counts(&workbook_with(sheet)), (3, 1));
+    }
+
+    #[test]
+    fn a_workbook_awaits_calculation_while_a_formula_has_no_value_or_an_edit_marked_them_stale() {
+        let sheet = |cell: &str| workbook_with(&format!("<worksheet><sheetData><row r=\"1\">{cell}</row></sheetData></worksheet>"));
+        let mut valued = sheet("<c r=\"A1\"><f>1+1</f><v>2</v></c>");
+        assert!(!awaits_calculation(&valued));
+        assert!(awaits_calculation(&sheet("<c r=\"A1\"><f>1+1</f></c>")));
+        assert!(!awaits_calculation(&sheet("<c r=\"A1\"><v>2</v></c>")));
+        valued.set("xl/workbook.xml", valued.text("xl/workbook.xml").replace("</workbook>", "<calcPr fullCalcOnLoad=\"1\"/></workbook>"));
+        assert!(awaits_calculation(&valued));
     }
 
     #[test]

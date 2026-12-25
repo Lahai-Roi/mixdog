@@ -31,7 +31,7 @@ impl RefRecord {
             generation,
             identity: node.element.observed_identity(),
             role: node.role.clone(),
-            name: node.name.clone(),
+            name: node.extra.hidden_name.as_ref().unwrap_or(&node.name).clone(),
             automation_id: node.automation_id.clone(),
             bounds: Some((node.x, node.y, node.width, node.height)),
             source: node.extra.source,
@@ -39,19 +39,12 @@ impl RefRecord {
     }
 }
 
-/// Where an abort returns the desktop: the session's first foreground
-/// target, the window that had the focus before it, and the cursor then.
-#[derive(Clone, Copy)]
-pub struct RestorePoint {
-    pub target: Wid,
-    pub restore: Wid,
-    pub cursor_x: i32,
-    pub cursor_y: i32,
-}
-
 #[derive(Default)]
 pub struct Session {
     pub refs: HashMap<String, RefRecord>,
+    /// What the read the refs come from found in the window, listed or not:
+    /// what stood around a ref's control tells its row.
+    pub tree: Vec<Node>,
     pub generation: i64,
     pub continuation: Option<String>,
     pub last_focus: Wid,
@@ -71,8 +64,8 @@ pub struct Session {
     /// Top-level windows seen taking the foreground during their own value
     /// write: window -> owner identity (session.ps1 ValueWriteActivators).
     pub value_write_activators: HashMap<Wid, String>,
-    /// Recorded at the session's first foreground input.
-    pub restore_point: Option<RestorePoint>,
+    /// The first window the session's foreground input went to; 0 before any.
+    pub first_target: Wid,
     /// Background pointer releases a target never acknowledged, by window id
     /// with the point they were sent at, sent again at the end of the turn
     /// (MixWin32Message.RetryPendingReleases).
@@ -86,6 +79,7 @@ impl Session {
     /// Retires every ref handed out so far.
     pub fn invalidate_refs(&mut self) {
         self.refs.clear();
+        self.tree.clear();
         self.generation += 1;
     }
 }

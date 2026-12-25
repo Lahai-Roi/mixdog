@@ -604,6 +604,12 @@ pub struct ThreadDeleteParams {
     /// Today's `deleteSessionIfIdle` expectation (e.g. `{lastUsedAt}`); not idle → the reply `{deleted: false, reason}`, never an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_idle: Option<JsonValue>,
+    /// Delete only while the thread is archived and nothing of it is at work; otherwise it stays and the reply is `{deleted: false, reason}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_archived: Option<bool>,
+    /// Delete only while the thread is the chat of a deleted bot; one whose bot was restored stays and the call fails with `SESSION_BOT_RESTORED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_retired: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -729,6 +735,14 @@ pub struct UndoTurnFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "codegen", ts(as = "Option<bool>"))]
     pub force_restorable: bool,
+    /// Something other than the agent's file tools changed it (a command, another program or the user; the record cannot tell which).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "codegen", ts(as = "Option<bool>"))]
+    pub outside_tools: bool,
+    /// The file tools changed it, and their record does not account for the whole change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "codegen", ts(as = "Option<bool>"))]
+    pub mixed_with_tool_edit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

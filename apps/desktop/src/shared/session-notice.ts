@@ -12,6 +12,7 @@ export const SESSION_NOTICE_CODES = [
   'acp-tools-excluded',
   'acp-stopped-early',
   'quota-turn-unresumable',
+  'quota-resume-sign-in',
   'compact-nothing-to-compact',
   'compact-already-scheduled',
   'compact-scheduled',
@@ -52,6 +53,9 @@ export const SESSION_NOTICE_CODES = [
   'acp-no-working-folder',
   'acp-prompt-rebuild-failed',
   'heartbeat-breaker-tripped',
+  'history-row-unreadable',
+  'history-tail-unreadable',
+  'recovery-left-out',
 ] as const;
 export type SessionNoticeCode = (typeof SESSION_NOTICE_CODES)[number];
 

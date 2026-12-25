@@ -26,31 +26,38 @@ function sessionActivityAt(session: DesktopSessionSummary): number {
 
 export interface SessionSearchRow {
   session: DesktopSessionSummary;
-  /** Present only when the row came from a message-content hit. */
+  /** Present only when the session's messages hold a content hit. */
   snippet?: string;
   /** The hit's record in the session's history: the session opens there. */
   position?: string;
 }
 
-/** Title matches keep their order; content hits follow in rank order for
- *  task/project sessions that are in the catalog and not already listed. */
+/** Title matches keep their order, each with its best content hit; the other content hits follow in rank order for
+ *  task/project sessions that are in the catalog. */
 export function mergeSessionContentMatches(
   sessions: readonly DesktopSessionSummary[],
   titleMatches: readonly DesktopSessionSummary[],
   contentMatches: readonly DesktopSessionContentMatch[]
 ): SessionSearchRow[] {
   const rows: SessionSearchRow[] = titleMatches.map((session) => ({ session }));
-  const listed = new Set(titleMatches.map(({ id }) => id));
+  const listed = new Map(rows.map((row) => [row.session.id, row]));
   const catalog = new Map(
     sessions
       .filter((session) => session.classification === 'task' || session.classification === 'project')
       .map((session) => [session.id, session] as const)
   );
   for (const hit of contentMatches) {
-    const session = catalog.get(hit.sessionId);
-    if (!session || listed.has(session.id)) continue;
-    listed.add(session.id);
-    rows.push({ session, snippet: hit.snippet, ...(hit.position ? { position: hit.position } : {}) });
+    let row = listed.get(hit.sessionId);
+    if (!row) {
+      const session = catalog.get(hit.sessionId);
+      if (!session) continue;
+      row = { session };
+      listed.set(session.id, row);
+      rows.push(row);
+    }
+    if (row.snippet !== undefined) continue;
+    row.snippet = hit.snippet;
+    if (hit.position) row.position = hit.position;
   }
   return rows;
 }

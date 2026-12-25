@@ -31,6 +31,7 @@ use mixdog_core_api::domain::tool::ToolNotify;
 use mixdog_core_api::turn_review::TurnReviewApi;
 use mixdog_protocol::ProcessHandle;
 use mixdog_protocol::ThreadId;
+use mixdog_protocol::ToolCallId;
 use mixdog_rt::DurabilityIo;
 use mixdog_rt::InteractiveIo;
 use mixdog_rt::MaintenanceIo;
@@ -317,7 +318,19 @@ pub struct ExecConfig {
     /// PowerShell commands run in a warm standby when one is parked ([`super::standby`]); the process manager must hand
     /// processes over (`ProcessManager::claim`).
     pub warm_standby: bool,
+    /// The id of the task a call's command runs as, which names its logs and its process too ([`task_id_of`]).
+    pub task_id: fn(&ThreadId, &ToolCallId) -> String,
     pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// The id of the task that runs the command of `thread`'s call `call`. The call id alone is no name: providers number their calls
+/// alike in every conversation (`call_0`), and one of a provider's may hold what no file name may. A task of a version that named
+/// it so is found by its record.
+pub fn task_id_of(thread: &ThreadId, call: &ToolCallId) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{thread}\0{call}"));
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("task-{name}")
 }
 
 /// Task status as the `task` tool reports it (`shellJobTaskStatus`): a non-zero exit is the
@@ -782,6 +795,7 @@ mod tests {
             windows: false,
             powershell: false,
             warm_standby: false,
+            task_id: |_, call| format!("task-{call}"),
             now_ms,
         }
     }

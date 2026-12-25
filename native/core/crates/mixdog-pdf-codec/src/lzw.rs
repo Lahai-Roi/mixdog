@@ -36,10 +36,16 @@ impl BitReader<'_> {
 
 /// Decodes `input` with the given `EarlyChange` (1 when the stream has none); output exceeding `limit` returns `ResourceLimit`.
 pub fn decode(input: &[u8], early_change: i64, limit: usize) -> Result<Vec<u8>, crate::CodecError> {
-    crate::check_output(decode_prefix(input, early_change, limit.saturating_add(1)), limit)
+    crate::check_output(decode_prefix(input, early_change, limit.saturating_add(1)).0, limit)
 }
 
-fn decode_prefix(input: &[u8], early_change: i64, limit: usize) -> Vec<u8> {
+/// Whether `input` has no code the table cannot have and comes to its end-of-data code within `limit` bytes of output.
+pub fn is_whole(input: &[u8], early_change: i64, limit: usize) -> bool {
+    decode_prefix(input, early_change, limit.saturating_add(1)).1
+}
+
+/// The decoded bytes, and what [`is_whole`] tells.
+fn decode_prefix(input: &[u8], early_change: i64, limit: usize) -> (Vec<u8>, bool) {
     let mut reader = BitReader { data: input, pos: 0, cached: 0, bits: 0, eof: false };
     let mut values = [0u8; DICTIONARY_SIZE];
     let mut lengths = [0u16; DICTIONARY_SIZE];
@@ -55,6 +61,7 @@ fn decode_prefix(input: &[u8], early_change: i64, limit: usize) -> Vec<u8> {
     let mut prev_code = 0usize;
     let mut out = Vec::new();
     let mut ended = false;
+    let mut sound = true;
     while !ended && !reader.eof && out.len() < limit {
         for _ in 0..BLOCK_CODES {
             // A code the input does not have is `null` in pdf.js, which compares below 256 and stores as 0.
@@ -74,6 +81,7 @@ fn decode_prefix(input: &[u8], early_change: i64, limit: usize) -> Vec<u8> {
                         q = usize::from(prev_codes[q]);
                     }
                 } else {
+                    sound &= has_prev && code == next_code;
                     if let Some(first) = current.first().copied()
                         && let Some(slot) = current.get_mut(current_len)
                     {
@@ -110,5 +118,20 @@ fn decode_prefix(input: &[u8], early_change: i64, limit: usize) -> Vec<u8> {
         }
     }
     out.truncate(limit);
-    out
+    (out, ended && sound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_cut_off_or_with_a_code_out_of_the_table_is_not_whole() {
+        // The example of ISO 32000-1, 7.4.4.2.
+        let input = [0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01];
+        assert_eq!(decode(&input, 1, 100).expect("decodes"), b"-----A---B");
+        assert!(is_whole(&input, 1, 100));
+        assert!(!is_whole(&input[..7], 1, 100));
+        assert!(!is_whole(&[0x80, 0x3f, 0xf0, 0x10], 1, 100));
+    }
 }

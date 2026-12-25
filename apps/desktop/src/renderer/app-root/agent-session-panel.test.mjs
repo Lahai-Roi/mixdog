@@ -949,3 +949,101 @@ test('closing a claimed respawn tab re-reconciles agent-session panel under Stri
     title: 'Second run · worker-follow',
   });
 });
+
+test('S5: AgentSessionPanel does not re-render for live streamed frames (visible or hidden), and still holds the last frame when ended', async (t) => {
+  const { dom, restore } = installTestDom(null, {
+    jsdom: { url: 'https://mixdog.test/' },
+    expose: ['navigator', 'HTMLElement', 'Node', 'Event', 'MutationObserver'],
+  });
+  // Synchronous-flushable animation frames so each streamed frame notifies without sleeping.
+  const scheduled = new Map();
+  let nextFrame = 1;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextFrame++;
+    scheduled.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    scheduled.delete(id);
+  };
+  const flushFrames = async () => {
+    const batch = [...scheduled.values()];
+    scheduled.clear();
+    await act(async () => {
+      for (const cb of batch) cb(performance.now());
+    });
+  };
+
+  window.mixdogDesktop = {};
+  const { defaultSessionLaneStore: store } = await import('../session-lane-store.ts');
+  const { AgentSessionPanel } = await import('../AgentSessionPanel.tsx');
+  store.setShownSessionIds(['sub-stream']);
+  const frame = (n) => ({
+    sessionId: 'sub-stream',
+    contentRevision: n + 1,
+    snapshot: {
+      sessionId: 'sub-stream',
+      items: [{ id: 'm-1', kind: 'assistant', text: `chunk-${n}`, streaming: true }],
+      streamingTail: { id: 'm-1', text: `chunk-${n}`, streaming: true },
+    },
+    frameSource: 'live',
+  });
+  store.apply(frame(0));
+
+  let renderCount = 0;
+  let lastHeld;
+  const heldLanes = new Map();
+  const root = createRoot(dom.window.document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    store.setShownSessionIds([]);
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+    restore();
+  });
+
+  const mountPanel = (active) =>
+    act(async () =>
+      root.render(
+        React.createElement(AgentSessionPanel, {
+          target: { sessionId: 'sub-stream', title: 'Worker' },
+          active,
+          heldLanes,
+          renderConversation: (_id, _title, held) => {
+            renderCount += 1;
+            lastHeld = held;
+            return null;
+          },
+          onOpenAsTab() {},
+          onClose() {},
+        })
+      )
+    );
+
+  await mountPanel(true);
+  assert.equal(lastHeld, null);
+  renderCount = 0;
+
+  // 10 streamed frames while visible must not re-render AgentSessionPanel.
+  for (let i = 1; i <= 10; i += 1) {
+    await act(async () => store.apply(frame(i)));
+    await flushFrames();
+  }
+  assert.equal(renderCount, 0, `visible panel re-rendered ${renderCount} times across 10 streamed frames`);
+
+  // Hide the panel and stream 10 more frames.
+  await mountPanel(false);
+  renderCount = 0;
+  for (let i = 11; i <= 20; i += 1) {
+    await act(async () => store.apply(frame(i)));
+    await flushFrames();
+  }
+  assert.equal(renderCount, 0, `hidden panel re-rendered ${renderCount} times across 10 streamed frames`);
+
+  // When the lane ends, the very last live frame (chunk-20) is held and rendered once.
+  await act(async () => store.apply({ sessionId: 'sub-stream', snapshot: null, frameSource: 'live', laneEnd: 'gone' }));
+  assert.equal(renderCount, 1);
+  assert.equal(lastHeld?.items?.[0]?.text, 'chunk-20');
+});

@@ -39,10 +39,12 @@ use super::acp_wire::PromptResult;
 use super::acp_wire::TrailingNoticeEnd;
 use super::acp_wire::TrailingNoticeHold;
 use super::acp_wire::classify_acp_error;
+use super::acp_wire::exit_reason;
 use super::acp_wire::resolve_model_and_effort;
 use super::acp_wire::write_agent_definition_on_lane;
 use super::binary;
 use super::credentials;
+use super::host::SILENCE_LIMIT;
 use super::reconcile::AcpContentBlock;
 
 pub const IMAGE_MODEL_ID: &str = "antigravity-image";
@@ -650,6 +652,10 @@ impl<'a> EphemeralAgent<'a> {
                         let _ = stream.handle(&self.client, session_id, event, true).await;
                     }
                     break;
+                }
+                () = mixdog_rt::time::sleep(SILENCE_LIMIT) => {
+                    let _ = self.client.cancel(session_id);
+                    return Err(AgyEphemeralError::Failed(format!("Antigravity CLI sent nothing for {} s", SILENCE_LIMIT.as_secs())));
                 }
             }
         }
@@ -2421,7 +2427,7 @@ fn map_rpc_error(err: AcpRpcError) -> AgyEphemeralError {
         AcpRpcError::Closed { exit_code, stderr_tail } => {
             let trimmed = stderr_tail.trim();
             if !trimmed.is_empty() {
-                let classified = map_classified_error(trimmed, None);
+                let classified = map_classified_error(exit_reason(trimmed), None);
                 if !matches!(classified, AgyEphemeralError::Failed(_)) {
                     return classified;
                 }
@@ -2946,6 +2952,13 @@ Also bare http://example.org/news?a=1 and [Example News](http://example.org/news
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+        let crashed = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.\npanic: runtime error".to_owned();
+        assert!(matches!(map_rpc_error(AcpRpcError::Closed { exit_code: Some(2), stderr_tail: crashed }), AgyEphemeralError::Failed(_)));
+        let limited = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.\nRESOURCE_EXHAUSTED (code 429): Rate limited.".to_owned();
+        assert!(matches!(
+            map_rpc_error(AcpRpcError::Closed { exit_code: Some(1), stderr_tail: limited }),
+            AgyEphemeralError::RateLimited(why) if why == "RESOURCE_EXHAUSTED (code 429): Rate limited."
+        ));
 
         let raw_spawn = "cannot exec with Bearer ya29.a0SecretSpawn";
         let err_spawn = map_rpc_error(AcpRpcError::Spawn(raw_spawn.to_owned()));
@@ -2955,6 +2968,35 @@ Also bare http://example.org/news?a=1 and [Example News](http://example.org/news
             }
             other => panic!("expected Unavailable, got {other:?}"),
         }
+    }
+
+    /// A shell given no command of its own reads its input until that closes and answers no request.
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_agy_ends_a_search() {
+        let folder = tempfile::tempdir().unwrap();
+        let launch = AcpLaunchConfig {
+            binary: std::env::var_os("ComSpec").expect("the shell").into(),
+            agent_name: SEARCH_AGENT_NAME.to_owned(),
+            gemini_dir: folder.path().to_owned(),
+            cwd: folder.path().to_owned(),
+            env: Vec::new(),
+            extra_args: Vec::new(),
+        };
+        let (client, incoming) = AcpClient::spawn(&launch).expect("the process starts");
+        let cancel = CancellationToken::new();
+        let mut agent = EphemeralAgent { client, incoming, launch, cancel: &cancel };
+        let mut state = SearchStreamState::new("query".to_owned());
+        {
+            let mut prompt = std::pin::pin!(agent.prompt("s", "query".to_owned(), PromptStream::Search(&mut state)));
+            assert!(futures::poll!(prompt.as_mut()).is_pending());
+            // The clock never moves by itself here: on Windows the reads of the process's output are blocking-pool work, which holds a paused clock.
+            tokio::time::advance(SILENCE_LIMIT - Duration::from_secs(1)).await;
+            assert!(futures::poll!(prompt.as_mut()).is_pending(), "ended before the limit");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(matches!(futures::poll!(prompt.as_mut()), std::task::Poll::Ready(Err(AgyEphemeralError::Failed(_)))));
+        }
+        agent.client.shutdown().await;
     }
 
     #[tokio::test]

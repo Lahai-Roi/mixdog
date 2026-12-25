@@ -1,8 +1,9 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import { t } from './i18n';
 import { IslandPanelFoot } from './IslandPanelFoot';
 import { MxIcon } from './MxIcon';
 import { quotaRemainingLabel, quotaResetLabel } from './quota-continue';
+import { useClockForNext } from './use-clock';
 
 /** A quota-stopped turn that resumes by itself at the reset time. */
 export type ComposerIslandQuotaResume = {
@@ -41,15 +42,11 @@ function QuotaPanelFrame({
   );
 }
 
-/** Time left until `resetAt`, refreshed once a minute; '' without a reset. */
+/** Time left until `resetAt`, refreshed once a minute while on screen; '' without a reset. */
 export function useQuotaRemaining(resetAt: number | null): string {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (resetAt === null) return undefined;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [resetAt]);
+  const now = useClockForNext(resetAt !== null, (clock) =>
+    resetAt !== null && clock < resetAt ? Math.min(resetAt, clock + 60_000) : null
+  );
   return resetAt === null ? '' : quotaRemainingLabel(resetAt, now);
 }
 

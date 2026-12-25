@@ -365,6 +365,24 @@ impl ServerPortForwards {
         }
     }
 
+    /// Follows a source whose initial state may be unsampled (`None`): `None` leaves the first-scan baseline unset.
+    pub(crate) fn follow_updates(&self, mut ports: watch::Receiver<Option<Vec<ListeningPort>>>) {
+        let inner = self.inner.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                if let Some(list) = ports.borrow_and_update().clone() {
+                    inner.update(list);
+                }
+                if ports.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        if let Some(previous) = self.inner.lock().follower.replace(task) {
+            previous.abort();
+        }
+    }
+
     /// Forwards a server port to this PC: the asked-for local port is used as is or refused; without one, the server's own number
     /// when it is free here, else any free port. A second request for a forwarded port joins it.
     pub async fn forward(&self, remote_port: u16, local_port: Option<u16>) -> Result<PortForwardLite, PortError> {

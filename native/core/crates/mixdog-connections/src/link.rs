@@ -346,13 +346,13 @@ fn listening_ports(params: Option<&serde_json::Value>) -> Option<Vec<ServerPort>
     serde_json::from_value(value.clone()).ok()
 }
 
-/// The list the first frame of the ports feed (`feed/snapshot`) carries: the `ports` section of its state, none when the
+/// The list the first frame of the ports feed (`feed/snapshot`) carries: the `ports` section of its state, or `None` when the
 /// server has sampled nothing yet.
-fn ports_snapshot(params: Option<&Value>) -> Vec<ServerPort> {
+fn ports_snapshot(params: Option<&Value>) -> Option<Vec<ServerPort>> {
     let section = params
         .and_then(|params| params.get("state")?.get("sections")?.as_array())
         .and_then(|sections| sections.iter().find(|section| section.get("section").and_then(Value::as_str) == Some("ports")));
-    listening_ports(section).unwrap_or_default()
+    listening_ports(section)
 }
 
 /// The capability whose holder a server's request is for, when it is a `host/*` one.
@@ -400,6 +400,7 @@ struct Follower {
     client: Arc<dyn ProtocolClient>,
     forwards: ServerPortForwards,
     ports: watch::Sender<Vec<ServerPort>>,
+    ports_updates: watch::Sender<Option<Vec<ServerPort>>>,
     ports_viewed: Arc<AtomicBool>,
     attached: broadcast::Sender<String>,
     host: Arc<dyn HostChannel>,
@@ -520,9 +521,14 @@ impl Follower {
         }
     }
 
+    fn set_ports(&self, list: Vec<ServerPort>) {
+        self.ports.send_replace(list.clone());
+        self.ports_updates.send_replace(Some(list));
+    }
+
     fn ports_updated(&self, params: Option<&serde_json::Value>) {
         if let Some(list) = listening_ports(params) {
-            self.ports.send_replace(list);
+            self.set_ports(list);
         }
     }
 
@@ -533,7 +539,15 @@ impl Follower {
         if note.method == PORTS_UPDATED {
             self.ports_updated(note.params.as_ref());
         } else if note.method == FEED_SNAPSHOT && ports_feed {
-            self.ports.send_replace(ports_snapshot(note.params.as_ref()));
+            match ports_snapshot(note.params.as_ref()) {
+                Some(list) => self.set_ports(list),
+                None => {
+                    let sampled = self.ports_updates.borrow().is_some();
+                    if sampled {
+                        self.set_ports(Vec::new());
+                    }
+                }
+            }
         } else if note.method.starts_with("host/") {
             self.relay_notification(note);
         }
@@ -723,6 +737,7 @@ impl ServerLink {
         relay.serving(login == ModelLogin::Pc);
         let (notices, _) = broadcast::channel(NOTICE_CAPACITY);
         let (ports, _) = watch::channel(Vec::new());
+        let (ports_updates, ports_updates_rx) = watch::channel(None);
         let ports_viewed = Arc::new(AtomicBool::new(false));
         let follower = Follower {
             id: id.clone(),
@@ -732,6 +747,7 @@ impl ServerLink {
             client: client.clone(),
             forwards: forwards.clone(),
             ports: ports.clone(),
+            ports_updates,
             ports_viewed: ports_viewed.clone(),
             attached: parts.attached.clone(),
             host: parts.host.clone(),
@@ -767,7 +783,7 @@ impl ServerLink {
             tasks: Mutex::new(tasks),
             closed: AtomicBool::new(false),
         });
-        link.forwards.follow(&*link);
+        link.forwards.follow_updates(ports_updates_rx);
         link
     }
 

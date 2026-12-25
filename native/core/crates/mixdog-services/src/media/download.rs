@@ -28,11 +28,13 @@ pub struct AdapterError {
     pub refusal: Option<Box<mixdog_image_egress::NotSent>>,
     /// The provider refused for a limit that clears: when the same request can be sent again.
     pub wait: Option<super::upstream::ProviderWait>,
+    /// The provider's word that the run it was asked about has ended without a result, or is gone.
+    pub run_ended: bool,
 }
 
 impl AdapterError {
     pub fn plain(message: impl Into<String>) -> Self {
-        Self { message: message.into(), code: None, status: None, usage: None, resets_at: None, refusal: None, wait: None }
+        Self { message: message.into(), code: None, status: None, usage: None, resets_at: None, refusal: None, wait: None, run_ended: false }
     }
 
     pub fn from_http(failure: super::catalog_fetch::HttpFailure) -> Self {

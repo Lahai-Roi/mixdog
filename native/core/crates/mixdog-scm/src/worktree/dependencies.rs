@@ -233,7 +233,7 @@ async fn committed_folders(scm: &Scm, cancel: &CancellationToken, project: &Path
         args.extend(stack.names.iter().chain(stack.globs).map(|name| format!(":(glob)**/{name}")));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = scm.git.outcome(cancel, project, &refs, &RunOptions::read()).await?;
+    let output = scm.git.outcome(cancel, project, &refs, &RunOptions::listing()).await?;
     let mut folders: Folders = Vec::new();
     if !output.success() {
         return Ok(folders);

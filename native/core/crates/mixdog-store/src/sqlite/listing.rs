@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
+use mixdog_rt::LaneToken;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde_json::Map;
@@ -169,17 +170,40 @@ impl SqliteStore {
             .await?)
     }
 
+    /// Every session the idle sweep visits (agent-only ones too): uses the validated `CatalogView`
+    /// and skips `stat`ing log files for open owned non-blank sessions whose `record_mtime` cannot
+    /// change `session_sweep::verdict` for any clock value.
+    pub async fn sweep_sessions_for_sweep(&self, sessions: PathBuf) -> Result<Vec<SweepSession>, DbError> {
+        let descriptors = self.with_catalog(super::Need::All, |catalog| catalog.sweep_descriptors()).await?;
+        let lane = self.shared.gate.read_lane();
+        let cancel = mixdog_rt::CancellationToken::new();
+        let job = lane
+            .submit_wait(&cancel, move |lane| {
+                let mut out = Vec::with_capacity(descriptors.len());
+                for (mut row, newest_file_no, needs_stat) in descriptors {
+                    if needs_stat {
+                        let path = sessions.join(&row.id).join(crate::log::log_name(newest_file_no));
+                        row.record = match mixdog_statefile::metadata(lane, &path) {
+                            Ok(meta) => match meta.modified() {
+                                Ok(at) => RecordStamp::At(at.duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))),
+                                Err(e) => RecordStamp::Unreadable(e.to_string()),
+                            },
+                            Err(e) if e.kind() == ErrorKind::NotFound => RecordStamp::Absent,
+                            Err(e) => RecordStamp::Unreadable(format!("{}: {e}", path.display())),
+                        };
+                    }
+                    out.push(row);
+                }
+                out
+            })
+            .await
+            .map_err(super::lane_unrun)?;
+        job.await.map_err(super::lane_lost)
+    }
+
     /// Every listed session's id (agent-only and missing-log sessions included), in catalog order:
-    /// shares `LIST_SQL`, the `Need::All` completeness gate, and row decoding one row at a time
-    /// without materializing the full catalog or `stat`ing log files.
+    /// served from the validated `CatalogView` (0 SQLite pages, fails closed on corrupt external writes).
     pub async fn sweep_session_ids(&self) -> Result<Vec<String>, DbError> {
-        self.read(super::Need::All, |c| {
-            let mut ids = Vec::new();
-            visit_listed_on(c, true, None, None, |listed| {
-                ids.push(get(&listed.row, "id").and_then(Value::as_str).unwrap_or_default().to_owned());
-            })?;
-            Ok(ids)
-        })
-        .await
+        self.with_catalog(super::Need::All, |catalog| catalog.sweep_session_ids()).await
     }
 }

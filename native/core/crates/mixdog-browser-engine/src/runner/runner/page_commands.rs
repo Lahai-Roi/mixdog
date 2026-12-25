@@ -24,7 +24,9 @@ use crate::limits::SNAPSHOT_TEXT_CHARS;
 use crate::limits::SNAPSHOT_TOOL_MAX_ELEMENTS;
 use crate::refs::access::ActionabilityReason;
 use crate::refs::ref_actions::RefActions;
+use crate::refs::reply_recovery::CLICKED_NODE;
 use crate::refs::reply_recovery::RefRecoveryContext;
+use crate::refs::reply_recovery::clicks_its_ref;
 use crate::refs::reply_recovery::decorate_recovery;
 use crate::refs::target_resolve::ResolvedTarget;
 use crate::refs::target_resolve::TargetContext;
@@ -255,15 +257,22 @@ impl PageCtx {
         }
     }
 
-    /// Before a click, fill or type is sent (`linkedSignIn.beforeAction`): the host notes which field of a provider's sign-in the agent is
-    /// about to name, from the command's own `ref`, `target`, `text` and `fields`.
+    /// Before an action a page can answer with a download is sent (`linkedSignIn.beforeAction`): the host takes the page, and what it
+    /// then downloads, as the agent's, and notes which field of a provider's sign-in the agent is about to name, from the command's own
+    /// `ref`, `target`, `text` and `fields`. A step of a sequence belongs to the action of its batch, which looks when all of its
+    /// steps do.
     #[allow(clippy::result_large_err, reason = "Keep the canonical structured browser failure and reply by value without boxing or changing this API")]
     pub(super) async fn before_action(&self, action: Action, command: &Value) -> Result<(), RunError> {
-        if !matches!(action, Action::Click | Action::Fill | Action::Type) {
+        if !starts_downloads(action, command) {
             return Ok(());
         }
-        let named: Map<String, Value> =
-            ["ref", "target", "text", "fields"].into_iter().filter_map(|key| command.get(key).map(|value| (key.to_owned(), value.clone()))).collect();
+        let mut named: Map<String, Value> = ["ref", "target", "text", "fields", "internalStep"]
+            .into_iter()
+            .filter_map(|key| command.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect();
+        if action == Action::Sequence {
+            named.insert("steps".to_owned(), step_names(command).into_iter().map(|name| json!({"action": name})).collect());
+        }
         self.sign_in(BrowserSignInOp::BeforeAction, Some(action.name()), Some(Value::Object(named)), None).await?;
         Ok(())
     }
@@ -653,7 +662,11 @@ impl PageCtx {
                     adopt_resolved_targets(&mut cx, &resolved);
                     if let Some(steps_mut) = command.get_mut("steps").and_then(Value::as_array_mut) {
                         for ((idx, _), entry) in target_indices.into_iter().zip(resolved) {
-                            if let Some(step_obj) = steps_mut.get_mut(idx).and_then(Value::as_object_mut) {
+                            let Some(step) = steps_mut.get_mut(idx) else { continue };
+                            if clicks_its_ref(step) {
+                                recovery.click_resolved([entry.ref_id.as_str()]);
+                            }
+                            if let Some(step_obj) = step.as_object_mut() {
                                 step_obj.insert("ref".to_owned(), Value::String(entry.ref_id));
                             }
                         }
@@ -731,7 +744,10 @@ impl PageCtx {
     ) -> Result<ToolReply, RunError> {
         let internal = command.get("internalStep") == Some(&Value::Bool(true));
         let facts = self.page_facts();
-        let mut recovery = RefRecoveryContext::new(self.latest_refs());
+        let mut recovery = RefRecoveryContext::for_command(self.latest_refs(), &command);
+        if let Some(fields) = command.as_object_mut() {
+            fields.shift_remove(CLICKED_NODE);
+        }
         let report_baseline = self.latest_refs();
         // The latest observation of this page is what the gesture starts from; a target resolution moves it to a fresher one.
         let mut baseline = self.latest_refs();
@@ -770,7 +786,10 @@ impl PageCtx {
         } else {
             self.approve_on_page(action, &mut command, &mut recovery, &mut baseline).await?
         };
-        self.before_action(action, &command).await?;
+        // An address the URL rules refuse is never sent, so it is no action of the agent's on the page: `navigate` says why below.
+        if action != Action::Navigate || navigation::admitted(&command, &self.urls(), wall_clock_ms()).is_ok() {
+            self.before_action(action, &command).await?;
+        }
         let options = |settle_action: bool, baseline: &Option<RefSet>| ReplyOptions {
             expected: expected.clone(),
             preexisting,

@@ -1,4 +1,5 @@
 import type { MarkdownAstRoot } from './markdown-ast';
+import { cancelLayoutFrame, hasPendingLayoutFrame, scheduleLayoutFrame } from './interaction-frame-scheduler';
 
 /** How long a phrase fades in (the default duration in 22-markdown.css). */
 export const STREAM_FADE_DURATION_MS = 280;
@@ -7,7 +8,7 @@ const STREAM_FADE_PHRASE_OPEN_MS = 100;
 /** read compares this much of the end of the text the last pass showed. */
 const SYNC_TAIL_CHARS = 16;
 /** Wrapper tags are `${STREAM_FADE_TAG}${first offset in base 36}`. */
-const STREAM_FADE_TAG = 'mx-fade-';
+export const STREAM_FADE_TAG = 'mx-fade-';
 /** Timelines made by renders that never committed are let go past this many. */
 const TIMELINE_LIMIT = 64;
 /** Rendered as-is: wrapping inside typeset math or SVG would break it. */
@@ -168,6 +169,13 @@ export class StreamFadeTimeline {
    *  unwrapping replaces the text nodes under it. */
   held = false;
   private readonly listeners = new Set<() => void>();
+  private readonly bodyListeners = new Map<object, () => void>();
+  private readonly bodyEndedAt = new Map<object, number>();
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private expiryTarget = Number.POSITIVE_INFINITY;
+  private readonly expiryFrameKey = {};
+  private expiryFramePending = false;
+  private expiryFrameTarget = 0;
   /** Changes when what is on screen or fading does (subscribe). */
   version = 0;
 
@@ -187,6 +195,95 @@ export class StreamFadeTimeline {
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Subscribes a single body holder to `held` toggles and its own coalesced fade expiry. */
+  subscribeBody(holder: object, listener: () => void): () => void {
+    this.bodyListeners.set(holder, listener);
+    return () => {
+      if (this.bodyListeners.get(holder) === listener) this.bodyListeners.delete(holder);
+      this.bodyEndedAt.delete(holder);
+    };
+  }
+
+  /** Encodes `held` and the holder's latest expired timestamp as one primitive SyncExternalStore snapshot. */
+  bodySnapshot(holder: object): number {
+    const ended = this.bodyEndedAt.get(holder) ?? 0;
+    return this.held ? -(ended + 1) : ended;
+  }
+
+  private clearExpiry(): void {
+    if (this.expiryTimer !== null) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
+    }
+    this.expiryTarget = Number.POSITIVE_INFINITY;
+    if (this.expiryFramePending) {
+      cancelLayoutFrame(this.expiryFrameKey);
+      this.expiryFramePending = false;
+      this.expiryFrameTarget = 0;
+    }
+  }
+
+  dispose(): void {
+    this.clearExpiry();
+  }
+
+  private flushExpired(floorTarget: number): void {
+    if (this.held) return;
+    const now = performance.now();
+    const cutoff = Math.max(now, floorTarget);
+    const due: [object, number][] = [];
+    for (const [holder, until] of this.shown) {
+      if (until > 0 && until <= cutoff) due.push([holder, Math.max(until, now)]);
+    }
+    for (const [holder, endedAt] of due) {
+      this.shown.delete(holder);
+      this.bodyEndedAt.set(holder, Math.max(this.bodyEndedAt.get(holder) ?? 0, endedAt));
+    }
+    if (due.length > 0) this.changed();
+    for (const [holder] of due) this.bodyListeners.get(holder)?.();
+    this.scheduleExpiry();
+  }
+
+  private scheduleExpiry(): void {
+    if (this.held || this.shown.size === 0) {
+      this.clearExpiry();
+      return;
+    }
+    if (this.expiryFramePending) return;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const until of this.shown.values()) {
+      if (until > 0 && until < earliest) earliest = until;
+    }
+    if (!Number.isFinite(earliest)) {
+      this.clearExpiry();
+      return;
+    }
+    if (this.expiryTimer !== null && this.expiryTarget <= earliest) return;
+    if (this.expiryTimer !== null) clearTimeout(this.expiryTimer);
+    this.expiryTarget = earliest;
+    this.expiryTimer = setTimeout(
+      () => {
+        this.expiryTimer = null;
+        const target = this.expiryTarget;
+        this.expiryTarget = Number.POSITIVE_INFINITY;
+        if (this.held || this.shown.size === 0) return;
+        if (hasPendingLayoutFrame()) {
+          this.expiryFramePending = true;
+          this.expiryFrameTarget = Math.max(this.expiryFrameTarget, target);
+          scheduleLayoutFrame(this.expiryFrameKey, () => {
+            const floorTarget = this.expiryFrameTarget;
+            this.expiryFramePending = false;
+            this.expiryFrameTarget = 0;
+            this.flushExpired(floorTarget);
+          });
+        } else {
+          this.flushExpired(target);
+        }
+      },
+      Math.max(0, earliest - performance.now())
+    );
   }
 
   private changed(): void {
@@ -313,6 +410,7 @@ export class StreamFadeTimeline {
     if ((this.shown.get(holder) ?? 0) === until) return;
     if (until > 0) this.shown.set(holder, until);
     else this.shown.delete(holder);
+    this.scheduleExpiry();
     this.changed();
   }
 
@@ -351,8 +449,14 @@ export class StreamFadeTimeline {
   hold(held: boolean, now = performance.now()): void {
     if (this.held === held) return;
     this.held = held;
-    if (!held) this.stretches = this.stretches.filter((stretch) => stretch.at + stretch.ms > now);
+    if (held) {
+      this.clearExpiry();
+    } else {
+      this.stretches = this.stretches.filter((stretch) => stretch.at + stretch.ms > now);
+    }
+    for (const listener of [...this.bodyListeners.values()]) listener();
     this.changed();
+    if (!held) this.scheduleExpiry();
   }
 
   /** Revealed text [from, to) cut where how it fades changes. */
@@ -390,12 +494,17 @@ export function streamFadeTimeline(key: string, streaming: boolean, primed?: str
   if (!streaming || reducedMotion()) return null;
   const created = new StreamFadeTimeline(primed);
   timelines.set(key, created);
-  while (timelines.size > TIMELINE_LIMIT) timelines.delete(timelines.keys().next().value as string);
+  while (timelines.size > TIMELINE_LIMIT) {
+    const oldestKey = timelines.keys().next().value as string;
+    timelines.get(oldestKey)?.dispose();
+    timelines.delete(oldestKey);
+  }
   return created;
 }
 
 /** The reply `key` settled: its words show unwrapped from now on. */
 export function dropStreamFadeTimeline(key: string): void {
+  timelines.get(key)?.dispose();
   timelines.delete(key);
 }
 
@@ -412,15 +521,21 @@ export function watchStreamFadeTimeline(key: string, timeline: StreamFadeTimelin
     stop();
     const rows = (watchers.get(timeline) ?? 1) - 1;
     watchers.set(timeline, rows);
-    if (rows === 0 && timelines.get(key) === timeline) timelines.delete(key);
+    if (rows === 0 && timelines.get(key) === timeline) {
+      timeline.dispose();
+      timelines.delete(key);
+    }
   };
 }
 
 /** Drop the timelines of every reply whose key starts with one of
  *  `prefixes` (a deleted session's rows). */
 export function dropStreamFadeTimelines(prefixes: readonly string[]): void {
-  for (const key of timelines.keys()) {
-    if (prefixes.some((prefix) => key.startsWith(prefix))) timelines.delete(key);
+  for (const [key, timeline] of timelines) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      timeline.dispose();
+      timelines.delete(key);
+    }
   }
 }
 
@@ -481,8 +596,6 @@ function unitElement(node: FadeNode): boolean {
 /** Boxes whose chrome fades with their first character: `marker` fades only
  *  the list marker (its text fades itself), `box` fades the whole element. */
 const FADE_BOXES: Record<string, 'marker' | 'box'> = { li: 'marker', tr: 'box', blockquote: 'box' };
-/** Tags rendered through the fading box component (MarkdownAstBody). */
-export const STREAM_FADE_BOX_TAGS = ['li', 'tr', 'blockquote', 'hr', 'code'] as const;
 
 function sameStart(left: StreamFadeStart | undefined, right: StreamFadeStart | undefined): boolean {
   return Boolean(left && right && left.at === right.at && left.ms === right.ms);
@@ -499,8 +612,6 @@ function fadeProperties(start: StreamFadeStart): Record<string, unknown> {
 
 interface StreamFadeResult {
   root: MarkdownAstRoot;
-  /** Wrapper tags in `root`. */
-  tags: string[];
   /** When the last fade `root` shows ends (0: none): its body renders again
    *  then, unwrapped. */
   until: number;
@@ -520,7 +631,7 @@ export function applyStreamFade(
   from = base
 ): StreamFadeResult {
   const appearance = timeline.appearing(from, end, now);
-  if (!timeline.fadesBetween(from, end, appearance)) return { root, tags: [], until: 0, appearance };
+  if (!timeline.fadesBetween(from, end, appearance)) return { root, until: 0, appearance };
   // Each node's offset in the revealed text, and where a text node's
   // characters sit.
   const offsets = new Map<FadeNode, number>();
@@ -540,7 +651,6 @@ export function applyStreamFade(
     return at;
   };
   place(root as FadeNode, from);
-  const tags: string[] = [];
   let until = 0;
   const shown = (start: StreamFadeStart): StreamFadeStart => {
     until = Math.max(until, start.at + start.ms);
@@ -585,11 +695,9 @@ export function applyStreamFade(
       }
       if (plain) parts.push({ type: 'text', value: plain });
       plain = '';
-      const tag = `${STREAM_FADE_TAG}${run.from.toString(36)}`;
-      tags.push(tag);
       parts.push({
         type: 'element',
-        tagName: tag,
+        tagName: `${STREAM_FADE_TAG}${run.from.toString(36)}`,
         properties: fadeProperties(shown(run.start)),
         children: [{ type: 'text', value: letters }],
       });
@@ -637,5 +745,5 @@ export function applyStreamFade(
     }
     return changed ? { ...node, properties, children } : node;
   };
-  return { root: rebuild(root as FadeNode, undefined) as MarkdownAstRoot, tags, until, appearance };
+  return { root: rebuild(root as FadeNode, undefined) as MarkdownAstRoot, until, appearance };
 }

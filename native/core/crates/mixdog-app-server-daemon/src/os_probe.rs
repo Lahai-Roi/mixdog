@@ -28,6 +28,13 @@ impl ProcessProbe for OsProbe {
     }
 }
 
+/// When the process `pid` names started, in Unix ms: `None` when it names none ([`OsProbe`]), 0 when its start cannot be read.
+pub fn started_ms(pid: u32) -> Option<u64> {
+    use mixdog_launch::process::ProcessTable;
+    let read = || mixdog_launch::process::OsProcessTable.query(u64::from(pid)).ok().flatten();
+    OsProbe.alive(u64::from(pid)).then(|| read().map_or(0, |info| info.identity.start_ms))
+}
+
 #[cfg(unix)]
 mod sys {
     pub(super) fn alive(pid: i32) -> bool {
@@ -103,5 +110,8 @@ mod tests {
         assert!(OsProbe.alive(u64::from(std::process::id())));
         assert!(!OsProbe.alive(4_294_967_296));
         assert!(!OsProbe.alive(u64::from(u32::MAX)));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(started_ms(std::process::id()).is_some_and(|at| at > 0 && at <= now), "it started before now");
+        assert_eq!(started_ms(u32::MAX), None);
     }
 }

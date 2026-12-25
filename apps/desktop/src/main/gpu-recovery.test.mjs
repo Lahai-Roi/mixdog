@@ -22,6 +22,14 @@ test('a written marker reads back and leaves no temporary file', (t) => {
   assert.deepEqual(readdirSync(dir), [MARKER]);
 });
 
+test('a marker of the version that also kept the choice to keep running is no marker', (t) => {
+  const dir = profile(t);
+  writeGpuFallbackMarker(dir, { engagedAt: 5, crashesInWindow: 3 }, environment);
+  const marker = JSON.parse(readFileSync(join(dir, MARKER), 'utf8'));
+  writeFileSync(join(dir, MARKER), JSON.stringify({ ...marker, schemaVersion: 1 }));
+  assert.equal(readActiveGpuFallbackMarker(dir, environment), null);
+});
+
 test('a NUL-filled marker is no marker: cleared, and a new one can be written', (t) => {
   const dir = profile(t);
   writeFileSync(join(dir, MARKER), Buffer.alloc(100));

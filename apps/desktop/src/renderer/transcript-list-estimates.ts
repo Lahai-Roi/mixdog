@@ -8,7 +8,7 @@ import {
 } from './agent-chat-place';
 import { holdsAskUser } from './ask-user-record';
 import { browserOpenedPage, savedSignInSites } from './browser-peek-line';
-import { connectorCardIds } from './connectors-model';
+import { connectorCardIds } from './connector-card-ids';
 import type { TranscriptItem } from './desktop-types';
 import type { TranscriptRowEstimate } from './transcript-flow-virtualizer';
 import { desktopToolActivityTerminalRuns } from './transcript-tool-core';

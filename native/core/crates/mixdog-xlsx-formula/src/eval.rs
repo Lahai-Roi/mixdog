@@ -3,13 +3,11 @@
 //! everything the engine cannot stand behind. A formula this engine cannot read is refused, never guessed: a wrong
 //! number inside a model is worse than a cell the reader can see was never calculated.
 
-use std::cmp::Ordering;
-
 use mixdog_js::time::{local_fields, utc_to_ms};
 use mixdog_js::{js_trim, math};
 use mixdog_office_base::a1::{column_label, column_number, parse_cell_ref};
 
-use crate::coerce::{case_utf16, to_js_utf16, utf16_number, wall_clock_ms};
+use crate::coerce::{beside, case_utf16, decimal_number, to_js_utf16, utf16_number, wall_clock_ms};
 use crate::parse::{BinaryOperator, Node, Tree, parse};
 use crate::registry::{Registry, library};
 use crate::value::{ErrorValue, Failure, Value};
@@ -94,59 +92,76 @@ fn is_row_only(text: &str) -> bool {
     (1..=7).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-struct Corners {
-    first_column: f64,
-    last_column: f64,
-    first_row: u64,
-    last_row: u64,
+/// The rectangle a reference names. `A:A` names a column of a million rows, of which the sheet uses a few: the side a
+/// whole column or row runs along has no number here.
+struct Area {
+    sheet: String,
+    column: f64,
+    row: u64,
+    columns: Option<f64>,
+    rows: Option<u64>,
 }
 
 fn row_number(text: &str) -> u64 {
     text.parse().unwrap_or(u64::MAX)
 }
 
-/// `A:A` names a column of a million rows, of which the sheet uses a few. Excel answers from its used range, so this
-/// engine asks the workbook for that extent and refuses when nothing can tell it: a million empty cells is not an
-/// answer worth writing into a model.
-fn range_corners(sheet: &str, from: &str, to: &str, context: &mut dyn Context) -> Result<Corners, Failure> {
-    if is_column_only(from) && is_column_only(to) {
-        let Some(extent) = context.extent(sheet) else {
-            return Err(refuse("a whole-column reference without a known used range"));
+impl Area {
+    fn new(sheet: String, from: &str, to: &str) -> Result<Self, Failure> {
+        let columns = |a: &str, b: &str| {
+            let (a, b) = (column_number(a), column_number(b));
+            (math::min(a, b), Some(math::abs(a - b) + 1.0))
         };
-        let (a, b) = (column_number(from), column_number(to));
-        return Ok(Corners { first_column: math::min(a, b), last_column: math::max(a, b), first_row: 1, last_row: extent.rows.max(1) });
-    }
-    if is_row_only(from) && is_row_only(to) {
-        let Some(extent) = context.extent(sheet) else {
-            return Err(refuse("a whole-row reference without a known used range"));
+        let rows = |a: u64, b: u64| (a.min(b), Some(a.abs_diff(b).saturating_add(1)));
+        let ((column, columns), (row, rows)) = if is_column_only(from) && is_column_only(to) {
+            (columns(from, to), (1, None))
+        } else if is_row_only(from) && is_row_only(to) {
+            ((1.0, None), rows(row_number(from), row_number(to)))
+        } else {
+            let start = parse_cell_ref(from).map_err(Failure::Thrown)?;
+            let end = parse_cell_ref(to).map_err(Failure::Thrown)?;
+            (columns(&start.col, &end.col), rows(start.row, end.row))
         };
-        let (a, b) = (row_number(from), row_number(to));
-        return Ok(Corners { first_column: 1.0, last_column: extent.columns.max(1) as f64, first_row: a.min(b), last_row: a.max(b) });
+        Ok(Self { sheet, column, row, columns, rows })
     }
-    let start = parse_cell_ref(from).map_err(Failure::Thrown)?;
-    let end = parse_cell_ref(to).map_err(Failure::Thrown)?;
-    let (a, b) = (column_number(&start.col), column_number(&end.col));
-    Ok(Corners { first_column: math::min(a, b), last_column: math::max(a, b), first_row: start.row.min(end.row), last_row: start.row.max(end.row) })
 }
 
-fn range_values(sheet: &str, from: &str, to: &str, context: &mut dyn Context) -> Result<Value, Failure> {
-    let corners = range_corners(sheet, from, to, context)?;
-    let columns = corners.last_column - corners.first_column + 1.0;
-    let rows = (corners.last_row as f64) - (corners.first_row as f64) + 1.0;
-    if columns * rows > MAX_RANGE_CELLS {
+/// Excel answers a whole column or row from its used range, so this engine asks the workbook for that extent and refuses
+/// when nothing can tell it: a million empty cells is not an answer worth writing into a model.
+fn range_values(area: &Area, context: &mut dyn Context) -> Result<Value, Failure> {
+    let mut used = |line: &str| context.extent(&area.sheet).ok_or_else(|| refuse(format!("a whole-{line} reference without a known used range")));
+    let rows = match area.rows {
+        Some(rows) => rows,
+        None => used("column")?.rows.max(1),
+    };
+    let columns = match area.columns {
+        Some(columns) => columns,
+        None => used("row")?.columns.max(1) as f64,
+    };
+    if columns * (rows as f64) > MAX_RANGE_CELLS {
         return Err(refuse("the range is larger than this engine evaluates"));
     }
     let mut lines = Vec::with_capacity(rows as usize);
-    for row in corners.first_row..=corners.last_row {
+    for row in (0..rows).map(|step| area.row.saturating_add(step)) {
         let mut line = Vec::with_capacity(columns as usize);
-        let mut column = corners.first_column;
-        while column <= corners.last_column {
-            line.push(context.value(sheet, &format!("{}{row}", column_label(column)))?.canonical());
+        let mut column = area.column;
+        while column < area.column + columns {
+            line.push(context.value(&area.sheet, &format!("{}{row}", column_label(column)))?.canonical());
             column += 1.0;
         }
         lines.push(Value::Array(line));
     }
     Ok(Value::Array(lines))
+}
+
+/// The places of the ranges of a criteria function that answer for each other cell by cell.
+fn criteria_ranges(name: &str, arguments: usize) -> Vec<usize> {
+    match name {
+        "SUMIF" | "AVERAGEIF" if arguments > 2 => vec![0, 2],
+        "COUNTIFS" => (0..arguments).step_by(2).collect(),
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => std::iter::once(0).chain((1..arguments).step_by(2)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Excel would take the implicit intersection here; this engine does not guess which cell the author meant.
@@ -163,6 +178,7 @@ fn to_number(value: &Value) -> Result<f64, ErrorValue> {
         Value::Number(number) => Ok(*number),
         Value::Bool(flag) => Ok(f64::from(u8::from(*flag))),
         Value::Error(error) => Err(*error),
+        Value::Text(text) => decimal_number(text).ok_or(ErrorValue::Value),
         other => {
             let numeric = utf16_number(&to_js_utf16(other));
             if numeric.is_finite() { Ok(numeric) } else { Err(ErrorValue::Value) }
@@ -218,20 +234,27 @@ fn arithmetic(operator: BinaryOperator, left: Value, right: Value) -> Result<Val
     }))
 }
 
+/// Excel's order of two values: every number comes before every text and every text before a truth value, so two types are
+/// never equal.
+fn value_ordering(a: &Value, b: &Value) -> i8 {
+    let rank = |value: &Value| -> u8 {
+        match value {
+            Value::Number(_) => 0,
+            Value::Bool(_) => 2,
+            _ => 1,
+        }
+    };
+    let (a, b) = (beside(a, b), beside(b, a));
+    if let (Value::Number(x), Value::Number(y)) = (&a, &b) {
+        return number_ordering(*x, *y);
+    }
+    rank(&a).cmp(&rank(&b)).then_with(|| case_utf16(&to_text(&a), true).cmp(&case_utf16(&to_text(&b), true))) as i8
+}
+
 fn compare(operator: BinaryOperator, left: Value, right: Value) -> Result<Value, Failure> {
     let a = single(left)?;
     let b = single(right)?;
-    let mut order = None;
-    if (matches!(a, Value::Number(_)) || matches!(b, Value::Number(_)))
-        && let (Ok(x), Ok(y)) = (to_number(&a), to_number(&b))
-    {
-        order = Some(number_ordering(x, y));
-    }
-    let order = order.unwrap_or_else(|| match case_utf16(&to_text(&a), true).cmp(&case_utf16(&to_text(&b), true)) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    });
+    let order = value_ordering(&a, &b);
     Ok(Value::Bool(match operator {
         BinaryOperator::Equal => order == 0,
         BinaryOperator::NotEqual => order != 0,
@@ -388,7 +411,11 @@ impl Evaluator<'_> {
                     Node::Reference(text) => {
                         let SplitReference { sheet, from, to } = split_reference(&text);
                         let target = if sheet.is_empty() { self.context.sheet().to_owned() } else { sheet };
-                        value = if to.is_empty() { self.context.value(&target, &from)?.canonical() } else { range_values(&target, &from, &to, self.context)? };
+                        value = if to.is_empty() {
+                            self.context.value(&target, &from)?.canonical()
+                        } else {
+                            range_values(&Area::new(target, &from, &to)?, self.context)?
+                        };
                     }
                     Node::Name(name) => {
                         let target = self.context.defined_name(&name).filter(|s| !s.is_empty()).ok_or_else(|| refuse(format!("defined name {name}")))?;
@@ -414,9 +441,13 @@ impl Evaluator<'_> {
                         work.push(Work::Chain(rest.into_iter()));
                         work.push(Work::Evaluate(first));
                     }
-                    Node::Call { name, args } => {
+                    Node::Call { name, mut args } => {
                         self.call_implementation(&name)?;
-                        work.push(Work::Call(name, args.into_iter(), Vec::new()));
+                        if self.read_criteria_ranges(&name, &mut args, &mut tree)? {
+                            work.push(Work::Call(name, args.into_iter(), Vec::new()));
+                        } else {
+                            value = Value::Error(ErrorValue::Value);
+                        }
                     }
                 },
                 Work::LeaveName(key) => {
@@ -479,6 +510,50 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
+    /// The area an argument names, itself or through a workbook name; `None` for any other argument.
+    fn area_of(&mut self, id: usize, tree: &mut Tree) -> Option<Area> {
+        let mut id = id;
+        if let Node::Name(name) = &tree.nodes[id] {
+            let target = self.context.defined_name(name)?;
+            id = tree.append(target.strip_prefix('=').unwrap_or(&target)).ok()?;
+        }
+        let Node::Reference(text) = &tree.nodes[id] else { return None };
+        let SplitReference { sheet, from, to } = split_reference(text);
+        let sheet = if sheet.is_empty() { self.context.sheet().to_owned() } else { sheet };
+        Area::new(sheet, &from, if to.is_empty() { &from } else { &to }).ok()
+    }
+
+    /// Reads the ranges of a criteria function in one shape, each argument becoming what was read. `SUMIF` and `AVERAGEIF`
+    /// take from the third range only its first cell and give it the shape of the first; the functions of several criteria
+    /// answer `#VALUE!` for ranges of two shapes, which is `false` here. Whole columns go on to the last row any of their
+    /// sheets uses.
+    fn read_criteria_ranges(&mut self, name: &str, args: &mut [usize], tree: &mut Tree) -> Result<bool, Failure> {
+        let places = criteria_ranges(name, args.len());
+        let mut areas = Vec::with_capacity(places.len());
+        for place in &places {
+            let Some(area) = args.get(*place).and_then(|id| self.area_of(*id, tree)) else { return Ok(true) };
+            areas.push(area);
+        }
+        let Some((columns, rows)) = areas.first().map(|area| (area.columns, area.rows)) else { return Ok(true) };
+        if !matches!(name, "SUMIF" | "AVERAGEIF") && areas.iter().any(|area| (area.columns, area.rows) != (columns, rows)) {
+            return Ok(false);
+        }
+        let mut used = Extent { rows: 1, columns: 1 };
+        if columns.is_none() || rows.is_none() {
+            for area in &areas {
+                let Some(extent) = self.context.extent(&area.sheet) else { return Ok(true) };
+                used = Extent { rows: used.rows.max(extent.rows), columns: used.columns.max(extent.columns) };
+            }
+        }
+        for (place, area) in places.into_iter().zip(areas) {
+            let area = Area { columns: Some(columns.unwrap_or(used.columns as f64)), rows: Some(rows.unwrap_or(used.rows)), ..area };
+            let value = range_values(&area, self.context)?;
+            args[place] = tree.nodes.len();
+            tree.nodes.push(Node::Literal(value));
+        }
+        Ok(true)
+    }
+
     fn call_implementation(&self, name: &str) -> Result<crate::registry::Function, Failure> {
         if NEEDS_REFERENCE.contains(&name) {
             return Err(refuse(format!("{name}, which answers about a cell this engine reads as a value")));
@@ -528,8 +603,11 @@ pub fn evaluate_formula_with(registry: &Registry, formula: &str, context: &mut d
     }
     let tree = parse(text)?;
     let mut evaluator = Evaluator { registry, context };
-    let value = evaluator.evaluate_node(tree)?;
-    normalize(value, false)
+    // A formula that comes to an empty cell answers 0.
+    match evaluator.evaluate_node(tree)? {
+        Value::Null => Ok(Value::Number(0.0)),
+        value => normalize(value, false),
+    }
 }
 
 #[cfg(test)]

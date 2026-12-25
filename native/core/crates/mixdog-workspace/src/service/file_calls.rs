@@ -477,7 +477,7 @@ impl WorkspaceService {
         let params = &req.params;
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
-        let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
+        let (backups, source) = (self.backups_of(req), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
         value(run_fallible(self.lanes.interactive, &cancel, move || backups.read(&source)).await?)
     }
 
@@ -485,7 +485,7 @@ impl WorkspaceService {
         let params = &req.params;
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
-        let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
+        let (backups, source) = (self.backups_of(req), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
         let (content, expected) = (s(params, "content")?.to_owned(), s(params, "expectedContent")?.to_owned());
         let _claim = self.paths.acquire(vec![self.backups.path_of(&source)?]).await;
         value(run_fallible(self.lanes.durability, &cancel, move || backups.write(&source, &content, &expected)).await?)
@@ -495,9 +495,14 @@ impl WorkspaceService {
         let params = &req.params;
         let cancel = req.ctx.cancel.clone();
         let value = |v: Value| Ok(Reply::Value(v));
-        let (backups, source) = (self.backups.clone(), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
+        let (backups, source) = (self.backups_of(req), self.relay_backup(req, s(params, "sourcePath")?.to_owned()).await?);
+        let offered = params.get("updatedAt").and_then(Value::as_f64);
         let _claim = self.paths.acquire(vec![self.backups.path_of(&source)?]).await;
-        run_fallible(self.lanes.durability, &cancel, move || backups.delete(&source)).await?;
+        run_fallible(self.lanes.durability, &cancel, move || match offered {
+            Some(updated_at) => backups.discard_offered(&source, updated_at),
+            None => backups.delete(&source),
+        })
+        .await?;
         value(json!({}))
     }
 

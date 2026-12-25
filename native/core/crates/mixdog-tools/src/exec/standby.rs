@@ -43,9 +43,16 @@ fn idle_limit() -> Duration {
 }
 
 fn signature(env: &EnvSpec) -> String {
+    use std::fmt::Write;
+
     use sha2::Digest;
     let mut effective: std::collections::BTreeMap<String, String> = if env.inherit {
-        std::env::vars_os().map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())).collect()
+        std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let key = key.to_string_lossy().into_owned();
+                (!HAND_OFF_KEYS.contains(&key.as_str())).then(|| (key, value.to_string_lossy().into_owned()))
+            })
+            .collect()
     } else {
         std::collections::BTreeMap::new()
     };
@@ -53,11 +60,25 @@ fn signature(env: &EnvSpec) -> String {
         effective.remove(key);
     }
     for (key, value) in &env.set {
-        effective.insert(key.clone(), value.clone());
+        if !HAND_OFF_KEYS.contains(&key.as_str()) {
+            effective.insert(key.clone(), value.clone());
+        }
     }
-    let entries: Vec<String> =
-        effective.iter().filter(|(key, _)| !HAND_OFF_KEYS.contains(&key.as_str())).map(|(key, value)| format!("{key}={value}")).collect();
-    sha2::Sha256::digest(entries.join("\n")).iter().map(|b| format!("{b:02x}")).collect()
+    let mut hasher = sha2::Sha256::new();
+    for (index, (key, value)) in effective.iter().enumerate() {
+        if index > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// The value `key` has in the environment `env` gives a process.
@@ -69,7 +90,8 @@ fn value_in(env: &EnvSpec, key: &str) -> Option<String> {
 }
 
 /// What is fed ahead of the command's script (`feed`): the command's own per-session variables (set,
-/// or cleared when it has none), then its working directory for PowerShell and for .NET. The values
+/// or cleared when it has none), then its working directory for PowerShell and for .NET. A directory that cannot be entered
+/// ends the shell before the script: PowerShell goes on where it stands after a failed `Set-Location`. The values
 /// travel in the clear, as quoted literals: a script that decodes its own text is what antivirus
 /// heuristics take for a hidden payload.
 pub fn hand_off_prelude(env: &EnvSpec, cwd: &str) -> String {
@@ -82,7 +104,7 @@ pub fn hand_off_prelude(env: &EnvSpec, cwd: &str) -> String {
         .collect();
     if !cwd.is_empty() {
         prelude.push_str(&format!(
-            "$__mixdogCwd = {}; Set-Location -LiteralPath $__mixdogCwd; [System.Environment]::CurrentDirectory = $__mixdogCwd; ",
+            "$__mixdogCwd = {}; try {{ Set-Location -LiteralPath $__mixdogCwd -ErrorAction Stop; [System.Environment]::CurrentDirectory = $__mixdogCwd }} catch {{ [Console]::Error.WriteLine('the command''s folder could not be entered, so it was not run: ' + $_.Exception.Message); exit 1 }}; ",
             ps_quote(cwd)
         ));
     }
@@ -99,10 +121,6 @@ struct Parked {
 }
 
 impl Parked {
-    fn alive(&self) -> bool {
-        self.processes.list().iter().any(|info| info.handle == self.handle && info.exit.is_none())
-    }
-
     fn end(self) {
         self.idle.abort();
         let _ = self.processes.kill(&self.handle);
@@ -173,25 +191,34 @@ impl Standby {
             let mut stale = Vec::new();
             let mut i = 0;
             while i < state.parked.len() {
-                if state.parked[i].started.elapsed() > limit || !state.parked[i].alive() {
+                if state.parked[i].started.elapsed() > limit {
                     stale.push(state.parked.remove(i));
                 } else {
                     i += 1;
                 }
             }
-            let taken = match state.parked.iter().position(|parked| parked.shell == shell && parked.env == wanted) {
-                Some(pos) => {
-                    let parked = state.parked.remove(pos);
+            // Scan the process list at most once, and only when a non-expired matching standby exists.
+            let mut live_snapshot: Option<Vec<mixdog_core_api::domain::process::ProcessInfo>> = None;
+            let mut taken = None;
+            let mut idx = 0;
+            while idx < state.parked.len() {
+                if state.parked[idx].shell != shell || state.parked[idx].env != wanted {
+                    idx += 1;
+                    continue;
+                }
+                let list = live_snapshot.get_or_insert_with(|| state.parked[idx].processes.list());
+                let is_alive = list.iter().any(|info| info.handle == state.parked[idx].handle && info.exit.is_none());
+                if is_alive {
+                    let parked = state.parked.remove(idx);
                     parked.idle.abort();
-                    Some(TakenStandby { processes: parked.processes, handle: Some(parked.handle) })
+                    taken = Some(TakenStandby { processes: parked.processes, handle: Some(parked.handle) });
+                    break;
                 }
-                None => {
-                    if !state.parked.is_empty() && state.parked.len() + state.warming >= POOL_CAPACITY {
-                        stale.push(state.parked.remove(0));
-                    }
-                    None
-                }
-            };
+                stale.push(state.parked.remove(idx));
+            }
+            if taken.is_none() && !state.parked.is_empty() && state.parked.len() + state.warming >= POOL_CAPACITY {
+                stale.push(state.parked.remove(0));
+            }
             self.refill(&mut state, processes, shell, env, &wanted);
             (taken, stale)
         };
@@ -325,6 +352,7 @@ mod tests {
         alive: Mutex<Vec<ProcessHandle>>,
         spawned: Mutex<Vec<ProcessHandle>>,
         killed: Mutex<Vec<ProcessHandle>>,
+        list_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -366,6 +394,7 @@ mod tests {
         }
 
         fn list(&self) -> Vec<ProcessInfo> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
             self.alive
                 .lock()
                 .unwrap()
@@ -499,5 +528,50 @@ mod tests {
         }
         assert!(standby.parked().is_none(), "idle standby should be evicted");
         assert_eq!(mock.killed.lock().unwrap().as_slice(), &[handle]);
+    }
+
+    #[tokio::test]
+    async fn take_skips_process_list_scan_on_mismatch_and_scans_at_most_once_for_multiple_candidates() {
+        let _tokens = mixdog_rt::testing::tokens();
+        let mock = Arc::new(MockStandbyProcesses::default());
+        let processes: Arc<dyn ProcessManager> = mock.clone();
+        let standby = Arc::new(Standby::default());
+        let env_a = env_with_cwd(Some("C:\\work\\a"));
+        let env_b = EnvSpec { inherit: false, set: vec![("LANG".to_owned(), "fr_FR".to_owned())], remove: Vec::new() };
+
+        // Warm one standby for pwsh.exe + env_a.
+        assert!(standby.take(&processes, "pwsh.exe", &env_a).is_none());
+        let _ = mixdog_rt::time::timeout(Duration::from_secs(5), standby.wait_parked()).await.unwrap();
+        mock.list_calls.store(0, Ordering::Release);
+
+        // Request with a different env evicts the mismatched standby without scanning processes.list().
+        assert!(standby.take(&processes, "pwsh.exe", &env_b).is_none());
+        assert_eq!(mock.list_calls.load(Ordering::Acquire), 0, "mismatched parked standby must not trigger processes.list()");
+
+        // Manually park two matching standbys (first dead, second alive): take() must call processes.list() once total.
+        let dead = ProcessHandle("dead-1".into());
+        let live = ProcessHandle("live-2".into());
+        mock.alive.lock().unwrap().push(live.clone());
+        let sig = signature(&env_b);
+        {
+            let mut state = standby.state();
+            state.parked.clear();
+            for handle in [dead.clone(), live.clone()] {
+                let idle = standby.end_when_idle(handle.clone());
+                state.parked.push(Parked {
+                    handle,
+                    processes: Arc::clone(&processes),
+                    shell: "pwsh.exe".into(),
+                    env: sig.clone(),
+                    started: tokio::time::Instant::now(),
+                    idle,
+                });
+            }
+        }
+        mock.list_calls.store(0, Ordering::Release);
+        let got = standby.take(&processes, "pwsh.exe", &env_b).expect("second candidate is alive").disarm();
+        assert_eq!(got, live);
+        assert_eq!(mock.list_calls.load(Ordering::Acquire), 1, "must scan process list once across multiple candidates");
+        standby.end();
     }
 }

@@ -9,11 +9,12 @@ use mixdog_fonts::registry::Registry;
 use mixdog_fsio::Unlaned;
 use mixdog_js::json_number;
 use mixdog_office::render::page_cache::{PageSignature, pptx_page_signatures};
-use mixdog_office::render::preview::{PreviewOptions, View, cached_office_preview, render_office_preview};
+use mixdog_office::render::preview::{PreviewOptions, Rewritten, View, cached_office_preview, render_office_preview};
 use mixdog_office::render::{RenderEngine, recalculate_for_review, render};
 use mixdog_office::session::registry::lock;
 use mixdog_office::session::{Backend, DesignState, Mode, Session, SessionHandle, SessionInit};
 use mixdog_office_author::review_artifacts::Receipts;
+use mixdog_office_base::working_copy::fingerprint;
 use mixdog_office_base::write_note::{NoWriteNote, WriteNote};
 use mixdog_ooxml::package::{load_package, save_package};
 use mixdog_ooxml::zipio::Package;
@@ -27,6 +28,8 @@ struct Fake {
     exports: Cell<usize>,
     rasters: RefCell<Vec<Option<Vec<f64>>>>,
     fail_export: Cell<bool>,
+    /// The drawing writes page numbers into the document.
+    numbers_pages: Cell<bool>,
     fail_raster: Cell<bool>,
     fill: Cell<u32>,
     recalculations: Cell<usize>,
@@ -42,6 +45,7 @@ impl Fake {
             exports: Cell::new(0),
             rasters: RefCell::new(Vec::new()),
             fail_export: Cell::new(false),
+            numbers_pages: Cell::new(false),
             fail_raster: Cell::new(false),
             fill: Cell::new(0),
             recalculations: Cell::new(0),
@@ -72,12 +76,28 @@ impl RenderEngine for Fake {
         pptx_page_signatures(&Unlaned, target)
     }
 
-    async fn export_document(&self, _session: &View, output: &Path) -> Result<(), String> {
+    /// A file nobody rendered has the name: the PDF goes beside it.
+    async fn render_target(&self, _session: &View, asked: &Path) -> Result<PathBuf, String> {
+        let taken = mixdog_fsio::read_to_string(&Unlaned, asked).is_ok_and(|held| held != "export");
+        Ok(if taken { asked.with_file_name("beside.pdf") } else { asked.to_path_buf() })
+    }
+
+    async fn export_document(&self, session: &View, asked: &Path) -> Result<PathBuf, String> {
+        if self.numbers_pages.get() {
+            let target = Path::new(&session.target);
+            let before = fingerprint(&Unlaned, target);
+            let numbered = [mixdog_fsio::read(&Unlaned, target).expect("the document"), b" page 1".to_vec()].concat();
+            mixdog_fsio::write(&Unlaned, target, numbered).expect("numbered");
+            let after = fingerprint(&Unlaned, target).expect("numbered");
+            *session.rewritten.lock().expect("one drawing") = Some(Rewritten { before, after });
+        }
         if self.fail_export.get() {
             return Err("export failed".to_owned());
         }
         self.exports.set(self.exports.get() + 1);
-        mixdog_fsio::write(&Unlaned, output, "export").map_err(|error| error.to_string())
+        let output = self.render_target(session, asked).await?;
+        mixdog_fsio::write(&Unlaned, &output, "export").map_err(|error| error.to_string())?;
+        Ok(output)
     }
 
     async fn rasterize(&self, output: &Path, pages: Option<&[f64]>, _max_width: f64, _cancel: Option<CancellationToken>) -> Result<Value, String> {
@@ -233,6 +253,48 @@ fn complete_custom_preview_is_reused_without_exporting_and_caller_edits_do_not_c
     assert_eq!((engine.exports.get(), engine.rasters.borrow().len()), (1, 1));
     assert!(reuse(&engine, &handle, json!({ "maxWidth": 800 }), dir.path()).expect("width").is_none());
     assert!(reuse(&engine, &handle, json!({ "output": "other.pdf" }), dir.path()).expect("output").is_none());
+}
+
+#[test]
+fn a_pdf_that_lands_beside_the_name_asked_for_is_named_in_the_answer_and_reused_for_the_same_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, handle) = (Fake::new(1), office_session("docx", &dir.path().join("a.docx")));
+    let (chosen, beside) = (dir.path().join("chosen.pdf"), dir.path().join("beside.pdf"));
+    mixdog_fsio::write(&Unlaned, &chosen, "the user's").expect("a file with the name");
+    let first = draw(&engine, &handle, json!({ "output": "chosen.pdf" }), dir.path()).expect("first");
+    assert_eq!(first["output"], json!(beside.to_string_lossy().into_owned()));
+    assert_eq!(first["_images"][0]["path"], json!(format!("{}-1.png", beside.display())), "the pages are drawn from the file written");
+    assert_eq!(mixdog_fsio::read_to_string(&Unlaned, &chosen).expect("read"), "the user's");
+    let again = draw(&engine, &handle, json!({ "output": "chosen.pdf" }), dir.path()).expect("again");
+    assert_eq!((again["reused"].clone(), again["output"].clone(), engine.exports.get()), (json!(true), first["output"].clone(), 1));
+}
+
+#[test]
+fn page_numbers_a_drawing_wrote_leave_the_document_its_sessions_own_file_and_a_changed_one_the_users() {
+    for fails in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let document = dir.path().join("a.docx");
+        let (engine, handle) = (Fake::new(1), session("docx", Backend::MixdogOoxml, Mode::Portable, &document));
+        mixdog_fsio::write(&Unlaned, &document, "made by the session").expect("write");
+        lock(&handle).written = fingerprint(&Unlaned, &document);
+        engine.numbers_pages.set(true);
+        engine.fail_export.set(fails);
+        assert_eq!(draw(&engine, &handle, json!({ "output": "one.pdf" }), dir.path()).is_err(), fails);
+        assert_eq!(lock(&handle).written, fingerprint(&Unlaned, &document));
+        // Saved by the user before the page numbers went in.
+        mixdog_fsio::write(&Unlaned, &document, "the user's").expect("write");
+        assert_eq!(draw(&engine, &handle, json!({ "output": "two.pdf" }), dir.path()).is_err(), fails);
+        assert_eq!(lock(&handle).written, None);
+    }
+}
+
+#[test]
+fn a_workbook_its_session_only_reads_is_not_calculated_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, handle) = (Fake::new(1), session("xlsx", Backend::MixdogOoxml, Mode::Portable, &dir.path().join("a.xlsx")));
+    lock(&handle).reads_source = true;
+    assert!(run(recalculate_for_review(&engine, &handle)).expect("left alone").is_none());
+    assert_eq!(engine.recalculations.get(), 0);
 }
 
 #[test]

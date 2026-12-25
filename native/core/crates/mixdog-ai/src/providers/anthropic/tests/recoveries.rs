@@ -151,6 +151,37 @@ async fn the_reissue_is_the_same_request_without_streaming() {
     assert!(err.recovery_exhausted);
 }
 
+/// A whole response that ended before the model ended it holds the last call's input as far as it had arrived, as an object
+/// that parses: that call goes on as one with invalid arguments, in the turn's calls and in its replay, and the call before
+/// it as it is. A response the model ended carries every call as it came.
+#[tokio::test]
+async fn a_call_the_reissued_response_was_cut_in_is_never_a_runnable_one() {
+    for (stop, cut) in [("max_tokens", true), ("model_context_window_exceeded", true), ("refusal", true), ("tool_use", false)] {
+        let message = serde_json::json!({
+            "id": "m1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-6", "stop_reason": stop,
+            "content": [
+                { "type": "tool_use", "id": "t1", "name": "read", "input": { "file_path": "a.txt" } },
+                { "type": "tool_use", "id": "t2", "name": "write", "input": { "file_path": "b.txt", "content": "the first ha" } },
+            ],
+            "usage": { "input_tokens": 3, "output_tokens": 1 },
+        });
+        let http = ScriptedHttp::new([Scripted::body(200, &message.to_string())]);
+        let mut stream = api_adapter(http).recover_spent(Arc::new(request())).await.expect("the re-issue answers");
+        let (mut calls, mut replayed) = (Vec::new(), Value::Null);
+        for item in drain(stream.as_mut()).await {
+            match item.expect("no failure") {
+                StreamEvent::ToolCallDone(call) => calls.push(call.arguments),
+                StreamEvent::ReasoningReplay(replay) => replayed = replay.items,
+                _ => {}
+            }
+        }
+        assert_eq!(calls[0], serde_json::json!({ "file_path": "a.txt" }), "{stop}");
+        assert_eq!(calls[1]["__invalidToolArgs"] == true, cut, "{stop}: {}", calls[1]);
+        assert_eq!(calls[1]["content"] == "the first ha", !cut, "{stop}: {}", calls[1]);
+        assert_eq!((&replayed[0]["input"], &replayed[1]["input"]), (&calls[0], &calls[1]), "{stop}: the replay holds the calls of the turn");
+    }
+}
+
 /// `_openResponse` (anthropic-oauth.mjs:932): a 404 on the subscription route reads the catalog again, and a model it no
 /// longer lists is replayed once on its family's newest id; an API key's 404 is not replayed.
 #[tokio::test]

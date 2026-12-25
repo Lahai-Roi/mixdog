@@ -13,6 +13,12 @@
 // scroller's `scrollTop`, and its scrollable distance (0 = the list cannot
 // scroll).
 import { type RefObject, useEffect } from 'react';
+import {
+  cancelLayoutFrame,
+  cancelReadFrame,
+  scheduleLayoutFrame,
+  scheduleReadFrame,
+} from './interaction-frame-scheduler';
 
 const TOP = '--mx-scroll-top';
 const MAX = '--mx-scroll-max';
@@ -24,12 +30,13 @@ const writers = new WeakMap<HTMLElement, () => void>();
  *  per frame; returns the unbind. */
 export function bindScrollProgress(scroller: HTMLElement, hosts?: string): () => void {
   const targets = [scroller, ...(hosts ? (scroller.parentElement?.querySelectorAll<HTMLElement>(hosts) ?? []) : [])];
-  let frame = 0;
+  const readKey = {};
+  const writeKey = {};
   let top = Number.NaN;
   let max = Number.NaN;
-  const write = (): void => {
-    const nextTop = scroller.scrollTop;
-    const nextMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  let pendingTop = Number.NaN;
+  let pendingMax = Number.NaN;
+  const apply = (nextTop: number, nextMax: number): void => {
     if (nextTop === top && nextMax === max) return;
     top = nextTop;
     max = nextMax;
@@ -38,12 +45,22 @@ export function bindScrollProgress(scroller: HTMLElement, hosts?: string): () =>
       target.style.setProperty(MAX, String(max));
     }
   };
-  const onFrame = (): void => {
-    frame = 0;
-    write();
+  const write = (): void => {
+    apply(scroller.scrollTop, Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+  };
+  const flushWrite = (): void => {
+    apply(pendingTop, pendingMax);
+  };
+  const onReadFrame = (): void => {
+    const nextTop = scroller.scrollTop;
+    const nextMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (nextTop === top && nextMax === max) return;
+    pendingTop = nextTop;
+    pendingMax = nextMax;
+    scheduleLayoutFrame(writeKey, flushWrite);
   };
   const schedule = (): void => {
-    if (frame === 0) frame = requestAnimationFrame(onFrame);
+    scheduleReadFrame(readKey, onReadFrame);
   };
   // Content growing without a scroll event (rows arriving, a palette
   // filtering) changes the scrollable distance: watch the scroller and the
@@ -84,7 +101,8 @@ export function bindScrollProgress(scroller: HTMLElement, hosts?: string): () =>
     scroller.removeEventListener('scroll', schedule);
     resize.disconnect();
     children.disconnect();
-    if (frame !== 0) cancelAnimationFrame(frame);
+    cancelReadFrame(readKey);
+    cancelLayoutFrame(writeKey);
     for (const target of targets) {
       target.style.removeProperty(TOP);
       target.style.removeProperty(MAX);

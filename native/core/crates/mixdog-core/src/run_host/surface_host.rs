@@ -17,6 +17,7 @@ use mixdog_core_base::rooms::ids::MIXY_AGENT_ID;
 use mixdog_core_base::rooms::ids::agent_home_session_id;
 use mixdog_core_base::support::failed;
 use mixdog_core_config::harness;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_domains::domains::ai_admin::route_set_service::PRE_SESSION;
 use mixdog_core_ports::ports::gate::connector_policy_agent;
 use mixdog_core_ports::ports::memory_source::ThreadMessages;
@@ -828,7 +829,9 @@ impl LeadSurfaceHost {
         // The pin was decided on the route the thread was created with; the route its first turn starts on may have moved
         // since. A pin its preset does not serve there is withdrawn before anything is composed, and a delegated agent its
         // creation route left unpinned takes the pin its role is given there.
-        let pin = self.first_turn_pin(header, owner_is_agent, identity.is_some(), landed, &provider, &model).await;
+        let lost = identity.is_some() && self.preset_lost(header).await;
+        let pin =
+            if lost { FirstTurnPin::Kept } else { self.first_turn_pin(header, owner_is_agent, identity.is_some(), landed, &provider, &model).await };
         let mut composed_header = header.clone();
         pin.apply(&mut composed_header);
         if let Some(map) = session.as_object_mut() {
@@ -865,7 +868,9 @@ impl LeadSurfaceHost {
         let direct = pin.settles() || recheck || self.applied_to(thread).is_none();
         let mut prompt = None;
         let mut pending_request = None;
-        let settings = if identity.is_some() {
+        let settings = if lost {
+            header.get("promptSettings").and_then(|value| value.get("revision")).and_then(Value::as_str).unwrap_or_default().to_owned()
+        } else if identity.is_some() {
             let git_context = git_feature_on(&snap.feature_only);
             let request = RebuildRequest {
                 header: composed_header,
@@ -914,14 +919,14 @@ impl LeadSurfaceHost {
         if let Some(request) = pending_request {
             prompt = Some(s.prompt.rebuild(request).await?);
         }
-        if pin.settles()
-            && let Some(composed) = &prompt
+        if let Some(composed) = &prompt
             && let Some(map) = session.as_object_mut()
         {
+            let non_mixdog = map.get(harness::HEADER_PRESET).and_then(Value::as_str).is_some_and(|preset| preset != harness::MIXDOG);
             // A pin that composed nothing of its preset leaves no pin and no knobs, before the knobs shape the tool surface.
-            if composed.harness_revision.is_empty() {
+            if composed.harness_revision.is_empty() && (pin.settles() || (non_mixdog && !header.contains_key(harness::HEADER_APPLIED_REVISION))) {
                 unpin(map);
-            } else if !map.contains_key(harness::HEADER_REVISION) {
+            } else if pin.settles() && !map.contains_key(harness::HEADER_REVISION) {
                 map.insert(harness::HEADER_REVISION.to_owned(), json!(composed.harness_revision));
             }
         }
@@ -1084,7 +1089,8 @@ impl LeadSurfaceHost {
             if preset == harness::MIXDOG || !(first || landed || route_moved) {
                 return FirstTurnPin::Kept;
             }
-            return if !s.prompt.harness_applies(preset, provider, model).await {
+            let Some(pin) = PresetPin::of(header) else { return FirstTurnPin::Kept };
+            return if !s.prompt.harness_applies(&pin, provider, model).await {
                 FirstTurnPin::Withdrawn
             } else if first {
                 FirstTurnPin::Composed
@@ -1154,6 +1160,16 @@ impl LeadSurfaceHost {
         self.fold_prompt_with(thread, point, None).await
     }
 
+    /// Whether the preset `header`'s prompt was composed from can no longer be read. Such a conversation keeps the prompt it
+    /// has: composing it again would take its rules away.
+    async fn preset_lost(&self, header: &Header) -> bool {
+        let composed = header.get(harness::HEADER_APPLIED_REVISION).and_then(Value::as_str).is_some_and(|revision| !revision.is_empty());
+        match PresetPin::of(header).filter(|pin| composed && pin.preset != harness::MIXDOG) {
+            Some(pin) => self.sources.prompt.harness_lost(&pin).await,
+            None => false,
+        }
+    }
+
     async fn fold_prompt_with(
         &self,
         thread: &ThreadId,
@@ -1178,6 +1194,12 @@ impl LeadSurfaceHost {
                 {
                     return Ok(None);
                 }
+            }
+            if self.preset_lost(&header).await {
+                return Ok(match point {
+                    FoldPoint::TurnStart { .. } => None,
+                    FoldPoint::Compacted => Some(header),
+                });
             }
             let (composed, denied) = match precomposed.take() {
                 Some((for_header, composed, denied)) if for_header == header => (composed, denied),
@@ -1395,6 +1417,9 @@ impl TurnSettings for LeadSurfaceHost {
         let work = self.work(thread);
         // `applied?.gates === gates`: a thread already brought to the live gate list is not staged again.
         let header = s.threads.header(thread).await.map_err(|error| port(thread, error)).map_err(described)?;
+        if let Some(scope) = header_scope(&header) {
+            s.scopes.turn_begins(scope);
+        }
         // The connector switches the turn's surface and its calls are judged by, as saved.
         s.connectors.refresh(&connector_policy_agent(&header), None).await;
         let snap = s.feature_denied.snapshot(Some(&header)).await?;
@@ -1426,8 +1451,10 @@ impl TurnSettings for LeadSurfaceHost {
             self.applied_to(thread).as_ref() == Some(&key) && !truthy(header.get("promptSettingsRecheck")) && !truthy(header.get("harnessFoldPending"));
         let staged = self.stage(thread, !unchanged, sections.as_ref().filter(|_| !unchanged)).await.map_err(described)?;
         let harness_changed = truthy(staged.header.get("harnessFoldPending"));
+        // A prompt kept as it is ([`Self::preset_lost`]) still takes the tools the gates left.
+        let kept = harness_changed && self.preset_lost(&staged.header).await;
         // After the gates: a tool opened since the compaction is in the catalog the fold builds from.
-        if identity {
+        if identity && !kept {
             let point = FoldPoint::TurnStart { core_memory_empty: sections.as_ref().is_some_and(|value| value.core_memory.is_empty()), harness_changed };
             let pre = if harness_changed { None } else { precomposed };
             self.fold_prompt_with(thread, point, pre).await.map_err(described)?;

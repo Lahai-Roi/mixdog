@@ -14,7 +14,7 @@ import {
   type DesktopSettingKey,
   type DesktopSettings,
   type SessionRetentionSettingKey,
-} from './contract';
+} from './contract-settings';
 import { normalizeBrowserPermissionPolicy } from './browser-permission-policy';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

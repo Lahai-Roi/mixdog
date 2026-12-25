@@ -377,6 +377,40 @@ async fn a_session_that_lost_state_opens_read_only_until_the_blob_is_back() {
     drop(env.writer("s1").await);
 }
 
+/// The body `digest` is there and cannot be read for a moment, as a file another program holds: the open of `s1` fails with that
+/// error, never as damage, and reads the session whole once the file can be read.
+async fn passes_once_readable(env: &Env, what: &str, digest: &Digest) {
+    let path = BlobStore::new(&env.data).path(digest);
+    let away = path.with_extension("away");
+    std::fs::rename(&path, &away).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let held = env.reopen("s1").await;
+    assert!(matches!(held, Err(OpenError::Blob(BlobError::Io(_)))), "{what}: {held:?}");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&away, &path).unwrap();
+    let opened = env.reopen("s1").await.unwrap_or_else(|error| panic!("{what}: {error}"));
+    assert_eq!((opened.lost, opened.fold.header["note"].clone()), (None, json!(big("a change"))), "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_cannot_be_read_for_a_moment_is_no_damage_of_the_log() {
+    let env = Env::new();
+    let created = session("s1", None, json!({"title": "t", "tools": big("catalog")}));
+    let header = created.blobs()[0].digest.clone();
+    let change = meta("note", &big("a change"));
+    let changed = change.blobs()[0].digest.clone();
+    let w = env.create("s1", created).await;
+    let w = env.commit(w, vec![item("a", "one"), change]).await;
+    passes_once_readable(&env, "the anchor's own header", &header).await;
+    passes_once_readable(&env, "a record behind the anchor", &changed).await;
+    env.close(w).await;
+    let records = log_records(&env.dir("s1"));
+    let state = records.iter().find_map(|r| state_value(r, "note")).expect("the checkpoint keeps the changed value out of line");
+    passes_once_readable(&env, "a header value of the checkpoint", &state).await;
+    std::fs::remove_file(BlobStore::new(&env.data).path(&state)).unwrap();
+    passes_once_readable(&env, "a body the salvage reads", &header).await;
+}
+
 /// A queue entry or run detail whose out-of-line body file is gone is no row, but the rebuild still reports it: the
 /// session is listed as damaged with the record's ordinal and digest, like a lost row body; with the file there, it is `ok`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

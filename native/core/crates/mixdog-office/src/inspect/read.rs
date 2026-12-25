@@ -12,6 +12,7 @@ use mixdog_office_base::data_dir::resolve_path;
 use mixdog_office_base::values::truthy;
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_office_pdf::adapter::extract_pdf_page_texts;
+use mixdog_office_pdf::edit_document::MadeFiles;
 use mixdog_office_pdf::{ImageOptions, LayoutOptions, PdfSource, SearchOptions, extract_pdf_images, extract_pdf_text_layout, find_pdf_text, infer_pdf_tables};
 use serde_json::{Map, Value, json};
 
@@ -339,6 +340,11 @@ fn output_directory<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, args: &Valu
     Ok(Some(directory))
 }
 
+/// Creates one file of a query. When it cannot be made (a file is there already), the ones made before it go again.
+fn create_query_file<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, made: &mut MadeFiles, file: &Path, bytes: &[u8]) -> Result<(), String> {
+    made.create(cx.lane(), file, bytes).map_err(|error| format!("{error}{}", made.take_back(cx.lane())))
+}
+
 fn query_pdf_tables<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, facts: &Facts, args: &Value, cwd: &Path, note: &dyn WriteNote) -> Result<Value, String> {
     let layout = layout_of(cx, facts, pages_of(args), count_arg(args, "limit", 10_000.0), true)?;
     let inferred = infer_pdf_tables(&layout);
@@ -346,6 +352,7 @@ fn query_pdf_tables<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, facts: &Fac
     if let Some(directory) = output_directory(cx, args, cwd)? {
         // One CSV per table, UTF-8, RFC 4180 quoting: the shape the xlsx and tabular sessions read back.
         let mut counters: Vec<(usize, usize)> = Vec::new();
+        let mut made = MadeFiles::default();
         for (index, table) in inferred.tables.iter().enumerate() {
             let ordinal = match counters.iter_mut().find(|(page, _)| *page == table.page) {
                 Some((_, count)) => {
@@ -360,7 +367,7 @@ fn query_pdf_tables<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, facts: &Fac
             let file = directory.join(format!("page-{}-table-{ordinal}.csv", table.page));
             note.note_write(&file);
             let lines: Vec<String> = table.rows.iter().map(|row| row.iter().map(|cell| csv_cell(cell)).collect::<Vec<_>>().join(",")).collect();
-            mixdog_fsio::write(cx.lane(), &file, format!("{}\r\n", lines.join("\r\n"))).map_err(|error| error.to_string())?;
+            create_query_file(cx, &mut made, &file, format!("{}\r\n", lines.join("\r\n")).as_bytes())?;
             if let Some(Value::Object(entry)) = tables.get_mut("tables").and_then(|list| list.get_mut(index)) {
                 entry.insert("path".to_owned(), json!(file.display().to_string()));
             }
@@ -383,10 +390,11 @@ fn query_pdf_images<P: WriteProof, H>(cx: &InspectContext<'_, P, H>, facts: &Fac
     if let Some(directory) = output_directory(cx, args, cwd)? {
         // Files instead of inline pictures: a directory of PNGs the caller can reuse.
         let mut described = Vec::new();
+        let mut made = MadeFiles::default();
         for image in &extraction.images {
             let file = directory.join(format!("page-{}-image-{}.png", image.page, image.index));
             note.note_write(&file);
-            mixdog_fsio::write(cx.lane(), &file, &image.png).map_err(|error| error.to_string())?;
+            create_query_file(cx, &mut made, &file, &image.png)?;
             let mut entry = match image.to_json(false) {
                 Value::Object(entry) => entry,
                 _ => Map::new(),

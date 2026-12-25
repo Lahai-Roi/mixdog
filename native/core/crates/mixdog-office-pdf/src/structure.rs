@@ -11,13 +11,13 @@ use mixdog_pdf::Guard;
 use mixdog_pdf::codec_glue::CodecFilters;
 use mixdog_pdf::write::attachments::AttachmentOptions;
 use mixdog_pdf::write::outline::OutlineEntry;
-use mixdog_pdf::write::{PdfDocument, Rect, SaveOptions};
+use mixdog_pdf::write::{LeftBehind, PdfDocument, Rect, SaveOptions};
 use serde_json::{Map, Value, json};
 
 use crate::adapter::{BatchState, OperationSet};
 use crate::analysis::round2;
 use crate::document::AnalysisError;
-use crate::edit_document::{edit_error, js_string, load_pdf, present, read_file, resolve_beside, selected_edit_pages, write_sibling};
+use crate::edit_document::{edit_error, js_string, load_pdf, present, read_file, resolve_beside, safe_file_name, selected_edit_pages};
 
 /// The operations this module runs.
 const OPERATIONS: [&str; 12] = [
@@ -160,22 +160,47 @@ fn crop_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -
     Ok(json!({ "op": op_name(operation), "changed": true, "pages": pages }))
 }
 
+/// Says in the result `row` what of pages that are not part of the file may still be in it.
+fn warn_left_behind(row: &mut Value, left: LeftBehind) {
+    let mut stays = Vec::new();
+    if left.images > 0 {
+        stays.push(format!(
+            "{} image(s) or other drawing(s) (forms, soft masks, glyphs of a font), because it cannot be told whether what stays uses them",
+            left.images
+        ));
+    }
+    if left.texts > 0 {
+        stays.push(format!("the alternative or replacement text of {} tagged element(s), because it covers pages that stay too", left.texts));
+    }
+    if !stays.is_empty() {
+        row["warning"] = json!(format!(
+            "Of the pages that were taken out the file may still hold {}. Tell the user before the file is handed on as free of the removed pages.",
+            stays.join("; and ")
+        ));
+    }
+}
+
 fn delete_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -> Result<Value, AnalysisError> {
     let mut indexes: Vec<usize> = selected_edit_pages(&state.document, operation)?.iter().map(|page| page.index).collect();
     indexes.sort_by(|a, b| b.cmp(a));
+    indexes.dedup();
     if indexes.len() >= state.document.page_count() {
         return Err(AnalysisError::plain("delete_pages cannot remove every page; use extract_pages or delete fewer pages"));
     }
+    let mut removed = Vec::with_capacity(indexes.len());
     for index in &indexes {
-        state.document.remove_page(*index).map_err(edit_error)?;
+        removed.push(state.document.remove_page(*index).map_err(edit_error)?);
     }
-    state.document.drop_fields_off_the_pages().map_err(edit_error)?;
-    Ok(json!({
+    state.document.drop_fields_off_the_pages(&removed).map_err(edit_error)?;
+    state.document.discard_pages(&removed).map_err(edit_error)?;
+    let mut row = json!({
         "op": op_name(operation),
         "changed": !indexes.is_empty(),
         "count": indexes.len(),
         "pageCount": state.document.page_count(),
-    }))
+    });
+    warn_left_behind(&mut row, state.document.take_left_behind());
+    Ok(row)
 }
 
 fn page_indexes<P: WriteProof>(state: &BatchState<'_, P>, operation: &Value) -> Result<Vec<usize>, AnalysisError> {
@@ -191,19 +216,23 @@ fn extract_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value
     let pages: Vec<usize> = indexes.iter().map(|index| index + 1).collect();
     if let Some(target) = operation.get("output").filter(|output| truthy(output)) {
         // With an output the session document stays whole; the subset is a new file.
-        let next = state.document.copy_to_new_document(&indexes).map_err(edit_error)?;
-        let output = write_sibling(state.proof, state.note, state.path, &value_to_string(target), &save_bytes(&next))?;
-        return Ok(json!({
+        let mut next = state.document.copy_to_new_document(&indexes).map_err(edit_error)?;
+        let output = state.write_sibling(&value_to_string(target), &save_bytes(&next))?;
+        let mut row = json!({
             "op": op_name(operation),
             "changed": true,
             "documentChanged": false,
             "output": output.to_string_lossy(),
             "count": indexes.len(),
             "pages": pages,
-        }));
+        });
+        warn_left_behind(&mut row, next.take_left_behind());
+        return Ok(row);
     }
     state.document.keep_pages_in_order(&indexes).map_err(edit_error)?;
-    Ok(json!({ "op": op_name(operation), "changed": true, "count": indexes.len(), "pages": pages }))
+    let mut row = json!({ "op": op_name(operation), "changed": true, "count": indexes.len(), "pages": pages });
+    warn_left_behind(&mut row, state.document.take_left_behind());
+    Ok(row)
 }
 
 fn split_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -> Result<Value, AnalysisError> {
@@ -219,24 +248,35 @@ fn split_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) 
     };
     let directory = resolve_beside(state.path, &directory);
     let mut files = Vec::new();
+    let mut left_behind = LeftBehind::default();
+    let mut labels: Vec<String> = Vec::new();
     for group in indexes.chunks(group_size) {
-        let part = state.document.copy_to_new_document(group).map_err(edit_error)?;
+        let mut part = state.document.copy_to_new_document(group).map_err(edit_error)?;
         let first = format!("{:03}", group[0] + 1);
         let label = if group.len() == 1 { first } else { format!("{first}-{:03}", group[group.len() - 1] + 1) };
-        let target = directory.join(format!("{stem}-{label}.pdf"));
-        let output = write_sibling(state.proof, state.note, state.path, &target.to_string_lossy(), &save_bytes(&part))?;
+        // Two groups may start and end on the same pages; each has a file of its own.
+        let repeats = labels.iter().filter(|other| **other == label).count();
+        let suffix = if repeats == 0 { String::new() } else { format!("_{}", repeats + 1) };
+        let target = directory.join(format!("{stem}-{label}{suffix}.pdf"));
+        labels.push(label);
+        let output = state.write_sibling(&target.to_string_lossy(), &save_bytes(&part))?;
+        let left = part.take_left_behind();
+        left_behind.images += left.images;
+        left_behind.texts += left.texts;
         files.push(json!({
             "output": output.to_string_lossy(),
             "pages": group.iter().map(|index| index + 1).collect::<Vec<_>>(),
         }));
     }
-    Ok(json!({
+    let mut row = json!({
         "op": op_name(operation),
         "changed": !files.is_empty(),
         "documentChanged": false,
         "count": files.len(),
         "files": files,
-    }))
+    });
+    warn_left_behind(&mut row, left_behind);
+    Ok(row)
 }
 
 fn move_page<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -> Result<Value, AnalysisError> {
@@ -329,6 +369,7 @@ fn merge_source<P: WriteProof>(state: &mut BatchState<'_, P>, entry: &Value, ins
         }
     }
     let form_fields = state.document.register_copied_fields(&copied).map_err(edit_error)?;
+    state.document.drop_unpainted_xobjects(&copied).map_err(edit_error)?;
     let title = match entry {
         Value::String(_) => String::new(),
         other_entry => other_entry.get("title").filter(|title| truthy(title)).map_or_else(String::new, value_to_string),
@@ -381,7 +422,9 @@ fn merge_pdf<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) ->
     if bookmarks_asked {
         result.insert("bookmarks".to_owned(), json!(bookmarks));
     }
-    Ok(Value::Object(result))
+    let mut result = Value::Object(result);
+    warn_left_behind(&mut result, state.document.take_left_behind());
+    Ok(result)
 }
 
 fn add_bookmark<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -> Result<Value, AnalysisError> {
@@ -473,10 +516,9 @@ fn extract_attachment<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &
         .ok_or_else(|| AnalysisError::plain(format!("Attachment {} has no embedded file stream", wanted.name)))?;
     let target = match operation.get("output") {
         Some(output) if truthy(output) => value_to_string(output),
-        _ if !wanted.name.is_empty() => wanted.name.clone(),
-        _ => format!("attachment-{}", wanted.index),
+        _ => safe_file_name(&wanted.name).unwrap_or_else(|| format!("attachment-{}", wanted.index)),
     };
-    let output = write_sibling(state.proof, state.note, state.path, &target, &bytes)?;
+    let output = state.write_sibling(&target, &bytes)?;
     Ok(json!({
         "op": op_name(operation),
         "changed": true,

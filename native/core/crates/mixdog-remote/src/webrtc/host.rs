@@ -12,6 +12,7 @@
 //! calls) goes through [`HostEnv::spawn`], so a test drives it by polling.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -31,6 +32,7 @@ use super::config::Candidate;
 use super::config::IceServer;
 use super::signal::ClientSignal;
 use super::signal::CloseReason;
+use super::signal::ConnectionRef;
 use super::signal::DesktopSignal;
 use super::signal::Geometry;
 use super::signal::HelperCredential;
@@ -57,6 +59,10 @@ pub trait VideoSource: Send + Sync {
     fn stop(&self);
     /// The document and the locked geometry the source shows now.
     fn page(&self) -> (Option<String>, Option<Geometry>);
+    /// Whether the person at this PC stopped the source: its phone is refused, not only left.
+    fn refused(&self) -> bool {
+        false
+    }
     /// A validated channel input, through the source's own authorization and dispatch path.
     async fn dispatch(&self, control: &Value) -> Result<(), String>;
     async fn resize(&self, request: &Resize) -> Result<(), String>;
@@ -126,6 +132,10 @@ pub trait HostEnv: Send + Sync + 'static {
     /// Whether the phone of `client` is away, its relay connection kept for its return.
     fn away(&self, _client: &str) -> bool {
         false
+    }
+    /// The phone behind `client`, the same over all its connections.
+    fn phone(&self, client: &str) -> String {
+        client.to_owned()
     }
 }
 
@@ -215,7 +225,9 @@ struct Feed {
 
 struct Entry {
     client: String,
+    phone: String,
     source_key: String,
+    source: Arc<dyn VideoSource>,
     viewer_attempt: Mutex<Option<u64>>,
     screen_session: Option<u64>,
     /// The viewer's state, kept by its `state` reports: effects run while the viewer is locked, so
@@ -273,6 +285,9 @@ struct State {
     feeds: HashMap<String, Feed>,
     /// Peer connection id → its viewer.
     connections: Ordered<Arc<Entry>>,
+    /// The attempts each phone (first) was refused a screen (second) for, until the phone confirms any of them. A refusal can be lost with
+    /// the phone's connection, or still be on its way when the phone reconnects automatically.
+    refusals: HashMap<(String, String), HashSet<Option<u64>>>,
     /// Per client, the signals to its phone in the order they were made.
     outgoing: HashMap<String, mpsc::UnboundedSender<Queued>>,
 }
@@ -516,9 +531,15 @@ impl LiveHost {
         let source_key = source_ref.key();
         let key = viewer_key(client, &source_key);
         let mut existing = lock(&self.shared.state).viewers.get(&key).cloned();
-        if let ClientSignal::CancelScreen { viewer_attempt, .. } = signal {
-            if existing.as_ref().is_some_and(|entry| *lock(&entry.viewer_attempt) == Some(*viewer_attempt)) {
+        if let ClientSignal::CancelScreen { viewer_attempt, reason, .. } = signal {
+            if *reason == CloseReason::ViewerLeft && existing.as_ref().is_some_and(|entry| *lock(&entry.viewer_attempt) == Some(*viewer_attempt)) {
                 self.stop_viewer(&key);
+            } else if *reason == CloseReason::Unauthorized {
+                let refusal = (self.shared.env.phone(client), source_key);
+                let mut state = lock(&self.shared.state);
+                if state.refusals.get(&refusal).is_some_and(|attempts| attempts.contains(&Some(*viewer_attempt))) {
+                    state.refusals.remove(&refusal);
+                }
             }
             return Ok(());
         }
@@ -530,12 +551,23 @@ impl LiveHost {
         {
             return Ok(());
         }
+        if let ClientSignal::Ready { viewer_attempt, .. } = signal
+            && self.still_refused(client, source_ref, *viewer_attempt)
+        {
+            return Ok(());
+        }
         let source = self.shared.env.source(source_ref, client, signal.type_name());
         let Some(source) = source else { return Err(SOURCE_NOT_STREAMED.to_owned()) };
         let session = source.screen_session();
         if let ClientSignal::Ready { viewer_attempt, .. } = signal {
             if let Some(session) = session {
                 self.retire_replaced_screen(&source_key, session);
+                // The session before this one was stopped here, and this `ready` was sent before the phone could know.
+                if self.still_refused(client, source_ref, *viewer_attempt) {
+                    source.stop();
+                    self.shared.env.screen_source_closed(&source_key, session);
+                    return Ok(());
+                }
                 existing = lock(&self.shared.state).viewers.get(&key).cloned();
             }
             if let Some(entry) = &existing
@@ -560,6 +592,20 @@ impl LiveHost {
         let outcome = self.dispatch_signal(&entry, signal, source, &key, &source_key, ice_servers);
         self.shared.kick(&entry);
         outcome
+    }
+
+    /// Whether `client`'s phone was refused the source and has not confirmed any refusal of it yet: this `ready` is refused in its place,
+    /// and the refusal stands until the phone confirms one of its refused attempts.
+    fn still_refused(&self, client: &str, source_ref: &Source, viewer_attempt: Option<u64>) -> bool {
+        let refusal = (self.shared.env.phone(client), source_ref.key());
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(attempts) = state.refusals.get_mut(&refusal) else { return false };
+            attempts.insert(viewer_attempt);
+        }
+        let connection = ConnectionRef { source: source_ref.clone(), connection_id: self.shared.env.new_connection_id(), generation: 1 };
+        self.shared.send(client, &DesktopSignal::Close { connection, reason: CloseReason::Unauthorized, retry_after_ms: None, viewer_attempt });
+        true
     }
 
     fn register_viewer(&self, client: &str, key: &str, source_key: &str, source_ref: &Source, source: &Arc<dyn VideoSource>) -> Arc<Entry> {
@@ -623,7 +669,9 @@ impl LiveHost {
         let shared = self.shared.clone();
         Arc::new_cyclic(|weak| Entry {
             client: client.to_owned(),
+            phone: self.shared.env.phone(client),
             source_key: source_key.to_owned(),
+            source: source.clone(),
             viewer_attempt: Mutex::new(None),
             screen_session: source.screen_session(),
             state: Mutex::new(TransportState::Relay),
@@ -662,7 +710,16 @@ impl LiveHost {
     }
 
     fn finish_viewer(&self, entry: &Arc<Entry>) {
-        if let Err(error) = entry.viewer.stop() {
+        let ended = if entry.source.refused() {
+            let attempt = *lock(&entry.viewer_attempt);
+            if entry.viewer.view().state != TransportState::Closed {
+                lock(&self.shared.state).refusals.entry((entry.phone.clone(), entry.source_key.clone())).or_default().insert(attempt);
+            }
+            entry.viewer.refuse(attempt)
+        } else {
+            entry.viewer.stop()
+        };
+        if let Err(error) = ended {
             self.shared.env.report("stop-failed", json!({ "source": entry.source_key, "error": error }));
         }
         self.shared.kick(entry);

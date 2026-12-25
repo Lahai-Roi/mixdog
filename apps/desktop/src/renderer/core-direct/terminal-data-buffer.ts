@@ -9,6 +9,8 @@ export interface TerminalDataEvent {
 
 interface PendingTerminalData {
   chunks: string[];
+  headIndex: number;
+  headOffset: number;
   charCount: number;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -71,7 +73,7 @@ export class TerminalDataBufferer {
       return;
     }
     if (!this.canDeliver(id)) {
-      this.pending.set(id, { chunks: [data], charCount: data.length, timer: null });
+      this.pending.set(id, { chunks: [data], headIndex: 0, headOffset: 0, charCount: data.length, timer: null });
       this.updateProducerFlow(id);
       return;
     }
@@ -81,7 +83,7 @@ export class TerminalDataBufferer {
     const sinceLastDelivery = lastDelivery === undefined ? Infinity : performance.now() - lastDelivery;
     const waitMs = this.leadingEdge ? Math.max(0, this.delayMs - sinceLastDelivery) : this.delayMs;
     const timer = waitMs > 0 ? setTimeout(() => this.flush(id), waitMs) : null;
-    this.pending.set(id, { chunks: [data], charCount: data.length, timer });
+    this.pending.set(id, { chunks: [data], headIndex: 0, headOffset: 0, charCount: data.length, timer });
     this.updateProducerFlow(id);
     if (!timer) this.flush(id);
   }
@@ -96,13 +98,45 @@ export class TerminalDataBufferer {
       buffered.timer = null;
       return;
     }
-    const joined = buffered.chunks.join('');
-    const data = force ? joined : joined.slice(0, available);
-    const remainder = force ? '' : joined.slice(data.length);
-    if (remainder) {
-      this.pending.set(id, { chunks: [remainder], charCount: remainder.length, timer: null });
-    } else {
+    let data: string;
+    if (force || buffered.charCount <= available) {
+      if (buffered.headOffset > 0) {
+        buffered.chunks[buffered.headIndex] = buffered.chunks[buffered.headIndex].slice(buffered.headOffset);
+      }
+      data =
+        buffered.headIndex === buffered.chunks.length - 1
+          ? buffered.chunks[buffered.headIndex]
+          : buffered.headIndex === 0
+            ? buffered.chunks.join('')
+            : buffered.chunks.slice(buffered.headIndex).join('');
       this.pending.delete(id);
+    } else {
+      let remaining = available;
+      const taken: string[] = [];
+      while (remaining > 0 && buffered.headIndex < buffered.chunks.length) {
+        const chunk = buffered.chunks[buffered.headIndex];
+        const chunkAvail = chunk.length - buffered.headOffset;
+        if (chunkAvail <= remaining) {
+          taken.push(buffered.headOffset === 0 ? chunk : chunk.slice(buffered.headOffset));
+          remaining -= chunkAvail;
+          buffered.chunks[buffered.headIndex] = '';
+          buffered.headIndex += 1;
+          buffered.headOffset = 0;
+        } else {
+          taken.push(chunk.slice(buffered.headOffset, buffered.headOffset + remaining));
+          buffered.headOffset += remaining;
+          remaining = 0;
+        }
+      }
+      data = taken.length === 1 ? taken[0] : taken.join('');
+      buffered.charCount -= data.length;
+      buffered.timer = null;
+      if (buffered.charCount <= 0) {
+        this.pending.delete(id);
+      } else if (buffered.headIndex >= 64 && buffered.headIndex * 2 >= buffered.chunks.length) {
+        buffered.chunks = buffered.chunks.slice(buffered.headIndex);
+        buffered.headIndex = 0;
+      }
     }
     if (!data) return;
     const gen = this.ensureGeneration(id);

@@ -6,6 +6,8 @@ use futures::future::BoxFuture;
 use mixdog_core_api::CoreError;
 use mixdog_core_api::ids::ThreadId;
 
+use super::control::Spare;
+
 /// The reason `deleteSession` closes with.
 pub const DELETE_REASON: &str = "desktop-session-delete";
 
@@ -159,6 +161,16 @@ mod unconverted_purge_tests {
     }
 }
 
+/// What the purge of a deleted bot found ([`DeleteSeams::purge_retired_agent`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetiredAgent {
+    /// Nothing of it is left, whether it went now, before, or was never kept.
+    #[default]
+    Gone,
+    /// The bot exists: it was restored, or made again under its id. Nothing was purged.
+    Live,
+}
+
 /// What `deleteSession` does outside the session and its store. Node's
 /// `agentTool.forgetLeadSession(id)` is part of the agent status purge (`AgentRegistry::forget_deleted_session`): a Lead's
 /// pool row is the session's own `worker` header map, which the registry keeps past the session's header as it keeps a
@@ -177,7 +189,7 @@ pub trait DeleteSeams: Send + Sync {
     /// reason (`desktop-session-delete`), not the abort text.
     fn session_closed(&self, session_id: &str, reason: &str, header: &mixdog_store::schema::record::Header, closed_at_ms: i64);
     /// The delete mark landed, so a list no longer shows the conversation: what ends with its presence in the catalog (a phone's
-    /// downloads) ends now, before the purge, not when `thread/deleted` is published after it.
+    /// downloads, memory's quotes of one the user deleted) ends now, before the purge, not when `thread/deleted` is published after it.
     fn tombstoned(&self, thread: &ThreadId);
     /// The close's tombstone landed: the MCP scope the session holds is released and its servers
     /// close (the runtime's teardown, `disconnectAll({ scopeId })`, `runtime-stops.mjs:24`). Not awaited.
@@ -220,13 +232,21 @@ pub trait DeleteSeams: Send + Sync {
     fn session_deleted(&self, _session_id: &str) {}
     /// `forgetSessionSearch(id)`, not awaited.
     fn forget_session_search(&self, session_id: &str);
+    /// The user asked to delete the conversation and nothing of it is gone yet: memory records that it may have to forget it. Only
+    /// the user's own delete says so; what an automatic one removes by age stays remembered.
+    async fn user_delete_asked(&self, _session_id: &str) {}
+    /// How that delete ended: the conversation is gone, or it stays.
+    async fn user_delete_ended(&self, _session_id: &str, _gone: bool) {}
+    /// Nobody can tell how that delete ended (the store does not answer, or the request was dropped): memory asks the store before
+    /// it is read next.
+    fn user_delete_untold(&self, _session_id: &str) {}
     /// `releaseDeletedWorktree(id)`: the worktree maintenance's `cleanupDeletedSession`, off the
     /// delete; never fails it.
     async fn release_deleted_worktree(&self, session_id: &str);
     /// `purgeAgentDefinition(agentId)` (`deleteSessionLocked`): the user's delete of a deleted bot's archived home chat takes the
     /// bot for good. A refusal fails the delete, as Node's awaited control call does.
-    async fn purge_retired_agent(&self, _agent_id: &str) -> Result<(), String> {
-        Ok(())
+    async fn purge_retired_agent(&self, _agent_id: &str) -> Result<RetiredAgent, String> {
+        Ok(RetiredAgent::Gone)
     }
     /// `thread/deleted` on the app feed.
     fn thread_deleted(&self, thread: &ThreadId);
@@ -466,7 +486,7 @@ async fn delete_opened_if_idle(
         unused: None,
     });
     // A close that could not be carried out (the thread is closing) landed nothing: `close-failed`.
-    let hold = match directory.close_for_delete(thread, &abort, true, guard).await {
+    let hold = match directory.close_for_delete(thread, &abort, Spare::WorkAndFavorites, guard).await {
         Ok(Ok(hold)) => hold,
         Ok(Err(refusal)) => return (Ok(refused(refusal)), true, Some(claim)),
         Err(CoreError::ThreadClosing { .. }) => return (Ok(refused("close-failed")), false, Some(claim)),
@@ -598,8 +618,9 @@ pub fn is_session_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// `thread/delete {threadId, ifIdle?}`: `deleteSession` (`true` once the session is gone,
-/// `false` when nothing was deleted), or with `ifIdle` the desktop's `deleteSessionIfIdle`
+/// `thread/delete {threadId, ifIdle?, ifArchived?, ifRetired?}`: `deleteSession` (`true` once the session is gone, `false` when
+/// there was none to delete, [`SESSION_NOT_DELETED`] when it is still there, [`SESSION_BOT_RESTORED`] when it is the chat of a
+/// deleted bot that is back), or with `ifIdle` the desktop's `deleteSessionIfIdle`
 /// (`{deleted, reason?}`). Served by the thread's handle and, for a thread that cannot be opened
 /// (none, or deleted), by the directory: Node answers `false` there too.
 pub(crate) async fn serve(
@@ -612,7 +633,7 @@ pub(crate) async fn serve(
     let id = params.thread_id.as_str();
     Ok(mixdog_core_api::Reply::Value(match &params.if_idle {
         Some(expected) => delete_session_if_idle(directory, id, expected, cancel).await?,
-        None => serde_json::Value::Bool(client_delete(directory, id).await?),
+        None => client_delete(directory, id, params.if_archived == Some(true), params.if_retired == Some(true)).await?,
     }))
 }
 
@@ -625,38 +646,151 @@ pub fn is_historical_automatic_closure(header: &serde_json::Map<String, serde_js
         && matches!(text("closedReason"), Some("idle-sweep" | "terminal-reap"))
 }
 
-async fn client_delete(directory: &super::directory::DirInner, id: &str) -> Result<bool, CoreError> {
+/// The code of a user's delete that left the session where it was.
+const SESSION_NOT_DELETED: &str = "SESSION_NOT_DELETED";
+/// The code of a user's delete that kept the chat of a deleted bot because the bot exists again.
+const SESSION_BOT_RESTORED: &str = "SESSION_BOT_RESTORED";
+
+fn bot_restored() -> CoreError {
+    mixdog_core_base::support::coded("session", SESSION_BOT_RESTORED, "The bot was restored, so its conversation was not deleted.")
+}
+
+/// What a user's delete that deleted nothing answers: `false` for a session that is gone, an error for one still listed.
+async fn not_deleted(directory: &super::directory::DirInner, thread: &ThreadId) -> Result<serde_json::Value, CoreError> {
+    if matches!(directory.deps().store.session_meta(thread).await, Ok(None)) {
+        return Ok(serde_json::Value::Bool(false));
+    }
+    Err(mixdog_core_base::support::coded("session", SESSION_NOT_DELETED, "The session could not be deleted."))
+}
+
+/// Whether the conversation is at work: a turn runs, starts or waits to, input is queued, or background work it started runs.
+async fn at_work(directory: &super::directory::DirInner, thread: &ThreadId) -> bool {
+    let turn = directory.loaded_handle(thread).is_some_and(|handle| {
+        let cell = &handle.cell;
+        cell.turn_pending.load(SeqCst) || cell.run.load().is_some() || cell.turn_held.load(SeqCst) || cell.queue_holds_work.load(SeqCst)
+    });
+    if turn {
+        return true;
+    }
+    let work = directory.deps().work.clone();
+    for surface in ["agent", "tool", "shell"] {
+        if work.has_active(thread.as_str(), surface, false).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// The user's order to delete a conversation, as memory hears of it: dropped before its end is told, that is told too.
+struct UserDelete {
+    deletion: Arc<dyn DeleteSeams>,
+    id: String,
+    told: bool,
+}
+
+impl UserDelete {
+    async fn ended(&mut self, gone: bool) {
+        self.deletion.user_delete_ended(&self.id, gone).await;
+        self.told = true;
+    }
+}
+
+impl Drop for UserDelete {
+    fn drop(&mut self) {
+        if !self.told {
+            self.deletion.user_delete_untold(&self.id);
+        }
+    }
+}
+
+/// The user's delete. `only_archived`: a session that is not archived, or is at work, stays (`{deleted: false, reason}`:
+/// `not-archived`, `busy`), and one that goes stays archived until the delete ends (a restore meanwhile fails).
+/// `only_retired`: the user agreed to delete a deleted bot for good, so a chat no longer marked as one's stays.
+async fn client_delete(directory: &super::directory::DirInner, id: &str, only_archived: bool, only_retired: bool) -> Result<serde_json::Value, CoreError> {
     let trimmed = mixdog_js::js_trim(id);
     if !is_session_id(trimmed) {
-        return Ok(false);
+        return Ok(serde_json::Value::Bool(false));
     }
     let thread = ThreadId::from(trimmed);
     let Some(header) = directory.stored_header(&thread).await else {
-        return Ok(false);
+        return not_deleted(directory, &thread).await;
+    };
+    let retired = header.get("retiredAt").and_then(serde_json::Value::as_f64).is_some_and(|at| at > 0.0);
+    if only_retired && !retired {
+        return Err(bot_restored());
+    }
+    let kept = |reason: &str| Ok(serde_json::json!({ "deleted": false, "reason": reason }));
+    let archive = || directory.deps().archive.resolve(trimmed, header.get("archivedAt"));
+    let _closed_to_starts = if only_archived {
+        if !archive().archived() {
+            return kept("not-archived");
+        }
+        let Some(fence) = directory.gate().fence(&thread) else {
+            return kept("busy");
+        };
+        if at_work(directory, &thread).await {
+            return kept("busy");
+        }
+        Some(fence)
+    } else {
+        None
     };
     let live_undo_blocking = directory.loaded(&thread).is_some_and(|handle| handle.cell.undo_blocking.load(std::sync::atomic::Ordering::SeqCst));
     let header_undo_blocking = super::undo::pending_undo_from_header(&header).is_some_and(|d| super::undo::is_blocking(&d.public));
     if live_undo_blocking || header_undo_blocking {
         return Err(undo_pending());
     }
-    // A deleted bot's archived chat deleted again: the bot goes for good too (`deleteSessionLocked`).
-    if let Some(agent) = mixdog_core_base::rooms::ids::agent_id_of_home_session(trimmed)
-        && header.get("retiredAt").and_then(serde_json::Value::as_f64).is_some_and(|at| at > 0.0)
-    {
-        directory.deps().deletion.purge_retired_agent(&agent).await.map_err(|message| mixdog_core_base::support::failed("agents", message))?;
+    let mut spare = if only_archived { Spare::Work } else { Spare::Nothing };
+    // A deleted bot's archived chat deleted again: the bot goes for good too (`deleteSessionLocked`). It is asked before the
+    // archive entry is claimed: the restore of a bot that turns out live takes its chat out of the archive, which a claim fails.
+    if retired && let Some(agent) = mixdog_core_base::rooms::ids::agent_id_of_home_session(trimmed) {
+        let bot = directory.deps().deletion.purge_retired_agent(&agent).await.map_err(|message| mixdog_core_base::support::failed("agents", message))?;
+        if bot == RetiredAgent::Live {
+            return Err(bot_restored());
+        }
+        // The bot is gone: its chat goes with it.
+        spare = Spare::Nothing;
     }
+    let _claim = if only_archived {
+        let judged = archive();
+        let claim = if judged.archived() { directory.deps().archive.claim_delete(trimmed, judged.entry) } else { None };
+        if claim.is_none() {
+            return if archive().archived() { not_deleted(directory, &thread).await } else { kept("not-archived") };
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        judged_hold(trimmed).await;
+        claim
+    } else {
+        None
+    };
     if header.get("closed") == Some(&serde_json::Value::Bool(true)) && !is_historical_automatic_closure(&header) {
-        return Ok(false);
+        return not_deleted(directory, &thread).await;
     }
     let Some(outer) = directory.outer() else {
-        return Ok(false);
+        return not_deleted(directory, &thread).await;
     };
     let threads = super::thread_state::SessionThreads::new(Arc::new(outer));
-    match super::close::write_detach(&threads, &thread, DELETE_REASON, false, directory.deps().clock.now_ms(), None).await {
-        Ok(super::close::Detached::Stamped) => {}
-        Ok(_) | Err(_) => return Ok(false),
+    let deletion = directory.deps().deletion.clone();
+    let mut order = UserDelete { deletion: deletion.clone(), id: trimmed.to_owned(), told: false };
+    deletion.user_delete_asked(trimmed).await;
+    // A delete that spares work leaves a session it finds at work as it was: nothing is stamped ahead of the close, which decides.
+    let detached = only_archived
+        || matches!(
+            super::close::write_detach(&threads, &thread, DELETE_REASON, false, directory.deps().clock.now_ms(), None).await,
+            Ok(super::close::Detached::Stamped)
+        );
+    let deleted = if detached { delete_sparing(directory, trimmed, None, spare).await } else { Ok(Err("not-detached")) };
+    if matches!(deleted, Ok(Ok(()))) {
+        order.ended(true).await;
+        return Ok(serde_json::Value::Bool(true));
     }
-    delete_session(directory, trimmed, None).await
+    if let Ok(left) = directory.deps().store.session_meta(&thread).await {
+        order.ended(left.is_none()).await;
+    }
+    if matches!(deleted?, Err("turn-waiting" | "busy" | "queued")) {
+        return kept("busy");
+    }
+    not_deleted(directory, &thread).await
 }
 
 /// `deleteSession(id)`: false when nothing was deleted. A guarded (automatic) delete carries the archive entry it judged, and is
@@ -666,39 +800,49 @@ pub(crate) async fn delete_session(
     id: &str,
     guarded: Option<(super::control::DeleteGuard, Option<mixdog_store::archive_state::ArchiveEntry>)>,
 ) -> Result<bool, CoreError> {
+    Ok(delete_sparing(directory, id, guarded, Spare::Nothing).await?.is_ok())
+}
+
+/// [`delete_session`] that leaves alone what `spare` names; the refusal says why nothing was deleted.
+async fn delete_sparing(
+    directory: &super::directory::DirInner,
+    id: &str,
+    guarded: Option<(super::control::DeleteGuard, Option<mixdog_store::archive_state::ArchiveEntry>)>,
+    spare: Spare,
+) -> Result<Result<(), &'static str>, CoreError> {
     let id = mixdog_js::js_trim(id);
     if !is_session_id(id) {
-        return Ok(false);
+        return Ok(Err("invalid"));
     }
     let thread = ThreadId::from(id);
     let deps = directory.deps().clone();
     // `isAvailableSession`: the catalog lists it (a deleted session is not listed).
     let Some(meta) = deps.store.session_meta(&thread).await? else {
-        return Ok(false);
+        return Ok(Err("missing"));
     };
     // `mgr.closeSession(id, reason)`: the running turn stops before anything else goes.
     let (guard, _claim) = match guarded {
         Some((guard, judged)) => match deps.archive.claim_delete(id, judged) {
             Some(claim) => (Some(guard), Some(claim)),
-            None => return Ok(false),
+            None => return Ok(Err("changed")),
         },
         None => (None, None),
     };
     let abort = mixdog_agent::cancel::Abort::close_session(id, DELETE_REASON);
-    let hold = match directory.close_for_delete(&thread, &abort, false, guard).await? {
+    let hold = match directory.close_for_delete(&thread, &abort, spare, guard).await? {
         Ok(hold) => hold,
         Err("undo-pending") => return Err(undo_pending()),
-        Err(_) => return Ok(false),
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let closed = Closed { reason: DELETE_REASON, header: hold.header(), at_ms: deps.clock.now_ms() };
     deps.deletion.release_session_work(id, DELETE_REASON).await;
     if !remove(directory, &thread, meta.cwds, hold, closed, &|| false).await {
-        return Ok(false);
+        return Ok(Err("delete-failed"));
     }
     // The session is gone: nothing of it can run again, so its Stop latches go with it.
     directory.forget_deleted(&thread);
     after_delete(&deps, id);
-    Ok(true)
+    Ok(Ok(()))
 }
 
 fn undo_pending() -> CoreError {

@@ -55,6 +55,11 @@ public class MainActivity extends BridgeActivity {
 
   @Override
   public void onCreate(Bundle savedInstanceState) {
+    // Android hands a restored activity, or one reopened from Recents, the intent that first launched
+    // it: that notification tap or pairing link was taken then.
+    if (savedInstanceState != null
+        || (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0)
+      setIntent(new Intent(this, MainActivity.class));
     super.onCreate(savedInstanceState);
     MixdogNotifications.ensureChannel(this);
     parkNotificationIntent(getIntent());
@@ -276,6 +281,16 @@ public class MainActivity extends BridgeActivity {
     super.onNewIntent(intent);
     parkNotificationIntent(intent);
     MixdogNativeHost.notifyWeb();
+    if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) showPairingLink();
+  }
+
+  /** Only the bundled screen takes a pairing link (Capacitor keeps it until then): leave a PC page for it. */
+  private void showPairingLink() {
+    // A failing PC page is loaded again when the app resumes, unless its recovery ends here.
+    if (reconnect != null && reconnect.onBack()) return;
+    WebView webView = getBridge() == null ? null : getBridge().getWebView();
+    String url = webView == null ? null : webView.getUrl();
+    if (url != null && !OriginPolicy.isBundled(OriginPolicy.originOf(url))) openHostPicker();
   }
 
   void notifyNetworkChanged() {

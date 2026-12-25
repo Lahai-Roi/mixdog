@@ -5,6 +5,7 @@ import type {
   DesktopAgentMemoryEntry,
   DesktopAgentPoolRow,
   DesktopSessionContentMatch,
+  DesktopSessionDeleteOptions,
   DesktopCapability,
   DesktopCapabilityReadRequest,
   DesktopCapabilityReadResult,
@@ -104,7 +105,7 @@ export interface DesktopService {
   agentRoomAction(action: string, args: unknown[]): Promise<unknown>;
   setSessionFavorite(sessionId: string, favorite: boolean): unknown;
   setSessionProject(sessionId: string, projectPath: string): unknown;
-  deleteSession(sessionId: string): unknown;
+  deleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): unknown;
   searchProjectFiles(
     projectIdOrWorkspaceId: string,
     query: string,

@@ -57,11 +57,6 @@ fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
-fn write_source(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, text)
-}
-
 /// The arguments, after the engine's configured ones, for the file at an index of the request's
 /// files. `Err` leaves the file unprocessed for that reason.
 pub type Plan<'a> = &'a (dyn Fn(usize) -> Result<Vec<String>, String> + Sync);
@@ -131,10 +126,9 @@ async fn one(req: &RunRequest, id: &str, index: usize, write: bool, endings: Lin
     }
     if write {
         let whole = [mark, &formatted[..]].concat();
-        match on_lane(req.lane, move || write_source(&path, &whole)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return One::Unprocessed(format!("could not be written: {e}")),
-            Err(_) => return lane(),
+        let Some(host) = &req.host else { return One::Stopped(format!("{id} could not run: nothing here writes its text back")) };
+        if let Err(why) = host.atomic_write(&path, &source, &whole, req.cancel.as_ref()).await {
+            return One::Unprocessed(format!("could not be written: {why}"));
         }
     }
     One::Done(true, r.stderr)
@@ -236,8 +230,9 @@ pub(super) mod tests {
             std::fs::write(full, text).unwrap();
         }
         let spawn = Arc::new(Fake(Mutex::default(), Box::new(reply)));
-        let req =
+        let mut req =
             RunRequest::new(dir.path(), "engine", sources.iter().map(|f| (*f).to_owned()).collect(), spawn.clone(), mixdog_rt::testing::tokens().durability_io);
+        req.host = Some(Arc::new(crate::tidy::apply::tests::Recording::default()));
         (dir, spawn, req)
     }
 
@@ -352,6 +347,30 @@ pub(super) mod tests {
             ("formatted messy".to_owned(), "broken".to_owned(), "tidy\n".to_owned(), "\u{feff}formatted messy".to_owned())
         );
         assert!(spawn.0.lock().unwrap().iter().all(|c| !c.2.starts_with('\u{feff}')), "the engine is given the text without the mark");
+    }
+
+    /// The formatted text is of the bytes the engine was given: a file edited while it ran keeps the edit, and a run cancelled by
+    /// then writes nothing.
+    #[tokio::test]
+    async fn a_file_edited_or_a_run_cancelled_while_the_engine_ran_is_not_written() {
+        let edited = Arc::new(Mutex::new(PathBuf::new()));
+        let cancel = CancellationToken::new();
+        let (path, stop) = (edited.clone(), cancel.clone());
+        let (dir, _spawn, mut req) = project(&[("a.rs", "messy"), ("b.rs", "stop")], &["a.rs"], move |_, source| {
+            if source == "stop" {
+                stop.cancel();
+            } else {
+                std::fs::write(&*path.lock().unwrap(), "newer").unwrap();
+            }
+            ProcessResult { stdout: format!("formatted {source}"), ..Default::default() }
+        });
+        *edited.lock().unwrap() = dir.path().join("a.rs");
+        let out = format_each(&req, "fmt", true, LineEndings::Source, &no_args).await;
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap(), "newer");
+        assert!(out.unprocessed[0].1.contains("could not be written"), "{:?}", out.unprocessed);
+        (req.files, req.cancel) = (vec!["b.rs".to_owned()], Some(cancel));
+        format_each(&req, "fmt", true, LineEndings::Source, &no_args).await;
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.rs")).unwrap(), "stop");
     }
 
     #[tokio::test]

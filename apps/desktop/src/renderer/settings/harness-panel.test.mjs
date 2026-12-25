@@ -149,7 +149,7 @@ async function mount({ run, api = {}, confirm = () => {}, notice = () => {}, lis
   let shown = true;
   const contextFor = (instructionFiles) => ({
     api,
-    data: { instructionFiles, __loadedSections: ['instructionFiles'] },
+    data: { instructionFiles, __loadedSections: Array.isArray(instructionFiles) ? ['instructionFiles'] : [] },
     pending: '',
     run,
     confirm,
@@ -1285,7 +1285,7 @@ test('Archive moves a user preset to the archive with its revision and the edito
   assert.equal(confirms.at(-1).title, 'Archive My Lite');
   assert.equal(
     confirms.at(-1).description,
-    'My Lite and its edited blocks move to the harness archive; they are not deleted.'
+    'My Lite and its edited blocks move to the harness archive; they are not deleted. Conversations that use it keep its rules.'
   );
   assert.equal(confirms.at(-1).danger, true);
   assert.equal(
@@ -1413,7 +1413,7 @@ test('archiving with an unsaved draft says the draft is discarded and the saved 
   await click(button(host, 'Archive'));
   assert.equal(
     confirms.at(-1).description,
-    'Your changes to shared/00-core are not saved and will be discarded. My Lite and its saved blocks move to the harness archive; they are not deleted.'
+    'Your changes to shared/00-core are not saved and will be discarded. My Lite and its saved blocks move to the harness archive; they are not deleted. Conversations that use it keep its rules.'
   );
   assert.equal(confirms.at(-1).danger, true);
   assert.equal(
@@ -1716,5 +1716,224 @@ test('resetting a block the preset adds itself says it is archived and removed, 
   assert.equal(treeItem(host, '00-core'), undefined, 'the preset is read again without the block');
   assert.equal(host.querySelector('.harness-block-path').textContent, 'shared/10-boundaries');
   assert.equal(host.querySelector('.harness-draft textarea').value, 'Boundaries.');
+  await unmount();
+});
+
+test('an unsaved draft is back when Settings opens the page again; reverting it to the saved text drops it', async () => {
+  const api = {};
+  const first = await mount({ run: fixtureRun([]), api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), DRAFT);
+  await first.unmount();
+
+  const second = await mount({ run: fixtureRun([]), api });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, DRAFT);
+  assert.equal(button(second.host, 'Save').disabled, false);
+  await second.type(second.host.querySelector('.harness-draft textarea'), RULES['my-lite/shared/00-core'].body);
+  await second.unmount();
+
+  const third = await mount({ run: fixtureRun([]), api });
+  assert.equal(
+    third.host.querySelector('.harness-draft textarea').value,
+    RULES['my-lite/shared/00-core'].body,
+    'no draft is left'
+  );
+  await third.unmount();
+});
+
+test('a draft kept while its block was saved elsewhere comes back behind the reload prompt', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const first = await mount({ run: changingRun([], state), api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), DRAFT);
+  await first.unmount();
+
+  state.body = 'Phone text.';
+  state.contentRevision = 'mlc-2';
+  const second = await mount({ run: changingRun([], state), api, list: withContent('mlc-2') });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, DRAFT);
+  assert.equal(button(second.host, 'Save').disabled, true, 'no save over the text changed elsewhere');
+  await second.click(button(second.host, 'Reload saved text'));
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, 'Phone text.');
+  await second.unmount();
+});
+
+test('a save that ends after Settings closed leaves no draft, whatever the core trimmed from it', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const saving = deferred();
+  const read = changingRun([], state);
+  const run = (capability, args) =>
+    capability === 'saveInstructionFile'
+      ? saving.promise.then(() => ruleAnswer('my-lite/shared/00-core', state.body))
+      : read(capability, args);
+  const first = await mount({ run, api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), 'Saved while closing.\n');
+  await first.click(button(first.host, 'Save'));
+  await first.unmount();
+  Object.assign(state, { contentRevision: 'mlc-2', body: 'Saved while closing.' });
+  await act(async () => saving.resolve());
+
+  const second = await mount({ run: read, api, list: withContent('mlc-2') });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, 'Saved while closing.');
+  assert.doesNotMatch(second.host.textContent, /changed elsewhere while you had a draft/);
+  await second.unmount();
+});
+
+test('a draft does not pass to another preset an import put under the same id', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const first = await mount({ run: changingRun([], state), api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), DRAFT);
+  await first.unmount();
+
+  state.contentRevision = 'mlc-2';
+  const imported = withContent('mlc-2').map((item) => (item.id === 'my-lite' ? { ...item, label: 'Imported' } : item));
+  const second = await mount({ run: changingRun([], state), api, list: imported });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, DRAFT, 'the text is not lost');
+  assert.equal(button(second.host, 'Save').disabled, true);
+  await second.unmount();
+
+  // Reopening a second time without reloading must keep the draft guarded against the imported preset.
+  const third = await mount({ run: changingRun([], state), api, list: imported });
+  assert.equal(third.host.querySelector('.harness-draft textarea').value, DRAFT, 'the text is still kept');
+  assert.equal(button(third.host, 'Save').disabled, true, 'reopening twice must not enable Save over B');
+  await third.click(button(third.host, 'Reload saved text'));
+  assert.equal(third.host.querySelector('.harness-draft textarea').value, 'Core saved.');
+  await third.unmount();
+});
+
+test('an open editor refuses to adopt an imported preset of the same id and body over a draft', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const mounted = await mount({ run: changingRun([], state), api });
+  await mounted.type(mounted.host.querySelector('.harness-draft textarea'), DRAFT);
+
+  // Same label and rule body, different base and preset revision (same contentRevision).
+  const imported = LIST.map((item) =>
+    item.id === 'my-lite' ? { ...item, base: 'mixdog', revision: 'ml-rev-imported' } : item
+  );
+  await mounted.setList(imported);
+  assert.equal(mounted.host.querySelector('.harness-draft textarea').value, DRAFT, 'draft is preserved');
+  assert.equal(button(mounted.host, 'Save').disabled, true, 'Save stays disabled over the imported preset');
+  assert.match(mounted.host.textContent, /changed elsewhere while you had a draft/);
+  await mounted.unmount();
+});
+
+test('a draft does not pass to another preset whose other blocks changed under the same preset.json and block text', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const first = await mount({ run: changingRun([], state), api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), DRAFT);
+
+  // Identical label, base, preset revision, and selected block text; only contentRevision changed (other blocks).
+  state.contentRevision = 'mlc-2';
+  const imported = LIST.map((item) => (item.id === 'my-lite' ? { ...item, contentRevision: 'mlc-2' } : item));
+  await first.setList(imported);
+  assert.equal(first.host.querySelector('.harness-draft textarea').value, DRAFT);
+  assert.equal(button(first.host, 'Save').disabled, true, 'Save stays disabled when contentRevision differs');
+  assert.match(first.host.textContent, /changed elsewhere while you had a draft/);
+  await first.unmount();
+
+  const second = await mount({ run: changingRun([], state), api, list: imported });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, DRAFT);
+  assert.equal(button(second.host, 'Save').disabled, true, 'Save stays disabled after reopening');
+  assert.match(second.host.textContent, /changed elsewhere while you had a draft/);
+  await second.unmount();
+});
+
+test('toggling a block is disabled while a reload conflict is pending over an imported preset', async () => {
+  const api = {};
+  const calls = [];
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const first = await mount({ run: changingRun(calls, state), api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), DRAFT);
+  await first.unmount();
+
+  state.contentRevision = 'mlc-2';
+  const imported = withContent('mlc-2').map((item) => (item.id === 'my-lite' ? { ...item, label: 'Imported' } : item));
+  const second = await mount({ run: changingRun(calls, state), api, list: imported });
+  const toggle = second.host.querySelector('.harness-toggle input');
+  assert.equal(button(second.host, 'Save').disabled, true);
+  assert.equal(toggle.disabled, true, 'block switch must be disabled while reload conflict is pending');
+  const before = calls.length;
+  await second.click(toggle);
+  assert.equal(
+    calls.slice(before).filter(([capability]) => capability === 'saveInstructionFile').length,
+    0,
+    'clicking the switch must not save over the imported preset'
+  );
+  assert.equal(button(second.host, 'Save').disabled, true, 'warning and Save lock must remain intact');
+  assert.match(second.host.textContent, /changed elsewhere while you had a draft/);
+  await second.unmount();
+});
+
+test('a save or reset that finishes after Settings closed leaves no draft over newer text', async () => {
+  const api = {};
+  const state = { contentRevision: 'mlc-1', body: 'Core saved.' };
+  const saving = deferred();
+  const read = changingRun([], state);
+  const saveRun = (capability, args) =>
+    capability === 'saveInstructionFile'
+      ? saving.promise.then(() => ruleAnswer('my-lite/shared/00-core', 'Exact saved.'))
+      : read(capability, args);
+  const first = await mount({ run: saveRun, api });
+  await first.type(first.host.querySelector('.harness-draft textarea'), 'Exact saved.');
+  await first.click(button(first.host, 'Save'));
+  await first.unmount();
+  Object.assign(state, { contentRevision: 'mlc-2', body: 'Newer work.' });
+  await act(async () => saving.resolve());
+
+  const second = await mount({ run: read, api, list: withContent('mlc-2') });
+  assert.equal(second.host.querySelector('.harness-draft textarea').value, 'Newer work.');
+  assert.doesNotMatch(second.host.textContent, /changed elsewhere while you had a draft/);
+  await second.unmount();
+
+  const confirms = [];
+  const resetting = deferred();
+  const resetRun = (capability, args) =>
+    capability === 'resetInstructionFile'
+      ? resetting.promise.then(() => ruleAnswer('my-lite/shared/00-core', 'Default text.'))
+      : read(capability, args);
+  const third = await mount({
+    run: resetRun,
+    api,
+    list: withContent('mlc-2'),
+    confirm: (options) => confirms.push(options),
+  });
+  await third.type(third.host.querySelector('.harness-draft textarea'), 'Throw away.');
+  await third.click(button(third.host, 'Reset to default'));
+  let resettingCall;
+  await act(async () => {
+    resettingCall = confirms.at(-1).onConfirm();
+  });
+  await third.unmount();
+  Object.assign(state, { contentRevision: 'mlc-3', body: 'After reset.' });
+  await act(async () => {
+    resetting.resolve();
+    await resettingCall;
+  });
+
+  const fourth = await mount({ run: read, api, list: withContent('mlc-3') });
+  assert.equal(fourth.host.querySelector('.harness-draft textarea').value, 'After reset.');
+  assert.doesNotMatch(fourth.host.textContent, /changed elsewhere while you had a draft/);
+  await fourth.unmount();
+});
+
+test('a failed list refresh and an archive from another device keep the draft until it is discarded', async () => {
+  const { host, type, click, setList, unmount } = await mount({ run: fixtureRun([]) });
+  await type(host.querySelector('.harness-draft textarea'), DRAFT);
+  await setList({ error: 'offline' });
+  assert.equal(host.querySelector('.harness-draft textarea').value, DRAFT);
+  assert.match(host.textContent, /offline/);
+
+  const without = LIST.filter((item) => item.id !== 'my-lite').map((item) =>
+    item.id === 'active' ? { ...item, presetId: 'freedog', archivedIds: ['my-lite'] } : item
+  );
+  await setList(without);
+  const stranded = host.querySelector('.harness-stranded-draft');
+  assert.match(stranded.textContent, /unsaved draft of shared\/00-core in My Lite/);
+  assert.equal(stranded.querySelector('pre').textContent, DRAFT);
+  await click(button(stranded, 'Discard'));
+  assert.equal(host.querySelector('.harness-stranded-draft'), null);
   await unmount();
 });

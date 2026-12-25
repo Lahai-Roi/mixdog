@@ -52,16 +52,33 @@ pub fn mask_quoted_regions(command: &str) -> String {
 /// `rewriteMsysDrivePaths`; the second value says whether anything changed.
 fn rewrite_msys_drive_paths(src: &str) -> (String, bool) {
     let mask = mask_quoted_regions(src);
-    let re = lazy_re!(r#"(^|[\s"'=,(])/([A-Za-z])/([^\s"'`|&;<>()]*)"#, "g");
-    let src_chars: Vec<char> = src.chars().collect();
+    let re = lazy_re!(r#"(^|[\s"'=,(])/([A-Za-z])/"#, "g");
+    let (src_chars, live_chars): (Vec<char>, Vec<char>) = (src.chars().collect(), mask.chars().collect());
     let (mut out, mut last, mut changed) = (String::new(), 0usize, false);
     for m in re.captures_iter(&mask) {
         let whole = m.range();
-        let (start, end) = (mask[..whole.start].chars().count(), mask[..whole.end].chars().count());
+        let (start, mut end) = (mask[..whole.start].chars().count(), mask[..whole.end].chars().count());
+        if start < last {
+            continue;
+        }
         out.extend(&src_chars[last..start]);
-        let (pre, drive, rest) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""), m.get(3).unwrap_or(""));
-        out.push_str(&format!("{pre}{}:\\{}", drive.to_uppercase(), rest.replace('/', "\\")));
-        last = end;
+        out.push_str(&format!("{}{}:\\", m.get(1).unwrap_or(""), m.get(2).unwrap_or("").to_uppercase()));
+        // The path goes on through its quoted and escaped parts, which stay as they are written.
+        while let Some(&live) = live_chars.get(end) {
+            match live {
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' => break,
+                space if super::scan::is_js_space(space) => break,
+                '/' => out.push('\\'),
+                '`' => {
+                    out.push(live);
+                    end += 1;
+                    out.extend(src_chars.get(end));
+                }
+                _ => out.push(src_chars[end]),
+            }
+            end += 1;
+        }
+        last = end.min(src_chars.len());
         changed = true;
     }
     out.extend(&src_chars[last..]);
@@ -114,6 +131,11 @@ mod tests {
                 ("Get-Content /c/a/b/c.txt; Get-Content /d/x", "Get-Content C:\\a\\b\\c.txt; Get-Content D:\\x"),
                 ("ls (/c/a)", "ls (C:\\a)"),
                 ("rm /c/Users/x/a b", "rm C:\\Users\\x\\a b"),
+                // A quoted or escaped part of the path stays as it is written.
+                ("ls /g/'Vibe Coding'/x", "ls G:\\'Vibe Coding'\\x"),
+                ("ls /g/\"Vibe Coding\"/a/b; ls /g/한글/'a b'", "ls G:\\\"Vibe Coding\"\\a\\b; ls G:\\한글\\'a b'"),
+                ("ls /g/Vibe` Coding/x", "ls G:\\Vibe` Coding\\x"),
+                ("cp /g/a'b/c'/d /c/x", "cp G:\\a'b/c'\\d C:\\x"),
                 ("# /c/comment\nls /c/real", "# /c/comment\nls C:\\real"),
                 ("echo \"/c/Users/x\"", "echo \"/c/Users/x\""),
                 ("echo '/c/Users/x'", "echo '/c/Users/x'"),

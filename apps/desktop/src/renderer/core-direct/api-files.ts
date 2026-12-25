@@ -433,9 +433,9 @@ export function createFilesApi(ctx: DirectContext, options: FilesApiOptions = {}
       direct(async () =>
         op('writeEditorBackup', [null, await entryPath(projectPath, relPath, accessToken), content, expectedContent])
       ),
-    deleteEditorBackup: (projectPath, relPath, accessToken) =>
+    deleteEditorBackup: (projectPath, relPath, accessToken, offeredAt) =>
       direct(async () => {
-        await op('deleteEditorBackup', [null, await entryPath(projectPath, relPath, accessToken)]);
+        await op('deleteEditorBackup', [null, await entryPath(projectPath, relPath, accessToken), offeredAt]);
       }),
     statProjectFile: (projectPath, relPath, accessToken) =>
       direct(() =>

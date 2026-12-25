@@ -10,7 +10,6 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import type { RecordValue } from './desktop-types';
-import { absolutePathsForDragPayload, localFilesFromPaths } from './file-drag';
 import {
   attachmentFromFile,
   attachmentPolicy,
@@ -58,7 +57,6 @@ import {
 import { useComposerFileDrop } from './use-composer-file-drop';
 import { isSshConnectionWindow } from './desktop-connection';
 import { serverUploadScope } from './server-file-transfer';
-import { uploadFilesToServer } from './server-transfers';
 import { useUnsentInput } from './use-unsent-input';
 
 /** Insert a token at the caret, keep the draft mirror current, restore focus
@@ -184,6 +182,10 @@ async function ingestComposerFiles(
   const appendError = (message: string) => setAttachmentError((current) => withLine(current, message));
   const appendRefusal = ctx.refuseAttachment;
   const ids = files.map(() => attachmentSequence.current++);
+  if (abandoned()) {
+    reportDroppedFiles(files);
+    return;
+  }
   const slotState: Array<'pending' | 'attached' | 'failed'> = new Array(files.length).fill('pending');
   const pendingBudgets = files.map((file) => maxAttachmentReservation(file));
   const slotWaiters = new Set<() => void>();
@@ -358,6 +360,7 @@ async function ingestComposerFiles(
     if (toUpload.length) {
       const uploadedIndices = new Set<number>();
       const reportedUploadErrors = new Set<number>();
+      const { uploadFilesToServer } = await import('./server-transfers');
       await uploadFilesToServer(
         toUpload.map((item) => item.file),
         serverUploadScope(ctx.recoveryScope),
@@ -621,9 +624,16 @@ export function useComposerAttachments({
     [showAttachments]
   );
 
-  /** `landing`: the chip is a load's own result (a file read the user started earlier), no edit. */
+  const resumeDraft = useCallback(
+    () => resumeWalkedDraft({ navigation: historyNavigation, draftRef, setDraft, replaceAttachments }),
+    [draftRef, historyNavigation, replaceAttachments, setDraft]
+  );
+
+  /** `landing`: the chip is a load's own result (a file read the user started earlier), no edit: in a history walk begun
+   *  since, it joins the draft waiting behind the recalled prompt. */
   const insertAttachment = useCallback(
     (attachment: ComposerAttachment, beforeIds?: ReadonlySet<number>, landing = false) => {
+      if (landing) resumeDraft();
       const currentAttachments = attachmentsRef.current;
       const policyError = attachmentPolicyError(currentAttachments, attachment);
       if (policyError) {
@@ -646,7 +656,15 @@ export function useComposerAttachments({
       insertTokenAtCaret(attachment.token, landing);
       return true;
     },
-    [historyNavigation, insertTokenAtCaret, replaceAttachments, showAttachments, textarea, setAttachmentError]
+    [
+      historyNavigation,
+      insertTokenAtCaret,
+      replaceAttachments,
+      resumeDraft,
+      showAttachments,
+      textarea,
+      setAttachmentError,
+    ]
   );
 
   const clearAttachments = useCallback(() => {
@@ -753,9 +771,11 @@ export function useComposerAttachments({
   const insertAbsolutePaths = useCallback(
     (paths: string[], landing = false) => {
       const tokens = absolutePathTokens(paths);
-      if (tokens.length) insertTokenAtCaret(tokens.join(' '), landing);
+      if (!tokens.length) return;
+      if (landing) resumeDraft();
+      insertTokenAtCaret(tokens.join(' '), landing);
     },
-    [insertTokenAtCaret]
+    [insertTokenAtCaret, resumeDraft]
   );
 
   const ingestFiles = useCallback(
@@ -792,12 +812,14 @@ export function useComposerAttachments({
     },
     [ingestFiles, trackPending]
   );
+  /** Files the user adds: an edit of the draft shown (a recalled prompt included, whose walk it ends). */
   const attachFiles = useCallback(
     (files: FileList | File[], sourcePaths?: ReadonlyMap<File, string>) => {
       chipEdits.current += 1;
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
       return ingestTracked(files, sourcePaths);
     },
-    [ingestTracked]
+    [historyNavigation, ingestTracked]
   );
 
   /** Folders dropped from this PC: their path in a local window; a server
@@ -819,12 +841,14 @@ export function useComposerAttachments({
   const attachLocalPaths = useCallback(
     (paths: string[]) => {
       chipEdits.current += 1;
+      leavePromptHistory(historyNavigation, attachmentsRef.current);
       return trackPending(1, async (abandoned) => {
         if (abandoned()) {
           reportDroppedPaths(paths);
           return;
         }
         setAttachmentError('');
+        const { localFilesFromPaths } = await import('./file-drag');
         const loaded = await localFilesFromPaths(window.mixdogDesktop, paths);
         if (abandoned()) {
           reportDroppedPaths(paths);
@@ -841,7 +865,7 @@ export function useComposerAttachments({
         }
       });
     },
-    [ingestTracked, insertAbsolutePaths, reportDroppedPaths, trackPending, setAttachmentError]
+    [historyNavigation, ingestTracked, insertAbsolutePaths, reportDroppedPaths, trackPending, setAttachmentError]
   );
 
   const attachProjectPaths = useCallback(
@@ -849,6 +873,7 @@ export function useComposerAttachments({
       const imagePaths = paths.filter(isSupportedComposerImagePath);
       insertProjectMentions(paths.filter((path) => !isSupportedComposerImagePath(path)));
       if (!imagePaths.length) return;
+      const { absolutePathsForDragPayload } = await import('./file-drag');
       await attachLocalPaths(
         absolutePathsForDragPayload({
           kind: 'project',
@@ -919,7 +944,7 @@ export function useComposerAttachments({
   /** Prompts that come back go before what the composer holds now. */
   const rejoinDraft = useCallback(
     (returned: ReadonlyArray<{ text: string; attachments: ComposerAttachment[] }>) => {
-      resumeWalkedDraft({ navigation: historyNavigation, draftRef, setDraft, replaceAttachments });
+      resumeDraft();
       const texts = returned.map(({ text, attachments: chips }) => mergeRestoredAttachments(chips, text, true));
       setDraft((current) => {
         const next = [...texts, current].filter(Boolean).join('\n');
@@ -927,7 +952,7 @@ export function useComposerAttachments({
         return next;
       });
     },
-    [draftRef, historyNavigation, mergeRestoredAttachments, replaceAttachments, setDraft]
+    [draftRef, mergeRestoredAttachments, resumeDraft, setDraft]
   );
 
   const parkedScope = recoveryIdentity || recoveryScope;

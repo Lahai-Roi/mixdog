@@ -10,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -75,6 +76,8 @@ final class MixdogAppUpdater {
   private static final long CHECK_INTERVAL_MS = 10L * 60 * 1000;
   // Progress reaches the web app at most ~4 times a second.
   private static final long POLL_MS = 250;
+  // A download that is not running (it waits for Wi-Fi) has no progress to show.
+  private static final long IDLE_POLL_MS = 5_000;
   private static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
   // One release lookup per process, whichever updater instance (activity
@@ -147,6 +150,8 @@ final class MixdogAppUpdater {
   private boolean closed = false;
   private boolean foreground = false;
   private boolean auto = false; // the current download was started automatically
+  private boolean waiting = false; // what the page was last told of waitsForWifi
+  private boolean checkedWaiting = false; // the running manual check left a download waiting for Wi-Fi
   private final Handler handler = new Handler(Looper.getMainLooper());
   private final Runnable tick = this::tick;
   // The last finished lookup: when, and "network" if it failed (cleared by a success).
@@ -206,25 +211,34 @@ final class MixdogAppUpdater {
   // ---- bridge calls ----
 
   synchronized JSONObject get(boolean check) throws JSONException {
+    lookUpWhenDue(check);
+    return state();
+  }
+
+  private void lookUpWhenDue(boolean check) {
     boolean idle =
         "idle".equals(status)
             || "up-to-date".equals(status)
             || "available".equals(status)
             || "failed".equals(status)
             || "checking".equals(status);
+    // A download that is finished or waits for Wi-Fi is no reason to refuse a check the user asks for.
+    boolean held = check && ("ready".equals(status) || "needs-permission".equals(status) || waitsForWifi());
     long now = System.currentTimeMillis();
     long last = prefs().getLong(LAST_CHECK, 0);
-    if (idle && (check || now < last || now - last >= CHECK_INTERVAL_MS)) beginLookup(check);
-    return state();
+    if (held || (idle && (check || now < last || now - last >= CHECK_INTERVAL_MS))) beginLookup(check);
   }
 
   synchronized JSONObject start() throws JSONException {
-    if (available == null || !("available".equals(status) || "failed".equals(status))) return state();
+    if (available == null || !(waitsForWifi() || "available".equals(status) || "failed".equals(status))) return state();
     startDownload(false);
     return state();
   }
 
-  /** Enqueue the download of `available` (the verified path is the same for a tap and for an automatic start). */
+  /**
+   * Enqueue the download of `available` (the verified path is the same for a tap and for an automatic start). Only a
+   * download the user started may use mobile data.
+   */
   private void startDownload(boolean automatic) throws JSONException {
     File dir = updatesDir();
     if (dir == null) {
@@ -238,6 +252,7 @@ final class MixdogAppUpdater {
               .setTitle("Freedog " + available.version)
               .setMimeType(FileSaveSessions.APK_MIME)
               .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+              .setAllowedOverMetered(!automatic)
               .setDestinationInExternalFilesDir(context, null, UPDATES_DIR + "/" + fileName(available.version));
       downloadId = downloads().enqueue(request);
     } catch (RuntimeException e) {
@@ -347,15 +362,11 @@ final class MixdogAppUpdater {
   /** Foreground timer (main thread): the throttled `get(false)` check, then again when it is due. */
   private synchronized void tick() {
     if (closed || !foreground) return;
-    try {
-      get(false);
-    } catch (JSONException e) {
-      // state() only fails on a JSON key problem; nothing to report.
-    }
+    lookUpWhenDue(false);
     handler.postDelayed(tick, nextCheckDelay(prefs().getLong(LAST_CHECK, 0), System.currentTimeMillis()));
   }
 
-  /** The activity left the foreground: stop the timer. */
+  /** The activity left the foreground: stop the timer; a running poll ends by itself. */
   synchronized void onPause() {
     foreground = false;
     handler.removeCallbacks(tick);
@@ -366,6 +377,7 @@ final class MixdogAppUpdater {
     foreground = true;
     handler.removeCallbacks(tick);
     tick();
+    schedulePoll();
     if ("needs-permission".equals(status)) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.getPackageManager().canRequestPackageInstalls()) {
         status = "ready";
@@ -381,8 +393,13 @@ final class MixdogAppUpdater {
 
   // ---- state ----
 
+  /**
+   * A download waiting for Wi-Fi is told as "available" (+ waiting): every page, an older one too, offers the
+   * button that starts it over mobile data.
+   */
   private synchronized JSONObject state() throws JSONException {
-    JSONObject json = new JSONObject().put("status", status).put("installed", installed);
+    boolean waits = waiting = waitsForWifi();
+    JSONObject json = new JSONObject().put("status", waits ? "available" : status).put("installed", installed);
     Release shown = target != null ? target : available;
     if (shown != null) {
       json.put("version", shown.version);
@@ -390,6 +407,7 @@ final class MixdogAppUpdater {
     }
     if (target != null) {
       if (auto) json.put("auto", true);
+      if (waits) json.put("waiting", true);
       json.put("receivedBytes", received);
       long totalBytes = total > 0 ? total : target.size;
       if (totalBytes > 0) json.put("totalBytes", totalBytes);
@@ -417,6 +435,20 @@ final class MixdogAppUpdater {
     return (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
   }
 
+  /**
+   * An automatic download DownloadManager holds until Wi-Fi, unless the user starts it himself. Asked of the
+   * download itself: one that finished on Wi-Fi is not waiting, whatever the network is now.
+   */
+  private boolean waitsForWifi() {
+    ConnectivityManager network = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+    if (!auto || !"downloading".equals(status) || !network.isActiveNetworkMetered()) return false;
+    try (Cursor cursor = downloads().query(new DownloadManager.Query().setFilterById(downloadId))) {
+      if (cursor == null || !cursor.moveToFirst()) return false;
+      int now = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+      return now == DownloadManager.STATUS_PENDING || now == DownloadManager.STATUS_PAUSED;
+    }
+  }
+
   private String installedVersionName() {
     try {
       String name = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
@@ -430,6 +462,7 @@ final class MixdogAppUpdater {
 
   private void beginLookup(boolean manual) {
     if (manual && !"checking".equals(status)) {
+      checkedWaiting = "downloading".equals(status);
       status = "checking";
       error = null;
       changed();
@@ -460,19 +493,24 @@ final class MixdogAppUpdater {
 
   private synchronized void finishLookup(Release found, int result) {
     if (closed) return;
-    if (target != null || "ready".equals(status) || "installing".equals(status) || "needs-permission".equals(status)) {
+    // "checking" over a target: a check the user asked for while its download is finished or waits for Wi-Fi.
+    boolean checking = "checking".equals(status);
+    if ((target != null && !checking) || "ready".equals(status) || "installing".equals(status) || "needs-permission".equals(status)) {
       return; // a download took over meanwhile
     }
-    if (result == LOOKUP_RATE_LIMITED && !"checking".equals(status)) return;
+    if (result == LOOKUP_RATE_LIMITED && !checking) return;
     if (result != LOOKUP_OK) {
       // A background lookup that fails keeps the status (a manual one reports
       // it) but is recorded for `state()`.
       lastCheckError = "network";
       lastCheckAt = System.currentTimeMillis();
-      if ("checking".equals(status)) fail("network");
+      if (target != null) endCheckOverTarget();
+      else if (checking) fail("network");
       else changed();
       return;
     }
+    // A release withdrawn meanwhile: the one being downloaded stays the newest known.
+    if (target != null && (found == null || AppUpdateVersion.compare(found.version, target.version) < 0)) found = target;
     boolean hadError = lastCheckError != null;
     lastCheckError = null;
     lastCheckAt = System.currentTimeMillis();
@@ -485,6 +523,13 @@ final class MixdogAppUpdater {
       } catch (JSONException e) {
         // Not persisted: the next lookup finds it again.
       }
+    }
+    if (target != null) {
+      if (AppUpdateVersion.compare(found.version, target.version) == 0) {
+        endCheckOverTarget();
+        return;
+      }
+      dropDownload();
     }
     String next = found == null ? "up-to-date" : "available";
     if (!same || !next.equals(status)) {
@@ -502,6 +547,13 @@ final class MixdogAppUpdater {
         // Not started: the next lookup tries again.
       }
     }
+  }
+
+  /** The check found nothing newer: the download is where the check found it. */
+  private void endCheckOverTarget() {
+    status = checkedWaiting ? "downloading" : "ready";
+    changed();
+    schedulePoll();
   }
 
   /** GitHub directly (the foreground throttle and manual checks bound the call rate), unless GitHub asked to back off. */
@@ -680,7 +732,7 @@ final class MixdogAppUpdater {
     WORK.execute(() -> poll(generation));
   }
 
-  /** One DownloadManager query; reschedules itself while the download runs. */
+  /** One DownloadManager query; reschedules itself while the download runs and the app is on screen (`onResume` starts it again). */
   private void poll(long generation) {
     long id;
     synchronized (this) {
@@ -733,7 +785,10 @@ final class MixdogAppUpdater {
         changed();
       }
       if (downloadStatus != DownloadManager.STATUS_SUCCESSFUL) {
-        WORK.schedule(() -> poll(generation), POLL_MS, TimeUnit.MILLISECONDS);
+        if (waitsForWifi() != waiting) changed();
+        if (!foreground) return;
+        long wait = downloadStatus == DownloadManager.STATUS_RUNNING ? POLL_MS : IDLE_POLL_MS;
+        WORK.schedule(() -> poll(generation), wait, TimeUnit.MILLISECONDS);
         return;
       }
     }

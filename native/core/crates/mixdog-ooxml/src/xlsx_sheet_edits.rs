@@ -169,18 +169,28 @@ pub struct TypedNumber {
     pub number_format: Option<&'static str>,
 }
 
+/// Whether a number cell does not give the digits of a figure back: Excel keeps 15 of them, wherever the point stands, and the zeros around
+/// them are no loss (the card number "1234567890123456" ends in 0, "10000000000000000" is whole). `%` divides by a hundred.
+pub(crate) fn loses_digits(figure: &str) -> bool {
+    let kept = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>().trim_matches('0').to_owned();
+    let scale = if figure.contains('%') { 100.0 } else { 1.0 };
+    let number: Option<f64> = figure.replace([',', '%'], "").trim().parse().ok();
+    let given_back = |number: f64| kept(format!("{:.14e}", number / scale).split('e').next().unwrap_or(""));
+    kept(figure).len() > 15 || number.is_none_or(|number| given_back(number) != kept(figure))
+}
+
 /// `typedNumber(value)`: the figures Excel types from a text as it types an entry, and the format it gives each: "1" and
 /// "-500000" plain, "1,234" under `#,##0` (`#,##0.00` with decimals), "15%" as 0.15 under `0%` (`0.00%` with decimals).
 /// Through Microsoft Office they arrived as numbers and here as texts the audit then called numbers stored as text. Any
-/// other text stays as written on both backends: "007", "1-2", "1e3", "(100)", "TRUE" (the Excel backend keeps Excel from
-/// typing them).
+/// other text stays as written on both backends: "007", "1-2", "1e3", "(100)", "TRUE", a figure a number does not hold (the Excel
+/// backend keeps Excel from typing them).
 pub fn typed_number(value: &Value) -> Option<TypedNumber> {
     let Value::String(source) = value else { return None };
     let text = js_trim(source);
     let percent = text.ends_with('%');
     let figure = if percent { &text[..text.len() - 1] } else { text };
     let grouped = GROUPED_NUMBER.is_match(figure);
-    if !grouped && !PLAIN_NUMBER.is_match(figure) {
+    if (!grouped && !PLAIN_NUMBER.is_match(figure)) || loses_digits(text) {
         return None;
     }
     let places = figure.split('.').nth(1).map_or(0, str::len);
@@ -929,6 +939,34 @@ mod tests {
     fn filled(rows: usize) -> String {
         let body: String = (1..=rows).map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\"><v>{row}</v></c></row>")).collect();
         format!("<worksheet><sheetData>{body}</sheetData><mergeCells count=\"1\"><mergeCell ref=\"D1:E2\"/></mergeCells></worksheet>")
+    }
+
+    #[test]
+    fn a_figure_of_more_digits_than_a_number_keeps_is_a_text() {
+        let typed = |text: &str| typed_number(&json!(text)).map(|figure| figure.value);
+        for text in [
+            "1234567890123456",
+            "-9007199254740993",
+            "1,234,567,890,123,456",
+            "1000000000000000.5",
+            "1234567890123456%",
+            "123456789012345.6789",
+            "3.14159265358979323846",
+            "0.1234567890123456",
+            ".1234567890123456",
+            "12,345,678,901,234.56",
+            "87654321098765.02%",
+            "0.1234567890123456%",
+        ] {
+            assert_eq!(typed(text), None, "{text}");
+        }
+        assert_eq!(typed("123456789012345"), Some(123_456_789_012_345.0));
+        assert_eq!(typed("10000000000000000"), Some(1e16));
+        assert_eq!(typed("0.00123456789012345"), Some(0.001_234_567_890_123_45));
+        assert_eq!(typed("1,234,567,890,123.45"), Some(1_234_567_890_123.45));
+        assert_eq!(typed("123456789012.345%"), Some(1_234_567_890.123_45));
+        assert_eq!(typed("12.3%"), Some(0.123));
+        assert_eq!(typed("-0.50"), Some(-0.5));
     }
 
     #[test]

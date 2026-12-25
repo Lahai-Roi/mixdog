@@ -848,6 +848,9 @@ fn apply_recovery_public_fields(pub_obj: &mut Obj, entry: &super::recovery::Reco
     pub_obj.insert("state".into(), Value::String(entry.state.clone()));
     let revertable = entry.is_revertable();
     pub_obj.insert("revertable".into(), Value::Bool(revertable));
+    if entry.mixed_with_tool_edit {
+        pub_obj.insert("mixedWithToolEdit".into(), Value::Bool(true));
+    }
     if revertable {
         pub_obj.shift_remove("reason");
     } else if let Some((reason, detail)) = entry.excluded_reason_and_detail() {

@@ -317,12 +317,16 @@ async fn ingest_transcript_tail_chunked(ingest: &TranscriptIngest, path: &Path, 
     let chunk_bytes = chunk_bytes.max(1);
     let key = path.to_string_lossy().into_owned();
     let Some(first) = read_first_chunk(ingest.io.maintenance, path, ingest.offsets.snapshot(&key), chunk_bytes).await? else { return Ok(0) };
+    let uuid = super::session_of(path);
+    if crate::memory::forget::is_forgotten(&ingest.db, &uuid).await? {
+        return Ok(0);
+    }
     let start_bytes = first.bytes;
     let mut state = TailState {
         ingest,
         path,
         cwd,
-        uuid: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        uuid,
         base: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         project_id: None,
         boundary: Position { bytes: first.bytes, line_index: first.line_index, generation: first.generation },

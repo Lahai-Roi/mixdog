@@ -158,7 +158,7 @@ export function explorerContextMenu({
           {remote &&
             !multi &&
             !menu.isDir &&
-            item('Download / Share', () => void startProjectFileDownload(sessionId, menu.rel))}
+            item('Download / Share', () => void startProjectFileDownload(sessionId, projectPath, menu.rel))}
           {remote &&
             !multi &&
             menu.isDir &&

@@ -2863,3 +2863,304 @@ test('an Ego Lite pane whose streamed tab disappears from the host list falls ba
     await pane.unmount();
   }
 });
+
+test('B10: beforeinput listener binds once across rerenders, unchanged JPEG metadata skips duplicate frame state, and hidden img unmounts on video', async () => {
+  const { useBrowserPageInput } = await import('./use-browser-page-input.ts');
+  let adds = 0;
+  let removes = 0;
+  const makeField = () => ({
+    value: '',
+    addEventListener(type) {
+      if (type === 'beforeinput') adds += 1;
+    },
+    removeEventListener(type) {
+      if (type === 'beforeinput') removes += 1;
+    },
+    focus() {},
+  });
+  const fieldA = makeField();
+  const fieldB = makeField();
+  const fieldRef = { current: fieldA };
+  const imgRef = { current: null };
+  function Harness({ tick }) {
+    useBrowserPageInput(
+      {
+        frame: () => ({ width: 100, height: 100, viewportWidth: 100, viewportHeight: 100 }),
+        fire: () => {},
+        shortcut: () => {},
+        inputToken: () => 't',
+      },
+      imgRef,
+      fieldRef,
+      { sendAtOnce: true }
+    );
+    return React.createElement('span', null, tick);
+  }
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => root.render(React.createElement(Harness, { tick: i })));
+    }
+    assert.deepEqual([adds, removes], [1, 0], '10 rerenders on the same field bind beforeinput only once');
+    fieldRef.current = fieldB;
+    await act(async () => root.render(React.createElement(Harness, { tick: 11 })));
+    assert.deepEqual([adds, removes], [2, 1], 'swapping the field rebinds beforeinput once');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+  assert.equal(removes, 2, 'unmount removes the active beforeinput listener');
+
+  // Unchanged metadata frames skip duplicate setFrame renders (1 render per JPEG frame instead of 2; 0 per unchanged facts frame).
+  const { useRemoteBrowserStream } = await import('./use-remote-browser-stream.ts');
+  let frameCalls = 0;
+  let imageCalls = 0;
+  let push = () => {};
+  const api = {
+    onRemoteBrowserFrame: (listener) => {
+      push = listener;
+      return () => {};
+    },
+    remoteBrowserStream: async () => {},
+    remoteBrowserStreamAck: () => {},
+  };
+  function StreamHarness() {
+    useRemoteBrowserStream({
+      api,
+      active: true,
+      ownerSessionId: 's',
+      contentRef: { current: null },
+      frameRef: { current: null },
+      imageSize: { current: null },
+      addressFocused: { current: false },
+      resetDocumentInput: () => {},
+      setFrame: () => {
+        frameCalls += 1;
+      },
+      setImageUrl: () => {
+        imageCalls += 1;
+      },
+      setFailure: () => {},
+      setActionFailure: () => {},
+      setAddress: () => {},
+    });
+    return null;
+  }
+  const host2 = document.createElement('div');
+  document.body.append(host2);
+  const root2 = createRoot(host2);
+  try {
+    await act(async () => root2.render(React.createElement(StreamHarness)));
+    const base = {
+      sessionId: 's',
+      documentId: 'p1:1',
+      url: 'https://a.test/',
+      title: 'A',
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      width: 200,
+      height: 100,
+      viewportWidth: 200,
+      viewportHeight: 100,
+    };
+    await act(async () => {
+      for (let seq = 1; seq <= 10; seq += 1) {
+        push({ ...base, seq, frameId: `f${seq}`, image: { mimeType: 'image/jpeg', data: `AA${seq}` } });
+      }
+      for (let seq = 11; seq <= 20; seq += 1) {
+        push({ ...base, seq, frameId: `f${seq}` });
+      }
+    });
+    await flush();
+    assert.equal(frameCalls, 1, '10 unchanged JPEG frames + 10 unchanged facts frames trigger only 1 setFrame');
+    assert.equal(imageCalls, 1, 'latest image decodes and presents without duplicate renders');
+
+    // Item 12: nested dialog.permission device updates and any future frame field must trigger setFrame.
+    await act(async () => {
+      push({
+        ...base,
+        seq: 21,
+        frameId: 'f21',
+        dialog: {
+          id: 'perm_1',
+          type: 'permission',
+          message: '',
+          permission: { origin: 'https://a.test', keys: ['hid'], devices: [{ id: 'd1', name: 'Pad' }] },
+        },
+      });
+    });
+    assert.equal(frameCalls, 2, 'permission chooser dialog triggers setFrame');
+    const withTwoDevices = {
+      ...base,
+      seq: 22,
+      frameId: 'f22',
+      dialog: {
+        id: 'perm_1',
+        type: 'permission',
+        message: '',
+        permission: {
+          origin: 'https://a.test',
+          keys: ['hid'],
+          devices: [
+            { id: 'd1', name: 'Pad' },
+            { id: 'd2', name: 'Mouse' },
+          ],
+        },
+      },
+    };
+    await act(async () => {
+      push(withTwoDevices);
+    });
+    assert.equal(frameCalls, 3, 'device plugged in while permission chooser is open triggers setFrame');
+    await act(async () => {
+      push({ ...withTwoDevices, seq: 23, frameId: 'f23', futureField: { flag: true } });
+    });
+    assert.equal(frameCalls, 4, 'future unknown frame field triggers setFrame');
+  } finally {
+    await act(async () => root2.unmount());
+    host2.remove();
+  }
+
+  // Item 14: keep the last still <img> mounted hidden during WebRTC video so connection drop has no blank remount.
+  const { RemoteBrowserContent } = await import('./RemoteBrowserChrome.tsx');
+  const host3 = document.createElement('div');
+  document.body.append(host3);
+  const root3 = createRoot(host3);
+  const noop = () => {};
+  const chromeProps = {
+    contentRef: { current: null },
+    imageRef: { current: null },
+    videoRef: { current: null },
+    input: {
+      onPointerDown: noop,
+      onPointerMove: noop,
+      onPointerUp: noop,
+      onPointerCancel: noop,
+      onWheel: noop,
+    },
+    touch: { down: noop, move: noop, up: noop, cancel: noop, contacts: noop, dispose: noop },
+    imageUrl: 'data:image/jpeg;base64,AA==',
+    title: 'A',
+    pictureStyle: null,
+    zoom: { level: 1, range: { min: 0.25, max: 5, step: 0.1 }, initial: true, set: noop, reset: noop },
+    failure: '',
+    notice: '',
+    actionFailure: '',
+    setActionFailure: noop,
+    touchDot: null,
+    zoomPill: false,
+    covered: false,
+    finishComposition: noop,
+  };
+  try {
+    await act(async () => root3.render(React.createElement(RemoteBrowserContent, { ...chromeProps, showsVideo: false })));
+    const imgBefore = host3.querySelector('img');
+    assert.ok(imgBefore, 'still <img> is mounted before WebRTC');
+    await act(async () => root3.render(React.createElement(RemoteBrowserContent, { ...chromeProps, showsVideo: true })));
+    assert.equal(host3.querySelector('img'), imgBefore, 'last still <img> stays mounted while WebRTC video is active');
+    assert.equal(imgBefore.style.visibility, 'hidden', 'still <img> is hidden under active video');
+    await act(async () => root3.render(React.createElement(RemoteBrowserContent, { ...chromeProps, showsVideo: false })));
+    assert.equal(host3.querySelector('img'), imgBefore, 'same decoded <img> stays mounted on connection drop');
+    assert.equal(imgBefore.style.visibility, '', 'last still <img> is immediately visible on fallback');
+  } finally {
+    await act(async () => root3.unmount());
+    host3.remove();
+  }
+});
+
+test('B11 (item 13): desktop pinch updates DOM and zoom pill live with 0 pane rerenders, and saves in-progress pinch to its own page on switch', async () => {
+  const { useRemoteFrameZoom } = await import('./remote-browser-view.ts');
+  const { RemoteBrowserContent } = await import('./RemoteBrowserChrome.tsx');
+  const { readBrowserZoom } = await import('./browser-zoom-level.ts');
+  window.localStorage.removeItem('mixdog.browserZoom.s-b11-a');
+  window.localStorage.removeItem('mixdog.browserZoom.s-b11-b');
+  let paneRenders = 0;
+  let storageWrites = 0;
+  const storageProto = Object.getPrototypeOf(window.localStorage);
+  const origSetItem = storageProto.setItem;
+  storageProto.setItem = function patched(key, value) {
+    storageWrites += 1;
+    return origSetItem.call(this, key, value);
+  };
+  const noop = () => {};
+  const imgRef = { current: null };
+  let api = null;
+  function ZoomHarness({ owner }) {
+    paneRenders += 1;
+    api = useRemoteFrameZoom('s-b11-a', owner, imgRef);
+    return React.createElement(RemoteBrowserContent, {
+      contentRef: { current: null },
+      imageRef: imgRef,
+      videoRef: { current: null },
+      showsVideo: false,
+      input: {
+        onPointerDown: noop,
+        onPointerMove: noop,
+        onPointerUp: noop,
+        onPointerCancel: noop,
+        onWheel: noop,
+      },
+      touch: { down: noop, move: noop, up: noop, cancel: noop, contacts: noop, dispose: noop },
+      imageUrl: 'data:image/jpeg;base64,AA==',
+      title: 'A',
+      pictureStyle: api.pictureStyle,
+      zoom: api.zoom,
+      failure: '',
+      notice: '',
+      actionFailure: '',
+      setActionFailure: noop,
+      touchDot: null,
+      zoomPill: true,
+      covered: false,
+      finishComposition: noop,
+    });
+  }
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(React.createElement(ZoomHarness, { owner: 's-b11-a' })));
+    const img = imgRef.current;
+    assert.ok(img, 'rendered <img> surface');
+    Object.defineProperty(img, 'clientWidth', { value: 400, configurable: true });
+    Object.defineProperty(img, 'clientHeight', { value: 300, configurable: true });
+    img.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    const rendersBefore = paneRenders;
+    const writesBefore = storageWrites;
+    await act(async () => {
+      for (let i = 0; i < 10; i += 1) api.pinch(1.05, 200, 150, 2, 1, 3);
+      for (let i = 0; i < 10; i += 1) api.panBy(5, 3);
+    });
+    const pinchedZoom = api.zoomRef.current;
+    assert.equal(paneRenders - rendersBefore, 0, '20 pinch/pan gesture frames trigger 0 pane rerenders');
+    assert.equal(storageWrites - writesBefore, 0, '20 pinch/pan gesture frames trigger 0 localStorage writes');
+    assert.match(img.style.transform, /^translate\(/, 'DOM transform updated live during gesture');
+    const pillPercent = `${Math.round(pinchedZoom * 100)}%`;
+    assert.ok(host.textContent.includes(pillPercent), `zoom pill shows live percentage (${pillPercent}) during pinch`);
+
+    // Switch pages mid-pinch (without settle): owner prop updates to s-b11-b first, then forget('s-b11-b') runs.
+    await act(async () => root.render(React.createElement(ZoomHarness, { owner: 's-b11-b' })));
+    await act(async () => api.forget('s-b11-b'));
+    assert.equal(
+      readBrowserZoom(window.localStorage, 's-b11-a'),
+      Math.round(pinchedZoom * 100) / 100,
+      'in-progress pinch zoom is saved to the page it belonged to (s-b11-a) before switching'
+    );
+    assert.equal(readBrowserZoom(window.localStorage, 's-b11-b'), 1, 'target page s-b11-b keeps its own zoom');
+    assert.equal(api.zoomRef.current, 1, 'pane loads target page zoom');
+    assert.equal(img.style.transform, '', 'DOM transform resets for the new page');
+    assert.ok(host.textContent.includes('100%'), 'zoom pill updates to target page zoom');
+
+    // Switching back to s-b11-a restores the saved pinch zoom.
+    await act(async () => root.render(React.createElement(ZoomHarness, { owner: 's-b11-a' })));
+    await act(async () => api.forget('s-b11-a'));
+    assert.equal(api.zoomRef.current, Math.round(pinchedZoom * 100) / 100, 'returning to s-b11-a restores pinched zoom');
+  } finally {
+    storageProto.setItem = origSetItem;
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

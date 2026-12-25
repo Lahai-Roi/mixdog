@@ -108,7 +108,7 @@ function useSessionContentSearch(query: string) {
   return { contentHits, contentPending };
 }
 
-function SessionSearchDialog({ sessions, onOpenSession, onClose }: SessionSearchProps & { onClose(): void }) {
+export function SessionSearchDialog({ sessions, onOpenSession, onClose }: SessionSearchProps & { onClose(): void }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);

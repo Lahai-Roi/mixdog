@@ -1,19 +1,20 @@
-import { lazy, Suspense, useCallback, useEffect, type ComponentProps } from 'react';
+import { lazyComponent } from '../deferred-module';
+import { lazy, Suspense, useCallback, useEffect, useState, type ComponentProps } from 'react';
 import { OPEN_DOCTOR_EVENT } from '../command-surface-doctor-event';
 import { OPEN_TASK_SESSION_EVENT } from '../agent-task-events';
 import { NEW_TASK_IN_WORKTREE_EVENT } from '../worktree-session-events';
 import { sendTextToComposer } from '../composer-text-inbox';
 import type { SettingsSection as SlashSettingsSection } from '../slash-commands';
 import type { DesktopModelSelection, DesktopSessionSummary } from '../../shared/contract';
-import { SessionSearchHost } from '../SessionSearchDialog';
+import { SESSION_SEARCH_OPEN_EVENT } from '../session-search';
 import { EMPTY_SNAPSHOT, type Snapshot } from '../desktop-types';
 import type { WorkspaceSelection, WorkspaceTab } from '../navigation';
 import { navigationKey } from '../text-format';
 import type { PaneLeaf } from '../pane-layout';
 import { TooltipLayer } from '../TooltipLayer';
-import { BrowserApprovalHost } from '../BrowserApprovalHost';
-import { EgoRemoteHost } from '../EgoRemoteHost';
-import { RemoteScreenHost } from '../RemoteScreenHost';
+import { BrowserApprovalHost } from '../browser-approval-queue';
+import { useEgoRemoteOpen } from '../ego-remote-request';
+import { useRemoteScreenOpen } from '../remote-screen-request';
 import {
   UnsavedChangesDialog,
   WorkbenchQuickAccess,
@@ -30,6 +31,39 @@ import type { WorkbenchCommand } from '../WorkbenchOverlays';
 import { BRIDGE_UNAVAILABLE_ERROR } from './use-app-invocation';
 
 const CommandSurface = lazy(() => loadCommandSurfaceModule().then((module) => ({ default: module.CommandSurface })));
+const LazySessionSearchDialog = lazyComponent(() =>
+  import('../SessionSearchDialog').then((module) => module.SessionSearchDialog)
+);
+const LazyRemoteScreenHost = lazyComponent(() =>
+  import('../RemoteScreenHost').then((module) => module.RemoteScreenHost)
+);
+const LazyEgoRemoteHost = lazyComponent(() => import('../EgoRemoteHost').then((module) => module.EgoRemoteHost));
+
+function LazySessionSearchHost({
+  sessions,
+  onOpenSession,
+}: {
+  sessions: readonly DesktopSessionSummary[];
+  onOpenSession(sessionId: string): void;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const show = () => setOpen(true);
+    window.addEventListener(SESSION_SEARCH_OPEN_EVENT, show);
+    return () => window.removeEventListener(SESSION_SEARCH_OPEN_EVENT, show);
+  }, []);
+  return open ? (
+    <LazySessionSearchDialog sessions={sessions} onOpenSession={onOpenSession} onClose={() => setOpen(false)} />
+  ) : null;
+}
+
+function LazyRemoteScreenGate() {
+  return useRemoteScreenOpen() ? <LazyRemoteScreenHost /> : null;
+}
+
+function LazyEgoRemoteGate() {
+  return useEgoRemoteOpen() ? <LazyEgoRemoteHost /> : null;
+}
 
 export interface AppShellOverlaysProps {
   quickAccessMode: WorkbenchQuickAccessMode | null;
@@ -174,7 +208,7 @@ export function AppShellOverlays({
           onClose={() => setQuickAccessMode(null)}
         />
       )}
-      <SessionSearchHost sessions={sessions} onOpenSession={openSearchSession} />
+      <LazySessionSearchHost sessions={sessions} onOpenSession={openSearchSession} />
       {tabSwitcher && (
         <div className="workspace-tab-switcher" role="listbox" aria-label={t('Open tabs, most recent first')}>
           {tabSwitcher.keys.map((key, index) => {
@@ -266,8 +300,8 @@ export function AppShellOverlays({
         onDismissBridgeError={() => setError('')}
       />
       <BrowserApprovalHost />
-      <RemoteScreenHost />
-      <EgoRemoteHost />
+      <LazyRemoteScreenGate />
+      <LazyEgoRemoteGate />
       <TooltipLayer />
     </>
   );

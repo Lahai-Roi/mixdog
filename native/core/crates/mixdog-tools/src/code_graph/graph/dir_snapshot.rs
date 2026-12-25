@@ -2,7 +2,7 @@
 //! parallel `read_dir` instead of walking the tree.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,95 @@ use crate::code_graph::cache::is_cancelled;
 
 type FileStamp = (u64, u64);
 type IgnoreFileStamp = (PathBuf, Option<FileStamp>);
-type PerDirScan = (Vec<Box<OsStr>>, Vec<IgnoreFileStamp>, Option<[u8; 32]>);
 
 const IGNORE_FILE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
+
+/// One directory as it was before the walk read it.
+struct DirListing {
+    subdirs: Vec<Box<OsStr>>,
+    ignore_files: Vec<IgnoreFileStamp>,
+    /// Basenames of the regular files a graph may index: of a known language, `len <= MAX_FILE_BYTES`.
+    eligible: Vec<OsString>,
+}
+
+impl DirListing {
+    fn read(dir: &Path) -> Option<Self> {
+        let mut listing = Self { subdirs: Vec::new(), ignore_files: Vec::new(), eligible: Vec::new() };
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if ft.is_dir() {
+                listing.subdirs.push(name.into_boxed_os_str());
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if IGNORE_FILE_NAMES.contains(&&*name.to_string_lossy()) {
+                let stamp = entry.metadata().ok().and_then(|m| stamp_of(&m));
+                listing.ignore_files.push((entry.path(), stamp));
+                continue;
+            }
+            if Path::new(&name).extension().and_then(|s| s.to_str()).and_then(lang_for).is_none() {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES) {
+                listing.eligible.push(name);
+            }
+        }
+        Some(listing)
+    }
+}
+
+#[cfg(test)]
+type ListingHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+/// Each runs once the folder it names has been listed, before the walk reads that folder, on the thread that listed it. Tests
+/// running at once in one process each name a folder of their own.
+#[cfg(test)]
+pub(in crate::code_graph) static AFTER_LISTING: Mutex<Vec<ListingHook>> = Mutex::new(Vec::new());
+
+/// What the directories of a full walk held before the walk read them. Whatever appears in one later is not in its listing, so
+/// [`DirSnapshot::verify`] meets it as unknown; read after the walk, it would pass for something the ignore rules hide.
+pub(super) struct DirListings {
+    /// The ignore-rule files of the root and of the directories above it.
+    above: Vec<IgnoreFileStamp>,
+    dirs: Mutex<HashMap<PathBuf, DirListing>>,
+}
+
+impl DirListings {
+    pub(super) fn new(root: &Path) -> Self {
+        let mut above = Vec::new();
+        for ancestor in root.ancestors() {
+            let exclude = ancestor.join(".git").join("info").join("exclude");
+            for path in IGNORE_FILE_NAMES.map(|name| ancestor.join(name)).into_iter().chain([exclude]) {
+                let stamp = std::fs::metadata(&path).ok().and_then(|m| stamp_of(&m));
+                above.push((path, stamp));
+            }
+        }
+        Self { above, dirs: Mutex::default() }
+    }
+
+    /// Lists `dir`; one that cannot be read has no listing, and a walk that visits it gets no snapshot.
+    pub(super) fn add(&self, dir: &Path) {
+        if let Some(listing) = DirListing::read(dir) {
+            self.dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(dir.to_path_buf(), listing);
+        }
+        #[cfg(test)]
+        {
+            let mut hooks = AFTER_LISTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hook = hooks.iter().position(|hook| hook.0 == dir).map(|at| hooks.swap_remove(at));
+            drop(hooks);
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+        }
+    }
+}
 
 fn ignored_names_digest(names: &mut [Vec<u8>]) -> Option<[u8; 32]> {
     if names.is_empty() {
@@ -79,102 +165,83 @@ pub(in crate::code_graph) enum FastVerify {
 }
 
 impl DirSnapshot {
-    pub(super) fn build(root: &Path, visited_dirs: Vec<PathBuf>, indexed_rels: &HashSet<&str>, cancel: Option<&AtomicBool>) -> Option<Arc<Self>> {
+    /// The snapshot of a walk that returned the directories `visited_dirs` and the files `indexed_rels`, and left out the
+    /// directories `pruned` names. Of the rest of a directory's listing only what the ignore rules exclude counts as ignored:
+    /// anything else was gone when the walk came by, and is left out, so that [`Self::verify`] meets it as unknown.
+    pub(super) fn build(
+        root: &Path,
+        mut visited_dirs: Vec<PathBuf>,
+        listings: &DirListings,
+        indexed_rels: &HashSet<&str>,
+        pruned: impl Fn(&Path) -> bool + Sync,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Arc<Self>> {
         if is_cancelled(cancel) {
             return None;
         }
-        let mut dirs: Vec<(PathBuf, String)> = Vec::with_capacity(visited_dirs.len());
-        for dir in visited_dirs {
+        visited_dirs.sort_unstable();
+        visited_dirs.dedup();
+        let mut listed = std::mem::take(&mut *listings.dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut dirs: Vec<(&Path, String, DirListing)> = Vec::with_capacity(visited_dirs.len());
+        for dir in &visited_dirs {
             let rel = if dir == root {
                 String::new()
             } else {
-                match rel_of(root, &dir) {
+                match rel_of(root, dir) {
                     Some(r) => r,
                     None => continue,
                 }
             };
-            dirs.push((dir, rel));
+            dirs.push((dir.as_path(), rel, listed.remove(dir)?));
         }
-        dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        dirs.dedup_by(|a, b| a.0 == b.0);
 
-        let per_dir: Option<Vec<PerDirScan>> = dirs
-            .par_iter()
-            .map(|(dir_path, dir_rel)| {
-                if is_cancelled(cancel) {
-                    return None;
-                }
-                let rd = std::fs::read_dir(dir_path).ok()?;
-                let mut subdirs = Vec::new();
-                let mut ignores = Vec::new();
-                let mut ignored_names: Vec<Vec<u8>> = Vec::new();
-                for entry in rd {
+        let rules = mixdog_graph::classified_walk(root).build_matchers().pop()?;
+        let judged: Option<Vec<(DirDigestEntry, DirListing)>> = dirs
+            .into_par_iter()
+            .map_init(
+                || rules.clone(),
+                |rules, (dir, dir_rel, mut listing)| {
                     if is_cancelled(cancel) {
                         return None;
                     }
-                    let entry = entry.ok()?;
-                    let ft = entry.file_type().ok()?;
-                    if ft.is_symlink() {
-                        continue;
+                    let below_root = dir.strip_prefix(root).ok()?;
+                    let mut ignored_names: Vec<Vec<u8>> = Vec::new();
+                    for name in &listing.eligible {
+                        let name_str = name.to_string_lossy();
+                        let rel = if dir_rel.is_empty() { name_str.into_owned() } else { format!("{dir_rel}/{name_str}") };
+                        if !indexed_rels.contains(rel.as_str()) && rules.matched(below_root.join(name), false).is_ignore() {
+                            ignored_names.push(name.as_encoded_bytes().to_vec());
+                        }
                     }
-                    let name = entry.file_name();
-                    if ft.is_dir() {
-                        subdirs.push(name.into_boxed_os_str());
-                        continue;
-                    }
-                    if !ft.is_file() {
-                        continue;
-                    }
-                    let name_str = name.to_string_lossy();
-                    if IGNORE_FILE_NAMES.contains(&&*name_str) {
-                        let stamp = entry.metadata().ok().and_then(|m| stamp_of(&m));
-                        ignores.push((entry.path(), stamp));
-                        continue;
-                    }
-                    if Path::new(&name).extension().and_then(|s| s.to_str()).and_then(lang_for).is_none() {
-                        continue;
-                    }
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if meta.len() > MAX_FILE_BYTES {
-                        continue;
-                    }
-                    let rel = if dir_rel.is_empty() { name_str.into_owned() } else { format!("{dir_rel}/{name_str}") };
-                    if !indexed_rels.contains(rel.as_str()) {
-                        ignored_names.push(name.as_encoded_bytes().to_vec());
-                    }
-                }
-                Some((subdirs, ignores, ignored_names_digest(&mut ignored_names)))
-            })
+                    listing.subdirs.retain(|name| {
+                        let path = dir.join(&**name);
+                        visited_dirs.binary_search(&path).is_ok() || pruned(&path) || rules.matched(below_root.join(&**name), true).is_ignore()
+                    });
+                    Some(((dir_rel.into_boxed_str(), ignored_names_digest(&mut ignored_names)), listing))
+                },
+            )
             .collect();
 
-        let per_dir = per_dir?;
+        let judged = judged?;
         if is_cancelled(cancel) {
             return None;
         }
         let mut known_subdirs: Vec<(u32, Box<OsStr>)> = Vec::new();
         let mut ignore_map: HashMap<PathBuf, Option<(u64, u64)>> = HashMap::new();
-        let mut dir_entries: Vec<DirDigestEntry> = Vec::with_capacity(dirs.len());
-        for (dir_idx, ((_, dir_rel), (subdirs, ignores, ignored_digest))) in dirs.into_iter().zip(per_dir).enumerate() {
+        let mut dir_entries: Vec<DirDigestEntry> = Vec::with_capacity(judged.len());
+        for (dir_idx, (entry, listing)) in judged.into_iter().enumerate() {
             let dir_idx = dir_idx as u32;
-            for sub in subdirs {
+            for sub in listing.subdirs {
                 known_subdirs.push((dir_idx, sub));
             }
-            for (p, st) in ignores {
+            for (p, st) in listing.ignore_files {
                 ignore_map.insert(p, st);
             }
-            dir_entries.push((dir_rel.into_boxed_str(), ignored_digest));
+            dir_entries.push(entry);
         }
         known_subdirs.sort_unstable();
-        for ancestor in root.ancestors() {
-            if is_cancelled(cancel) {
-                return None;
-            }
-            for name in IGNORE_FILE_NAMES {
-                let p = ancestor.join(name);
-                ignore_map.entry(p.clone()).or_insert_with(|| std::fs::metadata(&p).ok().and_then(|m| stamp_of(&m)));
-            }
-            let exclude = ancestor.join(".git").join("info").join("exclude");
-            ignore_map.entry(exclude.clone()).or_insert_with(|| std::fs::metadata(&exclude).ok().and_then(|m| stamp_of(&m)));
+        for (path, stamp) in &listings.above {
+            ignore_map.entry(path.clone()).or_insert(*stamp);
         }
         let mut ignore_files: Vec<(PathBuf, Option<(u64, u64)>)> = ignore_map.into_iter().collect();
         ignore_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));

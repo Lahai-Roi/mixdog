@@ -133,19 +133,20 @@ CREATE TABLE worker_removed (id TEXT PRIMARY KEY, rev INTEGER NOT NULL) WITHOUT 
 CREATE INDEX worker_removed_rev ON worker_removed(rev);
 CREATE INDEX sessions_worker_rev ON sessions(worker_rev);
 CREATE TRIGGER worker_rev_insert AFTER INSERT ON sessions
-    WHEN NEW.worker IS NOT NULL OR NEW.visibility IS 'agent-only'
+    WHEN NEW.worker_rev = 0 AND (NEW.worker IS NOT NULL OR NEW.visibility IS 'agent-only')
 BEGIN
     UPDATE worker_revision SET rev = rev + 1;
     UPDATE sessions SET worker_rev = (SELECT rev FROM worker_revision) WHERE sid = NEW.sid;
 END;
 CREATE TRIGGER worker_rev_update
     AFTER UPDATE OF worker, deleted, log_id, created_at, activity, visibility, summary ON sessions
-    WHEN ((NEW.worker IS NOT NULL OR OLD.worker IS NOT NULL)
-          AND (NEW.worker IS NOT OLD.worker OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id
-               OR NEW.created_at IS NOT OLD.created_at))
-      OR ((NEW.visibility IS 'agent-only' OR OLD.visibility IS 'agent-only')
-          AND (NEW.visibility IS NOT OLD.visibility OR NEW.summary IS NOT OLD.summary OR NEW.activity IS NOT OLD.activity
-               OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id))
+    WHEN NEW.worker_rev IS OLD.worker_rev
+      AND (((NEW.worker IS NOT NULL OR OLD.worker IS NOT NULL)
+            AND (NEW.worker IS NOT OLD.worker OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id
+                 OR NEW.created_at IS NOT OLD.created_at))
+        OR ((NEW.visibility IS 'agent-only' OR OLD.visibility IS 'agent-only')
+            AND (NEW.visibility IS NOT OLD.visibility OR NEW.summary IS NOT OLD.summary OR NEW.activity IS NOT OLD.activity
+                 OR NEW.deleted IS NOT OLD.deleted OR NEW.log_id IS NOT OLD.log_id)))
 BEGIN
     UPDATE worker_revision SET rev = rev + 1;
     UPDATE sessions SET worker_rev = (SELECT rev FROM worker_revision) WHERE sid = NEW.sid;

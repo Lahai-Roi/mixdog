@@ -137,6 +137,8 @@ test('only screen viewer departures can omit the peer reference', () => {
     viewerAttempt: 3,
   };
   assert.deepEqual(parseRemoteWebrtcClientSignal(leave), leave);
+  const ack = { ...leave, reason: 'unauthorized' };
+  assert.deepEqual(parseRemoteWebrtcClientSignal(ack), ack);
   assert.throws(() => parseRemoteWebrtcClientSignal({ ...leave, source }), /viewer attempt/);
   assert.throws(() => parseRemoteWebrtcClientSignal({ ...leave, viewerAttempt: 0 }), /viewer attempt/);
   assert.throws(() => parseRemoteWebrtcClientSignal({ ...leave, reason: 'ice-failed' }), /close reason/);

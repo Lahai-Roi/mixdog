@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use mixdog_core_api::domain::approval::ActionKind;
 use mixdog_secrets::SecretStore;
 use regex::Regex;
 use serde::Serialize;
@@ -31,8 +32,11 @@ use crate::gmail_verify::GmailAppPassword;
 use crate::gmail_verify::imap;
 use crate::gmail_verify::imap::Session;
 use crate::gmail_verify::report;
+use crate::gmail_verify::said;
 use crate::gmail_verify::sentence;
 use crate::gmail_verify::smtp;
+use crate::gmail_verify::smtp::Refused;
+use crate::gmail_verify::smtp::SendFailure;
 use crate::gmail_verify::wire::Failure;
 use crate::google_mcp::Answer;
 use crate::mcp_secrets::gmail_app_password_secret_account;
@@ -681,8 +685,24 @@ async fn send_email(ctx: &Ctx<'_>, args: &Value) -> Result<String, Fail> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
     let built = compose::build(&outgoing, now_ms, &uuid::Uuid::new_v4().to_string());
     let envelope = smtp::Envelope { from: ctx.email, recipients: &built.recipients };
-    smtp::send(&ctx.mail.smtp_leg(), ctx.mail.hello_name(), ctx.email, ctx.password, &envelope, &built.data).await?;
-    Ok(format!("Sent (message {}).", built.message_id))
+    let sent = smtp::send(&ctx.mail.smtp_leg(), ctx.mail.hello_name(), ctx.email, ctx.password, &envelope, &built.data).await;
+    let named = |refused: &[Refused]| refused.iter().map(|one| format!("{} ({})", one.address, said(&one.reply, ctx.password))).collect::<Vec<_>>().join(", ");
+    match sent {
+        Ok(refused) if refused.is_empty() => Ok(format!("Sent (message {}).", built.message_id)),
+        Ok(refused) => {
+            Ok(format!("Sent (message {}), but not to every recipient. Gmail refused these, and they did not get it: {}.", built.message_id, named(&refused)))
+        }
+        Err(SendFailure::NotSent(failure)) => Err(failure.into()),
+        Err(SendFailure::AllRefused(refused)) => input(format!("Not sent. Gmail refused every recipient: {}.", named(&refused))),
+        Err(SendFailure::Unclear(failure, refused)) => {
+            let mut cause = format!("Gmail gave no clear answer after the message went out ({})", said(&failure.message, ctx.password));
+            crate::config::daemon_line(&format!("[gmail-app-password] {cause}"));
+            if !refused.is_empty() {
+                cause.push_str(&format!(". Gmail had refused these recipients, and they did not get it: {}", named(&refused)));
+            }
+            Ok(crate::outbound::may_have_acted(Some(ActionKind::Email), Some(false), "send_email", &cause).unwrap_or(cause))
+        }
+    }
 }
 /// The tool definitions the server lists: never the one only the approval gate calls (`describe_emails`).
 fn tool_list() -> Vec<Value> {

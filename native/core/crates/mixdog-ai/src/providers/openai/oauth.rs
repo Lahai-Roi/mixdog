@@ -52,8 +52,6 @@ pub const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 /// A token this close to its expiry is refreshed before use.
 pub const REFRESH_SKEW_MS: u64 = 5 * 60_000;
 pub(super) const AUTH_CLAIM: &str = "https://api.openai.com/auth";
-/// The failure of an exchange whose new pair could not be written: the rotated refresh token is lost.
-const UNSTORED: &str = "the refreshed ChatGPT login could not be stored";
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(from = "StoredDocument")]
@@ -477,7 +475,10 @@ impl Inner {
         mixdog_rt::node_stderr!("[openai-oauth] Token refreshed, expires in {}s", (left_ms + 500) / 1000);
         let mut update = Map::new();
         update.insert("access_token".into(), json!(access_token));
-        update.insert("refresh_token".into(), json!(json.get("refresh_token").and_then(Value::as_str).unwrap_or(&refresh_token)));
+        let next_refresh = json.get("refresh_token").and_then(Value::as_str).unwrap_or(&refresh_token);
+        // A refresh token that was not rotated names the pair exchanged and every later one: only the bearer tells them apart.
+        let unrotated = (next_refresh == refresh_token).then(|| stored.access_token.clone());
+        update.insert("refresh_token".into(), json!(next_refresh));
         update.insert("expires_at".into(), json!(expires_at));
         // `account_id: extractAccountId(json.access_token)`: the refreshed token's own claim, and none when it names
         // none (Node stores the refreshed tokens in place of the old document, `publishRefreshedTokens`).
@@ -487,12 +488,13 @@ impl Inner {
         let exchanged = move |doc: &Map<String, Value>| {
             doc.get("refresh_token").and_then(Value::as_str) == Some(expected.as_str())
                 && doc.get("account_id").and_then(Value::as_str).filter(|account| !account.is_empty()) == account.as_deref()
+                && unrotated.as_deref().is_none_or(|bearer| doc.get("access_token").and_then(Value::as_str) == Some(bearer))
         };
         let published = file
             // `expires_at` is the one spelling Node writes: an imported `expiresAt` does not stay beside it.
-            .replace_if_without(exchanged, update, &["expiresAt"])
+            .replace_renewed(exchanged, update, &["expiresAt"])
             .await
-            .map_err(|error| Unusable::from(&error).provider_error(UNSTORED))?;
+            .map_err(|error| Unusable::from(&error).provider_error("the refreshed ChatGPT login could not be stored"))?;
         // Published or not, the file now holds the live pair: when another process refreshed first, or another login was
         // stored, that one wins. It is not this exchange's result, so it is not handed out as fresh.
         let latest = self.stored_in(file).await?.attempt();
@@ -670,16 +672,11 @@ impl OpenAiOAuth {
             // A login the refresh found stored in place of its own was left as it is, whatever its expiry. An ordinary
             // caller reads the file again, and that login gets its usual check and refresh.
             Ok(Refreshed::Replaced(_)) if ordinary => return None,
-            Err(err) if ordinary && stored.usable_at(now_ms(), 0) => {
+            Err(_) if ordinary && stored.usable_at(now_ms(), 0) => {
                 // Coasting is for a file that still holds this caller's login: with another one stored the caller reads
                 // again.
                 if self.inner.stored().await.is_ok_and(|latest| !latest.is_login(&stored)) {
                     return None;
-                }
-                if err.message == UNSTORED {
-                    tracing::warn!(
-                        "[openai-oauth] The refreshed login could not be stored, so its rotated refresh token was not saved; serving the still-valid current token, and the next refresh may need a new sign-in"
-                    );
                 }
                 Ok(Refreshed::Coasted(stored.attempt()))
             }
@@ -1200,6 +1197,21 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"b2\""));
     }
 
+    /// The exchange leaves the refresh token as it was, and another writer stored a newer pair under that same token while
+    /// it was at the endpoint: the newer pair stays, it is not taken for the one that was exchanged.
+    #[tokio::test]
+    async fn an_exchange_that_kept_its_refresh_token_does_not_go_over_a_newer_bearer() {
+        let (_dir, path, endpoint, oauth) = gated(login("a", "r1", json!("acct-a"), 60_000), &[(200, r#"{"access_token":"a2","expires_in":3600}"#)]).await;
+        let mut first = Box::pin(oauth.current());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        reached(&endpoint, 1).await;
+        let newer = login("a3", "r1", json!("acct-a"), 3_600_000);
+        std::fs::write(&path, &newer).unwrap();
+        endpoint.gate.add_permits(1);
+        assert_eq!(first.await.unwrap().bearer, "a3", "the pair stored last");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
     /// An exchange succeeds at the endpoint, but another login, already past its expiry, was stored while it was there:
     /// its write is declined. What the file holds is not handed out as the fresh result: it is checked like any login
     /// read from the file, and being expired it is refreshed as itself.
@@ -1243,5 +1255,45 @@ mod tests {
         assert_eq!(forced.await.unwrap().expect("the login stored now").bearer, "b", "the stale attempt leaves the replacement as it is");
         assert_eq!(ordinary.await.unwrap().bearer, "b2", "the ordinary send's login is refreshed");
         assert_eq!(*endpoint.seen.lock().unwrap(), 2, "the first login's refresh and the replacement's own");
+    }
+
+    /// The exchange spent the old refresh token, and its result cannot be written: another process holds the credential
+    /// file for as long as the write may wait. The new login is not lost: the send goes out on it, the next refresh
+    /// exchanges its refresh token and not the spent one, and it is in the file once that can be written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refreshed_login_that_could_not_be_written_is_kept_and_written_later() {
+        let replies = [
+            (200, r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600}"#),
+            (200, r#"{"access_token":"a3","refresh_token":"r3","expires_in":3600}"#),
+        ];
+        let (_dir, path, _, _) = gated(login("a", "r1", Value::Null, -1_000), &[]).await;
+        let rt = mixdog_rt::testing::tokens();
+        let file = CredentialFile::new(path.clone(), CredentialIo { read: rt.interactive_io, write: rt.durability_io });
+        let endpoint = Scripted::new(&replies);
+        let mut oauth = OpenAiOAuth::new(file.clone(), endpoint.clone());
+        let pace = crate::oauth::pace::FakePace { now: AtomicU64::new(now_ms()), ..Default::default() };
+        Arc::get_mut(&mut oauth.inner).expect("not shared yet").pace = Arc::new(pace);
+
+        let writer = LockProcess::new(mixdog_statefile::LockOwner::another_in_process());
+        let lock = mixdog_statefile::lock_path(&path);
+        let held = file.lease(&lock, &writer, &SystemPace, REFRESH_LEASE, async {
+            let first = oauth.current().await.expect("the new login serves though it is not written");
+            assert_eq!(first.bearer, "a2");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"r1\""), "the write was refused");
+            let next = oauth.after_rejection(&first).await.expect("the kept login is refreshed").expect("a new token");
+            assert_eq!(next.bearer, "a3");
+        });
+        held.await.expect("the other process held the file");
+        let sent: Vec<String> = endpoint.seen.lock().unwrap().iter().map(|request| String::from_utf8_lossy(&request.body).into_owned()).collect();
+        assert!(sent.len() == 2 && sent[0].contains("refresh_token=r1") && sent[1].contains("refresh_token=r2"), "{sent:?}");
+
+        for _ in 0..500 {
+            assert_eq!(oauth.current().await.expect("signed in").bearer, "a3");
+            if std::fs::read_to_string(&path).unwrap().contains("\"r3\"") {
+                return;
+            }
+            mixdog_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the kept login never reached the file");
     }
 }

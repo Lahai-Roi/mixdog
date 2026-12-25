@@ -43,6 +43,7 @@ use super::admission::ShellAdmissionError;
 use super::admission::ShellLease;
 use super::archive;
 use super::bashism::rewrite_powershell_bashisms;
+use super::benign::before_piped_search_note;
 use super::benign::benign_exit_one;
 use super::benign::only_line_ending_warnings;
 use super::compact::Outcome;
@@ -76,6 +77,7 @@ use super::invocation::extract_powershell_last_exit_code;
 use super::invocation::filter_rescue_note;
 use super::invocation::frame_powershell_with_setup;
 use super::invocation::render_powershell_skill_function;
+use super::invocation::tell_piped_search;
 use super::invocation::wrap_with_snapshot;
 use super::jobs::ExecRuntime;
 use super::jobs::ExitFacts;
@@ -430,15 +432,36 @@ async fn resolve_cwd(ctx: &ToolContext, requested: Option<String>) -> Result<Abs
     let resolved = super::settle::resolved_shell_cwd(ctx.cwd.as_path(), Some(&requested))
         .ok_or_else(|| failed(ToolErrorCode::NotFound { target: requested.clone() }, tool_failure("no home directory")))?;
     let abs = AbsPath::new(PathBuf::from(&resolved)).unwrap_or_else(|| ctx.cwd.join(&resolved));
-    let shown = abs.as_path().display().to_string();
     match ctx.files.stat(ctx.io.interactive, abs.clone()).await {
         Ok(stat) if stat.kind == EntryKind::Dir => Ok(abs),
-        Ok(_) => Err(failed(
+        stat => Err(no_folder(&abs, requested, stat.is_ok())),
+    }
+}
+
+/// The refusal of a command whose folder `cwd` is not there, or (`there`) is no folder.
+fn no_folder(cwd: &AbsPath, requested: String, there: bool) -> ToolError {
+    let shown = cwd.as_path().display();
+    if there {
+        failed(
             ToolErrorCode::InvalidArgs { field: "cwd".into(), reason: "not a directory".into() },
             tool_failure(&format!("shell cwd \"{shown}\" is not a directory")),
-        )),
-        Err(_) => Err(failed(ToolErrorCode::NotFound { target: requested }, tool_failure(&format!("shell cwd \"{shown}\" does not exist")))),
+        )
+    } else {
+        failed(ToolErrorCode::NotFound { target: requested }, tool_failure(&format!("shell cwd \"{shown}\" does not exist")))
     }
+}
+
+/// Refuses a command whose folder is gone right before its shell is made: the session's own folder is checked nowhere else, a
+/// folder may go while a command waits for a slot, and a warm shell already stands in another one.
+#[allow(clippy::result_large_err, reason = "Preserve the canonical structured ToolError and ToolOutcome contract without per-error boxing.")]
+async fn check_folder(runtime: &ExecRuntime, cancel: &CancellationToken, cwd: &AbsPath) -> Result<(), ToolError> {
+    let there = match spill::is_folder(runtime.config.lanes.spawn, cancel, cwd.as_path()).await {
+        Ok(false) => true,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => false,
+        // A folder that is there, or one only the shell's own start can tell of.
+        _ => return Ok(()),
+    };
+    Err(no_folder(cwd, cwd.as_path().display().to_string(), there))
 }
 
 const CHANGE_SHELL_HINT: &str = "you can change the system shell in Settings.";
@@ -584,6 +607,12 @@ impl ForegroundOutput {
         if self.exit.is_none() {
             self.exit = read_exit();
             self.benign_search = if clean_exit_code(self.exit) == Some(1) { settled_outcome() } else { None };
+            // As in [`foreground_payload`], which did not know the outcome yet.
+            if self.benign_search.is_some()
+                && let Some(rest) = before_piped_search_note(&self.payload)
+            {
+                self.payload = render_shell_output_body(rest, "");
+            }
         }
     }
 }
@@ -637,6 +666,12 @@ fn foreground_payload(
         } else {
             None
         };
+        // What the shell noted for `benign_exit_one`: the result's `[outcome: no-match]` says it.
+        if benign_search.is_some()
+            && let Some(rest) = before_piped_search_note(&err_text).map(str::to_owned)
+        {
+            err_text = Cow::Owned(rest);
+        }
         let hint = if windows && may_have_failed { powershell_bashism_hint(analysis_command, &err_text) } else { String::new() };
         let err_empty = if err_edge.is_some() { !err.has_non_whitespace() } else { mixdog_js::js_trim(&err_text).is_empty() };
         let warnings_only = err_edge.is_none() && only_line_ending_warnings(&err_text);
@@ -777,10 +812,6 @@ async fn completed(
             tee_tail.is_some(),
         ),
     };
-    // The result points at the logs: say when one of them lacks part of the output.
-    if let Some(note) = job.log_note() {
-        output.payload.push_str(&format!("\n\n{note}"));
-    }
     output.recheck_exit(
         || job.exit(),
         || {
@@ -788,6 +819,10 @@ async fn completed(
             job.foreground_streams(|[out, err]| exit_one_outcome(analysis_command, &out, &err))
         },
     );
+    // The result points at the logs: say when one of them lacks part of the output.
+    if let Some(note) = job.log_note() {
+        output.payload.push_str(&format!("\n\n{note}"));
+    }
     render_foreground_result(output, command, &warning_block, timeout_ms, &ctx.cancel, tee_tail.as_deref())
 }
 
@@ -989,6 +1024,16 @@ mod tests {
             output.recheck_exit(|| Some(ProcessExit { status: ExitStatus::Code(1), killed: None }), || benign_exit_one(command, 1, false, stderr, false));
             let result = render_foreground_result(output, command, "", 0, &cancel, None).unwrap();
             assert!(matches!(result.parts.as_slice(), [ToolPart::Text(text)] if text == expected), "{stderr:?}");
+        }
+        // The shell's note becomes the outcome, and stays where it does not.
+        let note = super::super::benign::PIPED_SEARCH_NOTE;
+        for (command, expected) in
+            [("cat f | grep x", "[exit code: 1]\n[outcome: no-match]\n\n(no output)".to_owned()), ("cat f | sort", format!("[exit code: 1]\n\n{note}"))]
+        {
+            let mut output = ForegroundOutput { payload: note.to_owned(), ..ForegroundOutput::default() };
+            output.recheck_exit(|| Some(ProcessExit { status: ExitStatus::Code(1), killed: None }), || benign_exit_one(command, 1, false, note, false));
+            let result = render_foreground_result(output, command, "", 0, &cancel, None).unwrap();
+            assert!(matches!(result.parts.as_slice(), [ToolPart::Text(text)] if *text == expected), "{command}");
         }
     }
 
@@ -1227,7 +1272,7 @@ async fn shell_command_spec(
     } else if !runtime.config.windows && (shell_program.contains("bash") || shell_program.contains("zsh")) {
         // The command travels in the environment, not argv, behind a snapshot of the user's shell state when one can
         // be made.
-        let mut wrapped = command.to_owned();
+        let mut wrapped = tell_piped_search(command, shell_program.contains("zsh"));
         if std::env::var("MIXDOG_BASH_SNAPSHOT").as_deref() != Ok("off")
             && let (Some(data), Some(dir)) = (runtime.config.data_dir.as_deref(), launcher_dir)
         {
@@ -1247,7 +1292,7 @@ async fn shell_command_spec(
                 })
                 .await;
             if let Some(snapshot) = snapshot {
-                wrapped = wrap_with_snapshot(&snapshot.to_string_lossy(), command);
+                wrapped = wrap_with_snapshot(&snapshot.to_string_lossy(), &wrapped);
             }
         }
         env.set.push(("MIXDOG_SHELL_SCRIPT".to_owned(), wrapped));
@@ -1389,6 +1434,12 @@ async fn run_queued_shell(q: QueuedShell) {
             return;
         }
     };
+    if let Err(error) = check_folder(&q.runtime, &q.queued_cancel, &q.plan.cwd).await {
+        discard(&q.runtime, q.plan.hoist_path).await;
+        drop(lease);
+        q.runtime.finish_queued_unstarted(&q.job, ExitFacts::failed(Some(error.message_for_model))).await;
+        return;
+    }
     let fallback_shell = q.plan.shell_program.clone();
     let SpawnPlan { spec, env, tee_path, fed_script } = prepare_shell_spawn(
         &q.runtime,
@@ -1804,16 +1855,19 @@ impl ShellTool {
         let slot_answer_by = background_enabled.then_some(ctx.options.answer_by).flatten();
 
         let scratch = runtime.config.data_dir.as_deref().and_then(|data| session_scratch_dir(data, ctx.thread_id.as_str()));
-        if let Some(dir) = &scratch {
-            spill::create_dir(runtime.config.lanes.spawn, &ctx.cancel, dir).await;
-        }
         let vars: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-        // The skill launchers: files written for this installation, their directory first on PATH.
-        let launcher_dir: Option<PathBuf> = match (&runtime.config.skill_runtime, runtime.config.data_dir.as_deref()) {
-            (Some(rt), Some(data)) => Some(spill::ensure_launchers(runtime.config.lanes.spawn, &ctx.cancel, &runtime.launchers, rt, data).await),
-            _ => runtime.config.skill_launcher_dir.clone(),
-        };
-        let task_id = format!("task-{}", ctx.call_id);
+        // Ensure session scratch and skill launchers in at most one spawn-lane job.
+        let launcher_dir: Option<PathBuf> = spill::prepare_command_dirs(
+            runtime.config.lanes.spawn,
+            &ctx.cancel,
+            scratch.as_deref(),
+            &runtime.launchers,
+            runtime.config.skill_runtime.as_ref(),
+            runtime.config.data_dir.as_deref(),
+            runtime.config.skill_launcher_dir.as_ref(),
+        )
+        .await;
+        let task_id = (runtime.config.task_id)(&ctx.thread_id, &ctx.call_id);
         if let Some(prov) = runtime.provenance()
             && let Err(error) = prov.check_admission(ctx.thread_id.as_str(), Some(ctx.turn_id.as_str()), ctx.options.parent_task_id.as_deref())
         {
@@ -1963,6 +2017,10 @@ struct Launched {
 async fn start_command(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, plan: RunPlan, background: bool) -> Result<Launched, ToolError> {
     let RunPlan { task_id, command, shell_program, cwd, vars, scratch, launcher_dir, hoist_path, time_limit, background_limit, .. } = plan;
     let fallback_shell = shell_program.clone();
+    if let Err(error) = check_folder(runtime, &ctx.cancel, &cwd).await {
+        discard(runtime, hoist_path).await;
+        return Err(error);
+    }
     let SpawnPlan { spec, env: spawn_env, tee_path, fed_script } = prepare_shell_spawn(
         runtime,
         &ctx.processes,
@@ -2061,7 +2119,7 @@ async fn start_command(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, plan: RunP
         }
         Err(error) => {
             if background && let Some(prov) = runtime.provenance() {
-                prov.mark_settled(&format!("task-{}", ctx.call_id), mixdog_core_api::work_provenance::WorkState::Failed, runtime.now_ms()).await;
+                prov.mark_settled(&fresh.0, mixdog_core_api::work_provenance::WorkState::Failed, runtime.now_ms()).await;
             }
             discard(runtime, hoist_path.into_iter().chain(tee_path)).await;
             return Err(start_failure(error, &fallback_shell));

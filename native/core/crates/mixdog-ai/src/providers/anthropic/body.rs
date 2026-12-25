@@ -13,6 +13,7 @@ use mixdog_core_api::domain::provider::DeliveryState;
 use mixdog_core_api::domain::provider::EffortProjection;
 use mixdog_core_api::domain::provider::ErrorKind;
 use mixdog_core_api::domain::provider::Message;
+use mixdog_core_api::domain::provider::MessageSource;
 use mixdog_core_api::domain::provider::ModelRequest;
 use mixdog_core_api::domain::provider::ProviderError;
 use mixdog_core_api::domain::provider::Role;
@@ -47,6 +48,10 @@ use super::effort_updates::turn_scoped_layout;
 use super::lowering::LowerContext;
 use super::lowering::WireContent;
 use super::lowering::WireMessage;
+use super::lowering::assistant_all_call_ids;
+use super::lowering::assistant_has_wire_blocks;
+use super::lowering::has_wire_id_remapping;
+use super::lowering::is_blank_message_content;
 use super::lowering::lower_messages;
 use super::lowering::text_block;
 use super::reminders::append_tail_reminder;
@@ -171,6 +176,8 @@ pub(crate) struct BodyConfig<'a> {
     pub custom_endpoint: bool,
     /// `ANTHROPIC_MSG_SLOTS` as the request reads it.
     pub message_slots: Option<String>,
+    /// Whether to compute the diagnostic prefix fingerprint (only needed when a session records it).
+    pub compute_prefix: bool,
 }
 
 /// `resolveAnthropicMessageCacheSlots`: `ANTHROPIC_MSG_SLOTS=0` turns the message-tail breakpoint off, any other
@@ -207,8 +214,8 @@ fn server_fallback(cfg: &BodyConfig<'_>, model: &str, parameters: Option<&Value>
 
 pub(crate) struct BuiltBodyMap {
     pub map: Map<String, Value>,
-    /// The body's diagnostic prefix fingerprint (`anthropicPrefixFingerprint(params)`).
-    pub prefix: super::prefix_trace::Fingerprint,
+    /// The body's diagnostic prefix fingerprint (`anthropicPrefixFingerprint(params)`), when requested.
+    pub prefix: Option<super::prefix_trace::Fingerprint>,
     pub betas: BetaFeatures,
     pub known_tools: HashSet<String>,
     pub speed: &'static str,
@@ -216,8 +223,8 @@ pub(crate) struct BuiltBodyMap {
 
 pub(crate) struct BuiltBody {
     pub bytes: Vec<u8>,
-    /// The body's diagnostic prefix fingerprint (`anthropicPrefixFingerprint(params)`).
-    pub prefix: super::prefix_trace::Fingerprint,
+    /// The body's diagnostic prefix fingerprint (`anthropicPrefixFingerprint(params)`), when requested.
+    pub prefix: Option<super::prefix_trace::Fingerprint>,
     pub betas: BetaFeatures,
     pub known_tools: HashSet<String>,
     pub speed: &'static str,
@@ -779,6 +786,90 @@ fn reasoning(cfg: &BodyConfig<'_>, request: &ModelRequest, effort: Option<&str>,
 
 // Assembly
 
+/// Whether `history[..count]` and `history[count..]` lower independently with identical wire bytes.
+fn can_split_shared_prefix(
+    history: &[Message],
+    count: usize,
+    owner: &ProviderId,
+    updates: Option<&EffortProjection>,
+    turn_scoped: bool,
+) -> bool {
+    if count == 0 || count >= history.len() || has_wire_id_remapping(history, owner) {
+        return false;
+    }
+    let (prefix, suffix) = history.split_at(count);
+    let Some(last_prefix) = prefix.iter().rev().find(|m| m.role != Role::System) else {
+        return false;
+    };
+    let Some((first_suffix_off, first_suffix)) = suffix.iter().enumerate().find(|(_, m)| m.role != Role::System) else {
+        return false;
+    };
+    let first_suffix_idx = count + first_suffix_off;
+
+    // Refuse open calls or pending tool state across the split, and prefix results matching suffix calls.
+    let mut prefix_answered: HashSet<&str> = HashSet::new();
+    let mut unanswered: HashSet<&str> = HashSet::new();
+    let mut pending_active = false;
+    for msg in prefix {
+        match msg.role {
+            Role::Assistant => {
+                let ids = assistant_all_call_ids(msg, owner);
+                if !ids.is_empty() {
+                    unanswered.extend(ids);
+                    pending_active = true;
+                } else if assistant_has_wire_blocks(msg, owner) {
+                    pending_active = false;
+                }
+            }
+            Role::Tool => {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    prefix_answered.insert(id);
+                    unanswered.remove(id);
+                }
+                pending_active = false;
+            }
+            _ => {}
+        }
+    }
+    if !unanswered.is_empty() || pending_active {
+        return false;
+    }
+    let mut saw_suffix_assistant = false;
+    for msg in suffix {
+        match msg.role {
+            Role::System => continue,
+            Role::Tool if !saw_suffix_assistant => return false,
+            Role::Assistant => {
+                saw_suffix_assistant = true;
+                if assistant_all_call_ids(msg, owner).iter().any(|id| prefix_answered.contains(id)) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    // A trailing tool batch with an effort update merges with an update on the first non-system suffix message.
+    if last_prefix.role == Role::Tool && updates.is_some_and(|p| p.updates.contains_key(&first_suffix_idx)) {
+        return false;
+    }
+
+    let assistant_emits = |m: &Message| assistant_has_wire_blocks(m, owner) || !is_blank_message_content(&m.content);
+    match last_prefix.role {
+        Role::Assistant => assistant_emits(last_prefix) && matches!(first_suffix.role, Role::User | Role::Developer),
+        Role::User | Role::Developer | Role::Tool => match first_suffix.role {
+            Role::Assistant => assistant_emits(first_suffix) && (!turn_scoped || first_suffix.turn_reminder.is_none()),
+            Role::User | Role::Developer => {
+                // Steering user turn (e.g. `forked_request` with no reply yet) never folds into or joins the prior user/tool turn.
+                first_suffix.source == Some(MessageSource::Steering)
+                    && !first_suffix.typed
+                    && !matches!(&first_suffix.content, Content::Parts(parts) if parts.is_empty())
+            }
+            Role::Tool | Role::System => false,
+        },
+        Role::System => false,
+    }
+}
+
 /// The request's messages lowered to the wire, with the message-tail cache breakpoint placed. The tail reminder rides
 /// apart from the history: the history is lowered and marked without it, and it is placed afterwards (turn-scoped on a
 /// model that takes `clear_at` messages, else legacy).
@@ -792,11 +883,15 @@ fn lower_conversation(
 ) -> Vec<WireMessage> {
     let (history, reminder) = split_tail_reminder(&request.messages);
     let turn_scoped = cfg.first_party && turn_scoped_model(cfg.floors, &request.model);
-    let lower = |source: &[Message]| {
+    let lower_slice = |source: &[Message], base: usize| {
         let lowered = match updates {
             Some(projection) => {
-                let kept: BTreeMap<usize, String> =
-                    projection.updates.iter().filter(|(index, _)| **index < source.len()).map(|(index, effort)| (*index, effort.clone())).collect();
+                let kept: BTreeMap<usize, String> = projection
+                    .updates
+                    .iter()
+                    .filter(|(index, _)| **index >= base && **index < base + source.len())
+                    .map(|(index, effort)| (*index - base, effort.clone()))
+                    .collect();
                 lower_with_updates(source, &kept, context)
             }
             None if turn_scoped => turn_scoped_layout(lower_messages(source, context)),
@@ -804,20 +899,35 @@ fn lower_conversation(
         };
         if turn_scoped { with_turn_reminders(lowered) } else { lowered }
     };
-    let mut messages = lower(history);
     let message_budget = MAX_CACHE_BREAKPOINTS.saturating_sub(reserved).min(2);
-    if let Some(ttl) = cache.messages
-        && message_budget > 0
-        && message_slots_allow_tail(cfg.message_slots.as_deref())
-    {
-        match request.options.shared_cache_prefix_count.filter(|count| *count > 0) {
-            None => mark_message_tail(&mut messages, ttl, message_budget),
-            Some(count) => {
-                let prefix = history.get(..count).map(lower);
-                mark_shared_prefix(&mut messages, prefix, ttl, message_budget);
-            }
+    let mark_ttl = cache.messages.filter(|_| message_budget > 0 && message_slots_allow_tail(cfg.message_slots.as_deref()));
+    let shared_count = request.options.shared_cache_prefix_count.filter(|count| *count > 0);
+
+    let messages = match (mark_ttl, shared_count) {
+        (Some(ttl), Some(count)) if count == history.len() => {
+            let mut msgs = lower_slice(history, 0);
+            mark_message_tail(&mut msgs, ttl, message_budget);
+            msgs
         }
-    }
+        (Some(ttl), Some(count)) if can_split_shared_prefix(history, count, context.owner, updates, turn_scoped) => {
+            let mut msgs = lower_slice(&history[..count], 0);
+            mark_message_tail(&mut msgs, ttl, message_budget);
+            msgs.extend(lower_slice(&history[count..], count));
+            msgs
+        }
+        (Some(ttl), Some(count)) => {
+            let mut msgs = lower_slice(history, 0);
+            let prefix = history.get(..count).map(|slice| lower_slice(slice, 0));
+            mark_shared_prefix(&mut msgs, prefix, ttl, message_budget);
+            msgs
+        }
+        (Some(ttl), None) => {
+            let mut msgs = lower_slice(history, 0);
+            mark_message_tail(&mut msgs, ttl, message_budget);
+            msgs
+        }
+        (None, _) => lower_slice(history, 0),
+    };
     if turn_scoped { append_turn_reminder(messages, reminder) } else { append_tail_reminder(messages, reminder) }
 }
 
@@ -925,7 +1035,7 @@ pub(crate) fn build_body_map(cfg: &BodyConfig<'_>, request: &ModelRequest) -> Re
     if cfg.flavor == Flavor::ApiKey {
         body.insert("stream".into(), Value::Bool(true));
     }
-    let prefix = super::prefix_trace::fingerprint(&body);
+    let prefix = cfg.compute_prefix.then(|| super::prefix_trace::fingerprint(&body));
     Ok(BuiltBodyMap {
         map: body,
         prefix,
@@ -963,6 +1073,547 @@ mod message_slot_tests {
         assert!(!message_slots_allow_tail(Some(" 0x")));
         for on in [None, Some(""), Some("1"), Some("4"), Some("-1"), Some("many")] {
             assert!(message_slots_allow_tail(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn shared_cache_prefix_fork_lowers_history_once_with_identical_wire_bytes() {
+        use std::collections::HashSet;
+
+        use mixdog_core_api::domain::provider::{Content, Message, ModelRequest, RequestOptions, Role};
+        use mixdog_protocol::ProviderId;
+
+        use super::super::codec::Flavor;
+        use super::super::fast_mode::FastMode;
+        use super::super::lowering::lowered_message_count;
+        use super::*;
+
+        let mut base = vec![Message::new(Role::System, Content::Text("System".into()))];
+        for i in 0..10 {
+            base.push(Message::new(Role::User, Content::Text(format!("u{i}").into())));
+            base.push(Message::new(Role::Assistant, Content::Text(format!("a{i}").into())));
+        }
+        let prefix_count = base.len(); // 21 (1 system + 20 non-system)
+        let mut fork_msgs = base.clone();
+        fork_msgs.push(Message::new(Role::User, Content::Text("side question".into())));
+
+        let fast_mode = FastMode::default();
+        let owner = ProviderId::from("anthropic");
+        let cfg = BodyConfig {
+            flavor: Flavor::ApiKey,
+            provider_name: "anthropic",
+            floors: "anthropic",
+            owner: &owner,
+            caps: None,
+            cache: CacheStrategy::default(),
+            max_output_tokens: None,
+            first_party: true,
+            beta_headers: true,
+            fast_mode: &fast_mode,
+            gateway_effort: None,
+            custom_reasoning: None,
+            custom_endpoint: false,
+            message_slots: None,
+            compute_prefix: false,
+        };
+        let available = HashSet::new();
+        let context = LowerContext { owner: &owner, own_provider: "anthropic", available_tools: &available };
+
+        // Case 1: clean fork (Assistant -> User) lowers 21 non-system messages ONCE (was 41).
+        let fork_req = ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: fork_msgs.clone(),
+            tools: Vec::new(),
+            options: RequestOptions { shared_cache_prefix_count: Some(prefix_count), ..RequestOptions::default() },
+        };
+        let c0 = lowered_message_count();
+        let built_fork = build_body_map(&cfg, &fork_req).expect("fork build");
+        let c1 = lowered_message_count();
+        assert_eq!(c1 - c0, 21, "clean shared-prefix fork must lower 20 prefix + 1 suffix = 21 messages, not 41");
+
+        // Compare byte-for-byte with legacy double-lowering reference.
+        let mut ref_msgs = lower_messages(&fork_msgs, &context);
+        let ref_prefix = Some(lower_messages(&fork_msgs[..prefix_count], &context));
+        mark_shared_prefix(&mut ref_msgs, ref_prefix, CacheTtl::FiveMinutes, 2);
+        let ref_json = Value::Array(ref_msgs.into_iter().map(WireMessage::into_json).collect());
+        assert_eq!(serde_json::to_string(&built_fork.map["messages"]).unwrap(), serde_json::to_string(&ref_json).unwrap());
+
+        // Case 2: count == history.len() lowers 20 non-system messages ONCE (was 40).
+        let same_len_req = ModelRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: base.clone(),
+            tools: Vec::new(),
+            options: RequestOptions { shared_cache_prefix_count: Some(base.len()), ..RequestOptions::default() },
+        };
+        let c2 = lowered_message_count();
+        let built_same = build_body_map(&cfg, &same_len_req).expect("same len build");
+        let c3 = lowered_message_count();
+        assert_eq!(c3 - c2, 20, "count == history.len() must lower 20 messages once, not 40");
+        assert_eq!(built_same.map["messages"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn shared_prefix_split_matches_legacy_double_lowering_across_generated_histories() {
+        use std::collections::{BTreeMap, HashSet};
+
+        use mixdog_core_api::domain::provider::{
+            Content, ContentPart, EffortProjection, Message, MessageSource, ModelRequest, ProviderReplay, RequestOptions, Role, ToolCall,
+        };
+        use mixdog_protocol::ProviderId;
+
+        use super::super::codec::Flavor;
+        use super::super::fast_mode::FastMode;
+        use super::*;
+
+        let fast_mode = FastMode::default();
+        let owner = ProviderId::from("anthropic");
+        let available = HashSet::new();
+        let context = LowerContext { owner: &owner, own_provider: "anthropic", available_tools: &available };
+
+        let make_cfg = |turn_scoped_model: bool| BodyConfig {
+            flavor: Flavor::ApiKey,
+            provider_name: "anthropic",
+            floors: "anthropic",
+            owner: &owner,
+            caps: None,
+            cache: CacheStrategy::default(),
+            max_output_tokens: None,
+            first_party: turn_scoped_model,
+            beta_headers: true,
+            fast_mode: &fast_mode,
+            gateway_effort: None,
+            custom_reasoning: None,
+            custom_endpoint: false,
+            message_slots: None,
+            compute_prefix: false,
+        };
+
+        let legacy_lower_conversation = |cfg: &BodyConfig<'_>, request: &ModelRequest, updates: Option<&EffortProjection>| -> Vec<Value> {
+            let (history, reminder) = split_tail_reminder(&request.messages);
+            let turn_scoped = cfg.first_party && turn_scoped_model(cfg.floors, &request.model);
+            let lower_slice = |source: &[Message], base: usize| {
+                let lowered = match updates {
+                    Some(projection) => {
+                        let kept: BTreeMap<usize, String> = projection
+                            .updates
+                            .iter()
+                            .filter(|(index, _)| **index >= base && **index < base + source.len())
+                            .map(|(index, effort)| (*index - base, effort.clone()))
+                            .collect();
+                        lower_with_updates(source, &kept, &context)
+                    }
+                    None if turn_scoped => turn_scoped_layout(lower_messages(source, &context)),
+                    None => lower_messages(source, &context),
+                };
+                if turn_scoped { with_turn_reminders(lowered) } else { lowered }
+            };
+            let cache = cfg.cache.ordered();
+            let mark_ttl = cache.messages;
+            let shared_count = request.options.shared_cache_prefix_count.filter(|count| *count > 0);
+            let messages = match (mark_ttl, shared_count) {
+                (Some(ttl), Some(count)) => {
+                    let mut msgs = lower_slice(history, 0);
+                    let prefix = history.get(..count).map(|slice| lower_slice(slice, 0));
+                    mark_shared_prefix(&mut msgs, prefix, ttl, 2);
+                    msgs
+                }
+                (Some(ttl), None) => {
+                    let mut msgs = lower_slice(history, 0);
+                    mark_message_tail(&mut msgs, ttl, 2);
+                    msgs
+                }
+                (None, _) => lower_slice(history, 0),
+            };
+            let messages = if turn_scoped { append_turn_reminder(messages, reminder) } else { append_tail_reminder(messages, reminder) };
+            messages.into_iter().map(WireMessage::into_json).collect()
+        };
+
+        let mut split_hits = 0usize;
+        let mut turn_scoped_reminder_hits = 0usize;
+        let mut turn_scoped_split_reminder_hits = 0usize;
+        let mut check_all_splits = |label: &str, messages: &[Message], updates: Option<&EffortProjection>, turn_scoped: bool| {
+            let model = if turn_scoped { "claude-opus-4-9" } else { "claude-sonnet-4-5" };
+            let cfg = make_cfg(turn_scoped);
+            assert_eq!(
+                cfg.first_party && turn_scoped_model(cfg.floors, model),
+                turn_scoped,
+                "model {model} effective turn_scoped mode must match requested turn_scoped={turn_scoped}"
+            );
+            let cache = cfg.cache.ordered();
+            let (history, _) = split_tail_reminder(messages);
+            for count in 1..=history.len() {
+                let did_split = can_split_shared_prefix(history, count, &owner, updates, turn_scoped);
+                if did_split {
+                    split_hits += 1;
+                }
+                let req = ModelRequest {
+                    model: model.into(),
+                    messages: messages.to_vec(),
+                    tools: Vec::new(),
+                    options: RequestOptions {
+                        shared_cache_prefix_count: Some(count),
+                        effort_projection: updates.cloned(),
+                        ..RequestOptions::default()
+                    },
+                };
+                let actual: Vec<Value> = lower_conversation(&cfg, &req, &context, updates, &cache, 0).into_iter().map(WireMessage::into_json).collect();
+                let expected = legacy_lower_conversation(&cfg, &req, updates);
+                if turn_scoped
+                    && actual
+                        .iter()
+                        .any(|m| m.get("role").and_then(Value::as_str) == Some("system") && m.get("clear_at").and_then(Value::as_str) == Some("next_user_message"))
+                {
+                    turn_scoped_reminder_hits += 1;
+                    if did_split {
+                        turn_scoped_split_reminder_hits += 1;
+                    }
+                }
+                assert_eq!(
+                    serde_json::to_string(&actual).unwrap(),
+                    serde_json::to_string(&expected).unwrap(),
+                    "mismatch on {label} at split count={count} (turn_scoped={turn_scoped}, has_updates={})",
+                    updates.is_some()
+                );
+            }
+        };
+
+        // Explicit regression 2a: prefix has unanswered native tool_use in assistant_blocks with empty tool_calls.
+        let mut native_call = Message::new(Role::Assistant, Content::Text("calling".into()));
+        native_call.assistant_blocks = Some(json!([
+            { "type": "text", "text": "calling" },
+            { "type": "tool_use", "id": "toolu_native_1", "name": "read", "input": { "path": "a" } }
+        ]));
+        let mut native_res = Message::new(Role::Tool, Content::Text("done".into()));
+        native_res.tool_call_id = Some("toolu_native_1".into());
+        let h_2a = vec![
+            Message::new(Role::User, Content::Text("u0".into())),
+            native_call.clone(),
+            Message::new(Role::User, Content::Text("follow".into())),
+        ];
+        assert!(!can_split_shared_prefix(&h_2a, 2, &owner, None, false), "unanswered native tool_use in prefix must not split");
+        check_all_splits("regression_2a_unanswered_native", &h_2a, None, false);
+
+        let h_2a_answered_in_suffix = vec![Message::new(Role::User, Content::Text("u0".into())), native_call, native_res];
+        assert!(!can_split_shared_prefix(&h_2a_answered_in_suffix, 2, &owner, None, false));
+        check_all_splits("regression_2a_native_answered_in_suffix", &h_2a_answered_in_suffix, None, false);
+
+        // Explicit regression 2a variant: unanswered tool_use in same-owner replay envelope.
+        let mut replay_call = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        replay_call.push_replay(ProviderReplay {
+            owner: owner.clone(),
+            items: json!([{ "type": "tool_use", "id": "toolu_rep_1", "name": "read", "input": {} }]),
+        });
+        let h_replay = vec![
+            Message::new(Role::User, Content::Text("u0".into())),
+            replay_call,
+            Message::new(Role::User, Content::Text("follow".into())),
+        ];
+        assert!(!can_split_shared_prefix(&h_replay, 2, &owner, None, false));
+        check_all_splits("regression_2a_replay_call", &h_replay, None, false);
+
+        // Explicit regression 2b: [user, assistant-call, tool | system, assistant-text, user] with effort updates at 2 and 4.
+        let mut call_msg = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        call_msg.tool_calls.push(ToolCall { id: "toolu_2b".into(), name: "read".into(), arguments: json!({}), native_type: None });
+        let mut res_msg = Message::new(Role::Tool, Content::Text("ok".into()));
+        res_msg.tool_call_id = Some("toolu_2b".into());
+        let h_2b = vec![
+            Message::new(Role::User, Content::Text("u0".into())),
+            call_msg,
+            res_msg,
+            Message::new(Role::System, Content::Text("sys".into())),
+            Message::new(Role::Assistant, Content::Text("reply".into())),
+            Message::new(Role::User, Content::Text("u1".into())),
+        ];
+        let proj_2b = EffortProjection {
+            initial_effort: "low".into(),
+            updates: BTreeMap::from([(2usize, "medium".to_owned()), (4usize, "high".to_owned())]),
+        };
+        assert!(
+            !can_split_shared_prefix(&h_2b, 3, &owner, Some(&proj_2b), true),
+            "trailing tool update + update on first non-system suffix message must not split"
+        );
+        check_all_splits("regression_2b_system_effort_overlap", &h_2b, Some(&proj_2b), true);
+        check_all_splits("regression_2b_system_effort_overlap_non_ts", &h_2b, Some(&proj_2b), false);
+
+        // Out-of-order tool result before assistant call + reused call id across boundary.
+        let mut reuse_call = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        reuse_call.tool_calls.push(ToolCall { id: "toolu_re".into(), name: "read".into(), arguments: json!({}), native_type: None });
+        let mut reuse_res = Message::new(Role::Tool, Content::Text("ok".into()));
+        reuse_res.tool_call_id = Some("toolu_re".into());
+        let h_out_of_order = vec![
+            reuse_res.clone(),
+            reuse_call.clone(),
+            Message::new(Role::User, Content::Text("mid".into())),
+            Message::new(Role::Assistant, Content::Text("a".into())),
+            reuse_res.clone(),
+        ];
+        check_all_splits("out_of_order_tool_result", &h_out_of_order, None, false);
+        let h_reused_id = vec![
+            Message::new(Role::User, Content::Text("u0".into())),
+            reuse_call.clone(),
+            reuse_res.clone(),
+            reuse_call,
+            Message::new(Role::User, Content::Text("u1".into())),
+        ];
+        check_all_splits("reused_call_id", &h_reused_id, None, false);
+
+        // Explicit regression 3: blank assistant carrying a tool_use inside thinking_blocks followed by user text parts.
+        let mut thinking_call = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        thinking_call.thinking_blocks = Some(json!([
+            { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+            { "type": "tool_use", "id": "toolu_think_1", "name": "read", "input": {} }
+        ]));
+        let h_thinking_tool_use = vec![
+            Message::new(Role::User, Content::Text("u0".into())),
+            thinking_call,
+            Message::new(Role::User, Content::Parts(vec![ContentPart::Text("follow".into(), None)])),
+        ];
+        assert!(!can_split_shared_prefix(&h_thinking_tool_use, 2, &owner, None, false), "tool_use inside thinking_blocks must not split");
+        check_all_splits("regression_3_thinking_blocks_tool_use", &h_thinking_tool_use, None, false);
+        check_all_splits("regression_3_thinking_blocks_tool_use_ts", &h_thinking_tool_use, None, true);
+
+        // Explicit regression: [user, assistant with a turn reminder] split at 1 in turn-scoped mode must be refused.
+        let mut rem_assistant = Message::new(Role::Assistant, Content::Text("reply".into()));
+        rem_assistant.turn_reminder = Some("turn-scoped reminder".into());
+        let h_turn_reminder = vec![Message::new(Role::User, Content::Text("u0".into())), rem_assistant];
+        assert!(
+            !can_split_shared_prefix(&h_turn_reminder, 1, &owner, None, true),
+            "first suffix assistant with turn_reminder must not split in turn-scoped mode"
+        );
+        check_all_splits("regression_turn_scoped_first_suffix_reminder", &h_turn_reminder, None, true);
+
+        // Deterministic generator covering all roles, native/replay/thinking blocks, answered/unanswered calls,
+        // system rows, effort updates, blank texts, empty parts, sent flags, steering/prompt/typed, turn reminders.
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next = || -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let ids = ["toolu_a", "toolu_b", "bad id!"];
+        for case in 0..320usize {
+            let len = 2 + (next() % 7);
+            let mut msgs = Vec::with_capacity(len);
+            for i in 0..len {
+                let kind = next() % 20;
+                let msg = match kind {
+                    0 => Message::new(Role::System, Content::Text(format!("sys{i}").into())),
+                    1 => Message::new(Role::User, Content::Text(format!("u{i}").into())),
+                    2 => {
+                        let mut m = Message::new(Role::User, Content::Text(format!("typed{i}").into()));
+                        m.typed = true;
+                        m
+                    }
+                    3 => {
+                        let mut m = Message::new(Role::User, Content::Text(format!("steer{i}").into()));
+                        m.source = Some(MessageSource::Steering);
+                        m.typed = (next() % 3) == 0;
+                        m
+                    }
+                    4 => {
+                        let mut m = Message::new(Role::User, Content::Text(format!("prompt{i}").into()));
+                        m.source = Some(MessageSource::Prompt);
+                        m
+                    }
+                    5 => Message::new(Role::User, Content::Text("   ".into())),
+                    6 => Message::new(Role::User, Content::Parts(Vec::new())),
+                    7 => {
+                        let mut m = Message::new(Role::User, Content::Parts(vec![ContentPart::Text("".into(), None)]));
+                        if (next() % 2) == 0 {
+                            m.source = Some(MessageSource::Steering);
+                        }
+                        m
+                    }
+                    8 => Message::new(Role::Developer, Content::Text(format!("dev{i}").into())),
+                    9 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(format!("a{i}").into()));
+                        if (next() % 2) == 0 {
+                            m.turn_reminder = Some(format!("rem{i}"));
+                        }
+                        m
+                    }
+                    10 => Message::new(Role::Assistant, Content::Text("".into())),
+                    11 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(if (next() % 2) == 0 { "" } else { "call" }.into()));
+                        let id = ids[next() % ids.len()];
+                        m.tool_calls.push(ToolCall { id: id.into(), name: "read".into(), arguments: json!({ "i": i }), native_type: None });
+                        if (next() % 3) == 0 {
+                            m.turn_reminder = Some(format!("rem{i}"));
+                        }
+                        m
+                    }
+                    12 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(String::new().into()));
+                        let id = ids[next() % ids.len()];
+                        m.assistant_blocks = Some(json!([{ "type": "tool_use", "id": id, "name": "read", "input": {} }]));
+                        m
+                    }
+                    13 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(String::new().into()));
+                        let id = ids[next() % ids.len()];
+                        m.push_replay(ProviderReplay {
+                            owner: owner.clone(),
+                            items: json!([{ "type": "tool_use", "id": id, "name": "read", "input": {} }]),
+                        });
+                        m
+                    }
+                    14 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(String::new().into()));
+                        m.thinking_blocks = Some(json!([{ "type": "thinking", "thinking": "hmm", "signature": "sig" }]));
+                        m
+                    }
+                    15 => {
+                        let mut m = Message::new(Role::Assistant, Content::Text(String::new().into()));
+                        let id = ids[next() % ids.len()];
+                        m.thinking_blocks = Some(json!([
+                            { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+                            { "type": "tool_use", "id": id, "name": "read", "input": {} }
+                        ]));
+                        m
+                    }
+                    16 => Message::new(Role::User, Content::Parts(vec![ContentPart::Text(format!("part{i}"), None)])),
+                    17 | 18 => {
+                        let mut m = Message::new(Role::Tool, Content::Text(format!("out{i}").into()));
+                        m.tool_call_id = Some(ids[next() % ids.len()].into());
+                        m.sent_request_tail = (next() % 2) == 0;
+                        m.is_error = (next() % 4) == 0;
+                        m
+                    }
+                    _ => {
+                        let mut m = Message::new(Role::User, Content::Text(format!("rec{i}").into()));
+                        m.source = Some(MessageSource::StreamCutRecovery);
+                        m
+                    }
+                };
+                msgs.push(msg);
+            }
+            let turn_scoped = (case % 2) == 1;
+            let updates = ((case % 3) == 0).then(|| {
+                let mut map = BTreeMap::new();
+                for idx in 0..msgs.len() {
+                    if (next() % 3) == 0 {
+                        map.insert(idx, if (next() % 2) == 0 { "high" } else { "low" }.to_owned());
+                    }
+                }
+                EffortProjection { initial_effort: "medium".into(), updates: map }
+            });
+            if (case % 5) == 0 {
+                let mut rem = Message::new(Role::User, Content::Text("tail reminder".into()));
+                rem.source = Some(MessageSource::TailReminder);
+                msgs.push(rem);
+            }
+            check_all_splits(&format!("gen_{case}"), &msgs, updates.as_ref(), turn_scoped);
+        }
+        assert!(split_hits >= 100, "generated suite must exercise the split fast path broadly (got {split_hits})");
+        assert!(
+            turn_scoped_reminder_hits > 0 && turn_scoped_split_reminder_hits > 0,
+            "turn-scoped cases must emit clear_at reminders including on split paths (total={turn_scoped_reminder_hits}, split={turn_scoped_split_reminder_hits})"
+        );
+    }
+
+    #[test]
+    fn forked_request_shapes_lower_shared_prefix_once_with_identical_wire_bytes() {
+        use std::collections::HashSet;
+
+        use mixdog_core_api::domain::provider::{Content, Message, MessageSource, ModelRequest, RequestOptions, Role, ToolCall};
+        use mixdog_protocol::ProviderId;
+
+        use super::super::codec::Flavor;
+        use super::super::fast_mode::FastMode;
+        use super::super::lowering::lowered_message_count;
+        use super::*;
+
+        let fast_mode = FastMode::default();
+        let owner = ProviderId::from("anthropic");
+        let cfg = BodyConfig {
+            flavor: Flavor::ApiKey,
+            provider_name: "anthropic",
+            floors: "anthropic",
+            owner: &owner,
+            caps: None,
+            cache: CacheStrategy::default(),
+            max_output_tokens: None,
+            first_party: true,
+            beta_headers: true,
+            fast_mode: &fast_mode,
+            gateway_effort: None,
+            custom_reasoning: None,
+            custom_endpoint: false,
+            message_slots: None,
+            compute_prefix: false,
+        };
+        let available = HashSet::new();
+        let context = LowerContext { owner: &owner, own_provider: "anthropic", available_tools: &available };
+
+        // Two realistic saved prefixes from `mixdog-agent/src/fork.rs`: one ending in a user turn,
+        // and one ending in a tool-result turn (sent_request_tail = true).
+        let mut prefix_user = vec![Message::new(Role::System, Content::Text("System".into()))];
+        for i in 0..5 {
+            prefix_user.push(Message::new(Role::User, Content::Text(format!("u{i}").into())));
+            prefix_user.push(Message::new(Role::Assistant, Content::Text(format!("a{i}").into())));
+        }
+        prefix_user.push(Message::new(Role::User, Content::Text("latest user".into())));
+
+        let mut prefix_tool = prefix_user.clone();
+        let mut prev_call = Message::new(Role::Assistant, Content::Text("checking".into()));
+        prev_call.tool_calls.push(ToolCall { id: "toolu_prev".into(), name: "read".into(), arguments: json!({}), native_type: None });
+        let mut prev_res = Message::new(Role::Tool, Content::Text("contents".into()));
+        prev_res.tool_call_id = Some("toolu_prev".into());
+        prev_res.sent_request_tail = true;
+        prefix_tool.push(prev_call);
+        prefix_tool.push(prev_res);
+
+        // The 3 fork suffixes built by `forked_request` (mixdog-agent/src/fork.rs:60-93):
+        let mut steering = Message::new(Role::User, Content::Text("side question".into()));
+        steering.source = Some(MessageSource::Steering);
+
+        let mut tool_only_reply = Message::new(Role::Assistant, Content::Text(String::new().into()));
+        tool_only_reply.tool_calls.push(ToolCall { id: "toolu_fork".into(), name: "grep".into(), arguments: json!({ "q": "x" }), native_type: None });
+        let mut stub_res = Message::new(Role::Tool, Content::Text("This side question has no tools; answer from the conversation above.".into()));
+        stub_res.tool_call_id = Some("toolu_fork".into());
+        stub_res.is_error = true;
+
+        let shapes: [(&str, Vec<Message>); 3] = [
+            ("text_reply", vec![Message::new(Role::Assistant, Content::Text("in-flight text".into())), steering.clone()]),
+            ("tool_calls_without_text", vec![tool_only_reply, stub_res, steering.clone()]),
+            ("no_reply_yet", vec![steering]),
+        ];
+
+        for (prefix_name, prefix) in [("prefix_user", &prefix_user), ("prefix_tool", &prefix_tool)] {
+            for (shape_name, suffix) in &shapes {
+                let mut messages = prefix.clone();
+                messages.extend(suffix.iter().cloned());
+                let count = prefix.len();
+                assert!(
+                    can_split_shared_prefix(&messages, count, &owner, None, false),
+                    "{prefix_name}/{shape_name} should use single-pass split"
+                );
+                let expected_non_system = messages.iter().filter(|m| m.role != Role::System).count();
+
+                let req = ModelRequest {
+                    model: "claude-sonnet-4-5".into(),
+                    messages: messages.clone(),
+                    tools: Vec::new(),
+                    options: RequestOptions { shared_cache_prefix_count: Some(count), ..RequestOptions::default() },
+                };
+                let c0 = lowered_message_count();
+                let built = build_body_map(&cfg, &req).expect("fork build");
+                let c1 = lowered_message_count();
+                assert_eq!(
+                    c1 - c0,
+                    expected_non_system,
+                    "{prefix_name}/{shape_name} must lower each non-system message once"
+                );
+
+                let mut ref_msgs = lower_messages(&messages, &context);
+                let ref_prefix = Some(lower_messages(&messages[..count], &context));
+                mark_shared_prefix(&mut ref_msgs, ref_prefix, CacheTtl::FiveMinutes, 2);
+                let ref_json = Value::Array(ref_msgs.into_iter().map(WireMessage::into_json).collect());
+                assert_eq!(
+                    serde_json::to_string(&built.map["messages"]).unwrap(),
+                    serde_json::to_string(&ref_json).unwrap(),
+                    "wire bytes diverged for {prefix_name}/{shape_name}"
+                );
+            }
         }
     }
 }

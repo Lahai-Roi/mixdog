@@ -168,6 +168,30 @@ fn ports_sampler_pushes_diffs_and_stops_with_the_last_viewer() {
     assert_eq!(diffs.lock().unwrap().len(), published, "no sampling after the last viewer left");
 }
 
+#[test]
+fn ports_sampler_publishes_empty_first_sample_once() {
+    let table: Arc<Mutex<Vec<ListeningPort>>> = Arc::new(Mutex::new(Vec::new()));
+    let diffs: Arc<Mutex<Vec<PortsDiff>>> = Arc::new(Mutex::new(Vec::new()));
+    let (source_table, sink_diffs) = (Arc::clone(&table), Arc::clone(&diffs));
+    let hub = PortsHub::with_source(
+        Duration::from_millis(20),
+        move || Ok(source_table.lock().unwrap().clone()),
+        move |diff| sink_diffs.lock().unwrap().push(diff.clone()),
+    );
+    hub.subscribe("viewer-1").unwrap();
+    wait_for(|| diffs.lock().unwrap().len() == 1);
+    assert!(diffs.lock().unwrap()[0].is_empty());
+    // Repeated empty samples do not publish again.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(diffs.lock().unwrap().len(), 1);
+    // The first port opened later is still published.
+    table.lock().unwrap().push(ListeningPort { port: 3000, addresses: vec!["127.0.0.1".into()], process: Some("node".into()), pid: Some(1) });
+    wait_for(|| diffs.lock().unwrap().len() == 2);
+    assert_eq!(diffs.lock().unwrap()[1].upserted[0].port, 3000);
+    hub.unsubscribe("viewer-1");
+    wait_for(|| hub.sampler_threads() == 0);
+}
+
 fn wait_for(condition: impl Fn() -> bool) {
     while !condition() {
         std::thread::sleep(Duration::from_millis(5));

@@ -20,7 +20,9 @@ import {
   type NativeNotificationAction,
   type NativePushState,
 } from '../shared/native-app';
+import { type PushHostEnvironment, routeNotificationTap } from './push-notification-bridge';
 import { REMOTE_CONNECTION_READY_EVENT } from './remote-connection-state';
+import { readSavedPcs } from './remote-saved-pcs';
 import type { RemoteShimContext } from './remote-shim-state';
 
 interface NativePushRegistration {
@@ -176,7 +178,11 @@ export function subscribeNativeNotificationActions(listener: ActionListener): ()
   };
 }
 
+/** What the Android shell names the notification of a push it could not read (MixdogMessagingService.java): no session. */
+const UNREADABLE_PUSH_SESSION = 'mixdog-generic';
+
 function publishAction(action: NativeNotificationAction): void {
+  if (action.sessionId === UNREADABLE_PUSH_SESSION) return;
   if (actionListeners.size === 0) {
     queuedActions.push(action);
     return;
@@ -194,12 +200,62 @@ const settlingActionIds = new Set<string>();
 // The shell parks a handful at most.
 const MAX_DRAINED_ACTIONS = 8;
 
+/** The parked actions of other PCs this app already moved for, kept across the page change that moving is. */
+const FOLLOWED_ACTIONS_KEY = 'mixdog.followedNotificationActions';
+
+const tappedAt = (action: NativeNotificationAction): number => Number(action.createdAt) || 0;
+
+/** A tap on another paired PC's notification moves the app to that PC, whose page then takes the action from the shell. It
+ *  moves once per action: that PC may be unreachable, and the user who came back here stays here. */
+async function followOtherPcAction(
+  call: NonNullable<MixdogNativeInfo['call']>,
+  own: readonly NativeNotificationAction[],
+  environment: PushHostEnvironment,
+  switchHost: (url: string) => void
+): Promise<void> {
+  const others: NativeNotificationAction[] = [];
+  for (const hostId of environment.hostIds ?? readSavedPcs().map((pc) => pc.deviceId)) {
+    const parked = await call('peekPendingActions', { hostId }).catch(() => null);
+    if (Array.isArray(parked)) others.push(...parked.filter((action) => action.id && action.hostId === hostId));
+  }
+  let followed: string[] = [];
+  try {
+    followed = JSON.parse(sessionStorage.getItem(FOLLOWED_ACTIONS_KEY) ?? '[]') as string[];
+  } catch {
+    /* nothing followed yet */
+  }
+  let newest: NativeNotificationAction | null = null;
+  let url = '';
+  for (const action of others) {
+    if (followed.includes(action.id ?? '') || (newest && tappedAt(action) < tappedAt(newest))) continue;
+    const route = routeNotificationTap({ sessionId: action.sessionId, hostId: action.hostId ?? '' }, environment);
+    if (route.action !== 'switch') continue;
+    newest = action;
+    url = route.url.slice(0, route.url.indexOf('?'));
+  }
+  if (!newest) return;
+  try {
+    sessionStorage.setItem(FOLLOWED_ACTIONS_KEY, JSON.stringify(others.map((action) => action.id)));
+  } catch {
+    // Not moving beats moving again on every return to this PC.
+    return;
+  }
+  const at = tappedAt(newest);
+  if (own.every((action) => tappedAt(action) <= at)) switchHost(url);
+}
+
 /** Act on the actions the shell parked for the host this page is connected to.
- *  Other hosts' actions stay parked. An approval is acknowledged (removed from
+ *  Other hosts' actions stay parked; the newest moves the app to its PC. An approval is acknowledged (removed from
  *  the shell) only after the host answered it; an open is acknowledged once
  *  delivered. Older shells without peek/ack hand over one action at a time. */
 export async function drainNativeNotificationActions(
-  deps: NativeDeps & { host?: NativePushHost; retryDelayMs?: number; hostId?: string } = {}
+  deps: NativeDeps & {
+    host?: NativePushHost;
+    retryDelayMs?: number;
+    hostId?: string;
+    pushHosts?: PushHostEnvironment;
+    switchHost?: (url: string) => void;
+  } = {}
 ): Promise<number> {
   const native = nativeOf(deps);
   if (!native?.call) return 0;
@@ -238,6 +294,7 @@ export async function drainNativeNotificationActions(
     if (isApproval(action)) void settle();
     else await settle();
   }
+  await followOtherPcAction(call, parked, deps.pushHosts ?? {}, deps.switchHost ?? ((url) => location.assign(url)));
   return handled;
 }
 

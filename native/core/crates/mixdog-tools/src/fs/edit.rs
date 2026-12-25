@@ -40,6 +40,7 @@ use super::patch_review::check_edit_syntax;
 use super::patch_review::committed_edit;
 use super::patch_review::note_edit;
 use super::patch_review::with_card_diff;
+use super::read::content_hash_of;
 use super::read_state::FileVersion;
 use super::read_state::ReadState;
 use super::view::Found;
@@ -72,6 +73,7 @@ const EDIT_SPEC: &str = include_str!("specs/edit.json");
 const STR_REPLACE_ALIASES: [&str; 4] = ["strreplace", "str_replace", "str_replace_editor", "search_replace"];
 
 const STALE_DURING_EDIT: &str = "changed on disk during the edit; read it again";
+const STALE_SINCE_READ: &str = "changed on disk since this session last saw it; read it again before replacing the whole file";
 
 pub struct EditTool {
     spec: ToolSpec,
@@ -162,7 +164,7 @@ impl EditTool {
 
     /// `edit` by lines: `ops`, numbered in the view `tag`, written where that view's lines stand in the file now.
     async fn call_lines(&self, ctx: &ToolContext, args: &JsonValue, views: &ViewStore, edits: LineEdits) -> ToolOutcome {
-        let abs = resolve_write_target(ctx, self.target(ctx, args)?).await?;
+        let abs = resolve_changed_target(ctx, self.target(ctx, args)?).await?;
         let shown = display_path(abs.as_path(), &ctx.cwd);
         let full = abs.as_path().display().to_string();
         let locked = lock_edit_target(ctx, &abs).await?;
@@ -384,6 +386,40 @@ async fn version_now(ctx: &ToolContext, abs: &AbsPath) -> Option<FileVersion> {
     ctx.files.stat(ctx.io.interactive, abs.clone()).await.ok().and_then(|stat| FileVersion::of(&stat))
 }
 
+/// Refuses to replace the whole of a file that is not as this session last saw it: what was saved since would be lost
+/// unread. The text decides where both are known: a save within one tick of the file's clock leaves the identity as it was.
+/// A file the session has not looked at has nothing to compare, and one it wrote itself is as it left it.
+#[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
+async fn refuse_unseen(
+    ctx: &ToolContext,
+    state: Option<&ReadState>,
+    abs: &AbsPath,
+    full: &str,
+    now: Option<FileVersion>,
+    bytes: &[u8],
+) -> Result<(), ToolError> {
+    let Some(state) = state else { return Ok(()) };
+    let scope = ctx.thread_id.to_string();
+    state.ensure_scope(&scope).await;
+    let Some(seen) = state.snapshot(Some(&scope), &fwd(abs.as_path())) else { return Ok(()) };
+    let unchanged = match (&seen.content_hash, content_hash_of(bytes)) {
+        (Some(seen), Some(now)) => *seen == now,
+        _ => now == Some(seen.version),
+    };
+    if unchanged {
+        return Ok(());
+    }
+    Err(fail(ToolErrorCode::Stale { expected: full.to_owned(), actual: "changed".to_owned() }, format!("Error: {full} {STALE_SINCE_READ}")))
+}
+
+/// `contents` as the whole of the file `bytes` hold, in its encoding, byte order mark and line endings; as given over bytes
+/// that are not text.
+fn written_over(bytes: &[u8], contents: &str) -> Vec<u8> {
+    let Ok((text, codec)) = decode_text(bytes) else { return contents.as_bytes().to_vec() };
+    let contents = if codec.bom { contents.strip_prefix('\u{feff}').unwrap_or(contents) } else { contents };
+    encode_text(&super::edit_plan::whole_file_eol(&text, contents), codec)
+}
+
 /// The stat of `abs`, refused as `edit` refuses a target it cannot read.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn stat_target(ctx: &ToolContext, abs: &AbsPath, full: &str) -> Result<FileStat, ToolError> {
@@ -413,7 +449,7 @@ impl EditTool {
 
     /// The file deleted, moved to `to`, or overwritten with `new_string`. A delete or a move runs as `apply_patch` runs one.
     async fn call_op(&self, ctx: &ToolContext, args: &JsonValue, op: Op) -> ToolOutcome {
-        let abs = resolve_write_target(ctx, self.target(ctx, args)?).await?;
+        let abs = resolve_changed_target(ctx, self.target(ctx, args)?).await?;
         let shown = display_path(abs.as_path(), &ctx.cwd);
         let full = abs.as_path().display().to_string();
         let (text, warnings, locked) = match op {
@@ -453,6 +489,7 @@ impl EditTool {
         let was = FileVersion::of(&stat);
         let pre = self.state.as_ref().and(was);
         let (bytes, content, codec) = read_text(ctx, &abs, full).await?;
+        refuse_unseen(ctx, self.state.as_deref(), &abs, full, was, &bytes).await?;
         let next = super::edit_plan::whole_file_eol(&content, new);
         let after = encode_text(&next, codec);
         let written = self.written_digest(&after);
@@ -492,7 +529,7 @@ impl Tool for EditTool {
         }
         let (old, new) = string_args(&args)?;
         let replace_all = replace_all_arg(&args);
-        let abs = resolve_write_target(ctx, self.target(ctx, &args)?).await?;
+        let abs = resolve_changed_target(ctx, self.target(ctx, &args)?).await?;
         let shown = display_path(abs.as_path(), &ctx.cwd);
         let full = abs.as_path().display().to_string();
 
@@ -615,16 +652,19 @@ fn unreadable(full: &str, why: &str) -> ToolError {
     fail(ToolErrorCode::Io { os_code: None }, format!("Error: cannot read {full} ({why})"))
 }
 
+/// The refusal of a write whose target is no longer the one the call looked at.
+fn changed_meanwhile(full: &str, created: bool) -> ToolError {
+    let why = if created { "was created concurrently; read it before editing" } else { STALE_DURING_EDIT };
+    fail(ToolErrorCode::Stale { expected: full.to_owned(), actual: "changed".to_owned() }, format!("Error: {full} {why}"))
+}
+
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn write_checked(ctx: &ToolContext, abs: &AbsPath, full: &str, content: Vec<u8>, precondition: WritePrecondition) -> Result<(), ToolError> {
     let created = matches!(precondition, WritePrecondition::Absent);
     let request = WriteRequest { path: abs.clone(), content, precondition };
     match write_guarded(ctx, "edit", request).await? {
         Ok(_) => Ok(()),
-        Err(e) if matches!(e.kind, FsErrorKind::PreconditionFailed { .. }) => {
-            let why = if created { "was created concurrently; read it before editing" } else { STALE_DURING_EDIT };
-            Err(fail(ToolErrorCode::Stale { expected: full.to_owned(), actual: "changed".to_owned() }, format!("Error: {full} {why}")))
-        }
+        Err(e) if matches!(e.kind, FsErrorKind::PreconditionFailed { .. }) => Err(changed_meanwhile(full, created)),
         // Node `createEditTarget` writes with the in-process `atomicWrite`, whose message the adapter
         // wraps as `edit failed (…)` (`tryExecuteExternalToolAdapter`).
         Err(e) if created => Err(fs_failure_worded(&e, full, format!("Error: edit failed ({})", write_message(&e, abs.as_path())))),
@@ -731,38 +771,42 @@ impl Tool for WriteTool {
             .and_then(JsonValue::as_str)
             .filter(|p| !p.is_empty())
             .ok_or_else(not_adapted)?;
-        let abs = resolve_write_target(ctx, raw).await?;
+        let abs = resolve_changed_target(ctx, raw).await?;
         let full = abs.as_path().display().to_string();
         let _locked = lock_edit_target(ctx, &abs).await?;
-        let stat = ctx.files.stat(ctx.io.interactive, abs.clone()).await.ok();
-        // Node tests existence (existsSync), not readability: a target that cannot be read is still "Updated".
+        // Node tests existence (existsSync): a target whose stat fails is one to create, and the write says why it cannot be.
+        let stat = guarded(ctx, "write", ctx.files.stat(ctx.io.interactive, abs.clone())).await?.ok();
         let existed = stat.is_some();
-        let size = stat.as_ref().map(|s| s.len);
-        let pre = self.state.as_ref().and(stat.and_then(|s| FileVersion::of(&s)));
-        // A file that exists but could not be read has no pre-image: the review lists it as changed and offers no undo.
-        let before = if ctx.review.is_some() {
-            match (ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default()).await, size) {
-                (Ok(read), _) => ReviewContent::bytes(read.bytes),
-                (Err(_), Some(size)) => ReviewContent::Omitted { size, reason: Some("unreadable".to_owned()) },
-                (Err(_), None) => ReviewContent::Absent,
+        let was = stat.as_ref().and_then(FileVersion::of);
+        let pre = self.state.as_ref().and(was);
+        let (content, before, precondition) = match stat {
+            Some(stat) => {
+                // What cannot be read can be neither compared with what the session saw nor kept in its encoding.
+                let bytes = guarded(ctx, "write", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default()))
+                    .await?
+                    .map_err(|e| unreadable(&full, &read_message(&e, abs.as_path())))?
+                    .bytes;
+                refuse_unseen(ctx, self.state.as_deref(), &abs, &full, was, &bytes).await?;
+                let before = if ctx.review.is_some() { ReviewContent::bytes(bytes.clone()) } else { ReviewContent::Absent };
+                (written_over(&bytes, contents), before, WritePrecondition::FileEquals { stat, bytes })
             }
-        } else {
-            ReviewContent::Absent
+            None => (contents.as_bytes().to_vec(), ReviewContent::Absent, WritePrecondition::Absent),
         };
         let before_mode = if ctx.review.is_some() && existed { super::patch_review::file_mode(ctx, &abs).await } else { None };
         let created_dirs = if ctx.review.is_some() && !existed { super::patch_review::missing_ancestor_dirs(ctx, &abs).await } else { Vec::new() };
         if let Some(parent) = abs.as_path().parent().and_then(|p| AbsPath::new(p.to_path_buf())) {
             let _ = guarded(ctx, "write", ctx.files.create_dir(ctx.io.durability, parent, true)).await?;
         }
-        let request = WriteRequest { path: abs.clone(), content: contents.as_bytes().to_vec(), precondition: WritePrecondition::Unconditional };
-        write_guarded(ctx, "write", request)
-            .await?
-            .map_err(|e| fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))))?;
+        let request = WriteRequest { path: abs.clone(), content: content.clone(), precondition };
+        write_guarded(ctx, "write", request).await?.map_err(|e| match e.kind {
+            FsErrorKind::PreconditionFailed { .. } => changed_meanwhile(&full, !existed),
+            _ => fs_failure_worded(&e, &full, format!("Error: write failed ({})", write_message(&e, abs.as_path()))),
+        })?;
         if let Some(state) = &self.state {
-            note_edit(ctx, state, &abs, pre, contents.as_bytes()).await;
+            note_edit(ctx, state, &abs, pre, &content).await;
         }
-        let text = format!("{} {full} ({} bytes)", if existed { "Updated" } else { "Created" }, contents.len());
-        Ok(committed_edit(ctx, &abs, before, before_mode, contents.as_bytes().to_vec(), created_dirs, text_output(text)).await)
+        let text = format!("{} {full} ({} bytes)", if existed { "Updated" } else { "Created" }, content.len());
+        Ok(committed_edit(ctx, &abs, before, before_mode, content, created_dirs, text_output(text)).await)
     }
 }
 

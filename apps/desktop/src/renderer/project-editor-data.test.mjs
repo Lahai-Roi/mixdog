@@ -145,6 +145,26 @@ test('one catalog read warms common, all projects and empty scopes without mixin
   assert.deepEqual(catalog.get('empty-folder'), { projectId: 'empty', entries: [] });
 });
 
+test('the entries a new conversation does not carry in full are named in the scope that lists them', async () => {
+  const common = { id: 20, project_id: null, agent_id: null };
+  const catalog = await readProjectMemories(['folder-a', 'folder-b'], async () => ({
+    entries: [],
+    projectScopes: [
+      {
+        path: 'folder-a',
+        projectId: 'alpha',
+        leftOut: [common, { id: 3, project_id: 'alpha' }, { id: 4, project_id: 'alpha' }],
+      },
+      { path: 'folder-b', projectId: 'beta' },
+    ],
+    nextOffset: null,
+    leftOut: [common],
+  }));
+  assert.deepEqual(catalog.get(null).leftOut, [20]);
+  assert.deepEqual(catalog.get('folder-a').leftOut, [3, 4]);
+  assert.equal('leftOut' in catalog.get('folder-b'), false);
+});
+
 test('move readback keeps Common out of markerless projects and retains independent instructions with identical text', async () => {
   const summary = 'Use the approved template.';
   const selected = { id: 1, element: 'Selected', summary, project_id: 'alpha', index_revision: 'alpha-v1' };

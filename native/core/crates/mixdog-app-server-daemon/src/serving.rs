@@ -152,6 +152,10 @@ fn core_wiring(core: &Arc<ComposedCore>, running: &Running, sections: &Arc<Secti
             let core = core.clone();
             Arc::new(move || core.run_final_barriers())
         },
+        terminal_programs: {
+            let tabs = core.terminal_tabs().clone();
+            Arc::new(move || tabs.programs())
+        },
         release_decision: {
             let release = release.clone();
             Arc::new(move |pid| release.decide(pid))
@@ -291,6 +295,11 @@ impl crate::lifecycle::CorePort for LateCorePort {
 
     fn reopen_new_tasks(&self) {
         self.bound(|core| core.reopen_new_tasks());
+    }
+
+    fn terminal_programs(&self) -> Option<Vec<String>> {
+        let core = self.state().core.clone();
+        core.map_or_else(|| Some(Vec::new()), |core| core.terminal_programs())
     }
 
     fn release_decision(&self, pid: u32) {

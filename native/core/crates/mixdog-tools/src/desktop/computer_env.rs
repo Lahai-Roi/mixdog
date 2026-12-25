@@ -9,7 +9,7 @@ use mixdog_app_protocol::v2::host::HostComputerDisplay;
 
 /// Helper actions that only read (`computerActionsWith('nativeRead')`). `list_apps` is the helper's own answer to
 /// `list kind="apps"`, which reads as `list_installed_apps` did.
-const READ_ACTIONS: [&str; 20] = [
+pub(super) const READ_ACTIONS: [&str; 20] = [
     "list_windows",
     "window_snapshot",
     "related_windows",
@@ -46,7 +46,7 @@ pub(super) struct EnvInputs {
     pub(super) ledger_path: Option<PathBuf>,
     /// The desktop can own a foreground lease for the helper (`computer_lease::owner_available`).
     pub(super) host_lock_offered: bool,
-    /// The `MIXDOG_ABORT_*` variables of an `--abort-cleanup` run (`computer_abort::env`); none for the resident helper.
+    /// The variables one run gets beside the shared ones: the ledgers a sweep replays, the desktop's bounds.
     pub(super) abort: Vec<(String, String)>,
 }
 
@@ -166,7 +166,7 @@ mod tests {
     /// An `--abort-cleanup` run carries its recovery variables after the shared ones.
     #[test]
     fn an_abort_run_carries_its_recovery_variables() {
-        let abort = vec![("MIXDOG_ABORT_TARGET".to_owned(), "hwnd:0x10".to_owned())];
+        let abort = vec![("MIXDOG_ABORT_LEDGERS".to_owned(), "/data/computer/ledgers/s0-5.ledger".to_owned())];
         let env = helper_env(&EnvInputs { abort: abort.clone(), ..inputs() });
         assert_eq!(env.last(), abort.last());
         assert_eq!(value(&env, "MIXDOG_COMPUTER_INPUT_MARKER"), Some("77"));

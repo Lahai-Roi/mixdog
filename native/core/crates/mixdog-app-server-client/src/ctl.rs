@@ -561,6 +561,7 @@ mod tests {
             stalled_ms: 12,
             work_stalled_ms: 4,
             control_stalled_ms: 12,
+            terminal_programs: Some(vec!["Code".into()]),
         }
     }
 
@@ -593,6 +594,7 @@ mod tests {
             stalled_ms: 0,
             work_stalled_ms: 0,
             control_stalled_ms: 0,
+            terminal_programs: None,
         };
         let status: CoreStatus = serde_json::from_value(serde_json::to_value(&wait).unwrap()).unwrap();
         let blocked = status.blocked.unwrap();

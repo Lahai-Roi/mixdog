@@ -264,14 +264,11 @@ async function launchShell(t, savedSidebar, at = [412, 915]) {
     },
   };
   const noop = () => {};
-  const focusedLeafIdRef = { current: 'L1' };
   function Harness() {
     shell.panels = useAppShellPanels('L1');
     useAppMobileInitialClose({
       applySidebarOpen: shell.panels.applySidebarOpen,
-      closeFocusedPaneDock: noop,
-      setBottomPanelOpen: noop,
-      focusedLeafIdRef,
+      closeDock: () => noop,
     });
     return null;
   }
@@ -423,4 +420,196 @@ test('the soft keyboard and rotation leave the docked sidebar as it is', async (
   await shell.moveTo(728, 350, { width: 728, height: 656 });
   await shell.moveTo(656, 728);
   assert.equal(shell.panels.sidebarOpen, false, 'closed by the user: neither opens it again');
+});
+
+/** The real panels, side docks and sidebar hub of one pane on a Fold 7, whose conversation `show` changes. */
+async function launchPanels(t, at) {
+  const React = (await import('react')).default;
+  const { act } = React;
+  const { installTestDom } = await import('./test-support/test-dom.mjs');
+  const { dom, restore } = installTestDom(null, {
+    html: '<!doctype html><html><body><div id="root"></div></body></html>',
+    url: 'https://relay.example.com/d/test-host/',
+    expose: ['navigator', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'MutationObserver'],
+  });
+  const display = installFoldDisplay(dom);
+  display.moveTo(...at);
+  const { createRoot } = await import('react-dom/client');
+  const { useAppShellPanels } = await import('./use-app-shell-panels.ts');
+  const { useSessionPaneSurfaces } = await import('./use-session-pane-surfaces.ts');
+  const { useAppSideDocks } = await import('./use-app-side-docks.ts');
+  const { useAppSidebarHub } = await import('./app-root/use-app-sidebar-hub.ts');
+  const { installMobileSurfaceMarker } = await import('./mobile-surface.ts');
+  const { __resetMobileBackForTest } = await import('./mobile-back.ts');
+  __resetMobileBackForTest();
+  const removeMarker = installMobileSurfaceMarker();
+  const noop = () => {};
+  const app = {
+    act: (work) => act(async () => work()),
+    moveTo: async (...size) => {
+      await act(async () => display.resizeTo(...size));
+      await act(async () => display.runQueries());
+      await act(async () => display.runFrames());
+    },
+    open: () => ({ dock: app.docks.focusedPaneDockOpen, bottom: app.panels.bottomPanel.open }),
+  };
+  const focusedLeafIdRef = { current: 'L1' };
+  const paneLeavesRef = { current: [] };
+  function Harness() {
+    const [sessionId, show] = React.useState('s1');
+    const leaves = [
+      { type: 'leaf', id: 'L1', tabs: [{ kind: 'session', id: sessionId }], activeKey: `session:${sessionId}` },
+    ];
+    paneLeavesRef.current = leaves;
+    const panels = useAppShellPanels('L1');
+    const sessionSurfaces = useSessionPaneSurfaces();
+    const docks = useAppSideDocks({
+      paneWorkspace: { leaves, focusedLeafId: 'L1' },
+      sessionSurfaces,
+      applySidebarOpen: panels.applySidebarOpen,
+    });
+    Object.assign(app, { panels, docks, show });
+    useAppSidebarHub({
+      ...panels,
+      ...docks,
+      ...sessionSurfaces,
+      sessionPaneSurfaces: { pendingBrowserAutoReveal: { current: new Set() } },
+      runningAutomationNames: { schedule: new Set(), webhook: new Set() },
+      projects: [],
+      projectCatalogReady: true,
+      selectedProjectPath: '',
+      extensionsSection: 'plugins',
+      focusedLeafIdRef,
+      paneLeavesRef,
+      paneLeaves: leaves,
+      focusedLeafId: 'L1',
+      focusedPaneSelection: leaves[0].tabs[0],
+      onboardingOpen: false,
+      quickAccessMode: null,
+      pendingUnsavedClose: null,
+      updateDialogOpen: false,
+      updaterState: { status: 'idle' },
+      closeSidebarForNavigation: noop,
+      setOnboardingOpen: noop,
+      setQuickAccessMode: noop,
+      cancelPendingTabClose: noop,
+      closeDesktopUpdate: noop,
+    });
+    return null;
+  }
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    __resetMobileBackForTest();
+    removeMarker();
+    restore();
+  });
+  await act(async () => root.render(React.createElement(Harness)));
+  return app;
+}
+
+test('unfolding opens the side dock and bottom panel that folding closed, and nothing else', async (t) => {
+  const UNFOLDED = [728, 656];
+  const COVER = [412, 915];
+  const cases = [
+    ['side dock', { dock: true, bottom: false }],
+    ['bottom panel', { dock: false, bottom: true }],
+    ['both', { dock: true, bottom: true }],
+    ['neither', { dock: false, bottom: false }],
+  ];
+  for (const [name, before] of cases) {
+    await t.test(name, async (t) => {
+      const app = await launchPanels(t, UNFOLDED);
+      await app.act(() => {
+        if (before.dock) app.docks.paneSideDocks.select('L1', 'sourceControl');
+        app.panels.bottomPanel.setOpen(before.bottom);
+      });
+      assert.deepEqual(app.open(), before);
+      await app.moveTo(...COVER);
+      assert.deepEqual(app.open(), { dock: false, bottom: false }, 'folded: closed');
+      await app.moveTo(...UNFOLDED);
+      assert.deepEqual(app.open(), before, 'unfolded again');
+      await app.act(() => {
+        app.docks.paneSideDocks.setOpen('L1', false);
+        app.panels.bottomPanel.setOpen(false);
+      });
+      await app.moveTo(...COVER);
+      await app.moveTo(...UNFOLDED);
+      assert.deepEqual(app.open(), { dock: false, bottom: false }, 'closed by the user before the next fold');
+    });
+  }
+  // A foldable set to small text is wider than the bottom sheet's band.
+  for (const unfolded of [UNFOLDED, [1000, 900]]) {
+    await t.test(`opened and closed again while folded, ${unfolded[0]}px unfolded`, async (t) => {
+      const app = await launchPanels(t, unfolded);
+      const setAll = (open) =>
+        app.act(() => {
+          app.panels.applySidebarOpen(open);
+          app.docks.paneSideDocks.setOpen('L1', open);
+          app.panels.bottomPanel.setOpen(open);
+        });
+      const all = () => ({ sidebar: app.panels.sidebarOpen, ...app.open() });
+      await app.act(() => app.docks.paneSideDocks.select('L1', 'sourceControl'));
+      await setAll(true);
+      await app.moveTo(...COVER);
+      await app.moveTo(...unfolded);
+      assert.deepEqual(all(), { sidebar: true, dock: true, bottom: true }, 'folded and unfolded');
+      await app.moveTo(...COVER);
+      await setAll(true);
+      await setAll(false);
+      await app.moveTo(...unfolded);
+      assert.deepEqual(
+        all(),
+        { sidebar: true, dock: false, bottom: false },
+        'panels closed by the user while folded stay closed; the sidebar follows its saved choice'
+      );
+    });
+  }
+  await t.test('opened while folded and left open', async (t) => {
+    const app = await launchPanels(t, [1000, 900]);
+    await app.moveTo(...COVER);
+    await app.act(() => {
+      app.docks.paneSideDocks.select('L1', 'sourceControl');
+      app.panels.bottomPanel.setOpen(true);
+    });
+    await app.moveTo(1000, 900);
+    assert.deepEqual(app.open(), { dock: true, bottom: true });
+  });
+  await t.test('closed after unfolding: turning the screen wider opens nothing', async (t) => {
+    const app = await launchPanels(t, [800, 1200]);
+    await app.act(() => app.panels.bottomPanel.setOpen(true));
+    await app.moveTo(...COVER);
+    await app.moveTo(800, 1200);
+    assert.equal(app.open().bottom, true);
+    await app.act(() => app.panels.bottomPanel.setOpen(false));
+    await app.moveTo(1200, 800);
+    assert.equal(app.open().bottom, false);
+  });
+  await t.test('turning the unfolded screen narrower and back, and folding onto a sideways cover', async (t) => {
+    const app = await launchPanels(t, [1200, 800]);
+    await app.act(() => app.panels.bottomPanel.setOpen(true));
+    await app.moveTo(800, 1200);
+    assert.equal(app.open().bottom, false, 'no sheet over the conversation');
+    await app.moveTo(1200, 800);
+    assert.equal(app.open().bottom, true);
+    await app.moveTo(...COVER);
+    await app.moveTo(960, 412);
+    assert.equal(app.open().bottom, false, 'the cover held sideways is still the phone');
+    await app.moveTo(1200, 800);
+    assert.equal(app.open().bottom, true);
+  });
+  await t.test('launched folded', async (t) => {
+    const app = await launchPanels(t, COVER);
+    await app.moveTo(...UNFOLDED);
+    assert.deepEqual(app.open(), { dock: false, bottom: false });
+  });
+  await t.test('files of a conversation left on the cover', async (t) => {
+    const app = await launchPanels(t, UNFOLDED);
+    await app.act(() => app.docks.paneSideDocks.openFile('L1', 'C:/p', 'src/a.ts'));
+    assert.equal(app.open().dock, true);
+    await app.moveTo(...COVER);
+    await app.act(() => app.show('s2'));
+    await app.moveTo(...UNFOLDED);
+    assert.equal(app.open().dock, false, 'the other conversation had no panel');
+  });
 });

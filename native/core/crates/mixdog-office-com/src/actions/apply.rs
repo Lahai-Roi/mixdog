@@ -5,14 +5,18 @@
 //! before each operation, and a batch that fails is taken back (Word's `Undo(1)` when the batch touched the document,
 //! PowerPoint's `Undo` until the fingerprint of the deck is the one it started from) before the failure is raised.
 
+use std::cell::Cell;
+
 use mixdog_fsio::WriteProof;
 
 use super::Actions;
 use super::location;
+use super::not_put_back;
 use super::saved;
 use crate::com::Error;
 use crate::com::Obj;
 use crate::com::Value as Com;
+use crate::com::changes_sent;
 use crate::format::EditContext;
 use crate::format::FormatEditor;
 use crate::ps::ObjectKind;
@@ -32,6 +36,9 @@ pub struct Batch<'a> {
     pub live: bool,
     pub require_changes: bool,
     pub allow_ui_activation: bool,
+    /// Whether an operation has changed the document, told of a batch that fails too: one that failed counts when it sent anything that may
+    /// have changed a part.
+    pub changed: &'a Cell<bool>,
 }
 
 /// What one pass of the loop did: the results it added, how many operations it took, and the undo units it adds.
@@ -85,7 +92,12 @@ fn run_step(
     if batch.live && format == "pptx" {
         let _ = document.get("Application").and_then(|application| application.call_member("StartNewUndoEntry", &[]));
     }
-    let Some(entry) = editor.apply_operation(context, document, op, batch.live, batch.allow_ui_activation)? else {
+    let sent = changes_sent();
+    let answered = editor.apply_operation(context, document, op, batch.live, batch.allow_ui_activation);
+    if !matches!(answered, Ok(Some(_))) && changes_sent() != sent {
+        batch.changed.set(true);
+    }
+    let Some(entry) = answered? else {
         return Err(Error::host(format!("{} returned no structured operation result", op_name(op))));
     };
     let allow_no_change = convert::to_bool(&payload::property(op, "allowNoChange"));
@@ -112,6 +124,7 @@ struct Baseline {
     word_record: bool,
 }
 
+/// Takes a failed batch back as far as the application allows; an error says that the document is not what it was before.
 fn undo_failed_batch<P: WriteProof>(
     actions: &Actions<'_, P>,
     document: &Obj,
@@ -124,25 +137,25 @@ fn undo_failed_batch<P: WriteProof>(
     let live = batch.live;
     // Word keeps an empty custom record off the undo stack, so Undo(1) after an operation that failed before touching
     // the document took back the previous batch instead. Only a batch that changed something is undone.
-    if live && format == "docx" && baseline.word_record {
+    if live && format == "docx" {
         let touched = word_changed || if baseline.saved_before { !saved(document)? } else { actions.fingerprint_of(document, format)? != baseline.fingerprint };
-        if touched {
-            let _ = document.call("Undo", &[Com::I4(1)]);
+        if touched && !baseline.word_record {
+            return Err(Error::host("Word kept no undo record of it"));
+        }
+        if touched && document.call("Undo", &[Com::I4(1)])? == Com::Bool(false) {
+            return Err(Error::host("Word undid nothing"));
         }
     } else if live && format == "pptx" && batch.allow_ui_activation {
         let maximum_attempts = operation_count + 5;
         let mut attempts = 0;
-        while attempts < maximum_attempts {
-            if actions.fingerprint_of(document, format)? == baseline.fingerprint {
-                break;
+        while actions.fingerprint_of(document, format)? != baseline.fingerprint {
+            if attempts == maximum_attempts {
+                return Err(Error::host(format!("{attempts} steps of PowerPoint's Undo did not bring it back")));
             }
-            let undone = document
+            document
                 .get("Application")
                 .and_then(|application| application.member("CommandBars"))
-                .and_then(|bars| bars.call_member("ExecuteMso", &[Com::from("Undo")]));
-            if undone.is_err() {
-                break;
-            }
+                .and_then(|bars| bars.call_member("ExecuteMso", &[Com::from("Undo")]))?;
             attempts += 1;
         }
     }
@@ -196,10 +209,14 @@ pub fn apply_operations<P: WriteProof>(
     }
 
     let word_changed = results.iter().any(|entry| changed_of(entry).unwrap_or(true));
+    batch.changed.set(batch.changed.get() || word_changed);
     if let Some(failure) = failure {
         let baseline = Baseline { saved_before, fingerprint: before_fingerprint, word_record: word_record.is_some() };
-        undo_failed_batch(actions, document, format, batch, queue.len(), word_changed, &baseline).map_err(message)?;
-        return Err(failure);
+        let undone = undo_failed_batch(actions, document, format, batch, queue.len(), word_changed, &baseline);
+        return Err(match undone {
+            Ok(()) => failure,
+            Err(error) => not_put_back(&failure, error.message()),
+        });
     }
     // A batch that changed nothing (allowNoChange) left no record for a later rollback to take back.
     if live && format == "docx" && word_changed {

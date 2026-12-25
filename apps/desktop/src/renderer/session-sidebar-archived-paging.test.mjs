@@ -41,8 +41,9 @@ async function mountArchived() {
     async onArchiveSession(id, archived) {
       restored.push([id, archived]);
     },
-    async onDeleteSession(id) {
-      deleted.push(id);
+    async onDeleteSession() {},
+    async onDeleteArchivedSessions(ids) {
+      deleted.push(...ids);
     },
   };
   const render = async (extra = {}) =>

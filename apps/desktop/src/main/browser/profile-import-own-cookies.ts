@@ -3,7 +3,9 @@ import { readFile, rm } from 'node:fs/promises';
 import { writeFileAtomicAsync } from '../../../../../src/runtime/shared/atomic-file.mjs';
 import type { BrowserCookie } from './cookie-jar';
 import { cookieHost } from './cookie-sign-out-scopes';
+import type { CredentialVault } from './credential-vault';
 import { registrableHost } from './linked-sign-in';
+import type { LinkedSignInStore } from './linked-sign-in-store';
 import type { KeyEncryption } from './profile-import-key';
 
 type CookieRow = Pick<BrowserCookie, 'domain' | 'name' | 'path' | 'partitionKey'>;
@@ -52,6 +54,15 @@ const within = (host: string, parent: string) => host === parent || host.endsWit
 
 export const cookieSite = (cookie: Pick<BrowserCookie, 'domain'>) => registrableHost(cookieHost(cookie.domain));
 
+/** The sites this app recorded a sign-in on: with a saved login, or by continuing with a Google, GitHub or other account. */
+export async function signInsMadeHere(
+  vault: Pick<CredentialVault, 'usedHosts'>,
+  linkedSignIns: Pick<LinkedSignInStore, 'list'>
+): Promise<Set<string>> {
+  const linked = (await linkedSignIns.list()).map(({ site }) => site);
+  return new Set([...(await vault.usedHosts()), ...linked].map(registrableHost));
+}
+
 /**
  * Which of Chrome's cookies an automatic import leaves out, so that it never
  * replaces a sign-in made here. No cookie is judged by its name: a cookie here
@@ -63,11 +74,15 @@ export const cookieSite = (cookie: Pick<BrowserCookie, 'domain'>) => registrable
  * - Chrome's other cookies still come in when an HttpOnly one is missing here.
  *   A tracking cookie therefore holds only its own place: with it alone, the
  *   sign-in cookies are missing. With none missing the whole site is left out.
+ * - Cookies alone do not tell that visit from another account's sign-in here.
+ *   A site in `signedInHere` is therefore left out whole while an own HttpOnly
+ *   cookie of it is here, whether Chrome holds one of that name or not.
  */
 export function ownSignInGuard(
   existing: readonly CookieValueRow[],
   source: readonly CookieValueRow[],
-  marks: ReadonlySet<string>
+  marks: ReadonlySet<string>,
+  signedInHere: ReadonlySet<string>
 ): (cookie: CookieValueRow) => boolean {
   const nameKey = (cookie: CookieRow) => cookieKey({ ...cookie, domain: '', path: '' });
   const rows = new Map<string, CookieValueRow[]>();
@@ -92,9 +107,17 @@ export function ownSignInGuard(
     if (own(cookie)) signedIn.add(cookieSite(cookie));
     else if (!held(cookie).length) missing.add(cookieSite(cookie));
   }
-  return (cookie) => {
-    if (own(cookie)) return true;
+  const chrome = new Set(source.map(cookieMark));
+  const left = new Set<string>();
+  for (const cookie of existing) {
     const site = cookieSite(cookie);
+    if (cookie.httpOnly !== true || !signedInHere.has(site)) continue;
+    const mark = cookieMark(cookie);
+    if (!marks.has(mark) && !chrome.has(mark)) left.add(site);
+  }
+  return (cookie) => {
+    const site = cookieSite(cookie);
+    if (left.has(site) || own(cookie)) return true;
     return signedIn.has(site) && (!missing.has(site) || held(cookie).length > 0);
   };
 }

@@ -111,6 +111,68 @@ fn a_page_is_drawn_to_the_width_asked_for_in_the_pages_own_proportion_and_writte
 }
 
 #[test]
+fn a_render_writes_over_its_own_earlier_images_and_over_no_other_file() {
+    let path = document("render-again", vec![paragraph("first")]);
+    let stem = path.file_stem().expect("stem").to_string_lossy().into_owned();
+    let (taken, numbered) = (path.with_file_name(format!("{stem}-page-1.png")), path.with_file_name(format!("{stem}-page-1_2.png")));
+    mixdog_testkit::write(&taken, b"mine");
+    let draw = |width: f64| {
+        let (rendered, _) = render(&path, RenderPagesOptions { max_width: width, ..RenderPagesOptions::default() });
+        rendered.expect("rendered").to_json()["images"][0]["path"].as_str().map(PathBuf::from).expect("path")
+    };
+    for width in [300.0, 200.0] {
+        assert_eq!(draw(width), numbered);
+        let image = mixdog_raster::Image::decode(&mixdog_testkit::read(&numbered)).expect("a png");
+        assert!((f64::from(image.width()) - width).abs() <= 1.0, "the file is the last render");
+    }
+    assert_eq!(mixdog_testkit::read(&taken), b"mine");
+}
+
+#[test]
+fn a_render_replaces_neither_an_edited_image_nor_a_copy_and_leaves_other_names_of_a_file_alone() {
+    let path = document("render-edited", vec![paragraph("first")]);
+    let named = |suffix: &str| path.with_file_name(format!("render-edited-page-1{suffix}.png"));
+    let draw = |width: f64| {
+        let (rendered, _) = render(&path, RenderPagesOptions { max_width: width, ..RenderPagesOptions::default() });
+        rendered.expect("rendered").to_json()["images"][0]["path"].as_str().map(PathBuf::from).expect("path")
+    };
+    assert_eq!(draw(300.0), named(""));
+    let mut edited = mixdog_testkit::read(named(""));
+    *edited.last_mut().expect("a byte") ^= 1;
+    mixdog_testkit::write(named(""), &edited);
+    assert_eq!(draw(300.0), named("_2"));
+    assert_eq!(mixdog_testkit::read(named("")), edited);
+
+    let copy = mixdog_testkit::read(named("_2"));
+    mixdog_testkit::write(named(""), &copy);
+    assert_eq!(draw(200.0), named("_2"), "a copy of an image under another name is the user's");
+    assert_eq!(mixdog_testkit::read(named("")), copy);
+
+    let linked = mixdog_testkit::read(named("_2"));
+    std::fs::hard_link(named("_2"), named("-linked")).expect("linked");
+    assert_eq!(draw(300.0), named("_2"));
+    assert_eq!(mixdog_testkit::read(named("-linked")), linked);
+
+    #[cfg(unix)]
+    {
+        std::fs::rename(named("_2"), named("-real")).expect("moved");
+        let real = mixdog_testkit::read(named("-real"));
+        std::os::unix::fs::symlink(named("-real"), named("_2")).expect("linked");
+        assert_eq!(draw(200.0), named("_3"));
+        assert_eq!(mixdog_testkit::read(named("-real")), real);
+    }
+}
+
+#[test]
+fn an_image_name_the_file_system_refuses_is_an_error() {
+    let source = document("render-long", vec![paragraph("first")]);
+    let path = source.with_file_name(format!("{}.pdf", "n".repeat(248)));
+    mixdog_testkit::write(&path, &mixdog_testkit::read(&source));
+    let (rendered, _) = render(&path, RenderPagesOptions::default());
+    assert!(rendered.is_err());
+}
+
+#[test]
 fn named_pages_are_the_only_ones_drawn_and_an_in_memory_render_writes_nothing() {
     let path = document("named", vec![paragraph("a"), json!({ "type": "pagebreak" }), paragraph("b"), json!({ "type": "pagebreak" }), paragraph("c")]);
     let (rendered, note) = render(&path, RenderPagesOptions { pages: Some(vec![3.0, 1.0]), write_images: false, ..RenderPagesOptions::default() });

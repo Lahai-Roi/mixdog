@@ -254,6 +254,18 @@ pub fn recover_after_restart(rows: &[serde_json::Value]) -> Result<Vec<Recovered
     Ok(out)
 }
 
+/// `recordToolResult` keeps of an early notice its role, content, call id and kind (an error flag stands for the kind it
+/// lacks), nothing more (`turn-interruption.mjs:291`); here also the background task a call names, handed on or told ended,
+/// and the tool definitions it loaded.
+pub fn kept_result(call_id: &str, early: &AgentMessage) -> AgentMessage {
+    let kind = early.tool_kind.or(early.message.is_error.then_some(ToolKind::Error));
+    let mut kept = AgentMessage::tool_result(call_id, early.message.content.clone(), kind.unwrap_or(ToolKind::Normal));
+    kept.tool_kind = kind;
+    kept.tool_meta.clone_from(&early.tool_meta);
+    kept.message.native_tool_search.clone_from(&early.message.native_tool_search);
+    kept
+}
+
 fn append_observed_output(
     messages: &mut Vec<AgentMessage>,
     partial_assistant: &str,
@@ -280,13 +292,7 @@ fn append_observed_output(
             continue;
         }
         answered.push(id.to_owned());
-        // `recordToolResult` keeps of an early notice its role, content, call id and kind (an error flag stands for the kind it
-        // lacks), nothing more (`turn-interruption.mjs:291`); here also the background task a call handed on names.
-        let kind = result.tool_kind.or(result.message.is_error.then_some(ToolKind::Error));
-        let mut kept = AgentMessage::tool_result(id, result.message.content.clone(), kind.unwrap_or(ToolKind::Normal));
-        kept.tool_kind = kind;
-        kept.tool_meta.clone_from(&result.tool_meta);
-        messages.push(kept);
+        messages.push(kept_result(id, result));
     }
     let all_calls: Vec<String> = messages.iter().flat_map(AgentMessage::assistant_call_ids).collect();
     for id in all_calls {

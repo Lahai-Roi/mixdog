@@ -33,7 +33,7 @@ fn nums(a: &[V], count: usize) -> Result<Vec<f64>, E> {
     (0..count).map(|i| numeric(&arg(a, i))).collect()
 }
 /// A range's cells in order, `Some` for a number and `None` for text, a logical or a blank (Excel ignores those,
-/// pairing them out in the paired T.TEST); an error cell is the result, the first in reading order.
+/// pairing them out in PROB and the paired T.TEST); an error cell is the result, the first in reading order.
 fn cells(v: &V) -> Result<Vec<Option<f64>>, E> {
     flatten(std::slice::from_ref(v))
         .into_iter()
@@ -71,7 +71,7 @@ macro_rules! flag {
     };
 }
 /// The numbers of an array or range. Excel's rule for the statistical functions that take ranges (Z.TEST, F.TEST,
-/// PROB, T.TEST, CHISQ.TEST): text, logicals and blanks in a range are ignored, but an error value in a range is the
+/// T.TEST, CHISQ.TEST): text, logicals and blanks in a range are ignored, but an error value in a range is the
 /// result of the function (the first one, scanning the first range before the second).
 fn numbers_only(v: &V) -> Result<Vec<f64>, E> {
     let mut out = Vec::new();
@@ -827,11 +827,14 @@ fn prob(a: &[V]) -> Result<V, Failure> {
     if matches!(a.get(2), None | Some(V::Undefined)) {
         return error(E::Value);
     }
-    let x = numbers!(&arg(a, 0));
-    let p = numbers!(&arg(a, 1));
+    let raw_x = parsed!(cells(&arg(a, 0)));
+    let raw_p = parsed!(cells(&arg(a, 1)));
     let lo = parsed!(numeric(&arg(a, 2)));
     let hi = parsed!(numeric(&default(a, 3, arg(a, 2))));
-    if x.len() != p.len() || x.is_empty() {
+    // A value whose probability is missing is a point too few: the next probability is not its own.
+    let unpaired = raw_x.len() != raw_p.len() || raw_x.iter().zip(&raw_p).any(|(x, p)| x.is_some() != p.is_some());
+    let (x, p): (Vec<f64>, Vec<f64>) = (raw_x.into_iter().flatten().collect(), raw_p.into_iter().flatten().collect());
+    if unpaired || x.is_empty() {
         return error(E::Na);
     }
     // Every probability is in (0, 1] and they sum to 1 (within floating-point rounding).

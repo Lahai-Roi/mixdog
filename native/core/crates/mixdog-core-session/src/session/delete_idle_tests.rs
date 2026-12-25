@@ -205,6 +205,30 @@ async fn a_subscriber_attaching_after_the_judgment_refuses_the_retention_delete_
     assert!(matches!(user, Reply::Value(Value::Bool(true))), "the user's delete stands: {user:?}");
 }
 
+/// Memory forgets a conversation for the user's own delete, and hears of it before anything of the session goes, so a crash in
+/// between leaves a record of it. An automatic delete tells it nothing: what goes by age stays remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_users_delete_has_memory_forget_the_conversation() {
+    let world = world().await;
+    world.flags(true, false).await;
+    let id = world.handle.id.as_str().to_owned();
+    let used = world.directory.session_meta(&world.handle.id).await.expect("meta").expect("listed").last_used_at;
+    assert_eq!(world.ask(&id, json!({ "lastUsedAt": used })).await, json!({ "deleted": true }));
+    assert!(lock(&world.rig.deletes.10).is_empty(), "an automatic delete is no order to forget");
+
+    let own = start_thread(&world.directory).await;
+    let id = own.id.as_str().to_owned();
+    let before = lock(&world.rig.deletes.0).len();
+    let user = own.request(request("thread/delete", json!({ "threadId": id, "opId": "op-user" }), "op-user")).await.expect("delete");
+    assert!(matches!(user, Reply::Value(Value::Bool(true))), "{user:?}");
+    let told = lock(&world.rig.deletes.10).clone();
+    assert_eq!(told.last(), Some(&format!("ended:{id}:true")), "{told:?}");
+    assert_eq!(told.len(), 2, "{told:?}");
+    let taken = lock(&world.rig.deletes.0)[before..].iter().position(|step| step.contains(&id)).map(|at| before + at);
+    let asked_at = told[0].strip_prefix(&format!("asked:{id}:")).and_then(|steps| steps.parse::<usize>().ok()).expect("asked first");
+    assert!(taken.is_some_and(|first| asked_at <= first), "asked at {asked_at}, first step at {taken:?}");
+}
+
 /// The user restores the session while the retention's delete waits between its archive judgment and its admission (no
 /// activity moved, nobody attached): the delete is refused against the entry it judged, and the restored session stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -226,6 +250,185 @@ async fn a_restore_after_the_judgment_refuses_the_retention_delete() {
     assert_eq!(reply, json!({ "deleted": false, "reason": "changed" }));
     assert!(world.directory.is_open(&world.handle.id), "the session stays");
     assert!(!world.rig.archive.resolve(&id, world.handle.cell.header.load().get("archivedAt")).archived(), "restored");
+}
+
+/// "Delete all archived" (`ifArchived`) names a session restored since the user was asked: it stays, and one still archived goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_archived_sessions_keeps_one_restored_meanwhile() {
+    let world = world().await;
+    world.flags(true, false).await;
+    let id = world.handle.id.as_str().to_owned();
+    let restore = |mark| {
+        let header = world.handle.cell.header.load_full();
+        let (directory, id) = (&world.directory, id.clone());
+        async move { directory.mark_archived(&id, &header, mark).await }
+    };
+    assert!(restore(super::archive_trees::Mark::Restore).await.expect("restored"));
+    let bulk = || world.handle.request(request("thread/delete", json!({ "threadId": id, "opId": "op-bulk", "ifArchived": true }), "op-bulk"));
+    let Reply::Value(refused) = bulk().await.expect("answered") else { panic!("a value") };
+    assert_eq!(refused, json!({ "deleted": false, "reason": "not-archived" }));
+    assert!(world.directory.is_open(&world.handle.id), "the restored session stays");
+    assert!(lock(&world.rig.deletes.0).is_empty(), "nothing deleted");
+
+    assert!(restore(super::archive_trees::Mark::Archive(Box::new(|| 1_793_306_580_000.0))).await.expect("archived"));
+    let again = request("thread/delete", json!({ "threadId": id, "opId": "op-bulk-2", "ifArchived": true }), "op-bulk-2");
+    let deleted = world.handle.request(again).await.expect("deleted");
+    assert!(matches!(deleted, Reply::Value(Value::Bool(true))), "{deleted:?}");
+}
+
+/// A restore that arrives once the bulk delete judged the session archived fails whole: the session is not both restored and deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_during_a_delete_of_archived_sessions_fails() {
+    let world = world().await;
+    world.flags(true, false).await;
+    let id = world.handle.id.as_str().to_owned();
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (go, go_rx) = tokio::sync::oneshot::channel();
+    super::delete::JUDGED_HOLDS.lock().unwrap().push((id.clone(), arrived_tx, go_rx));
+    let restore = async {
+        arrived.await.expect("the delete judged");
+        let header = world.handle.cell.header.load_full();
+        assert!(world.directory.mark_archived(&id, &header, super::archive_trees::Mark::Restore).await.is_err(), "it is being deleted");
+        go.send(()).expect("the delete waits");
+    };
+    let both = async { tokio::join!(world.bulk(&id), restore) };
+    let (deleted, ()) = tokio::time::timeout(JUDGED_WITHIN, both).await.expect("the delete judges the archive state");
+    assert_eq!(deleted, json!(true));
+}
+
+/// How long a bulk delete may take to reach its archive judgment: one that never judges fails its test instead of hanging it.
+const JUDGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl World {
+    /// `thread/delete {threadId: target, ifArchived: true}`, one of "Delete all archived".
+    async fn bulk(&self, target: &str) -> Value {
+        let bulk = request("thread/delete", json!({ "threadId": target, "opId": "op-bulk", "ifArchived": true }), "op-bulk");
+        match self.handle.request(bulk).await.expect("delete") {
+            Reply::Value(value) => value,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// "Delete all archived" keeps a conversation at work, whichever work it is, and does not stop it; the user's delete of that
+/// one conversation still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_archived_sessions_keeps_one_at_work() {
+    let busy = json!({ "deleted": false, "reason": "busy" });
+    let world = world().await;
+    world.flags(true, false).await;
+    let id = world.handle.id.as_str().to_owned();
+    world.rig.work.0.store(true, SeqCst);
+    assert_eq!(world.bulk(&id).await, busy, "background work");
+    world.rig.work.0.store(false, SeqCst);
+
+    world.run_turn().await;
+    let reply = world.handle.request(request("thread/delete", json!({ "threadId": id, "opId": "op-turn", "ifArchived": true }), "op-turn")).await;
+    assert!(matches!(&reply, Ok(Reply::Value(value)) if *value == busy), "{reply:?}");
+    let run = world.handle.cell.run.load_full().expect("the turn runs on");
+    assert!(!run.cancel.is_aborted(), "nor was it stopped");
+    assert!(lock(&world.rig.deletes.0).is_empty(), "nothing deleted");
+    assert!(world.handle.cell.header.load().get("detachedReason").is_none(), "nor stamped");
+
+    let user = world.handle.request(request("thread/delete", json!({ "threadId": id, "opId": "op-user" }), "op-user"));
+    let (user, ()) = tokio::join!(user, async { world.release.notify_one() });
+    assert!(matches!(user, Ok(Reply::Value(Value::Bool(true)))), "{user:?}");
+}
+
+/// A turn that starts once the bulk delete judged the conversation idle and archived: the close meets it, and it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_starting_during_a_delete_of_archived_sessions_keeps_the_session() {
+    let world = world().await;
+    world.flags(true, false).await;
+    let id = world.handle.id.as_str().to_owned();
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (go, go_rx) = tokio::sync::oneshot::channel();
+    super::delete::JUDGED_HOLDS.lock().unwrap().push((id.clone(), arrived_tx, go_rx));
+    let wake = async {
+        arrived.await.expect("the delete judged");
+        world.wake().await;
+        go.send(()).expect("the delete waits");
+    };
+    let both = async { tokio::join!(world.bulk(&id), wake) };
+    let (reply, ()) = tokio::time::timeout(JUDGED_WITHIN, both).await.expect("the delete judges the archive state");
+    assert_eq!(reply, json!({ "deleted": false, "reason": "busy" }));
+    assert!(world.directory.is_open(&world.handle.id), "the session stays");
+    assert!(lock(&world.rig.deletes.0).is_empty(), "nothing deleted");
+    world.release.notify_one();
+}
+
+/// The archived chat of a deleted bot whose definition is back (its restore has not reached the chat yet) is kept and reported as
+/// restored, by "Delete all archived" and by the delete of that one chat; once the bot is gone for good, its chat goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_archived_sessions_keeps_the_chat_of_a_bot_being_restored() {
+    let world = world().await;
+    let id = mixdog_core_base::rooms::ids::agent_home_session_id("probe").expect("a home session id");
+    let mut header = serde_json::Map::new();
+    header.insert("cwd".into(), json!("/ws"));
+    header.insert("archivedAt".into(), json!(1_793_306_570_000_i64));
+    header.insert("retiredAt".into(), json!(1_793_306_570_000_i64));
+    let thread = mixdog_core_api::ids::ThreadId::from(id.clone());
+    world.directory.create_with_id(thread.clone(), header, json!({})).await.expect("home chat");
+    let chat = world.directory.handle(&thread).expect("loaded");
+    let delete = |op: &'static str, only: &'static str| chat.request(request("thread/delete", json!({ "threadId": id, "opId": op, only: true }), op));
+    let restored =
+        |reply: &Result<Reply, CoreError>| matches!(reply, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_BOT_RESTORED");
+
+    *lock(&world.rig.deletes.11) = super::delete::RetiredAgent::Live;
+    let kept = delete("op-live", "ifArchived").await;
+    assert!(restored(&kept), "{kept:?}");
+    let one = delete("op-live-one", "ifRetired").await;
+    assert!(restored(&one), "{one:?}");
+    let plain = chat.request(request("thread/delete", json!({ "threadId": id, "opId": "op-live-plain" }), "op-live-plain")).await;
+    assert!(restored(&plain), "a page that sends no condition: {plain:?}");
+    assert!(world.directory.is_open(&thread), "the chat stays");
+    assert_eq!(*lock(&world.rig.deletes.0), ["purgeAgentDefinition:probe"; 3], "nothing of it is deleted");
+    let held = chat.cell.header.load_full();
+    assert!(world.directory.mark_archived(&id, &held, super::archive_trees::Mark::Restore).await.expect("restored"), "the restore is not in its way");
+    assert!(world.directory.mark_archived(&id, &held, super::archive_trees::Mark::Archive(Box::new(|| 1_793_306_580_000.0))).await.expect("archived"));
+
+    *lock(&world.rig.deletes.11) = super::delete::RetiredAgent::Gone;
+    let gone = delete("op-gone", "ifArchived").await;
+    assert!(matches!(gone, Ok(Reply::Value(Value::Bool(true)))), "{gone:?}");
+}
+
+/// The user agreed to delete a deleted bot for good (`ifRetired`), and its restore was complete before the delete arrived: the chat
+/// carries no mark any more and stays. While the bot is deleted, its chat goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_deleted_bots_chat_keeps_the_chat_of_a_restored_bot() {
+    let world = world().await;
+    for (agent, retired) in [("restored", false), ("probe", true)] {
+        let id = mixdog_core_base::rooms::ids::agent_home_session_id(agent).expect("a home session id");
+        let mut header = serde_json::Map::new();
+        header.insert("cwd".into(), json!("/ws"));
+        if retired {
+            header.insert("retiredAt".into(), json!(1_793_306_570_000_i64));
+        }
+        let thread = mixdog_core_api::ids::ThreadId::from(id.clone());
+        world.directory.create_with_id(thread.clone(), header, json!({})).await.expect("home chat");
+        let chat = world.directory.handle(&thread).expect("loaded");
+        let reply = chat.request(request("thread/delete", json!({ "threadId": id, "opId": "op-one", "ifRetired": true }), "op-one")).await;
+        if retired {
+            assert!(matches!(reply, Ok(Reply::Value(Value::Bool(true)))), "{reply:?}");
+        } else {
+            assert!(matches!(&reply, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_BOT_RESTORED"), "{reply:?}");
+            assert!(world.directory.is_open(&thread), "the chat stays");
+            assert!(lock(&world.rig.deletes.0).is_empty(), "nothing deleted");
+        }
+    }
+}
+
+/// A conversation the catalog lists whose stored header cannot be read was not deleted: the delete says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_whose_header_read_fails_is_no_success() {
+    let world = world().await;
+    let unread = request("thread/delete", json!({ "threadId": "sess_unreadable", "opId": "op-unread" }), "op-unread");
+    let reply = ThreadDirectory::request(&world.directory, unread).await;
+    assert!(matches!(&reply, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED"), "{reply:?}");
+    world.rig.store.listed.store(false, SeqCst);
+    let gone = request("thread/delete", json!({ "threadId": "sess_unreadable", "opId": "op-gone" }), "op-gone");
+    let reply = ThreadDirectory::request(&world.directory, gone).await;
+    assert!(matches!(reply, Ok(Reply::Value(Value::Bool(false)))), "{reply:?}");
 }
 
 /// A deleted bot's archived home chat deleted again takes the bot's definition for good (`deleteSessionLocked`); a home chat of a
@@ -554,7 +757,7 @@ async fn a_guarded_close_meeting_a_wake_at_its_start_or_run_is_refused_as_busy()
         let (marked, _) = tokio::sync::oneshot::channel();
         let guard = DeleteGuard { activity, cancel: mixdog_rt::CancellationToken::new(), peers: Vec::new(), opens: 0, unused: None };
         let abort = mixdog_agent::cancel::Abort::close_session(&id, super::delete::AUTO_DELETE_REASON);
-        let delete = Ctl::Delete { abort, idle: true, guard: Some(guard), closed, mark, marked };
+        let delete = Ctl::Delete { abort, spare: super::control::Spare::WorkAndFavorites, guard: Some(guard), closed, mark, marked };
         assert!(ctl.try_send(delete).is_ok(), "the control lane takes the close");
         let _ = refusals_tx.send((fence, refused));
     };

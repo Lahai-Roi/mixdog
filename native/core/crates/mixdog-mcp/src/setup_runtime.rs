@@ -57,9 +57,12 @@ fn as_caller_params(mut params: Value) -> Value {
     params
 }
 
+/// The internal caller of the setup tool's calls.
+pub(crate) const SETUP: &str = "setup";
+
 /// One call of `service` as the setup tool makes it (an internal caller); also the status readers' way in.
 pub async fn call(service: &dyn DomainService, method: &'static str, params: Value) -> Result<Value, String> {
-    let request = CoreRequest { method: Method(method), params, op: None, ctx: CallContext::internal("setup") };
+    let request = CoreRequest { method: Method(method), params, op: None, ctx: CallContext::internal(SETUP) };
     match service.call(request).await.map_err(message_of)? {
         Reply::Value(value) => Ok(value),
         _ => Err(format!("{method} did not answer a value")),

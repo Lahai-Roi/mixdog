@@ -19,6 +19,7 @@ window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventL
 const { createRoot } = await import('react-dom/client');
 const { SettingsBundleGroup } = await import('./settings-bundle-panel.tsx');
 const { BUNDLE_FILE_MAX_BYTES, CLIENT_BACKUP_KEY, CLIENT_VALUE_MAX_BYTES } = await import('./settings-bundle-contract.ts');
+const { sizedCall } = await import('../core-direct/sized-call.ts');
 const BUNDLE = {
   format: 'freedog-settings-bundle',
   schemaVersion: 1,
@@ -31,6 +32,10 @@ const BUNDLE = {
     client: { storage: { 'mixdog.desktop.chat-text-size.v1': 'small', 'mixdog.remote-token': 'stolen' } },
   },
 };
+
+// The core gets the bundle as text, without the section that is this device's own.
+const { client: _client, ...CORE_SECTIONS } = BUNDLE.sections;
+const CORE_BUNDLE_TEXT = JSON.stringify({ ...BUNDLE, sections: CORE_SECTIONS });
 
 const PREVIEW = {
   preview: {
@@ -125,7 +130,7 @@ test('the preview lists every section; PC-only parts cannot be picked and change
 
   assert.deepEqual(calls[0], {
     capability: 'saveInstructionFile',
-    input: { group: 'settings', id: 'bundle', bundle: BUNDLE, dryRun: true },
+    input: { group: 'settings', id: 'bundle', bundle: CORE_BUNDLE_TEXT, dryRun: true },
     key: 'settings-bundle-preview',
     refresh: false,
     silent: true,
@@ -210,7 +215,7 @@ test('confirming applies the picked core sections with the preview revision, the
   assert.deepEqual(apply.input, {
     group: 'settings',
     id: 'bundle',
-    bundle: BUNDLE,
+    bundle: CORE_BUNDLE_TEXT,
     dryRun: false,
     sections: ['routes'],
     expectedRevision: 'rev-1',
@@ -343,6 +348,45 @@ test('an older core without the bundle says so instead of failing silently', asy
   await pick(JSON.stringify(BUNDLE));
   assert.match(host.querySelector('[role="alert"]').textContent, /cannot import settings yet/);
   await unmount();
+});
+
+test('a core from before the bundle came as text says that Freedog on the PC must be updated', async () => {
+  const { directError } = await import('../core-direct/errors.ts');
+  const { phoneCallError } = await import('../remote-protocol-scm.ts');
+  const rpc = (data) =>
+    Object.assign(new Error('refused'), { detail: { kind: 'rpc', code: -32000, message: 'refused', data } });
+  const older = {
+    small: rpc({
+      reason: 'domainError',
+      domain: 'instructions',
+      code: 'SETTINGS_BUNDLE_REFUSED',
+      message: 'SETTINGS_BUNDLE_REFUSED: the bundle must be an object',
+    }),
+    large: rpc({ reason: 'invalidParams', path: '/input/bundle', expected: 'a string' }),
+  };
+  const other = rpc({
+    reason: 'domainError',
+    domain: 'instructions',
+    code: 'SETTINGS_BUNDLE_REFUSED',
+    message: 'SETTINGS_BUNDLE_REFUSED: section routes cannot be imported',
+  });
+  for (const shown of [directError, phoneCallError]) {
+    for (const [failure, expected] of [
+      [older.small, /Update Freedog on the PC/],
+      [older.large, /Update Freedog on the PC/],
+      [other, /Could not preview the import: .*section routes cannot be imported/],
+    ]) {
+      const run = fixtureRun([], {
+        saveInstructionFile: () => {
+          throw shown(failure);
+        },
+      });
+      const { host, pick, unmount } = await mount({ run });
+      await pick(JSON.stringify(BUNDLE));
+      assert.match(host.querySelector('[role="alert"]').textContent, expected);
+      await unmount();
+    }
+  }
 });
 
 test('files larger than 8 MiB are rejected before reading or parsing', async () => {
@@ -702,5 +746,40 @@ test('final outcome retains previously committed core sections across a client-o
   assert.match(outcomeText, /Models, roles and fallbacks/);
   assert.match(outcomeText, /Display preferences/);
   assert.match(outcomeText, /C:\/data\/archive\/core-done/);
+  await unmount();
+});
+
+test('a backup larger than one request frame reaches the core whole, as an uploaded blob', async () => {
+  const files = Object.fromEntries(
+    Array.from({ length: 5 }, (_, index) => [`workflows/flow-${index}/WORKFLOW.md`, `${index}한글"\\\n`.repeat(12_000)])
+  );
+  const bundle = { ...BUNDLE, sections: { ...BUNDLE.sections, workflow: { files } } };
+  const received = [];
+  const blobs = new Map();
+  const client = {
+    server: { limits: { maxInboundFrameBytes: 256 * 1024, maxUploadInFlightBytes: 32 * 1024 * 1024 } },
+    putBlob: async (bytes) => {
+      const digest = `sha256:${String(blobs.size).padStart(64, '0')}`;
+      blobs.set(digest, new TextDecoder().decode(bytes));
+      return { blob: { digest } };
+    },
+    call: async (method, params) => {
+      assert.equal(method, 'instructions/saveInstructionFile');
+      assert.ok(JSON.stringify(params).length < 256 * 1024);
+      assert.equal(params.input.bundle.as, 'text');
+      received.push(JSON.parse(blobs.get(params.input.bundle.$blobRef)));
+      return params.input.dryRun ? PREVIEW : { applied: params.input.sections, revision: 'rev-2' };
+    },
+  };
+  const run = fixtureRun([], {
+    saveInstructionFile: (input) => sizedCall(client, 'instructions/saveInstructionFile', { input }),
+  });
+  const { host, pick, click, confirmLast, unmount } = await mount({ run });
+  await pick(JSON.stringify(bundle));
+  assert.equal(host.querySelector('[role="alert"]'), null);
+  await click(button(host, 'Import selected'));
+  await confirmLast();
+  assert.equal(received.length, 2, 'previewed, then applied');
+  for (const core of received) assert.deepEqual(core.sections.workflow, { files });
   await unmount();
 });

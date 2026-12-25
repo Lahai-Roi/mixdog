@@ -1704,6 +1704,15 @@ div.diff-tailwindcss-wrapper .diff-line {
   color: var(--mx-text);
   font-weight: var(--mx-weight-medium);
 }
+.turn-changes-origin {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  white-space: nowrap;
+}
 .turn-changes-file-main .diff-stats {
   flex: none;
   margin-left: auto;

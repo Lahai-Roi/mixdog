@@ -46,7 +46,8 @@ export interface DesktopRetainedWorktree {
   path: string;
   baseCommit: string | null;
   state: DesktopWorktreeEntryState;
-  /** Creation notes: `submodules`, `include-missing:<path>`, `include-exists:<path>`, … */
+  /** Creation notes: `submodules`, `include-missing:<path>`, `include-exists:<path>`, …; `carried-changes`: uncommitted
+   *  changes of the project folder are here and the session never followed them. */
   warnings?: string[];
 }
 
@@ -119,6 +120,9 @@ export interface DesktopMergeWorkspaceInput {
 export interface DesktopRemoveWorktreeInput {
   /** Delete despite uncommitted or unmerged work (after explicit confirmation). */
   force?: boolean;
+  /** The `found` of the refusal the person answered: deletes what was there then, and refuses again if anything has
+   *  changed since. It decides alone; `force` beside it is not read. */
+  confirmedFound?: string;
   expectedRevision?: number;
 }
 
@@ -310,6 +314,8 @@ export interface DesktopManagedWorktreeRow extends DesktopRetainedWorktree {
 export interface DesktopDeleteWorktreeInput {
   entryId: string;
   force?: boolean;
+  /** As in DesktopRemoveWorktreeInput. */
+  confirmedFound?: string;
 }
 
 /** Session capabilities of the feature. Arguments, in order:

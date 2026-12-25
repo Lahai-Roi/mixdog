@@ -20,6 +20,7 @@ use crate::session::Mode;
 use crate::session::SessionHandle;
 use crate::session::open::SessionCloser;
 use crate::session::registry::lock;
+use crate::session::working_copy::{holds_own_file, note_own_write};
 
 /// What the close of a finalize settled.
 pub struct Closing {
@@ -37,7 +38,12 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             let session = lock(handle);
             return Ok(json!({ "ok": true, "session": session.id, "saved": true, "skipped": true, "path": session.target }));
         }
-        save_session(self.host(), handle).await
+        let own_file = holds_own_file(self.design().lane, handle);
+        let saved = save_session(self.host(), handle).await?;
+        if own_file {
+            note_own_write(self.design().lane, handle);
+        }
+        Ok(saved)
     }
 
     /// `validateForFinalize(session, args)`.

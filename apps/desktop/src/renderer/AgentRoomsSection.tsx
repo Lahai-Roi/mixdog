@@ -8,7 +8,8 @@ import {
   ROOM_MIN_MEMBERS,
 } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { DesktopSessionSummary } from '../shared/contract';
-import { agentChatTimeLabel } from './agent-chat-summary';
+import { agentChatTimeLabel, nextLocalMidnight } from './agent-chat-summary';
+import { useClockForNext } from './use-clock';
 import { RoomAvatar, RoomMemberFace, type RoomMemberLabel, useRoomContacts } from './agent-room-parts';
 import { type AgentRoomRowModel, agentRoomRows, roomRowLabel } from './agent-rooms-model';
 import { showDesktopToast } from './desktop-toasts';
@@ -24,12 +25,14 @@ type OpenSession = (sessionId: string, title: string, ownerSessionId: string) =>
 
 function RoomRow({
   row,
+  timeLabel,
   members,
   selected,
   onOpen,
   onOpenMenu,
 }: {
   row: AgentRoomRowModel;
+  timeLabel: string;
   members: RoomMemberLabel[];
   selected: boolean;
   onOpen(): void;
@@ -86,7 +89,7 @@ function RoomRow({
               data-has-status={indicator ? 'true' : undefined}
               data-unread={row.unread ? 'true' : undefined}
             >
-              {row.at > 0 && <time className="agent-chat-time">{agentChatTimeLabel(row.at)}</time>}
+              {timeLabel && <time className="agent-chat-time">{timeLabel}</time>}
               {indicator?.kind === 'running' && (
                 <span className="agent-chat-status" data-kind="running">
                   <ProgressSpinner size={14} aria-hidden="true" />
@@ -142,6 +145,10 @@ export function AgentRoomsSection({
   onOpenSession?: OpenSession;
 }) {
   const [menu, setMenu] = useState<ScmContextMenuState | null>(null);
+  const dayNow = useClockForNext(
+    rows.some((row) => row.at > 0),
+    nextLocalMidnight
+  );
   if (!rows.length) return null;
   return (
     <>
@@ -151,6 +158,7 @@ export function AgentRoomsSection({
           <RoomRow
             key={row.sessionId}
             row={row}
+            timeLabel={row.at > 0 ? agentChatTimeLabel(row.at, dayNow) : ''}
             members={row.room.members.map(label)}
             selected={row.sessionId === selectedSessionId}
             onOpen={() => onOpenSession?.(row.sessionId, row.name, row.sessionId)}

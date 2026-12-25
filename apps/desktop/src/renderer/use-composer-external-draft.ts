@@ -9,18 +9,19 @@ import {
 import type { ComposerAttachment } from './composer-support';
 import { subscribeComposerText, takeComposerText } from './composer-text-inbox';
 import { useSurfaceActive } from './surface-activity';
-import { leavePromptHistory, type PromptHistoryNavigation } from './use-composer-history';
+import { type PromptHistoryNavigation, resumeWalkedDraft } from './use-composer-history';
 import { useComposerShareIntake } from './use-composer-share-intake';
 
 /** Text that reaches the draft from outside the textarea: a shared link/note
  *  (share sheet) and text sent to the composer. Both APPEND to what the
- *  user already typed, and keep draftRef in step with the state write. */
+ *  user already typed (in a history walk, the draft waiting behind it), and
+ *  keep draftRef in step with the state write. */
 export function useComposerExternalDraft({
   draftRef,
   setDraft,
   textarea,
   historyNavigation,
-  attachmentsRef,
+  replaceAttachments,
   attachFiles,
   shareActive,
 }: {
@@ -28,14 +29,19 @@ export function useComposerExternalDraft({
   setDraft: Dispatch<SetStateAction<string>>;
   textarea: RefObject<HTMLTextAreaElement | null>;
   historyNavigation: MutableRefObject<PromptHistoryNavigation>;
-  attachmentsRef: RefObject<ComposerAttachment[]>;
+  replaceAttachments(attachments: ComposerAttachment[]): void;
   attachFiles: Parameters<typeof useComposerShareIntake>[0]['attachFiles'];
   shareActive: boolean;
 }) {
+  const resumeDraft = useCallback(
+    () => resumeWalkedDraft({ navigation: historyNavigation, draftRef, setDraft, replaceAttachments }),
+    [historyNavigation, draftRef, setDraft, replaceAttachments]
+  );
   // A shared link or note arrives as text: it JOINS the draft instead of
   // replacing whatever the user already typed.
   const appendSharedText = useCallback(
     (text: string) => {
+      resumeDraft();
       setDraft((current) => {
         const next = current.trim() ? `${current.replace(/\s+$/, '')}\n${text}` : text;
         draftRef.current = next;
@@ -45,9 +51,16 @@ export function useComposerExternalDraft({
         textarea.current?.focus();
       }, 0);
     },
-    [draftRef, setDraft, textarea]
+    [draftRef, resumeDraft, setDraft, textarea]
   );
-  useComposerShareIntake({ active: shareActive, attachFiles, appendText: appendSharedText });
+  const attachSharedFiles = useCallback(
+    (files: File[]) => {
+      resumeDraft();
+      return attachFiles(files);
+    },
+    [attachFiles, resumeDraft]
+  );
+  useComposerShareIntake({ active: shareActive, attachFiles: attachSharedFiles, appendText: appendSharedText });
   const surfaceActive = useSurfaceActive();
   const takesText = shareActive && surfaceActive;
   // biome-ignore lint/correctness/useExhaustiveDependencies: refs and setters are stable and read at take time
@@ -56,13 +69,13 @@ export function useComposerExternalDraft({
     const take = () => {
       const texts = takeComposerText();
       if (texts.length === 0) return;
+      resumeDraft();
       setDraft((current) => {
         let next = current;
         for (const text of texts) next = `${next}${next && !/\s$/.test(next) ? ' ' : ''}${text}`;
         draftRef.current = next;
         return next;
       });
-      leavePromptHistory(historyNavigation, attachmentsRef.current);
       window.setTimeout(() => textarea.current?.focus(), 0);
     };
     take();

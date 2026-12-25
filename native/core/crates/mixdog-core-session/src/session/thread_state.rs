@@ -287,6 +287,9 @@ impl ThreadState for SessionThreads {
     /// Answered once the change is durable and in the index, so every read after the answer — the Agents pool's worker
     /// rows among them — sees it (Node's write is the file every later listing reads).
     async fn patch_header(&self, thread: &ThreadId, set: Map<String, Value>, unset: Vec<String>) -> Result<(), PortError> {
+        if let Some(result) = self.directory.try_cold_patch_header(thread, &set, &unset).await {
+            return result.map_err(port_error);
+        }
         let (_, hold) = self.call_record(thread, "thread/header/patch", json!({ "threadId": thread, "set": set, "unset": unset })).await?;
         let indexed = self.directory.deps().store.indexed(thread).await.map_err(port_error);
         hold.finish(&self.directory).await;

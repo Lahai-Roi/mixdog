@@ -329,9 +329,9 @@ fn a_user_preset_over_freedog_accumulates_disabled_ids_and_validates_them() {
     assert_eq!(enabled_ids(&loaded), ["shared/10-boundaries", "lead/LEAD"]);
     assert!(loaded.disabled.contains("shared/25-plan") && loaded.disabled.contains("shared/00-core"));
     user(&mut mem, "lite", json!({ "schemaVersion": 1, "id": "lite", "label": "Lite", "base": "freedog", "rules": { "disabled": ["shared/99-none"] } }));
-    let failure = load(&mem, &layout(&roots), "lite").unwrap_err();
-    assert_eq!(failure.problem, "invalid");
-    assert!(failure.diagnostics.join("\n").contains("names no block"), "{failure:?}");
+    let gone = load(&mem, &layout(&roots), "lite").expect("a disabled rule an update took away leaves the preset usable");
+    assert_eq!(gone.unknown_disabled, ["shared/99-none"]);
+    assert_eq!(enabled_ids(&gone), ["shared/00-core", "shared/10-boundaries", "lead/LEAD"]);
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn legacy_disabled_ids_read_as_their_renamed_rules_in_memory_only() {
     mem.put(lkg_root(Path::new("/data")).join("mine").join(PRESET_FILE), &legacy.to_string());
     let loaded = load(&mem, &layout(&roots), "mine").expect("the last good copy");
     assert!(loaded.fallback.is_some() && loaded.block("shared/52-plan").expect("listed").disabled);
-    assert_eq!(normalize_disabled(BTreeSet::from(["shared/99-none".to_owned()]), &BTreeSet::new()), BTreeSet::from(["shared/99-none".to_owned()]), "an unknown id is left to be refused");
+    assert_eq!(normalize_disabled(BTreeSet::from(["shared/99-none".to_owned()]), &BTreeSet::new()), BTreeSet::from(["shared/99-none".to_owned()]), "an unknown id is kept");
 }
 
 #[test]
@@ -573,6 +573,17 @@ fn revisions_follow_their_inputs() {
     let freedog = load(&mem, &layout(&roots), FREEDOG).expect("freedog");
     assert_ne!(mixdog.content_revision, freedog.content_revision);
     assert_eq!(mixdog.mode_name(), "none");
+}
+
+#[test]
+fn content_revision_includes_applies_to() {
+    let mut mem = world();
+    let roots = roots();
+    user(&mut mem, "a", json!({ "schemaVersion": 1, "id": "a", "label": "A", "base": "mixdog", "appliesTo": { "roles": ["lead"], "models": ["claude-opus-5-5"] } }));
+    user(&mut mem, "b", json!({ "schemaVersion": 1, "id": "b", "label": "B", "base": "mixdog", "appliesTo": { "roles": ["lead"], "models": ["gpt-6.3-astra"] } }));
+    let a = load(&mem, &layout(&roots), "a").expect("a");
+    let b = load(&mem, &layout(&roots), "b").expect("b");
+    assert_ne!(a.content_revision, b.content_revision);
 }
 
 /// The mode conflict names the base the user's preset declares, not the one under it.

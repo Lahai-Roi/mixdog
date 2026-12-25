@@ -39,6 +39,11 @@ impl<'x> Parser<'x> {
         Ok(())
     }
 
+    /// [`Lexer::overran`] of what was read so far.
+    pub(crate) fn overran(&self) -> bool {
+        self.lexer.overran
+    }
+
     fn shift(&mut self) -> Result<()> {
         self.buf1 = std::mem::replace(&mut self.buf2, Obj::Null);
         // After `ID` the bytes are image data, not tokens: nothing is read ahead.
@@ -112,6 +117,7 @@ impl<'x> Parser<'x> {
                         self.guard.tick()?;
                         let Obj::Name(key) = self.buf1.clone() else {
                             tracing::debug!("Malformed dictionary: key must be a name object");
+                            self.lexer.overran = true;
                             self.shift()?;
                             continue;
                         };

@@ -52,6 +52,9 @@ pub enum RpcError {
     /// The transport's failure in words, and the system error code of a failed socket ([`TransportError::os_code`]).
     #[error("transport error: {0}")]
     Transport(String, Option<&'static str>),
+    /// [`Transport`](Self::Transport) of a message the peer did not act on ([`TransportError::never_acted`]).
+    #[error("transport error: {0}")]
+    NotSent(String, Option<&'static str>),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -161,6 +164,7 @@ impl RpcClient {
         let cause = loop {
             match incoming.recv().await {
                 Some(Incoming::Message(message)) => self.handle(message),
+                Some(Incoming::Unanswered { id, reason }) => self.settle(&id, Err(RpcError::Transport(reason, None))),
                 Some(Incoming::Closed(cause)) => break cause,
                 None => {
                     break CloseCause { reason: "transport dropped".to_owned(), stderr_tail: String::new() };
@@ -230,9 +234,6 @@ impl RpcClient {
     }
 
     fn resolve(&self, id: &Value, message: &Value) {
-        let Some(id) = id.as_u64() else { return };
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        let Some(pending) = pending else { return };
         let outcome = match message.get("error") {
             Some(error) => Err(RpcError::Server {
                 code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
@@ -241,7 +242,16 @@ impl RpcClient {
             }),
             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
         };
-        let _ = pending.tx.send(outcome);
+        self.settle(id, outcome);
+    }
+
+    /// Ends the request `id` if it still waits.
+    fn settle(&self, id: &Value, outcome: Result<Value, RpcError>) {
+        let Some(id) = id.as_u64() else { return };
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if let Some(pending) = pending {
+            let _ = pending.tx.send(outcome);
+        }
     }
 
     fn enqueue(&self, message: Value, sent: Option<oneshot::Sender<Result<(), RpcError>>>) -> Result<(), RpcError> {
@@ -337,7 +347,7 @@ impl RpcClient {
                     result = &mut *rx => {
                         return result.unwrap_or_else(|_| Err(RpcError::Closed(String::new())));
                     }
-                    () = cancelled(options.cancel) => return Err(RpcError::Cancelled),
+                    () = cancelled(options.cancel) => return Err(RpcError::NotSent("call cancelled".to_owned(), None)),
                     () = &mut idle => return Err(RpcError::IdleTimeout),
                     () = &mut total => return Err(RpcError::TotalTimeout),
                 }
@@ -359,7 +369,8 @@ impl RpcClient {
                 result = &mut send, if !sent => {
                     sent = true;
                     if let Err(error) = result {
-                        return Err(RpcError::Transport(error.to_string(), error.os_code()));
+                        let (text, code) = (error.to_string(), error.os_code());
+                        return Err(if error.never_acted() { RpcError::NotSent(text, code) } else { RpcError::Transport(text, code) });
                     }
                 }
                 () = &mut total => return Err(RpcError::TotalTimeout),
@@ -443,6 +454,23 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::task::yield_now().await;
         assert!(wire.cancel_send_dropped.load(Ordering::SeqCst), "the send ended at its notice deadline");
+    }
+
+    /// The cancel notice of an earlier call is still being sent: the next call, stopped meanwhile, was not sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_stopped_while_it_waits_for_an_earlier_notice_was_not_sent() {
+        let _runtime = mixdog_rt::testing::tokens();
+        let wire = Unresponsive::new();
+        let (_incoming_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let client = RpcClient::start(wire.clone(), incoming);
+        client.notify("notifications/cancelled", json!({"requestId": 1})).unwrap();
+        wire.cancel_reached_wire.notified().await;
+        let cancel = CancellationToken::new();
+        let options = RequestOptions { cancel: Some(&cancel), ..RequestOptions::default() };
+        let mut call = std::pin::pin!(client.request("tools/call", json!({}), options));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(call.await, Err(RpcError::NotSent(..))));
     }
 
     #[tokio::test(start_paused = true)]

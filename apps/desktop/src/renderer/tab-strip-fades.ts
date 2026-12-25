@@ -2,9 +2,12 @@ import { useLayoutEffect, type RefObject, type WheelEvent } from 'react';
 
 /** A tab strip fades an edge only while tabs lie past it (tab-strip.css). */
 export function markTabStripFades(strip: HTMLElement): void {
-  const rest = strip.scrollWidth - strip.clientWidth - strip.scrollLeft;
-  strip.toggleAttribute('data-fade-start', strip.scrollLeft > 1);
-  strip.toggleAttribute('data-fade-end', rest > 1);
+  const scrollLeft = strip.scrollLeft;
+  const rest = strip.scrollWidth - strip.clientWidth - scrollLeft;
+  const start = scrollLeft > 1;
+  const end = rest > 1;
+  if (start !== strip.hasAttribute('data-fade-start')) strip.toggleAttribute('data-fade-start', start);
+  if (end !== strip.hasAttribute('data-fade-end')) strip.toggleAttribute('data-fade-end', end);
 }
 
 /** The vertical wheel drives the strip's horizontal run, as on the pane strip

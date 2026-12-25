@@ -18,9 +18,11 @@ use mixdog_core_api::CoreError;
 use mixdog_core_api::CoreRequest;
 use mixdog_core_api::DomainService;
 use mixdog_core_api::Reply;
+use mixdog_core_api::call::Caller;
 use mixdog_core_api::ids::ConnectionId;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::service::Admit;
+use mixdog_protocol::Origin;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -52,9 +54,14 @@ use crate::mcp_secrets::McpServerSecrets;
 use crate::mcp_secrets::Release;
 use crate::mcp_secrets::oauth_credential_of;
 use crate::mcp_server_input::TIMEOUT_FIELD_GROUPS;
+use crate::mcp_server_input::config_revision;
 use crate::mcp_server_input::merge_mcp_server_config;
 use crate::mcp_server_input::merged_server_input;
 use crate::mcp_server_input::normalize_mcp_server_input;
+use crate::mcp_server_input::refuse_cut_masks;
+use crate::mcp_server_input::refuse_outdated;
+use crate::mcp_server_input::with_hidden_values;
+use crate::mcp_server_input::with_stored_values;
 use crate::plugin_admin::clean;
 use crate::plugin_admin::truthy;
 use crate::plugin_servers::Catalog;
@@ -62,6 +69,7 @@ use crate::plugin_servers::with_adopted_copies;
 use crate::plugin_servers::with_pinned_collision_names;
 use crate::plugin_servers::with_plugin_server_intent;
 use crate::scopes::ExtensionScopes;
+use crate::setup_runtime::SETUP;
 
 const METHODS: &[&str] = &[
     "mcp/getMcpServerConfig",
@@ -348,7 +356,8 @@ impl McpService {
         Ok(decorate_mcp(&self.runtime.status().await, &self.scopes(), &cwd))
     }
 
-    async fn reconnect_mcp(&self, thread: Option<&str>, name: Option<&str>) -> Result<Value, Failure> {
+    /// `cut`: the user asked, so a server the conversations share is restarted although one of them has a call running on it.
+    async fn reconnect_mcp(&self, thread: Option<&str>, name: Option<&str>, cut: bool) -> Result<Value, Failure> {
         self.runtime.await_keychain_prewarm().await;
         self.runtime.reload_full_config().await;
         let scope = match thread {
@@ -361,10 +370,14 @@ impl McpService {
             let catalog = self.runtime.catalog().await;
             let server_name = account_target(&catalog.servers, &requested).map_or(requested, |t| t.server_name);
             if server_name.is_empty() {
-                return Ok::<Value, Failure>(self.host.reconnect_all_mcp_and_announce().await);
+                return Ok::<Value, Failure>(self.host.restart_mcp_and_announce(None, cut).await);
             }
             let config = self.runtime.server_config(&server_name).await?;
-            Ok(self.host.reconnect_mcp_and_announce(Some(&server_name), config.get("enabled").and_then(Value::as_bool).unwrap_or(true), &[]).await)
+            if config.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                Ok(self.host.restart_mcp_and_announce(Some(&server_name), cut).await)
+            } else {
+                Ok(self.host.reconnect_mcp_and_announce(Some(&server_name), false, &[]).await)
+            }
         })
         .await?;
         if let Some(thread) = thread
@@ -445,6 +458,7 @@ impl McpService {
 
     async fn add_server_now(&self, input: &Value, allocate_name: bool) -> Result<Value, Failure> {
         let cwd = self.host.current_cwd(None).await?;
+        let input = &with_stored_values(input, &json!({}))?;
         let (name, mut server_config) = normalize_mcp_server_input(input, &cwd, &self.home)?;
         // A catalog connector's server keeps its catalog id.
         let connector_id = clean(field(input, "connector"));
@@ -614,7 +628,8 @@ impl McpService {
         Ok(())
     }
 
-    async fn save_mcp_server(&self, input: &Value) -> Result<Value, Failure> {
+    /// `partial`: see [`merged_server_input`].
+    async fn save_mcp_server(&self, input: &Value, partial: bool) -> Result<Value, Failure> {
         let edits = self.edits.lock().await;
         let mut servers = self.user_servers().await;
         // A name of a multi-account connector's account edits that account.
@@ -622,10 +637,11 @@ impl McpService {
             let o = clean(field(input, "originalName"));
             if o.is_empty() { clean(field(input, "name")) } else { o }
         };
+        refuse_outdated(input, servers.get(&wanted), &wanted)?;
         if let Some(account_of) = account_target(&servers, &wanted)
             && !Self::edits_server_itself(&account_of, input)
         {
-            return self.save_connector_account(edits, servers, account_of, input).await;
+            return self.save_connector_account(edits, servers, account_of, input, partial).await;
         }
         // An explicit originalName must exist; a bare name edits a matching server and otherwise
         // creates a new one. Plugin servers are never edited, renamed or shadowed here.
@@ -647,7 +663,8 @@ impl McpService {
         };
         let existing = if original.is_empty() { json!({}) } else { servers[&original].clone() };
         let cwd = self.host.current_cwd(None).await?;
-        let (normalized_name, normalized_config) = normalize_mcp_server_input(&merged_server_input(input, &existing, &original), &cwd, &self.home)?;
+        let input = &with_stored_values(input, &existing)?;
+        let (normalized_name, normalized_config) = normalize_mcp_server_input(&merged_server_input(input, &existing, &original, partial), &cwd, &self.home)?;
         let name = if !original.is_empty() && clean(field(input, "name")) == original { original.clone() } else { normalized_name };
         if name != original
             && (servers.contains_key(&name) || plugin_server(&self.runtime.catalog().await, &name).is_some() || account_target(&servers, &name).is_some())
@@ -676,13 +693,15 @@ impl McpService {
         mut servers: Map<String, Value>,
         target: AccountTarget,
         input: &Value,
+        partial: bool,
     ) -> Result<Value, Failure> {
         let AccountTarget { server_name, cfg, account, account_cfg } = target;
+        let input = &with_stored_values(input, &account_cfg)?;
         let account_name = clean(field(&account, "name"));
         let cwd = self.host.current_cwd(None).await?;
         let mut patch = input.as_object().cloned().unwrap_or_default();
         patch.insert("name".to_owned(), json!(account_name));
-        let (_, config) = normalize_mcp_server_input(&merged_server_input(&Value::Object(patch), &account_cfg, &account_name), &cwd, &self.home)?;
+        let (_, config) = normalize_mcp_server_input(&merged_server_input(&Value::Object(patch), &account_cfg, &account_name, partial), &cwd, &self.home)?;
         let mut next = merge_mcp_server_config(&account_cfg, &config);
         next["connector"] = field(&cfg, "connector").clone();
         // Settings that are not the account's transport (timeouts) are the server's.
@@ -1110,7 +1129,8 @@ impl DomainService for McpService {
         // reads of the connected servers is that session's, as Node's calls read the calling runtime's.
         let thread = req.params.get("threadId").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|id| !id.is_empty()).map(str::to_owned);
         if req.method.as_str() == "mcp/reconnectMcp" {
-            let value = self.reconnect_mcp(thread.as_deref(), req.params.get("name").and_then(Value::as_str)).await;
+            let cut = req.ctx.caller != Caller::Internal(SETUP);
+            let value = self.reconnect_mcp(thread.as_deref(), req.params.get("name").and_then(Value::as_str), cut).await;
             return value.map(Reply::Value).map_err(domain_error);
         }
         let scope = self.runtime.scope_of_request(thread.as_deref()).await.map_err(domain_error)?;
@@ -1129,10 +1149,28 @@ impl McpService {
         let cancelled = || CoreError::Cancelled { by: "caller".into() };
         let value = match req.method.as_str() {
             "mcp/mcpStatus" => self.mcp_status(p).await,
-            "mcp/getMcpServerConfig" => self.runtime.server_config(&clean(field(p, "name"))).await,
+            // The editor on this computer shows and saves the environment and header values; a paired phone is not sent them.
+            "mcp/getMcpServerConfig" => self.runtime.server_config(&clean(field(p, "name"))).await.map(|mut answer| {
+                let revision = config_revision(field(&answer, "config"));
+                if req.ctx.origin == Origin::Relay
+                    && let Some(config) = answer.get_mut("config")
+                {
+                    *config = with_hidden_values(config);
+                }
+                answer["revision"] = json!(revision);
+                answer
+            }),
             "mcp/reconnectMcp" => unreachable!("handled before scope resolution in DomainService::call"),
             "mcp/addMcpServer" => self.add_mcp_server(field(p, "input"), &req.ctx.cancel).await.map_err(|_| cancelled())?,
-            "mcp/saveMcpServer" => self.save_mcp_server(field(p, "input")).await,
+            "mcp/saveMcpServer" => {
+                let input = field(p, "input");
+                // Only a paired phone is shown the mask; on this computer a dot is part of what was typed.
+                let whole = if req.ctx.origin == Origin::Relay { refuse_cut_masks(input) } else { Ok(()) };
+                match whole {
+                    Ok(()) => self.save_mcp_server(input, req.ctx.caller == Caller::Internal(SETUP)).await,
+                    Err(error) => Err(error),
+                }
+            }
             "mcp/removeMcpServer" => self.remove_mcp_server(&clean(field(p, "name"))).await,
             "mcp/setMcpServerEnabled" => self.set_mcp_server_enabled(&clean(field(p, "name")), field(p, "enabled")).await,
             "mcp/enablePluginMcp" => self.enable_plugin_mcp(field(p, "plugin")).await,

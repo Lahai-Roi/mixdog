@@ -102,7 +102,7 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
                 has = true;
                 for c in criterion.iter().skip(1) {
                     if !passes {
-                        passes = matches!(c, V::Undefined) || matches!(c,V::Text(s) if s=="*") || meets_criteria(value, &V::from_utf16(to_js_utf16(c)));
+                        passes = !is_defined(c) || matches!(c,V::Text(s) if s=="*") || meets_criteria(value, &V::from_utf16(to_js_utf16(c)));
                     }
                 }
             }
@@ -120,6 +120,7 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
         return Err(Failure::thrown(format!("Cannot read properties of undefined (reading '{}')", selected[0] - 1)));
     }
     let values: Vec<_> = selected.iter().map(|i| target.and_then(|v| column(v).get(*i)).cloned().unwrap_or(V::Undefined)).collect();
+    let filled: Vec<&V> = values.iter().filter(|v| is_defined(v)).collect();
     let result = match name {
         "DGET" => match values.len() {
             0 => V::Error(E::Value),
@@ -127,11 +128,11 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
             _ => V::Error(E::Num),
         },
         "DAVERAGE" => {
-            if values.is_empty() {
+            if filled.is_empty() {
                 V::Error(E::Div0)
             } else {
-                let total = values.iter().fold(V::Number(0.0), add);
-                V::Number(to_js_number(&total) / values.len() as f64)
+                let total = filled.iter().copied().fold(V::Number(0.0), add);
+                V::Number(to_js_number(&total) / filled.len() as f64)
             }
         }
         "DCOUNT" => V::Number(numbers(&values).len() as f64),
@@ -139,8 +140,8 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
             V::Number(flatten(&values).iter().filter(|v| !matches!(v, V::Null | V::Undefined) && !matches!(v,V::Text(s)if s.is_empty())).count() as f64)
         }
         "DMAX" | "DMIN" => {
-            let mut best = values.first().cloned().unwrap_or(V::Undefined);
-            for v in &values {
+            let mut best = filled.first().copied().or(values.first()).cloned().unwrap_or(V::Undefined);
+            for v in filled {
                 if if name == "DMAX" { less(&best, v) } else { less(v, &best) } {
                     best = v.clone()
                 }

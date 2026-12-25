@@ -36,12 +36,14 @@ static PAYMENT_EVIDENCE_SOURCE: LazyLock<String> = LazyLock::new(|| {
     let hosts = serde_json::to_string(&rules.payment_processor_frame_hosts).expect("host names are strings");
     let commit = serde_json::to_string(&rules.commit_control_label).expect("commit regex serializes");
     let card_pay = serde_json::to_string(&rules.card_page_pay_label).expect("card pay regex serializes");
+    let pay_button = serde_json::to_string(&rules.pay_button_label).expect("pay button regex serializes");
     let checkout_entry = serde_json::to_string(&rules.checkout_entry_label).expect("checkout entry regex serializes");
     PAYMENT_EVIDENCE_TEMPLATE
         .replace("__MIXDOG_ACCNAME__", ACCESSIBLE_NAME_SOURCE)
         .replace("__MIXDOG_HOSTS__", &hosts)
         .replace("__MIXDOG_COMMIT_LABEL__", &commit)
         .replace("__MIXDOG_CARD_PAGE_PAY_LABEL__", &card_pay)
+        .replace("__MIXDOG_PAY_BUTTON_LABEL__", &pay_button)
         .replace("__MIXDOG_CHECKOUT_ENTRY_LABEL__", &checkout_entry)
 });
 
@@ -675,6 +677,7 @@ mod tests {
         let commit_re = mixdog_js::JsRegex::new_static(&rules.commit_control_label, "i");
         let card_pay_re = mixdog_js::JsRegex::new_static(&rules.card_page_pay_label, "i");
         let checkout_entry_re = mixdog_js::JsRegex::new_static(&rules.checkout_entry_label, "i");
+        let pay_button_re = mixdog_js::JsRegex::new_static(&rules.pay_button_label, "i");
 
         // Verify the rendered page script embeds the exact shared rules and shared accessible-name helper.
         let expr = payment_evidence_expression(true);
@@ -684,6 +687,7 @@ mod tests {
         assert!(expr.contains(&serde_json::to_string(&rules.commit_control_label).unwrap()));
         assert!(expr.contains(&serde_json::to_string(&rules.card_page_pay_label).unwrap()));
         assert!(expr.contains(&serde_json::to_string(&rules.checkout_entry_label).unwrap()));
+        assert!(expr.contains(&serde_json::to_string(&rules.pay_button_label).unwrap()));
 
         // Evaluate the exact shared label corpus against the compiled rules from approval-rules.json.
         let raw = include_str!("../../../../../../apps/desktop/src/main/browser/fixtures/approval-classification.json");
@@ -700,7 +704,8 @@ mod tests {
             let page_card = entry.get("pageCard").and_then(Value::as_bool).unwrap_or(false) || same_form_card;
             let activatable = tag == "button" || commit_roles.contains(&role);
             let text = if activatable { mixdog_js::js_to_lowercase(mixdog_js::js_trim(label)) } else { String::new() };
-            let commit_label = !text.is_empty() && commit_re.is_match(&text);
+            let pays = matches!(role, "" | "button") && pay_button_re.is_match(&text);
+            let commit_label = !text.is_empty() && (commit_re.is_match(&text) || pays);
             let is_checkout_entry = !commit_label && !text.is_empty() && checkout_entry_re.is_match(&text);
             let pay_label = commit_label || (!text.is_empty() && !is_checkout_entry && card_pay_re.is_match(&text));
             let payment = commit_label || (pay_label && page_card);

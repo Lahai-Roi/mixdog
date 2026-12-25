@@ -5,7 +5,6 @@ import type { DesktopApi, DesktopLocalPathEntry } from '../shared/contract';
 import { confirmText } from './confirm-text';
 import { showDesktopToast, showErrorToast } from './desktop-toasts';
 import { errorMessageText } from './ErrorNotice';
-import { openConfirmedFile } from './file-launch-confirmation';
 import { confirmAction } from './app-confirm';
 import { t } from './i18n';
 import {
@@ -197,6 +196,7 @@ export async function downloadAndOpenServerFile(
     showDesktopToast(t('Saved to this PC: {{path}}', { path }), 'success');
     const open = api?.openServerDownload;
     if (!open) return;
+    const { openConfirmedFile } = await import('./file-launch-confirmation');
     await openConfirmedFile((confirmedPath) =>
       alwaysConfirm ? open(path, confirmedPath, true) : confirmedPath ? open(path, confirmedPath) : open(path)
     );

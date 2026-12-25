@@ -82,6 +82,7 @@ export function browserInputImmediate(action: { type: string }): boolean {
     browserInputRecovery(action) ||
     browserInputPresentation(action) ||
     action.type === 'answer-dialog' ||
-    action.type === 'choose-files'
+    action.type === 'choose-files' ||
+    action.type === 'download'
   );
 }

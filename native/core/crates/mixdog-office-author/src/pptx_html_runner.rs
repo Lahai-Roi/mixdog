@@ -102,6 +102,8 @@ pub struct RunOptions<'a> {
     pub target: &'a Path,
     /// The call's own picture folder (see [`call_picture`]): the pages' pictures go there.
     pub pictures: &'a Path,
+    /// Where the HTML is written before it is laid out: [`HtmlArtifacts::source`], or a file beside it that takes its name later.
+    pub source: PathBuf,
     pub timeout: Duration,
     pub cancel: CancellationToken,
     /// Names the canvas on the loaded page; the deck's 1920 x 1080 without it.
@@ -111,7 +113,7 @@ pub struct RunOptions<'a> {
 impl<'a> RunOptions<'a> {
     /// The options of a plain deck: the layout deadline, no cancellation and the deck's own canvas.
     pub fn new(target: &'a Path, pictures: &'a Path) -> Self {
-        Self { target, pictures, timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new(), prepare: None }
+        Self { target, pictures, source: html_artifacts(target).source(), timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new(), prepare: None }
     }
 }
 
@@ -327,12 +329,11 @@ pub async fn run_pptx_html_authoring(
     if !has_slide_sections(html) {
         return Err(RunError::Failed(NO_SLIDE_SECTIONS.to_owned()));
     }
-    let RunOptions { target, pictures: picture_folder, timeout, cancel, prepare } = options;
+    let RunOptions { target, pictures: picture_folder, source, timeout, cancel, prepare } = options;
     let started_at = Instant::now();
     let artifacts = html_artifacts(target);
     let lanes = AuthorLanes::new(tokens);
     lanes.clear_output(output).await?;
-    let source = artifacts.source();
     let shots = |page: usize| artifacts.shot(picture_folder, page);
     let mut measuring = MeasureOptions::new(&source, &shots);
     measuring.timeout = timeout;
@@ -371,7 +372,7 @@ pub async fn run_pptx_html_authoring(
         "normalizedParagraphs": removed,
         "htmlShots": measured.shots.iter().map(|shot| shot.display().to_string()).collect::<Vec<_>>(),
         "htmlText": html_text_of(&slides),
-        "htmlSource": source.display().to_string(),
+        "htmlSource": artifacts.source().display().to_string(),
         "geometry": measured.geometry,
         "elapsedMs": elapsed_ms(started_at),
     }))

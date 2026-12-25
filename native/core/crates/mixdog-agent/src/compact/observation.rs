@@ -363,6 +363,116 @@ fn calls_by_id(messages: &[AgentMessage]) -> HashMap<&str, (&str, &JsonValue)> {
     calls
 }
 
+/// Incremental backward stale-observation tracker: processes only the suffix of a transcript
+/// that execution-tail retention actually walks, producing the exact same stale decisions as
+/// [`stale_observations`] for every visited index.
+pub(super) struct BackwardObservations {
+    active_request: usize,
+    cursor: usize,
+    seen_calls_after: HashMap<String, (String, JsonValue)>,
+    newest: HashSet<String>,
+    complete_text_reads: HashSet<String>,
+    terminal_reads: HashMap<String, Vec<Vec<String>>>,
+}
+
+impl BackwardObservations {
+    pub(super) fn new(len: usize, active_request: usize) -> Self {
+        Self {
+            active_request,
+            cursor: len,
+            seen_calls_after: HashMap::new(),
+            newest: HashSet::new(),
+            complete_text_reads: HashSet::new(),
+            terminal_reads: HashMap::new(),
+        }
+    }
+
+    /// Advances from the current cursor down to `group_start`, recording observations for all
+    /// traversed tool messages and returning stale entries belonging to `group_start..group_end`.
+    /// `is_protected_group` holds for the latest execution group or any group with an unanswered call.
+    pub(super) fn evaluate_group<'a, F>(&mut self, group_start: usize, group_end: usize, is_protected_group: bool, get: F) -> HashMap<usize, Found>
+    where
+        F: Fn(usize) -> std::borrow::Cow<'a, AgentMessage>,
+    {
+        let mut stale = HashMap::new();
+        let owner = get(group_start);
+        while self.cursor > group_start {
+            self.cursor -= 1;
+            let index = self.cursor;
+            let message = get(index);
+            if message.role() == Role::Assistant {
+                for call in message.tool_calls() {
+                    if !call.id.is_empty() && !self.seen_calls_after.contains_key(call.id.as_str()) {
+                        // Walking backwards: the first assistant seen for an id is the last in transcript order.
+                        self.seen_calls_after.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
+                    }
+                }
+                continue;
+            }
+            if message.role() != Role::Tool {
+                continue;
+            }
+            let in_group = index >= group_start && index < group_end;
+            let fallback_owner: Option<std::borrow::Cow<'a, AgentMessage>>;
+            let call: Option<(&str, &JsonValue)> = match message.tool_call_id() {
+                None => None,
+                Some(id) => {
+                    if let Some((name, args)) = self.seen_calls_after.get(id) {
+                        Some((name.as_str(), args))
+                    } else if in_group && let Some(c) = owner.tool_calls().iter().rev().find(|c| c.id == id) {
+                        Some((c.name.as_str(), &c.arguments))
+                    } else {
+                        fallback_owner = (0..index).rev().find_map(|prev| {
+                            let m = get(prev);
+                            (m.role() == Role::Assistant && m.tool_calls().iter().any(|c| c.id == id)).then_some(m)
+                        });
+                        fallback_owner.as_ref().and_then(|m| m.tool_calls().iter().rev().find(|c| c.id == id).map(|c| (c.name.as_str(), &c.arguments)))
+                    }
+                }
+            };
+            let Some(found) = observation_of(&message, call) else {
+                continue;
+            };
+            let kept_for_request = found.request_scoped && index >= self.active_request;
+            let replaceable = !(in_group && is_protected_group) && !kept_for_request;
+            match &found.kind {
+                Kind::FrameStub { .. } => {
+                    if in_group && replaceable {
+                        stale.insert(index, found);
+                    }
+                }
+                Kind::Terminal { body, .. } => {
+                    let reads = self.terminal_reads.entry(found.key.clone()).or_default();
+                    let replaced = replaceable && reads.iter().any(|newer| contains_run(newer, body));
+                    reads.push(body.clone());
+                    if in_group && replaced {
+                        stale.insert(index, found);
+                    }
+                }
+                Kind::TextRead { parent_key, complete, truncated, .. } => {
+                    let replaced = self.newest.contains(&found.key) || self.complete_text_reads.contains(parent_key);
+                    if !*truncated {
+                        self.newest.insert(found.key.clone());
+                    }
+                    if *complete {
+                        self.complete_text_reads.insert(parent_key.clone());
+                    }
+                    if in_group && replaced && replaceable {
+                        stale.insert(index, found);
+                    }
+                }
+                _ => {
+                    let replaced = !self.newest.insert(found.key.clone());
+                    if in_group && replaced && replaceable {
+                        stale.insert(index, found);
+                    }
+                }
+            }
+        }
+        stale
+    }
+}
+
 /// Tool results that a later observation of the same page, window, tab or
 /// file replaced, keyed by transcript index. Protected results are never
 /// listed, though they still count as the newer observation. An image file
@@ -519,5 +629,50 @@ fn superseded_text(found: &Found, origin: Option<&str>) -> String {
             format!("[{}]", suffix(&format!("Repeated {tool} result superseded: a newer identical {tool} call follows.")))
         }
         Kind::Image { .. } => unreachable!("handled above"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use mixdog_core_api::domain::provider::ToolCall;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn backward_observations_match_full_stale_observations_on_every_group() {
+        let read_call = |id: &str, path: &str| {
+            AgentMessage::assistant("", vec![ToolCall { id: id.into(), name: "read".into(), arguments: json!({ "file_path": path }), native_type: None }])
+        };
+        let body = "line content for supersede check\n".repeat(12);
+        let messages = vec![
+            AgentMessage::user("turn 1"),
+            read_call("c1", "src/a.rs"),
+            AgentMessage::tool_text("c1", body.clone(), ToolKind::Normal),
+            read_call("c2", "src/a.rs"),
+            AgentMessage::tool_text("c2", body.clone(), ToolKind::Normal),
+            AgentMessage::user("turn 2"),
+            read_call("c3", "src/b.rs"),
+            AgentMessage::tool_text("c3", body.clone(), ToolKind::Normal),
+            read_call("c4", "src/b.rs"),
+            AgentMessage::tool_text("c4", body, ToolKind::Normal),
+        ];
+        let expected = stale_observations(&messages);
+        let active_request = request_start(&messages, messages.len() - 1).unwrap_or(0);
+        let mut backward = BackwardObservations::new(messages.len(), active_request);
+        let groups = [(8usize, 10usize, true), (6, 8, false), (3, 5, false), (1, 3, false)];
+        let mut actual_keys: HashMap<usize, String> = HashMap::new();
+        for (start, end, is_protected) in groups {
+            for (idx, found) in backward.evaluate_group(start, end, is_protected, |i| Cow::Borrowed(&messages[i])) {
+                actual_keys.insert(idx, found.key);
+            }
+        }
+        let expected_keys: HashMap<usize, String> = expected.into_iter().map(|(i, f)| (i, f.key)).collect();
+        assert_eq!(actual_keys, expected_keys);
+        assert!(actual_keys.contains_key(&2));
+        assert!(actual_keys.contains_key(&7));
+        assert!(!actual_keys.contains_key(&9));
     }
 }

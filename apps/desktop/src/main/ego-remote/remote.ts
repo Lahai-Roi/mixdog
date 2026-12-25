@@ -56,8 +56,8 @@ export interface EgoRemoteDeps {
   publishFrame(frame: DesktopRemoteBrowserStreamFrame): Promise<void>;
   /** The Ego tabs changed (`tabs()` is the new list). */
   tabsChanged(): void;
-  /** The on-PC indicator while a phone views Ego Lite; `onStop` ends the viewing. */
-  showIndicator?(onStop: () => void): { close(): void };
+  /** The on-PC indicator while a phone views Ego Lite; `onStop` turns the opt-in off, `onUnseen` ends viewing without changing it. */
+  showIndicator?(onStop: () => void, onUnseen: () => void): { close(): void };
   /** The PC-side Stop: turns the opt-in off. */
   disable(): void;
   idleMs?: number;
@@ -210,6 +210,17 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   const pollMs = deps.pollMs ?? POLL_MS;
   const leaseMs = deps.leaseMs ?? EGO_LEASE_MS;
   const tabs = new Map<string, EgoTab>();
+  const tabsByAddress = new Map<string, EgoTab>();
+  const addressKey = (targetId: string, space?: number): string => `${space ?? ''}\u0000${targetId}`;
+  const addTab = (tab: EgoTab): void => {
+    tabs.set(tab.id, tab);
+    tabsByAddress.set(addressKey(tab.targetId, tab.agent?.spaceId), tab);
+  };
+  const removeTab = (tab: EgoTab): void => {
+    tabs.delete(tab.id);
+    const key = addressKey(tab.targetId, tab.agent?.spaceId);
+    if (tabsByAddress.get(key) === tab) tabsByAddress.delete(key);
+  };
   /** The targets a phone's own tabs were opened in: Ego Lite may open one in its start page, which it leaves at once. */
   const opened = new Set<string>();
   let bridge: EgoWorkerBridge | null = null;
@@ -508,7 +519,10 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
 
   function updateIndicator(): void {
     if (viewerCount() > 0 && !indicator && deps.showIndicator) {
-      indicator = deps.showIndicator(() => deps.disable());
+      indicator = deps.showIndicator(
+        () => deps.disable(),
+        () => void lost(EGO_UNAVAILABLE_MESSAGE)
+      );
     } else if (viewerCount() === 0 && indicator) {
       indicator.close();
       indicator = null;
@@ -536,6 +550,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     starting = null;
     syncing = null;
     tabs.clear();
+    tabsByAddress.clear();
     opened.clear();
     listKept = false;
     lobby = null;
@@ -743,9 +758,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
   }
 
   function onEvent({ targetId, space, method, params }: EgoWorkerEvent): void {
-    const tab = [...tabs.values()].find(
-      (candidate) => candidate.targetId === targetId && candidate.agent?.spaceId === space
-    );
+    const tab = tabsByAddress.get(addressKey(targetId, space));
     if (!tab) return;
     if (method === 'Ego.sessionInvalidated') {
       const view = tab.view;
@@ -884,9 +897,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
       for (const entry of entries) {
         // A target that moved to another space is another tab: nothing granted or viewed there carries over.
         const space = entry.agent?.spaceId;
-        let tab = [...tabs.values()].find(
-          (candidate) => candidate.targetId === entry.targetId && candidate.agent?.spaceId === space
-        );
+        let tab = tabsByAddress.get(addressKey(entry.targetId, space));
         if (!tab) {
           tab = {
             id: mint(),
@@ -918,7 +929,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
             ending: null,
             focus: null,
           };
-          tabs.set(tab.id, tab);
+          addTab(tab);
           changed = true;
         }
         seen.add(tab);
@@ -949,7 +960,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
         tab.viewSeq += 1;
         void dropControl(tab);
         tab.view = null;
-        tabs.delete(id);
+        removeTab(tab);
         changed = true;
         gone = true;
       }
@@ -1138,9 +1149,8 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
     requireWorker(worker);
     opened.add(targetId);
     await sync(worker);
-    const tab = [...tabs.values()].find(
-      (candidate) => candidate.worker === worker && !candidate.agent && candidate.targetId === targetId
-    );
+    const candidate = tabsByAddress.get(addressKey(targetId, undefined));
+    const tab = candidate && candidate.worker === worker ? candidate : undefined;
     if (!tab) throw new Error(EGO_TAB_GONE_MESSAGE);
     // A start page it was opened in was known, but not listed until now.
     deps.tabsChanged();
@@ -1388,7 +1398,7 @@ export function createEgoRemote(deps: EgoRemoteDeps) {
         stopView(tabId);
         requireWorker(tab.worker);
         await request(tab.worker, 'closeTab', { targetId: tab.targetId });
-        tabs.delete(tabId);
+        removeTab(tab);
         deps.tabsChanged();
       })(),
     /** The opt-in changed: turning it off ends the worker at once and drops the tabs. */

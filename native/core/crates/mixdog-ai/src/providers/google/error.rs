@@ -150,7 +150,7 @@ impl Contract {
     }
 
     pub fn reset_at(&self) -> Option<SystemTime> {
-        self.reset_at_ms.map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms.max(0.0) as u64))
+        self.reset_at_ms.and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0.0) as u64)))
     }
 }
 

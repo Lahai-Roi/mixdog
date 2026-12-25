@@ -1,4 +1,88 @@
-import { common, createLowlight } from 'lowlight';
+import { createLowlight } from 'lowlight';
+import bash from 'highlight.js/lib/languages/bash';
+import css from 'highlight.js/lib/languages/css';
+import diff from 'highlight.js/lib/languages/diff';
+import javascript from 'highlight.js/lib/languages/javascript';
+import json from 'highlight.js/lib/languages/json';
+import markdown from 'highlight.js/lib/languages/markdown';
+import plaintext from 'highlight.js/lib/languages/plaintext';
+import python from 'highlight.js/lib/languages/python';
+import shell from 'highlight.js/lib/languages/shell';
+import sql from 'highlight.js/lib/languages/sql';
+import typescript from 'highlight.js/lib/languages/typescript';
+import xml from 'highlight.js/lib/languages/xml';
+import yaml from 'highlight.js/lib/languages/yaml';
+
+const CORE_LANGUAGES = {
+  bash,
+  css,
+  diff,
+  javascript,
+  json,
+  markdown,
+  plaintext,
+  python,
+  shell,
+  sql,
+  typescript,
+  xml,
+  yaml,
+};
+
+/** Core language names and aliases bundled eagerly; every other grammar loads on demand. */
+const CORE_HIGHLIGHT_IDS = new Set([
+  'atom',
+  'bash',
+  'cjs',
+  'console',
+  'css',
+  'cts',
+  'diff',
+  'gyp',
+  'html',
+  'ipython',
+  'javascript',
+  'js',
+  'json',
+  'json5',
+  'jsonc',
+  'jsx',
+  'markdown',
+  'md',
+  'mjs',
+  'mkd',
+  'mkdown',
+  'mts',
+  'patch',
+  'plaintext',
+  'plist',
+  'py',
+  'python',
+  'rss',
+  'sh',
+  'shell',
+  'shellsession',
+  'sql',
+  'svg',
+  'text',
+  'ts',
+  'tsx',
+  'txt',
+  'typescript',
+  'wsf',
+  'xhtml',
+  'xjb',
+  'xml',
+  'xsd',
+  'xsl',
+  'yaml',
+  'yml',
+  'zsh',
+]);
+
+export function isCoreHighlightLanguage(lang: string): boolean {
+  return CORE_HIGHLIGHT_IDS.has(lang.trim().toLowerCase());
+}
 
 export type SharedLowlight = ReturnType<typeof createLowlight>;
 
@@ -7,7 +91,7 @@ let sharedLowlight: SharedLowlight | null = null;
 /** Single lowlight instance shared across Markdown, diffs, source preview and rich editor. */
 export function getSharedLowlight(): SharedLowlight {
   if (!sharedLowlight) {
-    sharedLowlight = createLowlight(common);
+    sharedLowlight = createLowlight(CORE_LANGUAGES);
   }
   return sharedLowlight;
 }

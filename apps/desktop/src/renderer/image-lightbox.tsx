@@ -10,7 +10,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { showNoticeToast } from './desktop-toasts';
 import { setImageLightboxOpener } from './image-lightbox-host';
@@ -18,75 +18,13 @@ import { fileDownloadFailureNotice, saveUrlOnDevice } from './file-download-tran
 import { t } from './i18n';
 import { DownloadSessionContext, startProjectFileDownload } from './project-file-download';
 import { isRemoteHostRenderer } from './remote-ui-projection';
-import type { ResolvedLocalLink } from './local-link-resolver';
 import { MarkdownOpenFileContext, MarkdownSessionContext } from './MarkdownLink';
 import { useMobileBack } from './mobile-back';
 import { watchTouchZoom } from './touch-zoom';
 import type { ZoomPoint } from './zoom-target';
+import { lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox-registry';
 
-interface LightboxHighlight {
-  /** Normalized 0..1 box relative to the image dimensions. */
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** Image width / height so the frame hugs the image with no letterbox gap. */
-  aspectRatio?: number;
-}
-
-export interface LightboxItem {
-  id: string;
-  src: string;
-  name: string;
-  /** Project file behind the image, when there is one ("Open in tab"). */
-  target?: ResolvedLocalLink | null;
-  /** The item's existing open-in-OS path ("Open in default app"). */
-  openDefault?: () => void;
-  /** Optional target highlight box drawn over the image (scales and pans with it). */
-  highlight?: LightboxHighlight;
-}
-
-interface RegisteredImage {
-  element: HTMLElement;
-  read: () => LightboxItem | null;
-}
-
-// Images of one message navigate together: the registry groups every mounted
-// image by its message (or artifact strip) element.
-const DOCUMENT_POSITION_FOLLOWING = 4; // Node.DOCUMENT_POSITION_FOLLOWING
-const registry = new WeakMap<Element, Set<RegisteredImage>>();
-
-function groupRoot(element: HTMLElement): Element {
-  return element.closest('.message, .transcript-artifacts') ?? element.ownerDocument.body;
-}
-
-/** Makes an image available to its message's lightbox navigation. */
-export function useLightboxRegistration(ref: RefObject<HTMLElement | null>, item: LightboxItem | null): void {
-  const latest = useRef(item);
-  latest.current = item;
-  const enabled = item !== null;
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (!enabled || !element) return;
-    const root = groupRoot(element);
-    const entry: RegisteredImage = { element, read: () => latest.current };
-    const group = registry.get(root) ?? new Set<RegisteredImage>();
-    group.add(entry);
-    registry.set(root, group);
-    return () => {
-      group.delete(entry);
-    };
-  }, [ref, enabled]);
-}
-
-/** The images that share a message with `element`, in document order. */
-export function lightboxItemsFor(element: HTMLElement): LightboxItem[] {
-  const group = registry.get(groupRoot(element));
-  if (!group) return [];
-  return [...group]
-    .sort((a, b) => (a.element.compareDocumentPosition(b.element) & DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
-    .flatMap((entry) => entry.read() ?? []);
-}
+export { lightboxItemsFor, useLightboxRegistration, type LightboxItem };
 
 /** How the viewer saves `item`: `device` on a paired device (the host's file,
  *  or the bytes shown, go to this device and its share sheet), `dialog` on the
@@ -103,7 +41,7 @@ function saveLightboxItem(sessionId: string, item: Pick<LightboxItem, 'src' | 'n
       await window.mixdogDesktop!.saveFileAs!(item.src, item.name);
     } else if (item.target) {
       const { project, path, accessToken } = item.target;
-      await startProjectFileDownload(sessionId, path, item.name, accessToken ? project : undefined);
+      await startProjectFileDownload(sessionId, project, path, { name: item.name, granted: Boolean(accessToken) });
     } else {
       await saveUrlOnDevice(item.src, item.name);
     }

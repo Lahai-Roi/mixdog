@@ -240,6 +240,59 @@ async fn a_swallowing_filter_pipeline_gets_the_rescue_tail_and_its_tee_is_consum
     assert!(!std::path::Path::new(&fed_tee(&rig)).exists(), "the tee file is deleted");
 }
 
+/// A command that failed behind a search the search found nothing in is no search without hits: the result says it failed and shows
+/// what it printed.
+#[tokio::test]
+async fn a_failed_command_behind_a_search_is_not_told_as_a_search_without_hits() {
+    for (call, filter) in [("n1", "Select-String zzz"), ("n2", "findstr zzz"), ("n3", "sls zzz | Select-Object -First 5"), ("n4", "grep zzz")] {
+        let (rig, shell) = windows_powershell_rig();
+        let command = format!("npm test 2>&1 | {filter}");
+        let text = body(shell.call(&ctx(&rig, call), serde_json::json!({ "command": command })).await);
+        assert!(text.starts_with("[exit code: 1]\n\n(no output)\n\n[filter-swallowed output rescue] the command failed"), "{command}: {text}");
+        assert!(text.ends_with("(tail):\nboom\n"), "{command}: {text}");
+    }
+}
+
+/// What a recognised filter pipeline answers in Windows PowerShell, by real runs: the failure of the command before the filters, a
+/// cmdlet's too, and a search without hits only when that command succeeded. A program that only wrote to its standard error, a
+/// filter that stopped the command early and a program a filter ran say nothing of the command.
+#[cfg(windows)]
+#[test]
+fn a_filter_pipeline_tells_a_failed_command_from_a_search_without_hits() {
+    use super::super::benign::benign_exit_one;
+    use super::super::invocation::{build_powershell_filter_tee_plan, frame_powershell_script};
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().to_string_lossy().into_owned();
+    let mut wrong = Vec::new();
+    for (n, (command, code, outcome)) in [
+        (r#"cmd /c "echo boom& exit 1" | findstr zzz"#, 1, None),
+        (r#"cmd /c "echo boom& exit 1" | Select-String zzz"#, 1, None),
+        (r#"cmd /c "echo fine" | findstr zzz"#, 1, Some("no-match")),
+        (r#"cmd /c "echo fine" | findstr fine"#, 0, None),
+        (r#"cmd /c "echo fine& echo note 1>&2" 2>&1 | findstr zzz"#, 1, Some("no-match")),
+        (r#"cmd /c "echo fine& echo note 1>&2" 2>&1 | Select-String fine"#, 0, None),
+        (r#"cmd /c "echo fine" | ForEach-Object { cmd /c exit 1 }"#, 0, None),
+        ("ping -n 3 127.0.0.1 | Select-Object -First 1", 0, None),
+        ("Get-Item no-such-item | Select-Object -First 1", 1, None),
+        ("no-such-command | Select-String x", 1, None),
+        ("Get-Item no-such-item -ErrorAction SilentlyContinue | findstr zzz", 1, None),
+        ("'fine' | Select-String zzz", 0, None),
+        ("'fine' | Select-String '['", 1, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = build_powershell_filter_tee_plan(command, &format!("{n:08x}"), &tmp, '\\').expect(command);
+        let run = bootstrapped_powershell(&frame_powershell_script(&plan.command));
+        let (stdout, stderr) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        let told = benign_exit_one(command, run.status.code().unwrap(), false, &stderr, !stdout.trim().is_empty());
+        if (run.status.code(), told) != (Some(code), outcome) {
+            wrong.push(format!("{command}: {:?} {told:?}, stderr {stderr:?}", run.status.code()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 fn fed_tee(rig: &Rig) -> String {
     let script = rig.processes.fed.lock().unwrap()[0].clone();
     script.split("-FilePath '").nth(1).and_then(|r| r.split('\'').next()).unwrap().to_owned()
@@ -308,4 +361,43 @@ async fn a_bash_command_is_delivered_through_the_environment() {
     assert_eq!(path, "/bin/bash");
     assert_eq!(script, "eval \"${MIXDOG_SHELL_SCRIPT?mixdog: shell script was not delivered to the child}\"");
     assert!(env.set.contains(&("MIXDOG_SHELL_SCRIPT".to_owned(), "echo hi".to_owned())));
+}
+
+/// The conversation's folder is gone: nothing is started, whether the command names a folder or runs in the conversation's own.
+#[tokio::test]
+async fn a_command_whose_folder_is_gone_fails_before_anything_starts() {
+    let (rig, shell) = windows_powershell_rig();
+    let mut c = ctx(&rig, "g1");
+    c.cwd = AbsPath::new(rig.dir.path().join("gone")).unwrap();
+    let error = shell.call(&c, serde_json::json!({"command": "echo hi"})).await.unwrap_err();
+    let shown = c.cwd.as_path().display().to_string();
+    assert_eq!(error.message_for_model, format!("Error: [shell-tool-failed] shell cwd \"{shown}\" does not exist"));
+    assert!(rig.processes.seen.lock().unwrap().is_empty(), "nothing was started");
+    std::fs::write(c.cwd.as_path(), "a file").unwrap();
+    let error = shell.call(&c, serde_json::json!({"command": "echo hi"})).await.unwrap_err();
+    assert_eq!(error.message_for_model, format!("Error: [shell-tool-failed] shell cwd \"{shown}\" is not a directory"));
+    assert!(rig.processes.seen.lock().unwrap().is_empty(), "nothing was started");
+}
+
+/// A folder that goes after the check: the warm shell, which stands in another folder, cannot enter it and runs no line of the
+/// script. Windows PowerShell went on after the failed `Set-Location` and ran the script where the daemon stands.
+#[cfg(windows)]
+#[test]
+fn a_warm_shell_that_cannot_enter_the_commands_folder_runs_nothing() {
+    use super::super::invocation::frame_powershell_with_setup;
+    use super::super::standby::hand_off_prelude;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("it's gone");
+    let input = || {
+        let prelude = hand_off_prelude(&EnvSpec { inherit: true, set: Vec::new(), remove: Vec::new() }, &folder.to_string_lossy());
+        frame_powershell_with_setup(&prelude, "Write-Output \"ran in $((Get-Location).Path) and $([Environment]::CurrentDirectory)\"")
+    };
+    let output = bootstrapped_powershell(&input());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "the script ran");
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("the command's folder could not be entered, so it was not run: "));
+    std::fs::create_dir(&folder).unwrap();
+    let output = bootstrapped_powershell(&input());
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), format!("ran in {0} and {0}", folder.display()));
 }

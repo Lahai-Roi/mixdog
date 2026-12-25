@@ -3,7 +3,6 @@
 // the page CSP (connect-src) blocks fetch() of a blob: URL. So the Blob is
 // remembered when its URL is minted, and a click on such a link is routed to
 // the native fileSave bridge (saveBlobOnDevice) with that Blob.
-import { blobFromUrl, saveBlobOnDevice } from './file-download-transfer';
 
 /** Starts routing `<a download>` clicks on `doc`; returns the uninstall. */
 export function installNativeDownloadHook(doc: Document): () => void {
@@ -31,8 +30,10 @@ export function installNativeDownloadHook(doc: Document): () => void {
     // Read now: the page may revoke the URL right after the click.
     const known = blobs.get(href);
     event.preventDefault();
-    void (known ? Promise.resolve(known) : blobFromUrl(href))
-      .then((blob) => saveBlobOnDevice(blob, name))
+    void import('./file-download-transfer')
+      .then(({ blobFromUrl, saveBlobOnDevice }) =>
+        (known ? Promise.resolve(known) : blobFromUrl(href)).then((blob) => saveBlobOnDevice(blob, name))
+      )
       .catch((error: unknown) => console.error('Native download failed', error));
   };
   doc.addEventListener('click', onClick, true);

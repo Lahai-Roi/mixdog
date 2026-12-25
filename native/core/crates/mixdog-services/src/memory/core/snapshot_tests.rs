@@ -55,7 +55,7 @@ fn an_older_snapshot_waits_for_the_atomic_update_and_cannot_replace_a_newer_one(
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let current = runtime.block_on(read(mixdog_rt::testing::tokens().durability_io, dir.path())).unwrap();
     assert_eq!(current.revision, 2);
-    assert_eq!(session_payload(&current, None, "").user_lines, vec!["newer"]);
+    assert_eq!(session_payload(&current, None, "").user_entries.iter().map(|entry| entry.summary.as_str()).collect::<Vec<_>>(), ["newer"]);
 }
 
 #[tokio::test]

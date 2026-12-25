@@ -19,7 +19,7 @@ WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEM
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use crate::coerce::{apply_criteria, array_values_to_numbers, flatten, is_truthy, meets_criteria, parse_float, parse_number, parse_number_array, to_js_number};
+use crate::coerce::{apply_criteria, apply_criterion, filled_pairs, flatten, is_truthy, parse_float, parse_number, parse_number_array, to_js_number};
 use crate::coerce::{parse_float_utf16, parse_int_utf16, to_js_utf16};
 use crate::{ErrorValue as E, Failure, Table, Value};
 use mixdog_js::{math as j, number_to_string, string_to_number};
@@ -196,7 +196,7 @@ pub fn exp(a: &[Value]) -> Result<Value, Failure> {
 }
 pub fn log(a: &[Value]) -> Result<Value, Failure> {
     let mut a = vec![arg(a, 0), arg(a, 1)];
-    if !is_truthy(&a[1]) {
+    if matches!(a[1], Value::Undefined) {
         a[1] = Value::Number(10.0)
     }
     let p = match parsed(&a, 2) {
@@ -472,7 +472,12 @@ pub fn gcd(a: &[Value]) -> Result<Value, Failure> {
     num(x)
 }
 pub fn lcm(a: &[Value]) -> Result<Value, Failure> {
-    let mut o = match array_numbers(&flatten(a)) {
+    let cells = flatten(a);
+    // Excel's page gives an empty cell no meaning here, and as a 0 it would be the whole answer.
+    if cells.iter().any(|v| matches!(v, Value::Null)) {
+        return err(E::Value);
+    }
+    let mut o = match array_numbers(&cells) {
         Ok(p) => p,
         Err(e) => return err(e),
     };
@@ -567,48 +572,18 @@ pub fn sum(a: &[Value]) -> Result<Value, Failure> {
         }
     }
 }
-fn primitive(v: Value) -> Value {
-    match v {
-        Value::Array(_) | Value::Date(_) | Value::Error(_) => Value::from_utf16(to_js_utf16(&v)),
-        _ => v,
-    }
-}
-fn add(a: Value, b: Value) -> Value {
-    let a = primitive(a);
-    let b = primitive(b);
-    if a.is_text() || b.is_text() { Value::from_utf16([to_js_utf16(&a), to_js_utf16(&b)].concat()) } else { Value::Number(to_js_number(&a) + to_js_number(&b)) }
-}
 pub fn sumif(a: &[Value]) -> Result<Value, Failure> {
-    let range = flatten(&[arg(a, 0)]);
     let criteria = arg(a, 1);
-    let sum_range = if is_truthy(&arg(a, 2)) { flatten(&[arg(a, 2)]) } else { range.clone() };
-    if matches!(criteria, Value::Undefined | Value::Null | Value::Error(_)) {
+    if matches!(criteria, Value::Undefined | Value::Error(_)) {
         return num(0.0);
     }
-    let wildcard = matches!(&criteria,Value::Text(s)if s=="*");
-    let mut result = Value::Number(0.0);
-    for (i, v) in range.iter().enumerate() {
-        let term = if wildcard {
-            v.clone()
-        } else if meets_criteria(v, &criteria) {
-            arg(&sum_range, i)
-        } else {
-            Value::Number(0.0)
-        };
-        result = add(result, term)
+    match apply_criterion(&arg(a, 0), &criteria, a.get(2)) {
+        Ok(v) => sum(&v),
+        Err(e) => err(e),
     }
-    Ok(result)
 }
 pub fn sumifs(a: &[Value]) -> Result<Value, Failure> {
-    let mut args = a.to_vec();
-    let mut range = flatten(&[arg(a, 0)]);
-    array_values_to_numbers(&mut range);
-    if args.is_empty() {
-        args.push(Value::Array(range))
-    } else {
-        args[0] = Value::Array(range)
-    }
-    match apply_criteria(&args) {
+    match apply_criteria(a) {
         Ok(v) => sum(&v),
         Err(e) => err(e),
     }
@@ -635,6 +610,9 @@ fn index(v: &Value, i: usize) -> Result<Value, Failure> {
 pub fn sumproduct(a: &[Value]) -> Result<Value, Failure> {
     if a.is_empty() {
         return err(E::Value);
+    }
+    if a.iter().any(|v| matches!(v, Value::Null)) {
+        return if a.iter().any(|v| matches!(v, Value::Array(_))) { err(E::Value) } else { num(0.0) };
     }
     let mut result = 0.0;
     let first = &a[0];
@@ -671,13 +649,14 @@ pub fn sumsq(a: &[Value]) -> Result<Value, Failure> {
     num(n)
 }
 fn sumx(a: &[Value], mode: u8) -> Result<Value, Failure> {
-    let mut x = match array_numbers(&flatten(&[arg(a, 0)])) {
-        Ok(p) => p,
-        Err(_) => return err(E::Value),
+    let Some((x, y)) = filled_pairs(&arg(a, 0), &arg(a, 1)) else {
+        return err(E::Na);
     };
-    let mut y = match array_numbers(&flatten(&[arg(a, 1)])) {
-        Ok(p) => p,
-        Err(_) => return err(E::Value),
+    if x.is_empty() {
+        return num(0.0);
+    }
+    let (Ok(mut x), Ok(mut y)) = (array_numbers(&x), array_numbers(&y)) else {
+        return err(E::Value);
     };
     // The library does not check errors after the second parse: an error
     // in x has no length (zero iterations), one in y contributes undefined.

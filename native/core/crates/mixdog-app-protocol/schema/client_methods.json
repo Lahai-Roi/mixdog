@@ -4685,7 +4685,7 @@
       "description": "What a paired phone asks to download (`transfer/authorizeRead`).",
       "oneOf": [
         {
-          "description": "A file of the conversation's project, by its path in the project. The project is the host catalog's, never the caller's.",
+          "description": "A file by its path in `root`, the registered project or managed worktree the phone shows it in; without `root`, in the conversation's project as the host catalog has it.",
           "properties": {
             "kind": {
               "enum": [
@@ -4695,6 +4695,12 @@
             },
             "rel": {
               "type": "string"
+            },
+            "root": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -12098,6 +12104,14 @@
         },
         "sourcePath": {
           "type": "string"
+        },
+        "updatedAt": {
+          "description": "Another device's draft the read offered, by its `updatedAt`: that one is deleted, not the caller's.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
@@ -13800,6 +13814,13 @@
         },
         {
           "properties": {
+            "account": {
+              "description": "The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "method": {
               "enum": [
                 "quotaUsable"
@@ -20146,8 +20167,22 @@
     },
     "ThreadDeleteParams": {
       "properties": {
+        "ifArchived": {
+          "description": "Delete only while the thread is archived and nothing of it is at work; otherwise it stays and the reply is `{deleted: false, reason}`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "ifIdle": {
           "description": "Today's `deleteSessionIfIdle` expectation (e.g. `{lastUsedAt}`); not idle → the reply `{deleted: false, reason}`, never an error."
+        },
+        "ifRetired": {
+          "description": "Delete only while the thread is the chat of a deleted bot; one whose bot was restored stays and the call fails with `SESSION_BOT_RESTORED`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "opId": {
           "type": "string"
@@ -25314,11 +25349,19 @@
         "forceRestorable": {
           "type": "boolean"
         },
+        "mixedWithToolEdit": {
+          "description": "The file tools changed it, and their record does not account for the whole change.",
+          "type": "boolean"
+        },
         "oldPath": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "outsideTools": {
+          "description": "Something other than the agent's file tools changed it (a command, another program or the user; the record cannot tell which).",
+          "type": "boolean"
         },
         "path": {
           "type": "string"

@@ -18,13 +18,20 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 use std::path::{Path, PathBuf};
 
+/// The one walker configuration of a project's files: standard ignore filters on, hidden files kept.
+pub fn classified_walk(root: &Path) -> ignore::WalkBuilder {
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.standard_filters(true).hidden(false);
+    walk
+}
+
 /// Every file under `root` that `classify` assigns a language, in walk order,
-/// with no stat yet. The extraction walk and the structural scan share this
-/// one walker configuration (standard ignore filters on, hidden files kept),
-/// so both modes see the same file set; a walk error is fatal to either.
+/// with no stat yet. The extraction walk and the structural scan share
+/// [`classified_walk`], so both modes see the same file set; a walk error is
+/// fatal to either.
 pub fn walk_classified_files<T>(root: &Path, classify: impl Fn(&Path) -> Option<T>) -> Result<Vec<(PathBuf, T)>, String> {
     let mut candidates = Vec::new();
-    for entry in ignore::WalkBuilder::new(root).standard_filters(true).hidden(false).build() {
+    for entry in classified_walk(root).build() {
         let dir_entry = entry.map_err(|err| format!("walk failed under {}: {err}", root.display()))?;
         if !dir_entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
             continue;
@@ -47,16 +54,18 @@ pub fn walk_classified_files_with_meta<T: Send>(
     classify: impl Fn(&Path) -> Option<T> + Sync,
     skip_dir: impl Fn(&Path) -> bool + Sync,
 ) -> Result<Vec<(PathBuf, T, std::fs::Metadata)>, String> {
-    walk_classified_files_and_dirs(root, classify, skip_dir).map(|(files, _)| files)
+    walk_classified_files_and_dirs(root, classify, skip_dir, |_| {}).map(|(files, _)| files)
 }
 
 /// Like [`walk_classified_files_with_meta`], also returning every non-ignored directory
 /// traversed under `root` (including `root` itself) so callers can incrementally verify
-/// the directory tree on subsequent reconciles.
+/// the directory tree on subsequent reconciles. `before_dir` is told of each of them, and of
+/// the ones `skip_dir` prunes, before the walk reads it.
 pub fn walk_classified_files_and_dirs<T: Send>(
     root: &Path,
     classify: impl Fn(&Path) -> Option<T> + Sync,
     skip_dir: impl Fn(&Path) -> bool + Sync,
+    before_dir: impl Fn(&Path) + Send + Sync + 'static,
 ) -> Result<(Vec<(PathBuf, T, std::fs::Metadata)>, Vec<PathBuf>), String> {
     use std::sync::Mutex;
 
@@ -81,7 +90,15 @@ pub fn walk_classified_files_and_dirs<T: Send>(
     let out_files: Mutex<Vec<(PathBuf, T, std::fs::Metadata)>> = Mutex::new(Vec::new());
     let out_dirs: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let first_err: Mutex<Option<String>> = Mutex::new(None);
-    ignore::WalkBuilder::new(root).standard_filters(true).hidden(false).build_parallel().run(|| {
+    before_dir(root);
+    let mut walk = classified_walk(root);
+    walk.filter_entry(move |entry| {
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            before_dir(entry.path());
+        }
+        true
+    });
+    walk.build_parallel().run(|| {
         let mut flush = Flush { local_files: Vec::new(), local_dirs: Vec::new(), out_files: &out_files, out_dirs: &out_dirs };
         let first_err = &first_err;
         let classify = &classify;

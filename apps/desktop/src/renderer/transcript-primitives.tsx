@@ -1,4 +1,4 @@
-import { createContext, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { createContext, memo, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { TranscriptItem } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
 import { MxIcon } from './MxIcon';
@@ -70,7 +70,7 @@ export interface CopiedOnUse {
   text: () => string;
 }
 
-export function CopyControl({
+export const CopyControl = memo(function CopyControl({
   value,
   label,
   labelOptions,
@@ -140,7 +140,7 @@ export function CopyControl({
       {copied ? <MxIcon name="check" size={14} /> : <MxIcon name="copy" size={14} />}
     </button>
   );
-}
+});
 
 /** A turn end whose turn a message the user sent now took over (the core's `cause: "message"`). */
 export function isTakenOverTurnEnd(item: TranscriptItem): boolean {

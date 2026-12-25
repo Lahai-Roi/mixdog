@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use mixdog_core_api::ids::OpId;
 use mixdog_rt::CancellationToken;
 use tokio::sync::Barrier;
 use tokio::sync::Notify;
@@ -10,6 +11,8 @@ use tokio::sync::oneshot;
 
 use super::settle;
 use crate::serialization::Access;
+use crate::serialization::Behind;
+use crate::serialization::Call;
 use crate::serialization::KeyedQueues;
 use crate::serialization::QueueKey;
 
@@ -322,4 +325,44 @@ async fn requests_of_a_closed_connection_are_dropped_unrun() {
     release.send(()).unwrap();
     finished.await.unwrap();
     assert!(log.lock().unwrap().is_empty());
+}
+
+/// A call under way is sent again, before and after it said so: each repeat starts at once, no call behind it waits for it but
+/// one that waits for the end of them all.
+#[tokio::test(start_paused = true)]
+async fn a_repeat_of_a_call_under_way_starts_beside_it_and_holds_nothing_back() {
+    let queues = setup();
+    let log: Log = Arc::default();
+    let put = |name: &'static str, behind: Behind, op: &str, underway: &CancellationToken| {
+        let (release, wait) = oneshot::channel::<()>();
+        let log = log.clone();
+        let run = Box::pin(async move {
+            push(&log, name);
+            let _ = wait.await;
+        });
+        let call = Call { method: "thread/fork", op: OpId::from(op) };
+        queues.enqueue_call(global("k"), Access::Exclusive, behind, Some(call), CancellationToken::new(), underway.clone(), run);
+        release
+    };
+    let (underway, never) = (CancellationToken::new(), CancellationToken::new());
+    let first = put("first", Behind::End, "op-1", &underway);
+    let early = put("early repeat", Behind::End, "op-1", &never);
+    settle().await;
+    assert_eq!(*log.lock().unwrap(), ["first"]);
+    underway.cancel();
+    settle().await;
+    let late = put("late repeat", Behind::End, "op-1", &never);
+    let send = put("send", Behind::Place, "op-2", &never);
+    settle().await;
+    assert_eq!(*log.lock().unwrap(), ["first", "early repeat", "late repeat", "send"]);
+    let rewrite = put("rewrite", Behind::End, "op-3", &never);
+    for release in [send, first, early] {
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(log.lock().unwrap().len(), 4, "the rewrite waits for the end of all of them");
+    }
+    late.send(()).unwrap();
+    settle().await;
+    assert_eq!(log.lock().unwrap().last(), Some(&"rewrite"));
+    rewrite.send(()).unwrap();
 }

@@ -22,6 +22,7 @@ use mixdog_mcp::extension_service::ExtensionConfig;
 use mixdog_mcp::extension_service::ExtensionHost;
 use mixdog_mcp::mcp_secrets::McpServerSecrets;
 use mixdog_mcp::mcp_secrets::SecretOps;
+use mixdog_mcp::mcp_server_input::HIDDEN_VALUE;
 use mixdog_mcp::mcp_service::Incarnation;
 use mixdog_mcp::mcp_service::McpRuntime;
 use mixdog_mcp::mcp_service::McpService;
@@ -31,6 +32,7 @@ use mixdog_mcp::plugin_servers::Catalog;
 use mixdog_mcp::plugin_servers::Declared;
 use mixdog_mcp::plugin_servers::resolve_mcp_server_catalog;
 use mixdog_mcp::plugins::DeclaredServer;
+use mixdog_protocol::Origin;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -97,6 +99,11 @@ impl ExtensionHost for Host {
     async fn reconnect_all_mcp_and_announce(&self) -> Value {
         self.note("reconnect-all".to_owned());
         json!({"status": "all"})
+    }
+
+    async fn restart_mcp_and_announce(&self, only: Option<&str>, cut: bool) -> Value {
+        self.note(format!("restart:{}:{cut}", only.unwrap_or("-")));
+        json!({"status": "restarted"})
     }
 
     async fn schedule_mcp_toggle(&self, name: &str, enabled: bool) -> Value {
@@ -175,7 +182,7 @@ impl McpRuntime for Runtime {
     }
 
     async fn server_config(&self, name: &str) -> Result<Value, mixdog_mcp::mcp_error_codes::McpFailure> {
-        self.catalog().await.servers.get(name).cloned().ok_or_else(|| {
+        self.catalog().await.servers.get(name).map(|config| json!({"config": config})).ok_or_else(|| {
             mixdog_mcp::mcp_error_codes::McpFailure::coded(
                 mixdog_mcp::mcp_error_codes::McpErrorCode::NotConfigured,
                 format!("MCP server not configured: {name}"),
@@ -338,12 +345,23 @@ fn fixture(servers: Value, declared: Vec<Declared>, signed_in: bool, login_state
 }
 
 async fn call(f: &Fixture, method: &'static str, params: Value) -> Result<Value, String> {
-    match f.service.call(CoreRequest { method: Method(method), params, op: None, ctx: CallContext::internal("test") }).await {
+    call_as(f, method, params, CallContext::internal("test")).await
+}
+
+async fn call_as(f: &Fixture, method: &'static str, params: Value, ctx: CallContext) -> Result<Value, String> {
+    match f.service.call(CoreRequest { method: Method(method), params, op: None, ctx }).await {
         Ok(Reply::Value(value)) => Ok(value),
         Ok(_) => panic!("not a value"),
         Err(CoreError::DomainError { message: Some(message), .. }) => Err(message.to_string()),
         Err(other) => panic!("{other:?}"),
     }
+}
+
+/// A paired phone.
+fn relay() -> CallContext {
+    let mut ctx = CallContext::internal("test");
+    ctx.origin = Origin::Relay;
+    ctx
 }
 
 fn stored(f: &Fixture) -> Value {
@@ -451,6 +469,103 @@ async fn a_saved_server_keeps_what_the_edit_leaves_alone_and_a_rename_drops_the_
         call(&f, "mcp/saveMcpServer", json!({"input": {"originalName": "renamed", "name": "remote", "command": "x"}})).await.unwrap_err(),
         "MCP server already exists: remote"
     );
+}
+
+/// The token a user removes in the editor is gone from the config. The setup tool, which is never shown the values, patches them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_environment_value_removed_in_the_editor_is_removed_and_one_the_setup_tool_leaves_out_stays() {
+    let servers = json!({"demo": {"type": "stdio", "command": "node", "env": {"TOKEN": "secret", "MODE": "x"}}});
+    let f = fixture(servers.clone(), Vec::new(), true, "pending", false);
+    let input = json!({"input": {"originalName": "demo", "name": "demo", "command": "node", "env": {"MODE": "y"}}});
+    call(&f, "mcp/saveMcpServer", input.clone()).await.unwrap();
+    assert_eq!(stored(&f)["demo"]["env"], json!({"MODE": "y"}));
+
+    let f = fixture(servers, Vec::new(), true, "pending", false);
+    call_as(&f, "mcp/saveMcpServer", input, CallContext::internal("setup")).await.unwrap();
+    assert_eq!(stored(&f)["demo"]["env"], json!({"TOKEN": "secret", "MODE": "y"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_edits_a_server_without_being_sent_or_wiping_its_values() {
+    let servers = json!({
+        "demo": {"type": "stdio", "command": "node", "env": {"TOKEN": "secret", "OLD": "gone"}},
+        "linear": {"connector": "linear", "accounts": [{"name": "work", "url": "https://mcp.linear.app/mcp", "headers": {"Authorization": "secret"}}]},
+    });
+    let f = fixture(servers, Vec::new(), true, "pending", false);
+    let here = call(&f, "mcp/getMcpServerConfig", json!({"name": "demo"})).await.unwrap();
+    assert_eq!(here["config"]["env"]["TOKEN"], "secret", "the editor on this computer shows the value");
+
+    let shown = call_as(&f, "mcp/getMcpServerConfig", json!({"name": "demo"}), relay()).await.unwrap();
+    assert!(!shown.to_string().contains("secret"), "{shown}");
+    let mut env = shown["config"]["env"].clone();
+    env.as_object_mut().unwrap().shift_remove("OLD");
+    env["NEW"] = json!("typed");
+    let input = json!({"input": {"originalName": "demo", "name": "demo", "command": "node", "env": env}});
+    let saved = call_as(&f, "mcp/saveMcpServer", input, relay()).await.unwrap();
+    assert!(!saved.to_string().contains("secret"), "{saved}");
+    assert_eq!(stored(&f)["demo"]["env"], json!({"TOKEN": "secret", "NEW": "typed"}));
+
+    let account = json!({"input": {"originalName": "work", "name": "work", "url": "https://mcp.linear.app/mcp", "headers": {"Authorization": HIDDEN_VALUE}}});
+    call_as(&f, "mcp/saveMcpServer", account, relay()).await.unwrap();
+    assert_eq!(stored(&f)["linear"]["accounts"][0]["headers"], json!({"Authorization": "secret"}));
+
+    // One dot deleted, or text typed into the dots.
+    for typed in ["\u{2022}".repeat(7), format!("{}typed", "\u{2022}".repeat(3))] {
+        let input = json!({"input": {"originalName": "demo", "name": "demo", "command": "node", "env": {"TOKEN": typed}}});
+        let refused = call_as(&f, "mcp/saveMcpServer", input, relay()).await.unwrap_err();
+        assert_eq!(refused, "the saved value of env.TOKEN is not shown here; enter the whole value");
+    }
+    assert_eq!(stored(&f)["demo"]["env"]["TOKEN"], "secret");
+}
+
+/// An editor holds the address it was opened with. Once another device stored a new address with its own credentials, a save
+/// from it would send those credentials to the address they replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_opened_before_another_change_saves_nothing() {
+    let old = json!({"demo": {"type": "http", "url": "https://old.example/mcp", "headers": {"Authorization": "old-secret"}}});
+    let moved = json!({"originalName": "demo", "name": "demo", "url": "https://new.example/mcp", "headers": {"Authorization": "new-secret"}});
+    // What the editor sends without an edit; a page from before the revision leaves that out.
+    let unedited = |shown: &Value| {
+        let config = &shown["config"];
+        json!({"input": {"originalName": "demo", "name": "demo", "type": "http", "url": config["url"], "headers": config["headers"], "expectedRevision": shown["revision"]}})
+    };
+    let editors: [fn() -> CallContext; 2] = [|| CallContext::internal("test"), relay];
+    for ctx in editors {
+        let f = fixture(old.clone(), Vec::new(), true, "pending", false);
+        let shown = call_as(&f, "mcp/getMcpServerConfig", json!({"name": "demo"}), ctx()).await.unwrap();
+        call_as(&f, "mcp/saveMcpServer", unedited(&shown), ctx()).await.expect("nothing was changed since it was opened");
+        assert_eq!(stored(&f), old, "the revision is not part of the config");
+
+        call(&f, "mcp/saveMcpServer", json!({"input": moved})).await.unwrap();
+        let now = stored(&f);
+        let refused = call_as(&f, "mcp/saveMcpServer", unedited(&shown), ctx()).await.unwrap_err();
+        assert_eq!(refused, "MCP server \"demo\" was changed elsewhere after it was opened here");
+        assert_eq!(stored(&f), now);
+
+        let again = call_as(&f, "mcp/getMcpServerConfig", json!({"name": "demo"}), ctx()).await.unwrap();
+        call_as(&f, "mcp/saveMcpServer", unedited(&again), ctx()).await.expect("opened again");
+        assert_eq!(stored(&f), now);
+    }
+
+    let f = fixture(old, Vec::new(), true, "pending", false);
+    let mut page = unedited(&call_as(&f, "mcp/getMcpServerConfig", json!({"name": "demo"}), relay()).await.unwrap());
+    page["input"].as_object_mut().unwrap().shift_remove("expectedRevision");
+    call(&f, "mcp/saveMcpServer", json!({"input": moved})).await.unwrap();
+    let now = stored(&f);
+    let refused = call_as(&f, "mcp/saveMcpServer", page, relay()).await.unwrap_err();
+    assert_eq!(refused, "the saved value of headers.Authorization is not shown here; enter the whole value");
+    assert_eq!(stored(&f), now);
+}
+
+/// An explicit reconnect cuts the calls running on a server when the user asks for it, and not when the model does, through
+/// the setup tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_reconnect_the_user_asked_for_cuts_running_calls() {
+    let f = plain();
+    for (caller, params) in [("test", json!({"name": "demo"})), ("test", json!({})), ("setup", json!({"name": "demo"})), ("setup", json!({}))] {
+        call_as(&f, "mcp/reconnectMcp", params, CallContext::internal(caller)).await.unwrap();
+    }
+    assert_eq!(*f.log.lock().unwrap(), ["restart:demo:true", "restart:-:true", "restart:demo:false", "restart:-:false"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -343,6 +343,20 @@ mod tests {
         assert_eq!((legacy.expires_at_ms, legacy.project_id.as_str()), (1_893_456_000_000, "p"));
     }
 
+    /// A new sign-in replaces whatever the file holds, a broken document too.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "test: seeds a broken credential file synchronously")]
+    async fn a_new_sign_in_repairs_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = mixdog_rt::testing::tokens();
+        let io = crate::oauth::CredentialIo { read: rt.interactive_io, write: rt.durability_io };
+        let store = FileTokenStore(CredentialFile::new(dir.path().join("antigravity-oauth.json"), io));
+        std::fs::write(store.0.path(), "{ half").unwrap();
+        let doc = TokenDoc::from_json(&json!({"access_token":"a","refresh_token":"r"})).unwrap();
+        assert!(store.save(&doc).await, "the sign-in was refused");
+        assert_eq!(store.load().await, Some(doc));
+    }
+
     /// The refresh that outlives its timer reads as the real Node function did (`sites.antigravityRefresh`):
     /// `AbortSignal.timeout`'s own error.
     #[tokio::test(start_paused = true)]
@@ -530,13 +544,12 @@ impl TokenStore for FileTokenStore {
         self.0.keep(&[&next.access_token, &next.refresh_token]);
         let spent = spent.clone();
         let Value::Object(update) = next.to_json() else { return false };
-        self.0.replace_if(move |stored| TokenDoc::from_json(&Value::Object(stored.clone())).as_ref() == Some(&spent), update).await.unwrap_or(false)
+        self.0.replace_renewed(move |stored| TokenDoc::from_json(&Value::Object(stored.clone())).as_ref() == Some(&spent), update, &[]).await.unwrap_or(false)
     }
 
     async fn save(&self, doc: &TokenDoc) -> bool {
         self.0.keep(&[&doc.access_token, &doc.refresh_token]);
-        let Value::Object(update) = doc.to_json() else { return false };
-        self.0.replace_if(|_| true, update).await.unwrap_or(false)
+        self.0.save(&doc.to_json()).await.is_ok()
     }
 }
 /// The access token is refreshed ahead of expiry so an in-flight turn never

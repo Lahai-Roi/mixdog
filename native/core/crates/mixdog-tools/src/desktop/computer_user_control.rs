@@ -109,6 +109,9 @@ struct Inner {
     /// The sessions whose helper cleanup did not confirm (`cleanupState: 'failed'`): only a verified recovery clears them, never
     /// a click alone (`recoverLatchedCleanup`).
     latched: BTreeSet<String>,
+    /// The sessions whose helper ended without it being known that a button it pressed in a background window went up. No cleanup run
+    /// can let go of it or tell, so that such a run confirms nothing for them, and the hold they came with stays, until the person resumes.
+    pressed: BTreeSet<String>,
 }
 
 /// Whether the person holds the desktop, shared by one pool's sessions.
@@ -248,6 +251,18 @@ impl UserControlState {
         !locked(&self.inner).latched.is_empty()
     }
 
+    /// `session`'s helper is gone, and may have left a press of its own in a background window: the desktop is the person's from here,
+    /// before any cleanup run, until `resume_verified`.
+    pub(super) fn press_left(&self, session: &str) {
+        locked(&self.inner).pressed.insert(session.to_owned());
+        self.hold(TAKEOVER_CODES[0], false, true);
+    }
+
+    /// Whether a press `session`'s helper may have left waits for the person's Resume.
+    pub(super) fn is_press_left(&self, session: &str) -> bool {
+        locked(&self.inner).pressed.contains(session)
+    }
+
     /// `session`'s cleanup confirmed: its latch goes (the hold, if any, stays until Resume or a recovery).
     pub(super) fn cleanup_confirmed(&self, session: &str) {
         let removed = locked(&self.inner).latched.remove(session);
@@ -260,7 +275,7 @@ impl UserControlState {
     fn release_cleanup_hold(&self) -> bool {
         let released = {
             let mut inner = locked(&self.inner);
-            if inner.latched.is_empty() && inner.takeover.as_ref().is_some_and(|takeover| takeover.reason == TAKEOVER_CODES[0]) {
+            if inner.latched.is_empty() && inner.pressed.is_empty() && inner.takeover.as_ref().is_some_and(|takeover| takeover.reason == TAKEOVER_CODES[0]) {
                 inner.takeover = None;
                 true
             } else {
@@ -275,14 +290,14 @@ impl UserControlState {
 
     /// `recoverLatchedCleanup`: every latched session's helper is retired and its cleanup run again, once. A session with an
     /// execution open is left (its helper is still working, as a worker that has not exited is in Node); one whose backend is gone
-    /// has run its cleanup in its drop. True when nothing stays latched.
+    /// has run its cleanup in its drop. A press a helper may have left stays latched (`press_left`). True when nothing stays latched.
     pub async fn recover_latched(&self) -> bool {
         let _one = self.recovering.acquire().await.expect("the private recovery gate is never closed");
         let sessions: Vec<String> = locked(&self.inner).latched.iter().cloned().collect();
         for session in sessions {
             let backend = locked(&self.backends).get(&session).and_then(Weak::upgrade);
             let confirmed = match backend {
-                None => true,
+                None => !self.is_press_left(&session),
                 Some(backend) if backend.is_executing() => false,
                 Some(backend) => backend.recover_cleanup().await,
             };
@@ -294,8 +309,10 @@ impl UserControlState {
     }
 
     /// The pill's Resume: a latched cleanup gets its verified recovery first, and one that still does not confirm leaves the
-    /// desktop with the person (false), as the click alone never clears it (`resumeByUser`). Without one, `resume`.
+    /// desktop with the person (false), as the click alone never clears it (`resumeByUser`). Without one, `resume`. The click is the
+    /// person's word for a press a helper may have left, which nothing else can tell the end of.
     pub async fn resume_verified(&self, session: Option<&str>) -> bool {
+        locked(&self.inner).pressed.clear();
         let latched = self.is_latched();
         if latched && !self.recover_latched().await {
             return false;
@@ -366,7 +383,7 @@ impl UserControlState {
             // `releaseEndedPause`: a turn that ended while held has nothing left to resume, so the hold ends with the last session
             // it was taken for. A Stop confirms its own cleanup and resumes itself, and input that may still be held stays with
             // the person (a latched cleanup, `input_cleanup_unconfirmed`).
-            let latched = !inner.latched.is_empty();
+            let latched = !inner.latched.is_empty() || !inner.pressed.is_empty();
             if let Some(takeover) = inner.takeover.as_mut()
                 && takeover.paused.remove(session)
                 && takeover.paused.is_empty()
@@ -377,6 +394,7 @@ impl UserControlState {
                 inner.takeover = None;
             }
             if inner.open.is_empty()
+                && inner.pressed.is_empty()
                 && inner.takeover.as_ref().is_some_and(|takeover| takeover.reason == USER_STOP || ENVIRONMENT_REASONS.contains(&takeover.reason.as_str()))
             {
                 inner.takeover = None;
@@ -406,6 +424,8 @@ impl UserControlState {
             if let Some(earlier) = inner.takeover.take() {
                 paused.extend(earlier.paused);
             }
+            // A quiet desktop does not tell that a press left behind went up.
+            let idle_resumable = idle_resumable && inner.pressed.is_empty();
             inner.takeover = Some(Takeover { reason: reason.to_owned(), idle_resumable, paused });
         }
         self.changed();
@@ -520,6 +540,18 @@ impl UserControlState {
             return (action != "wait_for_user" && !RECOVERY_READS.contains(&action)).then_some(Block::Takeover);
         }
         (inner.yielded.contains(session) && !computer_lane::observes_only(action)).then_some(Block::Yielded)
+    }
+
+    /// The gate an action passes again right before it is sent (`assertAutomationAllowed`): a hold may have begun since its command,
+    /// or the sequence it is a step of, was admitted. The refusal is the action's own, so a pause is not waited out here.
+    pub(super) fn admit_step(&self, session: &str, action: &str) -> Result<(), ComputerError> {
+        match self.blocked(session, action) {
+            None => Ok(()),
+            Some(Block::Takeover) => Err(takeover_refusal()),
+            Some(Block::Yielded) => {
+                Err(ComputerError::Failed { code: USER_INPUT_ACTIVE.into(), message: format!("{USER_INPUT_ACTIVE}: {SUPERSEDED}; no input was sent") })
+            }
+        }
     }
 
     fn standing(&self, session: &str) -> Standing {
@@ -1517,6 +1549,30 @@ mod tests {
         assert_eq!(control.section(), None);
         assert!(control.stop());
         assert!(control.resume(Some("a")), "Resume ends a takeover whatever session it names");
+    }
+
+    /// The hold a press left behind places ends by the person's Resume alone: not once the desktop is idle, not with another session's
+    /// cleanup, not with the last session, whatever hold came after it.
+    #[tokio::test]
+    async fn the_hold_of_a_press_left_behind_ends_by_resume_alone() {
+        for later in [None, Some(TAKEOVER_CODES[0]), Some(USER_PAUSE), Some(USER_STOP)] {
+            let control = Arc::new(UserControlState::default());
+            control.session_began("a");
+            control.session_began("b");
+            control.press_left("a");
+            assert!(control.admit_step("b", "key").is_err(), "it holds at once");
+            if let Some(reason) = later {
+                assert!(control.take_over(reason, true));
+            }
+            assert_eq!(control.section().map(|section| section.resume_mode), Some(ComputerResumeMode::Manual), "{later:?}");
+            assert!(!control.idle_resume(control.round()), "{later:?}");
+            assert!(!control.release_cleanup_hold(), "{later:?}");
+            control.session_ended("a");
+            control.session_ended("b");
+            assert!(control.admit_step("b", "key").is_err(), "{later:?}");
+            assert!(control.resume_verified(None).await, "{later:?}");
+            assert!(control.section().is_none() && control.admit_step("b", "key").is_ok(), "{later:?}");
+        }
     }
 
     /// The renderer-death pause holds like a Stop but is no cancellation: a wait keeps waiting, and the hold lasts until Resume or

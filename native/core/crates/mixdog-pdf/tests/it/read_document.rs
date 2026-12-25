@@ -102,3 +102,20 @@ fn the_pages_found_in_the_tree_win_over_a_wrong_count() {
     assert_eq!(document.page(1).expect("the second page").view, [0.0, 0.0, 20.0, 20.0]);
     assert!(document.page(2).is_err(), "there is no third page");
 }
+
+#[test]
+fn a_chain_of_objects_that_need_each_other_is_unreadable_and_does_not_end_the_program() {
+    // Each stream has its length in the next one.
+    let mut objects: Vec<(u32, Vec<u8>)> = vec![(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()), (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec())];
+    objects.push((3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 10 0 R >>".to_vec()));
+    for number in 10..5_010 {
+        objects.push((number, format!("<< /Length {} 0 R >>\nstream\nq Q\nendstream", number + 1).into_bytes()));
+    }
+    // And one asks for itself twice while it is read.
+    objects.push((5_010, b"<< /Length 5010 0 R /Filter 5010 0 R /DecodeParms 5010 0 R >>\nstream\nq Q\nendstream".to_vec()));
+    let document = open(build(&objects));
+    assert_eq!(document.num_pages(), 1);
+    for number in [10, 3_000, 5_010] {
+        let _ = document.xref().fetch(mixdog_pdf::Ref::new(number, 0), false);
+    }
+}

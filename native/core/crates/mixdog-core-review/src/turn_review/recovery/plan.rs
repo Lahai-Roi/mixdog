@@ -79,6 +79,7 @@ pub(super) fn intent_paths_for(planned: &[PlannedOp]) -> (Vec<RecoveryIntentPath
                     stage_file_id: None,
                     completed: false,
                     outcome: None,
+                    direction: None,
                 });
             }
             PlannedOp::ReplacePresent { entry, expected_before, expected_after, reapply_blob, .. } => {
@@ -97,6 +98,7 @@ pub(super) fn intent_paths_for(planned: &[PlannedOp]) -> (Vec<RecoveryIntentPath
                     stage_file_id: None,
                     completed: false,
                     outcome: None,
+                    direction: None,
                 });
             }
             PlannedOp::RemovePresent { entry, expected_before, reapply_blob, .. } => {
@@ -113,6 +115,7 @@ pub(super) fn intent_paths_for(planned: &[PlannedOp]) -> (Vec<RecoveryIntentPath
                     stage_file_id: None,
                     completed: false,
                     outcome: None,
+                    direction: None,
                 });
             }
         }

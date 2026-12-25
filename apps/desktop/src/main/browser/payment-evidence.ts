@@ -54,6 +54,7 @@ const PAYMENT_EVIDENCE_SOURCE = loadBrowserPageAsset('payment-evidence.js')
   .replace('__MIXDOG_HOSTS__', () => JSON.stringify(PAYMENT_PROCESSOR_FRAME_HOSTS))
   .replace('__MIXDOG_COMMIT_LABEL__', () => JSON.stringify(APPROVAL_RULES.commitControlLabel))
   .replace('__MIXDOG_CARD_PAGE_PAY_LABEL__', () => JSON.stringify(APPROVAL_RULES.cardPagePayLabel))
+  .replace('__MIXDOG_PAY_BUTTON_LABEL__', () => JSON.stringify(APPROVAL_RULES.payButtonLabel))
   .replace('__MIXDOG_CHECKOUT_ENTRY_LABEL__', () => JSON.stringify(APPROVAL_RULES.checkoutEntryLabel));
 
 function paymentEvidenceSource(mode: string): string {

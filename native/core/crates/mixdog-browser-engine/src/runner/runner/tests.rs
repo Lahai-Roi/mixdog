@@ -155,8 +155,9 @@ impl DownloadFiles for FilesOn {
     }
 }
 
+/// A download the agent's last action started.
 fn download(id: &str, state: &str, path: &str) -> Value {
-    json!({"id": id, "file": "report.pdf", "path": path, "url": "https://a.test/report.pdf", "mimeType": "application/pdf", "state": state, "received": 4, "total": 4, "startedAt": 1})
+    json!({"id": id, "file": "report.pdf", "path": path, "url": "https://a.test/report.pdf", "mimeType": "application/pdf", "state": state, "received": 4, "total": 4, "startedAt": 1, "fromLastAction": true})
 }
 
 fn downloads_of(items: &[Value]) -> Expect {
@@ -209,6 +210,67 @@ async fn downloads_with_wait_fails_with_the_state_a_download_ended_in() {
     let error = run(&engine(&host, None), "downloads", json!({"wait": true})).await.expect_err("the download ended without completing");
     assert!(error.message_for_model.contains("d1") && error.message_for_model.contains("interrupted"), "{}", error.message_for_model);
     host.finish().expect("one poll");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_takes_the_download_the_last_action_started_never_an_older_one_another_pages_or_the_persons() {
+    let own = |state: &str| download("d2", state, "/dl/report.pdf");
+    let other = |state: &str, marked: Option<bool>| {
+        let mut item = download("d1", state, "/dl/other.pdf");
+        item["fromLastAction"] = json!(marked);
+        item
+    };
+    let waiting = |script: Vec<Expect>| async move {
+        let host = Arc::new(FakeHost::scripted(script));
+        let engine = engine(&host, None);
+        let mut selected = None;
+        let cancel = CancelSource::new();
+        let outcome = engine.inner.wait_for_download(&json!({"timeoutMs": 500}), "s1", &cancel.view(), &mut selected).await;
+        (outcome.map_err(|error| error.into_tool_error(&Masks, "s1").message_for_model), selected)
+    };
+    for marked in [Some(false), None] {
+        // The export has not begun when the wait starts, and the other one ends before it does.
+        let export = vec![
+            downloads_of(&[other("in_progress", marked)]),
+            downloads_of(&[other("completed", marked)]),
+            downloads_of(&[own("in_progress"), other("completed", marked)]),
+            downloads_of(&[own("completed"), other("completed", marked)]),
+        ];
+        assert_eq!(waiting(export).await, (Ok(()), Some("d2".to_owned())));
+
+        // It finished before the wait was asked; the person's came after it.
+        assert_eq!(waiting(vec![downloads_of(&[other("completed", marked), own("completed")])]).await, (Ok(()), Some("d2".to_owned())));
+
+        // Nothing started: the other file is named, not handed over.
+        let (refused, selected) = waiting((0..6).map(|_| downloads_of(&[other("completed", marked)])).collect()).await;
+        let refused = refused.expect_err("the other file is not the answer");
+        assert!(refused.contains("no download started within 500ms") && refused.contains("d1"), "{refused}");
+        assert_eq!(selected, None);
+    }
+}
+
+#[tokio::test]
+async fn the_host_is_told_before_an_action_a_page_can_answer_with_a_download_and_not_before_a_look() {
+    let host = Arc::new(FakeHost::scripted(Vec::new()));
+    let page = page_ctx(&engine(&host, None), "p1");
+    let told = |host: &FakeHost| -> Vec<Value> { sent(host, "host/browser/signIn").into_iter().map(|params| params["action"].clone()).collect() };
+    for looks in [Action::Snapshot, Action::Read, Action::Status, Action::Wait, Action::Scroll, Action::Hover, Action::Locate] {
+        page.before_action(looks, &json!({"action": looks.name()})).await.expect("nothing to tell");
+    }
+    let only_looks = json!({"action": "sequence", "steps": [{"action": "scroll"}, {"action": "wait"}]});
+    page.before_action(Action::Sequence, &only_looks).await.expect("nothing to tell");
+    assert_eq!(told(&host), Vec::<Value>::new());
+    for acts in [Action::Navigate, Action::Click, Action::Press, Action::Evaluate] {
+        page.before_action(acts, &json!({"action": acts.name()})).await.expect("told");
+    }
+    let acts = json!({"action": "sequence", "steps": [{"action": "scroll"}, {"action": " Click ", "ref": "e1"}]});
+    page.before_action(Action::Sequence, &acts).await.expect("told");
+    let batch = sent(&host, "host/browser/signIn").pop().expect("the batch");
+    assert_eq!(batch["command"], json!({"steps": [{"action": "scroll"}, {"action": " Click "}]}));
+    assert_eq!(told(&host), ["navigate", "click", "press", "evaluate", "sequence"].map(|name| json!(name)));
+    page.before_action(Action::Click, &json!({"action": "click", "ref": "e1", "internalStep": true})).await.expect("told");
+    let step = sent(&host, "host/browser/signIn").pop().expect("the step");
+    assert_eq!(step["command"], json!({"ref": "e1", "internalStep": true}));
 }
 
 #[tokio::test]
@@ -558,6 +620,7 @@ async fn a_navigate_the_host_refused_for_its_document_is_sent_once_more_against_
     let reply = run(&engine(&host, None), "navigate", json!({"url": "https://b.test/app"})).await.expect("the second send moves the page");
     assert!(reply.text.contains("Arrived"), "{}", reply.text);
     host.finish().expect("resolve, navigate refused, navigate");
+    assert_eq!(sent(&host, "host/browser/signIn")[0]["op"], "beforeAction", "an address the rules admit is told before it is sent");
 }
 
 #[tokio::test]
@@ -783,6 +846,36 @@ async fn the_page_state_the_host_pushes_is_kept_with_the_facts_of_its_answers() 
     assert_eq!(engine.inner.store.get("p9"), Some(facts));
     sink.host_gone();
     assert_eq!(engine.inner.store.get("p9"), None);
+}
+
+#[tokio::test]
+async fn a_page_the_person_closes_is_forgotten_like_one_the_agent_closes() {
+    let host = Arc::new(FakeHost::scripted(Vec::new()));
+    let engine = engine(&host, None);
+    let mirror = engine.inner.ports.mirror.clone();
+    let sink = engine.sink(Arc::new(crate::lane::sink::EngineSinkImpl::new(mirror.clone(), Arc::new(UserHold::new()))));
+    let push = |page: &str, seq: u64, alive: bool| {
+        let mut facts: PageFacts = serde_json::from_value(page_facts(page, seq)).expect("facts");
+        facts.alive = alive;
+        sink.facts(HostBrowserPageFactsParams { page_id: page.into(), seq, facts });
+    };
+    for page in ["p1", "p2"] {
+        push(page, 1, true);
+        engine.inner.slot(page);
+        let snapshot = json!({"snapshotId": format!("{page}-s1"), "documentId": "d", "revision": 1, "payload": serde_json::to_value(payload(&format!("{page}-s1"), Vec::new(), "https://a.test/")).expect("payload"), "warnings": [], "facts": page_facts(page, 1)});
+        engine.inner.store.record_snapshot(&serde_json::from_value(snapshot).expect("snapshot"));
+    }
+    push("p1", 2, false);
+    let kept = |page: &str| {
+        (
+            engine.inner.store.get(page).is_some(),
+            engine.inner.store.latest_observation(page).is_some(),
+            locked(&engine.inner.slots).contains_key(page),
+            mirror.cursor(page).is_some(),
+        )
+    };
+    assert_eq!(kept("p1"), (false, false, false, false));
+    assert_eq!(kept("p2"), (true, true, true, true));
 }
 
 #[test]
@@ -1163,6 +1256,18 @@ async fn a_close_that_failed_is_retried_unless_the_page_was_destroyed_meanwhile(
     run(&engine, "snapshot", json!({})).await.expect("snapshot");
     assert_eq!(engine.finish_turn(&thread(), true).await, 0);
     assert!(locked(&engine.inner.tasks).owns("p1"), "a failed close leaves the page owned for a later cleanup");
+}
+
+#[tokio::test]
+async fn a_page_the_host_kept_for_the_person_stays_known_when_the_turn_ends() {
+    let kept = Expect::ok("host/browser/pages/close", json!({"closed": false})).with_params(json!({"pageId": "p1", "reason": "turnEnd"}));
+    let host = Arc::new(FakeHost::scripted(vec![resolved_new("p1"), snapshot_answer(), no_downloads(), kept]));
+    let engine = engine(&host, None);
+    run(&engine, "snapshot", json!({})).await.expect("snapshot");
+    assert_eq!(engine.finish_turn(&thread(), true).await, 0);
+    assert!(engine.inner.store.get("p1").is_some() && engine.inner.store.latest_observation("p1").is_some(), "what was learned of it stays");
+    assert!(locked(&engine.inner.slots).contains_key("p1"));
+    assert!(!locked(&engine.inner.tasks).owns("p1"), "it is not the agent's to close any more");
 }
 
 #[tokio::test]
@@ -2275,17 +2380,20 @@ async fn right_click_on_commit_control_does_not_probe_payment_or_ask() {
 }
 
 #[tokio::test]
-async fn stale_ref_recovers_for_payment_check_on_ordinary_button_and_still_refuses_real_payment() {
-    // Regression for #531: a toggle button detached by an innerHTML re-render recovers its ref during inspection/payment check
-    // and dispatches unasked, whereas a recovered real payment button still raises a payment prompt and refuses when denied.
-    let run_case = |label: &'static str, commit_label: bool| async move {
+async fn stale_ref_recovers_for_payment_check_on_ordinary_link_and_still_refuses_real_payment() {
+    // Regression for #531: a link detached by an innerHTML re-render recovers its ref during inspection/payment check and dispatches
+    // unasked, whereas a recovered real payment link still raises a payment prompt and refuses when denied. A replaced button acts,
+    // so it is neither inspected under its new ref nor clicked: the agent gets the page as it is now.
+    let run_case = |role: &'static str, label: &'static str, commit_label: bool| async move {
         let snapshots = AtomicU64::new(0);
         let host = DynamicHost::new(move |method, params| match method {
             "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
             "host/browser/snapshot" => {
                 let n = snapshots.fetch_add(1, Ordering::SeqCst) + 1;
                 let sid = format!("p1-s{n}");
-                let body = payload(&sid, vec![element(&format!("{sid}-e5"), "button", label)], "https://a.test/");
+                let mut control = element(&format!("{sid}-e5"), role, label);
+                control.href = (role == "link").then(|| "https://a.test/view".to_owned());
+                let body = payload(&sid, vec![control], "https://a.test/");
                 Ok(json!({
                     "snapshotId": sid,
                     "documentId": "p1:1",
@@ -2316,7 +2424,7 @@ async fn stale_ref_recovers_for_payment_check_on_ordinary_button_and_still_refus
                 if decl.contains("mixdog.approval.nodes") {
                     if decl.contains("isSubmitControl") {
                         return Ok(json!({
-                            "value": {"resolved": true, "elementKey": "k-recovered", "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "value": {"resolved": true, "elementKey": "k-recovered", "label": label, "text": label, "role": role, "isSubmitControl": false, "isButtonLike": true},
                             "facts": page_facts("p1", 12),
                         }));
                     }
@@ -2356,18 +2464,24 @@ async fn stale_ref_recovers_for_payment_check_on_ordinary_button_and_still_refus
         (outcome, approvals.prompts(), host.calls())
     };
 
-    let (ordinary, ordinary_prompts, ordinary_calls) = run_case("시계열", false).await;
-    let reply = ordinary.expect("ordinary toggle button click should recover and succeed");
-    assert!(ordinary_prompts.is_empty(), "ordinary toggle button must not ask for payment or approval");
+    let (ordinary, ordinary_prompts, ordinary_calls) = run_case("link", "시계열", false).await;
+    let reply = ordinary.expect("ordinary link click should recover and succeed");
+    assert!(ordinary_prompts.is_empty(), "ordinary link must not ask for payment or approval");
     assert!(reply.text.contains("p1-s1-e5 -> p1-s2-e5"), "{}", reply.text);
     assert!(ordinary_calls.iter().any(|(m, _)| m == "host/browser/input/batch"), "click was dispatched");
 
-    let (payment, payment_prompts, payment_calls) = run_case("결제하기", true).await;
-    let denied = payment.expect_err("real payment button must still be refused when denied");
+    let (payment, payment_prompts, payment_calls) = run_case("link", "결제하기", true).await;
+    let denied = payment.expect_err("real payment link must still be refused when denied");
     assert_eq!(denied.code, ToolErrorCode::PermissionDenied);
     assert_eq!(payment_prompts.len(), 1);
-    assert!(payment_prompts[0].payment, "recovered real payment button must ask as payment");
+    assert!(payment_prompts[0].payment, "recovered real payment link must ask as payment");
     assert!(payment_calls.iter().all(|(m, _)| m != "host/browser/input/batch"), "denied payment must not dispatch");
+
+    let (replaced, replaced_prompts, replaced_calls) = run_case("button", "삭제", false).await;
+    let refused = replaced.expect_err("a replaced button is not clicked by its name").message_for_model;
+    assert!(refused.contains("ref p1-s1-e5 became stale") && refused.contains("may belong to another item") && refused.contains("p1-s2-e5"), "{refused}");
+    assert!(replaced_prompts.is_empty(), "nothing to ask about: nothing is clicked");
+    assert!(replaced_calls.iter().all(|(m, _)| m != "host/browser/input/batch"), "the new element must not be clicked");
 }
 
 #[tokio::test]
@@ -2491,10 +2605,15 @@ async fn sequence_with_stale_step_ref_recovers_consistently_and_preserves_approv
             "host/browser/snapshot" => {
                 let n = snapshots_host.fetch_add(1, Ordering::SeqCst) + 1;
                 let sid = format!("p1-s{n}");
-                let mut elements = vec![element(&format!("{sid}-e4"), "button", "Filter")];
+                let link = |id: String, label: &str| {
+                    let mut link = element(&id, "link", label);
+                    link.href = Some("https://a.test/view".to_owned());
+                    link
+                };
+                let mut elements = vec![link(format!("{sid}-e4"), "Filter")];
                 let omit_step2 = (n >= 2 && step2_missing_in_s2) || (n >= 3 && detach_step2_after_step1);
                 if !omit_step2 {
-                    elements.push(element(&format!("{sid}-e5"), "button", step2_label));
+                    elements.push(link(format!("{sid}-e5"), step2_label));
                 }
                 let body = payload(&sid, elements, "https://a.test/");
                 Ok(json!({
@@ -2536,7 +2655,7 @@ async fn sequence_with_stale_step_ref_recovers_consistently_and_preserves_approv
                 if decl.contains("mixdog.approval.nodes") {
                     if decl.contains("isSubmitControl") {
                         return Ok(json!({
-                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "link", "isSubmitControl": false, "isButtonLike": true},
                             "facts": page_facts("p1", 12),
                         }));
                     }
@@ -2638,8 +2757,90 @@ async fn sequence_with_stale_step_ref_recovers_consistently_and_preserves_approv
 }
 
 #[tokio::test]
+async fn a_button_still_on_the_page_is_clicked_after_the_step_before_it_brought_a_new_snapshot() {
+    // The link of step 1 is replaced between its approval reads and its click, so step 1 takes a snapshot and step 2 holds a ref of the
+    // one before. Its button is the same node, or a new one of the same name.
+    let run_case = |button_replaced: bool| async move {
+        let snapshots = Arc::new(AtomicU64::new(0));
+        let snapshots_host = snapshots.clone();
+        let host = DynamicHost::new(move |method, params| match method {
+            "host/browser/pages/resolve" => Ok(json!({"page": page_row("p1", "v1"), "leaseId": "lease-1"})),
+            "host/browser/snapshot" => {
+                let n = snapshots_host.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("p1-s{n}");
+                let mut link = element(&format!("{sid}-e1"), "link", "Newest");
+                link.href = Some("https://a.test/newest".to_owned());
+                let body = payload(&sid, vec![link, element(&format!("{sid}-e2"), "button", "Expand")], "https://a.test/");
+                Ok(json!({
+                    "snapshotId": sid,
+                    "documentId": "p1:1",
+                    "revision": n as u32,
+                    "payload": serde_json::to_value(body).expect("payload"),
+                    "warnings": [],
+                    "facts": page_facts("p1", n + 1),
+                }))
+            }
+            "host/browser/page/eval" => Ok(json!({"value": {"pageCardEvidence": false, "resolved": []}, "facts": page_facts("p1", 10)})),
+            "host/browser/ref/call" => {
+                let ref_id = params.get("ref").and_then(Value::as_str).unwrap_or("");
+                let decl = params.get("functionDeclaration").and_then(Value::as_str).unwrap_or("");
+                let n = snapshots_host.load(Ordering::SeqCst);
+                let inspects = decl.contains("mixdog.approval.nodes");
+                let probes_payment = decl.contains("cc-(number|exp");
+                if !ref_id.starts_with(&format!("p1-s{n}-")) || (ref_id == "p1-s1-e1" && !inspects && !probes_payment) {
+                    return Err(HostCallError::Failed { message: format!("ref {ref_id} is stale") });
+                }
+                if probes_payment {
+                    return Ok(json!({
+                        "value": {"pageCardEvidence": false, "resolved": [{"index": 0, "commitLabel": false, "payLabel": false}]},
+                        "facts": page_facts("p1", 11),
+                    }));
+                }
+                if inspects {
+                    let key = if ref_id.ends_with("-e1") { format!("link-{n}") } else { format!("button-{}", if button_replaced { n } else { 1 }) };
+                    return Ok(json!({
+                        "value": {"resolved": true, "elementKey": key, "label": "Expand", "text": "Expand", "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                        "facts": page_facts("p1", 12),
+                    }));
+                }
+                Ok(json!({"value": {"x": 40, "y": 20, "via": "control"}, "facts": page_facts("p1", 13)}))
+            }
+            "host/browser/input/batch" => Ok(json!({
+                "outcome": "completed",
+                "completedSteps": 1,
+                "timing": {"inputMs": 1.0, "keyEvents": 0, "mouseEvents": 3},
+                "facts": page_facts("p1", 14),
+            })),
+            "host/browser/page/renderCheckpoint" => Ok(json!({"reached": true, "facts": page_facts("p1", 15)})),
+            "host/browser/page/domQuiet" => Ok(json!({"quiet": true, "mutations": 0, "facts": page_facts("p1", 16)})),
+            "host/browser/downloads" => Ok(json!({"items": []})),
+            other => panic!("unexpected RPC: {other}"),
+        });
+        let engine = engine_for_host(host.clone());
+        run(&engine, "snapshot", json!({})).await.expect("initial snapshot");
+        let steps = json!({"steps": [{"action": "click", "ref": "p1-s1-e1"}, {"action": "click", "ref": "p1-s1-e2"}]});
+        let outcome = run(&engine, "sequence", steps).await;
+        let guards: Vec<String> = host
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "host/browser/input/batch")
+            .map(|(_, params)| params.pointer("/steps/0/hitGuard/ref").and_then(Value::as_str).unwrap_or_default().to_owned())
+            .collect();
+        (outcome, guards)
+    };
+    let (same, clicked) = run_case(false).await;
+    let reply = same.expect("both steps run");
+    assert!(reply.text.contains("Sequence completed 2 steps (1:click, 2:click)"), "{}", reply.text);
+    assert_eq!(clicked, ["p1-s2-e1", "p1-s3-e2"]);
+
+    let (replaced, clicked) = run_case(true).await;
+    assert!(replaced.expect_err("the new button is not clicked unseen").message_for_model.contains("another item"));
+    assert_eq!(clicked, ["p1-s2-e1"]);
+}
+
+#[tokio::test]
 async fn sequence_and_single_click_refuse_ambiguous_source_recovery_when_duplicate_sibling_disappears() {
-    // Regression: s1 has e4 "Follow" (User A) and e7 "Follow" (User B), plus a unique e1 "Filter".
+    // Regression: s1 has e4 "Follow" (User A) and e7 "Follow" (User B), plus a unique e1 "Filter" (a link).
     // User B disappears so s2 contains only e4 "Follow" (User A) and e1 "Filter". Neither e4 nor e7 may
     // collapse onto User A's surviving "Follow" button, while two steps naming the same unique ref e1 still map together.
     let run_case = |action: &'static str, command: Value, e1_stale: bool| async move {
@@ -2652,7 +2853,9 @@ async fn sequence_and_single_click_refuse_ambiguous_source_recovery_when_duplica
             "host/browser/snapshot" => {
                 let n = snapshots_host.fetch_add(1, Ordering::SeqCst) + 1;
                 let sid = format!("p1-s{n}");
-                let mut elements = vec![element(&format!("{sid}-e1"), "button", "Filter"), element(&format!("{sid}-e4"), "button", "Follow")];
+                let mut filter = element(&format!("{sid}-e1"), "link", "Filter");
+                filter.href = Some("https://a.test/filter".to_owned());
+                let mut elements = vec![filter, element(&format!("{sid}-e4"), "button", "Follow")];
                 if n == 1 {
                     elements.push(element(&format!("{sid}-e7"), "button", "Follow"));
                 }
@@ -2693,7 +2896,7 @@ async fn sequence_and_single_click_refuse_ambiguous_source_recovery_when_duplica
                 if decl.contains("mixdog.approval.nodes") {
                     if decl.contains("isSubmitControl") {
                         return Ok(json!({
-                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "button", "isSubmitControl": false, "isButtonLike": true},
+                            "value": {"resolved": true, "elementKey": key, "label": label, "text": label, "role": "link", "isSubmitControl": false, "isButtonLike": true},
                             "facts": page_facts("p1", 12),
                         }));
                     }

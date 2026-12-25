@@ -27,15 +27,17 @@ import { touchPrimaryPointer } from './surface-input-focus';
 import { useSuggestionSwipe } from './composer-suggestion-swipe';
 
 import { ATTACHMENT_ACCEPT, COMPOSER_PLACEHOLDERS, attachmentUnread } from './composer-support';
-import { ComposerPastedTextDialog } from './ComposerPastedTextDialog';
 import type { PendingPromptItem } from './conversation-prompt-items';
+const LazyComposerPastedTextDialog = lazyComponent(() =>
+  import('./ComposerPastedTextDialog').then((module) => module.ComposerPastedTextDialog)
+);
 import type { RouteSessionChoice } from './route-editor-panes';
 import { SteerContext } from './steer-actions';
 import { type SendWay, sendWayOffered, submitsAsSlashCommand } from './composer-send-way';
 import { ComposerQueueTray } from './composer-queue-tray';
 import { syncTranscriptWidths } from './transcript-list-resize-patch';
-import { useMessageUndo } from './message-undo';
-import { MessageUndoBand } from './MessageUndoBand';
+import { useMessageUndo } from './message-undo-context';
+import { LazyMessageUndoBand as MessageUndoBand } from './message-undo-lazy';
 import {
   dropComposerDraft,
   noteComposerContent,
@@ -44,11 +46,13 @@ import {
   stashComposerTags,
   stashedComposerDraft,
   setParkedPayloadStore,
+  storedPayloadIds,
 } from './composer-draft';
 import { useComposerDictation, withTranscript } from './use-composer-dictation';
 import { useComposerAttachments } from './use-composer-attachments';
 import { useComposerCapability } from './use-composer-capability';
 import { useComposerExternalDraft } from './use-composer-external-draft';
+import { composerSubmitErrorText } from './composer-submit-error';
 import { useComposerPromptRestore } from './use-composer-prompt-restore';
 import {
   parkComposerRecovery,
@@ -64,24 +68,29 @@ import { useComposerIme } from './use-composer-ime';
 import { useComposerMessageSelector } from './use-composer-message-selector';
 import { useComposerNotice } from './use-composer-notice';
 import { useComposerPalettes } from './use-composer-palettes';
-import { createSlashExecutor } from './composer-slash-executor';
-import { attachmentContextNotice } from './composer-attachments';
+import { attachmentContextNotice } from './composer-attachment-policy';
 import { backfillAgentChatRoute } from './agent-chat-route';
-import { BtwCard, useBtwCard } from './BtwCard';
+import { useBtwCard } from './btw-card-hook';
+import type { BtwCard as BtwCardComponent } from './BtwCard';
+
+const btwCardModule = deferredModule(() => import('./BtwCard'));
+
+function LazyBtwCard(props: React.ComponentProps<typeof BtwCardComponent>) {
+  const mod = useDeferredModule(btwCardModule, { retry: true });
+  if (!mod) return null;
+  const Card = mod.BtwCard;
+  return <Card {...props} />;
+}
 import { useNextMessageSuggestion } from './next-message-suggestion';
 import { readCachedModelCatalog } from './model-catalog-cache';
 import { useAgentRoute } from './acp-agent-status';
 import { modelOffersUltrafast } from './model-route-utils';
 import type { RouteEffortState } from './persistent-effort';
 import { ConversationRouteEffort } from './route-effort';
-import {
-  AttachmentChips,
-  MentionPalette,
-  MessageSelectorPalette,
-  SkillMentionPalette,
-  SlashPalette,
-  composerPlaceholder,
-} from './composer-surfaces';
+import { composerPlaceholder } from './composer-controls';
+import { deferredModule, useDeferredModule, lazyComponent } from './deferred-module';
+
+const composerSurfacesModule = deferredModule(() => import('./composer-surfaces'));
 import {
   disabledMentionedSkills,
   useComposerSkillHighlight,
@@ -103,7 +112,9 @@ import { useSurfaceActive } from './surface-activity';
 import { useNativeImagePaste } from './native-image-paste';
 import { CapabilityIcon } from './CapabilityIcon';
 import { shouldRemoveSelectedSkill, skillTitle, useComposerSkill } from './composer-skill';
-import { VisualizeFeedbackCards } from './VisualizeFeedbackCards';
+const LazyVisualizeFeedbackCards = lazyComponent(() =>
+  import('./VisualizeFeedbackCards').then((module) => module.VisualizeFeedbackCards)
+);
 import {
   RoomAskChip,
   RoomAskPalette,
@@ -114,7 +125,7 @@ import {
   useComposerRoomMembers,
 } from './composer-room-ask';
 import { useComposerRoomTags } from './use-composer-room-tags';
-import { useVisualizeFeedback, visualizeFeedbackPending } from './visualize-feedback-store';
+import { useVisualizeFeedback, visualizeFeedbackPending } from './visualize-feedback-bridge';
 import { ReplyQuoteBlocks } from './ReplyQuoteBlocks';
 import { onSideChatRequest, useReplyQuotes } from './reply-quotes';
 import { defaultParkedPayloadStore } from './composer-parked-payloads';
@@ -129,7 +140,7 @@ import { useComposerSteerHandoff } from './use-composer-steer-handoff';
 import { useLaneLanding } from './use-composer-lane-landing';
 
 // Chips of a conversation not shown keep their payloads in this window's store (memory on the remote surface).
-setParkedPayloadStore(defaultParkedPayloadStore());
+setParkedPayloadStore(defaultParkedPayloadStore(storedPayloadIds));
 
 // Perf diagnostics (MIXDOG_DESKTOP_PERF=1): keystroke→paint latency, logged
 // only when a frame is actually slow.
@@ -368,6 +379,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // Voice → send in one press: the take's words, joined to the draft, are sent in the commit that ends the take. The
   // editor shows them only when the send cannot go out (no model, a chip still loading, a lane not landed yet).
   const voiceSubmitRef = useRef<(text: string, take: Omit<SubmittedDraft, 'draft'>) => void>(() => {});
+  // How words of a take that join the draft end a history walk (set once the history is known).
+  const wordsJoinRef = useRef<(sent: boolean) => void>(() => {});
   const dictation = useComposerDictation({
     keysActive: paneActive,
     identityScope,
@@ -376,6 +389,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     transitioningRef: inputHeldRef,
     textarea,
     setDraft,
+    onWords: useCallback((sent: boolean) => wordsJoinRef.current(sent), []),
     showNotice: showComposerNotice,
     requestVoiceInstall: useCallback(() => onOpenSettings('voice'), [onOpenSettings]),
     onTranscriptSubmit: useCallback(
@@ -384,10 +398,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     ),
   });
   // A take still recording or transcribing when an undo starts would land in the draft the undo holds.
-  const { cancelDictation } = dictation;
+  const { interruptDictation } = dictation;
   useEffect(() => {
-    if (undoLocked) cancelDictation();
-  }, [undoLocked, cancelDictation]);
+    if (undoLocked) interruptDictation();
+  }, [undoLocked, interruptDictation]);
   const history = useComposerHistory({
     historyScope,
     promptHistoryList,
@@ -481,7 +495,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     setDraft,
     textarea,
     historyNavigation: history.navigation,
-    attachmentsRef,
+    replaceAttachments,
     attachFiles,
     shareActive: paneActive && !transitioning && !undoLocked,
   });
@@ -521,10 +535,18 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const roomMembers = useComposerRoomMembers(sessionId);
   const askTargets = roomAskTargets(draft, roomMembers);
   const askCandidates = composerFocused && paneActive && !agentMode ? roomAskCandidates(draft, roomMembers) : [];
-  const askMember = (agentId: string) => {
-    const next = draftAskingMore(draftRef.current, agentId);
+  /** A pick that writes into the text shown: an edit, as typing is. */
+  const editDraft = (next: string) => {
     draftRef.current = next;
     setDraft(next);
+    leavePromptHistory(history.navigation, attachmentsRef.current);
+  };
+  wordsJoinRef.current = (sent) => {
+    if (sent) leavePromptHistory(history.navigation, attachmentsRef.current);
+    else resumeWalkedDraft({ navigation: history.navigation, draftRef, setDraft, replaceAttachments });
+  };
+  const askMember = (agentId: string) => {
+    editDraft(draftAskingMore(draftRef.current, agentId));
     queueMicrotask(() => textarea.current?.focus());
   };
   const agentRoute = useAgentRoute(provider, model);
@@ -548,7 +570,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     roomMembers,
     draft,
     draftRef,
-    setDraft,
+    setDraft: editDraft,
     textarea,
     setCaretOffset,
     mention,
@@ -671,6 +693,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   useEffect(() => setEditingPasteId(null), [identityScope, paneActive]);
   const editingPaste = attachments.find((attachment) => attachment.id === editingPasteId);
   const paletteOpen = selector.open || slash.open || mention.open || skillMention.open;
+  const composerSurfaces = useDeferredModule(composerSurfacesModule, {
+    retry: true,
+    load: paletteOpen || attachments.length > 0,
+  });
   const btw = useBtwCard(sessionId, paneActive, paletteOpen);
   const askSide = btw.ask;
   useEffect(() => {
@@ -683,7 +709,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   // sendable on their own.
   // Passages quoted from a reply do the same.
   const replyQuotes = useReplyQuotes(sessionId);
-  const feedbackPending = visualizeFeedbackPending(useVisualizeFeedback(sessionId)) || replyQuotes.length > 0;
+  const hasVisualizeFeedback = visualizeFeedbackPending(useVisualizeFeedback(sessionId));
+  const feedbackPending = hasVisualizeFeedback || replyQuotes.length > 0;
   const suggestion = useNextMessageSuggestion({
     sessionId: draftMode || agentMode ? undefined : sessionId,
     turnBusy,
@@ -713,7 +740,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const suggestionSwipe = useSuggestionSwipe(suggestion.text !== '', takeShownSuggestion);
   // /persistent acts on the conversation's route as its picker shows it, wherever that picker is drawn.
   const routeEffort = useRef<RouteEffortState | null>(null);
-  const executeSlash = createSlashExecutor({
+  const slashExecutorDeps = {
     draftMode,
     sessionId,
     onBtw: btw.ask,
@@ -753,7 +780,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     onOpenCommandSurface: props.onOpenCommandSurface,
     onInherit: props.onInherit,
     onSlashHeld,
-  });
+  };
+  const executeSlash = async (raw: string) => {
+    const loaded = await import('./composer-slash-executor').catch((error: unknown) => {
+      setAttachmentError(composerSubmitErrorText(error));
+      return null;
+    });
+    return loaded ? loaded.createSlashExecutor(slashExecutorDeps)(raw) : false;
+  };
 
   // A bot chat that already runs on a model gives its still-empty bot route
   // that model (never overwriting a configured route).
@@ -1135,7 +1169,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         held={routeEffort}
       />
       <ComposerTray scope={identityScope}>
-        {btw.card && <BtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} onFollowUp={btw.followUp} />}
+        {btw.card && <LazyBtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} onFollowUp={btw.followUp} />}
       </ComposerTray>
       {/* The phone's pickers line keeps its height after the first message,
           so the card below it never moves when the chat starts. */}
@@ -1155,8 +1189,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
         aria-busy={transitioning}
         onMouseDown={focusTextareaFromForm}
       >
-        {selector.open && (
-          <MessageSelectorPalette
+        {selector.open && composerSurfaces && (
+          <composerSurfaces.MessageSelectorPalette
             anchor={paletteAnchor}
             panel={selector.palette}
             messages={selector.messages}
@@ -1165,8 +1199,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onSelect={selector.pickMessage}
           />
         )}
-        {slash.open && (
-          <SlashPalette
+        {slash.open && composerSurfaces && (
+          <composerSurfaces.SlashPalette
             anchor={paletteAnchor}
             panel={slash.palette}
             rows={slash.rows}
@@ -1176,8 +1210,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onSelect={(usage) => {
               // /btw needs a question (and /ask a member): complete the command instead of sending it bare.
               if (usage !== '/btw' && usage !== '/ask') return void send(usage);
-              draftRef.current = `${usage} `;
-              setDraft(`${usage} `);
+              editDraft(`${usage} `);
               textarea.current?.focus();
             }}
           />
@@ -1193,8 +1226,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onSelect={tags.pick}
           />
         )}
-        {mention.open && (
-          <MentionPalette
+        {mention.open && composerSurfaces && (
+          <composerSurfaces.MentionPalette
             anchor={paletteAnchor}
             panel={mention.palette}
             items={mention.items}
@@ -1204,8 +1237,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onSelect={selectMention}
           />
         )}
-        {skillMention.open && (
-          <SkillMentionPalette
+        {skillMention.open && composerSurfaces && (
+          <composerSurfaces.SkillMentionPalette
             anchor={paletteAnchor}
             panel={skillMention.palette}
             results={skillMention.results}
@@ -1218,8 +1251,8 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           />
         )}
         <ComposerTray scope={identityScope} snapKey={inputTraySnap}>
-          {attachments.length > 0 && (
-            <AttachmentChips
+          {attachments.length > 0 && composerSurfaces && (
+            <composerSurfaces.AttachmentChips
               attachments={attachments}
               onRemove={removeAttachment}
               onEdit={(attachment) => setEditingPasteId(attachment.id)}
@@ -1228,10 +1261,10 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             />
           )}
           <ReplyQuoteBlocks sessionId={draftMode ? undefined : sessionId} />
-          <VisualizeFeedbackCards sessionId={sessionId} />
+          {hasVisualizeFeedback ? <LazyVisualizeFeedbackCards sessionId={sessionId} /> : null}
         </ComposerTray>
         {editingPaste && !attachmentUnread(editingPaste) && (
-          <ComposerPastedTextDialog
+          <LazyComposerPastedTextDialog
             anchor={textarea}
             text={editingPaste.data}
             onSave={(text) => updatePastedText(editingPaste, text)}

@@ -443,6 +443,7 @@ fn delete_world() -> DeleteWorld {
     let deletion = mixdog_core_session::session::purge::SessionDeletion {
         deleted: mixdog_core_session::session::thread_edges::ThreadDeletions::new(Arc::new(mixdog_core_base::state::SectionFeedState::new(feed))),
         search: None,
+        memory: None,
         worktrees: Arc::new(open_maintenance(&rig, cancelled.clone())),
         board: board.clone(),
         gateway_routes: mixdog_core_session::session::gateway_routes::GatewaySessionRoutes::new(data.path(), maintenance),
@@ -515,6 +516,44 @@ async fn a_delete_stops_the_sessions_worktree_cleanups() {
     world.deletion.release_deleted_worktree("sess_gone").await;
     assert_eq!(*world.cancelled.lock().unwrap(), [Some("sess_gone".to_owned())]);
     world.deletion.forget_session_search("sess_gone");
+}
+
+/// Memory withholds a conversation the user deleted from its delete mark on, before the purge that follows it, not once the delete
+/// is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_delete_is_withheld_from_memory_when_its_mark_lands() {
+    use mixdog_services::memory::boot::{MemoryBoot, MemoryStack, PgRuntimeSource};
+    let mut world = delete_world();
+    let tokens = mixdog_rt::testing::tokens();
+    let data = world._data.path();
+    let boot = MemoryBoot {
+        data_dir: data.to_owned(),
+        pg_runtime: PgRuntimeSource::Dir(data.join("runtime")),
+        embedder: None,
+        embedding_provider: None,
+        flags: Default::default(),
+        progress: None,
+        sensitive: Default::default(),
+        lane: tokens.durability_io,
+        maintenance: tokens.maintenance_io,
+        transcripts: None,
+        cycles: None,
+        backfill: None,
+        processes: mixdog_services::tidy::process::Processes::new(
+            Arc::new(LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default())),
+            tokens.durability_io,
+        ),
+        cancel: CancellationToken::new(),
+    };
+    let stack = MemoryStack::start(boot).await.expect("the stack is built without a database");
+    let memory = stack.forgetting();
+    world.deletion.memory = Some(memory.clone());
+    world.deletion.tombstoned(&mixdog_core_api::ids::ThreadId::from("sess_kept"));
+    world.deletion.user_delete_asked("sess_gone").await;
+    assert!(memory.withheld().is_empty(), "no user's delete has landed");
+    world.deletion.tombstoned(&mixdog_core_api::ids::ThreadId::from("sess_gone"));
+    assert_eq!(memory.withheld(), ["sess_gone"]);
+    stack.stop().await.expect("stops");
 }
 
 /// The daemon's jobs: the startup reconcile runs at once and logs what it did; the cleanup task

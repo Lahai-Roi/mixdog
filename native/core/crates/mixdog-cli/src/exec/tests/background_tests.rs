@@ -119,10 +119,17 @@ async fn body_of(socket: &mut TcpStream) -> Option<Value> {
     }
 }
 
-/// How often each background command's completion was delivered to the model by the messages of `body`.
+/// How often each background command's completion was delivered to the model by the messages of `body`: the task is the one the
+/// call's own result named.
 fn delivered(body: &Value) -> [usize; 2] {
-    let users: String = body["messages"].as_array().into_iter().flatten().filter(|message| message["role"] == "user").map(Value::to_string).collect();
-    CALLS.map(|call| users.matches(&format!("<task-id>task-{call}</task-id>")).count())
+    let messages = || body["messages"].as_array().into_iter().flatten();
+    let users: String = messages().filter(|message| message["role"] == "user").map(Value::to_string).collect();
+    CALLS.map(|call| {
+        let result = messages().find(|message| message["role"] == "tool" && message["tool_call_id"] == call).map(Value::to_string).unwrap_or_default();
+        let Some((_, named)) = result.split_once("task_id: ") else { return 0 };
+        let task = named.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap_or_default();
+        users.matches(&format!("<task-id>{task}</task-id>")).count()
+    })
 }
 
 /// What the model writes to a request that delivered `seen`, once its commands started.

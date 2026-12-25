@@ -159,7 +159,7 @@ test('a revisit paints only rows at their final boxes, from its first frame when
         resolveDir,
         loader: 'css',
         contents:
-          '@import "./font-faces.css"; @import "./ui/tokens.css"; @import "./styles.css"; @import "./desktop.css";',
+          '@import "katex/dist/katex.min.css"; @import "./font-faces.css"; @import "./ui/tokens.css"; @import "./styles.css"; @import "./desktop.css";',
       },
       outfile: 'use-transcript-reveal.css',
       bundle: true,

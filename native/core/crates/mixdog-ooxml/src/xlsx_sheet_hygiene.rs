@@ -10,6 +10,7 @@ use crate::xlsx_audit_support::{
     IssueList, Located, Position, cell_path, escape_reg_exp, formula_body_of, general_format, inside_area, locate, merged_areas, numeric_value, position,
     sheet_path, table_areas, text_or_empty, truthy,
 };
+use crate::xlsx_sheet_edits::loses_digits;
 
 const LONG_SHEET_ROWS: f64 = 20.0;
 const NUMERIC_COLUMN_MIN: usize = 3;
@@ -87,7 +88,7 @@ fn thousands_format(style: Option<&Value>) -> bool {
 }
 
 /// Text that reads as a number: a thousands-grouped or plain figure, with or without a percent sign. A four-digit year
-/// is text on purpose.
+/// is text on purpose, and so is a figure a number does not hold (a card number).
 fn numeric_text(cell: &Value) -> bool {
     if cell.get("dataType").and_then(Value::as_str) != Some("text") {
         return false;
@@ -96,7 +97,7 @@ fn numeric_text(cell: &Value) -> bool {
         return false;
     };
     let text = js_trim(text);
-    NUMBER_TEXT.is_match(text) && !YEAR_TEXT.is_match(text)
+    NUMBER_TEXT.is_match(text) && !YEAR_TEXT.is_match(text) && !loses_digits(text)
 }
 
 fn format_key(style: Option<&Value>) -> String {

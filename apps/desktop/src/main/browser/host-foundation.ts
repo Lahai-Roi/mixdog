@@ -20,6 +20,7 @@ import { browserDocumentId, BrowserGuestStateStore } from './host-state';
 import { createBrowserHostPageIdentity } from './host-page-identity';
 import { browserUrlPolicyFromEnvironment } from './host-policy';
 import { createBrowserIntercept } from './intercept';
+import { createBrowserHttpSignIns } from './http-sign-in';
 import { createBrowserLeaveConfirmation } from './leave-confirmation';
 import { createBrowserLinkedSignIns } from './linked-sign-in';
 import { LinkedSignInStore } from './linked-sign-in-store';
@@ -28,6 +29,7 @@ import type { BrowserPermissionPolicyStore } from './permissions';
 import type { FillEngine } from './credential-autofill';
 import { CredentialVault } from './credential-vault';
 import { BrowserProfileImportService, defaultNativeBrowserImporterPath, type ImportedSignIns } from './profile-import';
+import { signInsMadeHere } from './profile-import-own-cookies';
 import { redactBrowserText } from './redaction';
 import { noteRemoteSiteChange } from './remote-page-pictures';
 import { BrowserSessionRegistry, DEFAULT_BROWSER_SESSION_ID } from './session-registry';
@@ -43,6 +45,7 @@ type Diagnostic = (event: string, data: Record<string, unknown>) => void;
 function createBrowserRestartState(
   partition: Electron.Session,
   cookieJar: ReturnType<typeof createBrowserCookieJar>,
+  hasLivePages: () => boolean,
   onDiagnostic?: Diagnostic
 ) {
   const sessionStore = createBrowserSessionStore({
@@ -57,7 +60,7 @@ function createBrowserRestartState(
       });
     }
   );
-  const stopAutosave = sessionStore.startAutosave();
+  const stopAutosave = sessionStore.startAutosave(hasLivePages);
   const stopWatching = watchBrowserSessionCookies(partition.cookies, sessionStore, cookieJar);
   return {
     sessionStore,
@@ -118,6 +121,7 @@ function createBrowserHostStorage(
   state: BrowserGuestStateStore,
   sessions: BrowserSessionRegistry,
   urls: ReturnType<typeof createBrowserUrlAdmission>,
+  httpSignIns: ReturnType<typeof createBrowserHttpSignIns>,
   onDiagnostic?: Diagnostic,
   hidDevices?: () => boolean,
   permissionPolicy?: BrowserPermissionPolicyStore,
@@ -166,17 +170,23 @@ function createBrowserHostStorage(
       downloadsDirectory: () => app.getPath('downloads'),
       sessionIdForGuest: (guest) => sessions.sessionIdForGuest(guest),
       defaultSessionId: DEFAULT_BROWSER_SESSION_ID,
+      agentAction: (guest) => state.peek(guest)?.agentAction,
       // A form_post callback's fields, for linked sign-in's state check.
       onNavigationPost: (webContentsId, url, chunks) => linkedSignIns.navigationPost(webContentsId, url, chunks),
       onRequestRefused: (webContentsId, url, reason) => {
         const guest = webContentsId === undefined ? null : webContents.fromId(webContentsId);
         if (guest) state.recordRefusedRequest(guest, url, reason);
       },
+      onRequestFailed: (webContentsId, url) => {
+        const guest = webContents.fromId(webContentsId);
+        if (guest) httpSignIns.failed(guest, url);
+      },
     });
     const cookieJar = createBrowserCookieJar(partition.session);
     const { sessionStore, restored, stopSessionAutosave } = createBrowserRestartState(
       partition.session,
       cookieJar,
+      () => sessions.hasLivePages(),
       onDiagnostic
     );
     const signIns = createPartitionSignIns(partition.session, cookieJar, profileImporter, sessionStore, vault);
@@ -200,6 +210,7 @@ function createBrowserHostStorage(
     cookieJar: () => ensure().cookieJar,
     nativeImporterPath: defaultNativeBrowserImporterPath(),
     onSignInsImported,
+    signInsMadeHere: () => signInsMadeHere(vault, linkedSignInStore),
   });
 
   const lazyDelegate = <T extends object>(resolve: () => T, overrides?: Partial<Record<keyof T, unknown>>): T =>
@@ -223,10 +234,15 @@ function createBrowserHostStorage(
 
   const downloadLedger: ReturnType<typeof createBrowserPartition>['downloadLedger'] = {
     onWillDownload: (event, item, guest) => ensure().partition.downloadLedger.onWillDownload(event, item, guest),
+    agentActs: (guest, action) => created?.partition.downloadLedger.agentActs(guest, action),
     downloadsForSession: (sessionId) =>
       created ? created.partition.downloadLedger.downloadsForSession(sessionId) : [],
     hasActiveDownload: (sessionId) => (created ? created.partition.downloadLedger.hasActiveDownload(sessionId) : false),
     release: (sessionId) => created?.partition.downloadLedger.release(sessionId),
+    shown: {
+      list: (sessionId) => (created ? created.partition.downloadLedger.shown.list(sessionId) : []),
+      act: (sessionId, id, act) => created?.partition.downloadLedger.shown.act(sessionId, id, act),
+    },
   };
 
   const partition: ReturnType<typeof createBrowserPartition> = {
@@ -435,11 +451,13 @@ export function createBrowserHostFoundation(
   const urlPolicy = browserUrlPolicyFromEnvironment({ remote: options.remoteSession });
   const urls = createBrowserUrlAdmission({ policy: urlPolicy });
   const nativeView = /^(?:1|true|yes)$/i.test(String(process.env.MIXDOG_BROWSER_NATIVE_VIEW || ''));
+  const httpSignIns = createBrowserHttpSignIns((guest) => state.peek(guest)?.agentAction !== undefined);
   const storage = createBrowserHostStorage(
     window.webContents.session,
     state,
     sessions,
     urls,
+    httpSignIns,
     options.onDiagnostic,
     options.hidDevices,
     options.permissionPolicy,
@@ -502,5 +520,6 @@ export function createBrowserHostFoundation(
     display,
     pageIdentity,
     leave,
+    httpSignIns,
   };
 }

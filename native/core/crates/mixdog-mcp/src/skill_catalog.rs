@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::scopes::ExtensionScopes;
+use crate::skills::InvalidSkill;
 use crate::skills::Skill;
 use crate::skills::SkillGate;
 use crate::skills::SkillRefusal;
@@ -91,10 +92,18 @@ fn key_of(name: &str) -> String {
     js_trim(name).to_lowercase()
 }
 
+/// What the roots hold.
+#[derive(Clone, Default)]
+pub(crate) struct Installed {
+    /// Every skill of every source, in source order, each behind its own count: every list handed out shares them.
+    pub(crate) skills: Arc<Vec<Arc<Skill>>>,
+    /// The documents that are no skills as they stand.
+    pub(crate) invalid: Arc<Vec<InvalidSkill>>,
+}
+
 struct Cached {
     generation: u64,
-    /// Each skill behind its own count: every list handed out shares them.
-    skills: Arc<Vec<Arc<Skill>>>,
+    installed: Installed,
 }
 
 pub struct SkillCatalog {
@@ -189,10 +198,10 @@ impl SkillCatalog {
     }
 
     /// The collected list, when nothing has changed since it was collected.
-    fn fresh(&self) -> Option<Arc<Vec<Arc<Skill>>>> {
+    fn fresh(&self) -> Option<Installed> {
         let generation = *self.changes.borrow();
         match &**self.cache.load() {
-            Some(cached) if cached.generation == generation => Some(Arc::clone(&cached.skills)),
+            Some(cached) if cached.generation == generation => Some(cached.installed.clone()),
             _ => None,
         }
     }
@@ -200,38 +209,43 @@ impl SkillCatalog {
     /// Every installed skill of every source, in source order; empty while skills are switched
     /// off by the environment.
     pub async fn every_skill(&self) -> Result<Arc<Vec<Arc<Skill>>>, CatalogError> {
+        self.installed().await.map(|installed| installed.skills)
+    }
+
+    /// [`every_skill`](Self::every_skill) with the documents that could not be one.
+    pub(crate) async fn installed(&self) -> Result<Installed, CatalogError> {
         if skills_disabled_by_env() {
-            return Ok(Arc::default());
+            return Ok(Installed::default());
         }
-        if let Some(skills) = self.fresh() {
-            return Ok(skills);
+        if let Some(installed) = self.fresh() {
+            return Ok(installed);
         }
         let _collecting = self.collecting.lock().await;
         // The collection this one waited for answers it, unless something changed since.
-        if let Some(skills) = self.fresh() {
-            return Ok(skills);
+        if let Some(installed) = self.fresh() {
+            return Ok(installed);
         }
         let generation = *self.changes.borrow();
         let before = self.cache.load_full();
         let (data_dir, roots) = (self.data_dir.clone(), Arc::clone(&self.roots));
         let watching = self.watching.get().cloned();
-        let (collected, watch_complete) = self
+        let ((skills, invalid), watch_complete) = self
             .run(move |lane| {
                 let registered = watching.as_ref().and_then(|(watch, targets)| {
                     let before = targets(lane);
                     watch.set_targets(&before).then_some((before, targets))
                 });
-                let skills = collect_skills(lane, &data_dir, &roots(lane));
+                let collected = collect_skills(lane, &data_dir, &roots(lane));
                 // An ancestor alone may have missed a root created before registration.
                 let complete = registered.is_some_and(|(before, targets)| before == targets(lane));
-                (skills, complete)
+                (collected, complete)
             })
             .await?;
-        let skills = Arc::new(collected.into_iter().map(Arc::new).collect::<Vec<_>>());
+        let installed = Installed { skills: Arc::new(skills.into_iter().map(Arc::new).collect()), invalid: Arc::new(invalid) };
         if watch_complete {
-            let _ = self.cache.compare_and_swap(&before, Arc::new(Some(Cached { generation, skills: Arc::clone(&skills) })));
+            let _ = self.cache.compare_and_swap(&before, Arc::new(Some(Cached { generation, installed: installed.clone() })));
         }
-        Ok(skills)
+        Ok(installed)
     }
 
     /// The list [`skills`](Self::skills) last collected, when nothing has changed since: no lane job, no wait. For readers that
@@ -240,7 +254,7 @@ impl SkillCatalog {
         if skills_disabled_by_env() {
             return Some(Vec::new());
         }
-        self.fresh().map(|every| self.in_use(&every))
+        self.fresh().map(|installed| self.in_use(&installed.skills))
     }
 
     /// Runs `job` on the maintenance lane, waiting for room when the lane is full. A job the

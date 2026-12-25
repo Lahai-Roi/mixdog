@@ -298,83 +298,13 @@ fn make_link(kind: &str, source: &Path, dest: &Path) -> std::io::Result<()> {
         match kind {
             "file" => std::os::windows::fs::symlink_file(source, dest),
             "hard" => std::fs::hard_link(source, dest),
-            _ => junction(source, dest),
+            _ => mixdog_workspace::links::junction(source, dest),
         }
     }
     #[cfg(unix)]
     {
         let _ = kind;
         std::os::unix::fs::symlink(source, dest)
-    }
-}
-
-#[cfg(windows)]
-fn mount_point_buffer(source: &Path) -> std::io::Result<Vec<u8>> {
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid junction target");
-    let source = source.to_str().ok_or_else(invalid)?;
-    let target = source.strip_prefix(r"\\?\").unwrap_or(source).replace('/', "\\");
-    if !Path::new(&target).is_absolute() || target.starts_with('\\') || target.contains('\0') {
-        return Err(invalid());
-    }
-    let substitute = format!(r"\??\{target}");
-    let sub_len = substitute.encode_utf16().count() * 2;
-    let print_len = target.encode_utf16().count() * 2;
-    // MountPointReparseBuffer has four WORDs, then two NUL-terminated strings; lengths exclude terminators.
-    let data_len = 8 + sub_len + 2 + print_len + 2;
-    if 8 + data_len > MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
-        return Err(invalid());
-    }
-    let mut data = Vec::with_capacity(8 + data_len);
-    data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-    for field in [data_len, 0, 0, sub_len, sub_len + 2, print_len] {
-        data.extend((field as u16).to_le_bytes());
-    }
-    for name in [substitute, target] {
-        data.extend(name.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes));
-    }
-    Ok(data)
-}
-
-#[cfg(windows)]
-fn junction(source: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING, RemoveDirectoryW,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-
-    let data = mount_point_buffer(source)?;
-    let mut path: Vec<u16> = dest.as_os_str().encode_wide().collect();
-    if path.contains(&0) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    path.push(0);
-    // SAFETY: path stays NUL-terminated and data lives through synchronous IO; only a successfully opened handle is closed.
-    unsafe {
-        if CreateDirectoryW(path.as_ptr(), null()) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
-        let handle = CreateFileW(path.as_ptr(), GENERIC_WRITE, 0, null(), OPEN_EXISTING, flags, null_mut());
-        let error = if handle == INVALID_HANDLE_VALUE {
-            std::io::Error::last_os_error()
-        } else {
-            let mut returned = 0;
-            let ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, data.as_ptr().cast(), data.len() as u32, null_mut(), 0, &mut returned, null_mut());
-            let error = std::io::Error::last_os_error();
-            CloseHandle(handle);
-            if ok != 0 {
-                return Ok(());
-            }
-            error
-        };
-        RemoveDirectoryW(path.as_ptr());
-        Err(error)
     }
 }
 
@@ -421,15 +351,7 @@ fn copy_tree(source: &Path, dest: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(source)?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, dest)
-        }
-        #[cfg(windows)]
-        {
-            if source.is_dir() { std::os::windows::fs::symlink_dir(target, dest) } else { std::os::windows::fs::symlink_file(target, dest) }
-        }
+        mixdog_workspace::links::copy_link(source, dest)
     } else {
         if dest.exists() {
             return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
@@ -1017,7 +939,7 @@ impl Worktrees {
             if !path.ends_with('/') {
                 continue;
             }
-            let Some(files) = self.list_ignored(root, &[], &excludes, &["--", path.as_str()], cancel).await? else { return Ok(None) };
+            let Some(files) = self.list_ignored(root, &[], &excludes, &["--", &crate::git::literal(&path)], cancel).await? else { return Ok(None) };
             let Some(inside) = self.check_ignored(root, &files, cancel).await? else { return Ok(None) };
             selected.extend(files.into_iter().filter(|f| inside.contains(f)));
             if selected.len() > MAX_PATTERN_MATCHES {

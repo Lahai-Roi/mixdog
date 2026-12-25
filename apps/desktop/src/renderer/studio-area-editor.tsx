@@ -1,5 +1,6 @@
 import { Brush, Eraser, Lasso, type LucideIcon, Redo2, SquareDashed, Trash2, Undo2, X } from 'lucide-react';
 import { type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ErrorNotice, type ScreenNotice, screenNoticeProps } from './ErrorNotice';
 import { t } from './i18n';
 import { useMobileBack } from './mobile-back';
 import { ProgressSpinner } from './ProgressSpinner';
@@ -146,6 +147,7 @@ export function StudioAreaEditor({
   pending = false,
   engine,
   creditLimit,
+  error = '',
   ownsPage,
   onCancel,
   onSubmit,
@@ -157,10 +159,13 @@ export function StudioAreaEditor({
   engine: StudioEditEngine;
   /** The most one run may spend, when the engine spends connector credits. */
   creditLimit: number | null;
+  /** The pane's latest failure, shown here once a start from here was refused. */
+  error?: ScreenNotice;
   /** Whether this Studio pane is active and focused, so page-level shortcuts belong to it. */
   ownsPage?: boolean;
   onCancel: () => void;
-  onSubmit: (edit: Omit<StudioEdit, 'assetId'>) => void;
+  /** Starts the edit and answers whether it did; the owner closes the editor then. */
+  onSubmit: (edit: Omit<StudioEdit, 'assetId'>) => Promise<boolean>;
 }) {
   const editorRef = useRef<HTMLDivElement>(null);
   const roomRef = useRef<HTMLDivElement>(null);
@@ -180,6 +185,7 @@ export function StudioAreaEditor({
   const [undone, setUndone] = useState<Mark[]>([]);
   const [hasArea, setHasArea] = useState(false);
   const [instruction, setInstruction] = useState('');
+  const [start, setStart] = useState<'none' | 'pending' | 'refused'>('none');
 
   useMobileBack(true, onCancel, 'modal');
   useEffect(() => {
@@ -238,14 +244,16 @@ export function StudioAreaEditor({
 
   const words = instruction.trim();
   const ready = Boolean(!loadFailed && words && picture && (hasArea ? engine.edits.area : engine.edits.retouch));
-  const submit = () => {
+  const submit = async () => {
     const canvas = canvasRef.current;
-    if (!ready || !canvas) return;
-    onSubmit(
+    if (!ready || !canvas || start === 'pending') return;
+    setStart('pending');
+    const started = await onSubmit(
       inked(canvas)
         ? { id: 'area', instruction: words, mask: canvas.toDataURL('image/png') }
         : { id: 'retouch', instruction: words }
     );
+    setStart(started ? 'none' : 'refused');
   };
   const undo = () => {
     const last = marks[marks.length - 1];
@@ -348,7 +356,7 @@ export function StudioAreaEditor({
     if (command && event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
-      submit();
+      void submit();
       return;
     }
     if (isTextEntry(target)) return;
@@ -525,6 +533,7 @@ export function StudioAreaEditor({
             </div>
           </div>
           <footer className="studio-paint-foot">
+            {start === 'refused' && error ? <ErrorNotice {...screenNoticeProps(error)} /> : null}
             <p className="studio-paint-note">
               {engine.label} · {engine.laneLabel}
               {creditLimit !== null ? ` · ${t('Up to {{credits}} credits', { credits: creditLimit })}` : ''}
@@ -539,7 +548,13 @@ export function StudioAreaEditor({
                   <button type="button" onClick={onCancel}>
                     {t('Cancel')}
                   </button>
-                  <button type="button" className="studio-paint-go" disabled={!ready} onClick={submit}>
+                  <button
+                    type="button"
+                    className="studio-paint-go"
+                    disabled={!ready || start === 'pending'}
+                    aria-busy={start === 'pending' || undefined}
+                    onClick={() => void submit()}
+                  >
                     {t('Generate')}
                   </button>
                 </>

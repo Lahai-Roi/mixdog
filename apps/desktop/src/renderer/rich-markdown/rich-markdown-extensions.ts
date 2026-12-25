@@ -16,9 +16,16 @@ import { Details, DetailsContent, DetailsSummary } from '@tiptap/extension-detai
 import { Markdown } from '@tiptap/markdown';
 import { Marked } from 'marked';
 import { t } from '../i18n';
+import { common } from 'lowlight';
+import { loadKatexStyles } from '../katex-styles-loader';
 import { getSharedLowlight } from '../shared-lowlight';
 
 export const richMarkdownLowlight = getSharedLowlight();
+// The editor highlights as it renders and guesses a language it does not know, so its grammars are there from the start.
+for (const [name, grammar] of Object.entries(common)) {
+  if (!richMarkdownLowlight.registered(name)) richMarkdownLowlight.register(name, grammar);
+}
+void loadKatexStyles();
 
 type MarkedExtensionList = {
   extensions?: Array<{ level?: string; start?: (this: unknown, src: string) => number | undefined }>;
@@ -176,6 +183,28 @@ const HtmlLineBreak = Extension.create({
   },
 });
 
+/** A line wrap of the source is a hard break with `soft` set, not a newline in
+ *  the text: ProseMirror turns newlines in text into hard breaks whenever it
+ *  reads the DOM back or joins blocks. */
+const SoftLineBreak = Extension.create({
+  name: 'softLineBreak',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['hardBreak'],
+        attributes: {
+          soft: {
+            default: false,
+            parseHTML: (element) => element.hasAttribute('data-soft'),
+            renderHTML: ({ soft }) => (soft ? { 'data-soft': '' } : {}),
+          },
+        },
+      },
+    ];
+  },
+  extendNodeSchema: (extension) => (extension.name === 'hardBreak' ? { leafText: () => '\n' } : {}),
+});
+
 /** Enter inside a table cell breaks the line: a cell holds a single
  *  paragraph in Markdown. */
 const TableCellLineBreak = Extension.create({
@@ -297,6 +326,7 @@ export function createRichMarkdownExtensions({
     TableHeader,
     TableCell,
     HtmlLineBreak,
+    SoftLineBreak,
     TableCellLineBreak,
     RichInlineMath.configure({
       katexOptions: { throwOnError: false },

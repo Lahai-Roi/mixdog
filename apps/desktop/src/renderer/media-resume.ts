@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 
-import { subscribeMediaSession } from './remote-file-preview';
+import { subscribeMediaSession } from './remote-media-session-state';
 import { mediaLaneUrlStale } from './remote-media-lane';
 
 /** Where a shown media item was: kept while its element is dropped (the page in the background) or its stream URL replaced (a

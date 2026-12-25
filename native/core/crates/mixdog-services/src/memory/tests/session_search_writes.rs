@@ -201,6 +201,29 @@ async fn an_empty_nameless_or_agent_only_turn_stores_nothing() {
     assert_eq!(n, 0);
 }
 
+/// A completed turn hands its transcript over from a task of its own, which a delete does not wait for.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
+async fn a_turn_handed_over_after_its_session_was_deleted_stores_nothing() {
+    let pg = TestPg::start().await;
+    let (db, raw) = open(&pg).await;
+    let ingest = SessionSearchIngest::new(db, Arc::new(Marked::default()));
+    let turn = |id: &str| IngestSession { id: id.into(), messages: vec![say("user", "Plan the release", 1)], agent_only: false };
+    for id in ["gone", "kept"] {
+        ingest.ingest_turn(turn(id));
+        ingest.settle(id).await;
+    }
+    ingest.forget_session_owned("gone");
+    // The removal runs as work of its own; this one is waited for.
+    ingest.invalidate_session("gone").await.unwrap();
+    for id in ["gone", "kept"] {
+        ingest.ingest_turn(turn(id));
+        ingest.settle(id).await;
+    }
+    assert_eq!(contents(&stored(&raw, "gone").await), Vec::<&str>::new());
+    assert_eq!(contents(&stored(&raw, "kept").await), ["Plan the release"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "integration: needs a bundled Postgres runtime (MIXDOG_PG_RUNTIME)"]
 async fn a_value_marked_after_rows_were_stored_replaces_them_on_the_next_turn_and_new_rows_are_stored_redacted() {

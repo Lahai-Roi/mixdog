@@ -136,6 +136,11 @@ pub trait StreamChannel {
     /// The plaintext of one application box (a JSON document).
     fn decrypt_json(&mut self, box_bytes: &[u8]) -> Result<Vec<u8>, ()>;
     fn seal_control(&mut self, message: &Value, lane: &ControlLane) -> Result<Vec<u8>, ()>;
+    /// Seals pre-serialized control JSON bytes directly without parsing into a `Value`.
+    fn seal_control_bytes(&mut self, plaintext: &[u8], lane: &ControlLane) -> Result<Vec<u8>, ()> {
+        let value: Value = serde_json::from_slice(plaintext).map_err(|_| ())?;
+        self.seal_control(&value, lane)
+    }
     fn open_control(&mut self, raw: &[u8], lane: &ControlLane) -> Result<ControlOpen, ()>;
     fn register_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()>;
     fn activate_control_lane(&mut self, lane: &ControlLane) -> Result<(), ()>;
@@ -1155,6 +1160,16 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.jobs.push_back(Job::ControlSealed { carrier: carrier.clone(), result });
     }
 
+    fn send_control_text(&mut self, plaintext: &str, carrier: &Carrier) {
+        let parked = *carrier == Carrier::Relay && self.relay_parked;
+        if self.closed || parked || (*carrier != Carrier::Relay && !self.carrier_present(carrier)) {
+            return;
+        }
+        let lane = self.lane_of(carrier);
+        let result = self.channel.seal_control_bytes(plaintext.as_bytes(), &lane);
+        self.jobs.push_back(Job::ControlSealed { carrier: carrier.clone(), result });
+    }
+
     fn carrier_present(&self, carrier: &Carrier) -> bool {
         match carrier {
             Carrier::Relay => true,
@@ -1168,9 +1183,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
         let Some(due) = self.receiver.ack_due(at) else { return };
         self.receiver.ack_sent(due.through);
-        let message = parse_text(&ack_json(due.through, &due.ranges));
+        let text = ack_json(due.through, &due.ranges);
         let carrier = self.current_carrier();
-        self.send_control(&message, &carrier);
+        self.send_control_text(&text, &carrier);
     }
 
     fn clear_pings(&mut self, key: &str) {
@@ -1188,8 +1203,8 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         self.last_ping_at.insert(key.clone(), at);
         let buffered = self.buffered_of(carrier);
         let sent = self.sender.probe_through(&key, buffered);
-        let message = parse_text(&ping_json(self.ping_id, Some(sent)));
-        self.send_control(&message, carrier);
+        let text = ping_json(self.ping_id, Some(sent));
+        self.send_control_text(&text, carrier);
     }
 
     /// The live attempt reached a step now.
@@ -1871,8 +1886,8 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             self.direct.as_ref().filter(|direct| direct.id() == key).map(|direct| Carrier::Direct(direct.connection_id.clone()))
         };
         if let Some(carrier) = carrier {
-            let pong = parse_text(&pong_json(message.id));
-            self.send_control(&pong, &carrier);
+            let pong = pong_json(message.id);
+            self.send_control_text(&pong, &carrier);
         }
         if let Some(sent) = message.sent {
             self.receiver.probe(sent, at);
@@ -2515,9 +2530,9 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             self.receiver.repair_due(at, monitor)
         };
         if !repairs.is_empty() {
-            let message = parse_text(&repair_json(&repairs));
+            let text = repair_json(&repairs);
             let carrier = self.current_carrier();
-            self.send_control(&message, &carrier);
+            self.send_control_text(&text, &carrier);
         }
         self.flush_ack(at);
         let pto = self.current_monitor().pto_ms();
@@ -2656,8 +2671,4 @@ fn stall_name(stall: super::path::Stall) -> &'static str {
         super::path::Stall::Silent => "silent",
         super::path::Stall::NoProgress => "no-progress",
     }
-}
-
-fn parse_text(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or(Value::Null)
 }

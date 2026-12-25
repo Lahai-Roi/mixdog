@@ -60,6 +60,14 @@ impl SessionHandle {
         self.stop_saved(waits).await
     }
 
+    /// Holds the prompts a person typed behind `turn`, which a cancelled agent task is about to stop ([`Ctl::HoldTyped`]).
+    pub(crate) async fn hold_typed(&self, turn: &mixdog_core_api::ids::TurnId) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cell.deliver(Ctl::HoldTyped { turn: turn.clone(), reply: tx });
+        let waits = rx.await.map_err(|_| self.closing())?;
+        self.stop_saved(waits).await
+    }
+
     /// A Stop's answer: success only once every record it appended is durable; a save that failed answers its storage error
     /// (the cancellation fired here and stands).
     pub(super) async fn stop_saved(&self, waits: Vec<super::super::stop::StopWait>) -> Result<(), CoreError> {

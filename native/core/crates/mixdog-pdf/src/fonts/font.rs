@@ -27,6 +27,7 @@ use super::data::{
     },
     unicode::VERTICAL_PRESENTATION_FORM,
 };
+use super::program_text::{CodeText, ProgramText};
 use super::to_unicode::{ToUnicode, ToUnicodeMap, UniValue, extract_data_structures, from_char_code};
 use super::widths::{build_char_code_to_width, extract_widths, get_base_font_metrics, get_standard_font_name, is_integer, is_serif_font, normalize_font_name};
 use crate::error::{PdfError, Result};
@@ -455,6 +456,8 @@ pub struct Font {
     pub has_encoding: bool,
     pub base_encoding_name: Option<String>,
     pub has_included_to_unicode_map: bool,
+    /// What the embedded program says about the codes the file says nothing about, read when the first one is met.
+    program_text: OnceLock<Option<ProgramText>>,
     /// The `Flags` of the descriptor (as the font leaves them) and its `ItalicAngle`.
     pub flags: i32,
     pub italic_angle: f64,
@@ -593,6 +596,7 @@ impl Font {
             has_encoding: properties.has_encoding,
             base_encoding_name: properties.base_encoding_name.clone(),
             has_included_to_unicode_map: properties.has_included_to_unicode_map,
+            program_text: OnceLock::new(),
             flags: properties.flags,
             italic_angle: properties.italic_angle,
             space_width: OnceLock::new(),
@@ -988,6 +992,20 @@ impl Font {
         data::map_special_unicode_values(u32::try_from(font_char_code).unwrap_or(u32::MAX))
     }
 
+    /// The embedded program of a CID font when the file does not say what `charcode` reads as.
+    fn program_text(&self, charcode: u32) -> Option<&ProgramText> {
+        let unsaid = if self.has_included_to_unicode_map { !self.to_unicode.has(charcode) } else { self.to_unicode.is_identity() };
+        if !self.composite || !unsaid {
+            return None;
+        }
+        let read = || {
+            let is_sfnt = self.ty == "CIDFontType2";
+            let is_cff = self.subtype.as_deref() == Some("CIDFontType0C");
+            if is_sfnt || is_cff { ProgramText::read(self.program.as_deref()?, &self.name, is_sfnt) } else { None }
+        };
+        self.program_text.get_or_init(read).as_ref()
+    }
+
     /// `_charToGlyph(charcode, isSpace)`.
     fn char_to_glyph(&self, charcode: u32, is_space: bool) -> Arc<Glyph> {
         if let Some(glyph) = lock(&self.glyph_cache).get(&charcode)
@@ -1017,6 +1035,15 @@ impl Font {
             Some(UniValue::Code(code)) if code != 0 => from_char_code(code),
             _ => from_char_code(i64::from(charcode)),
         };
+        if let Some(program_text) = self.program_text(charcode)
+            && let Some(cid) = width_code.and_then(|cid| u32::try_from(cid).ok())
+        {
+            match program_text.of_code(charcode, cid, self.cid_to_gid_map.as_ref()) {
+                CodeText::Itself => {}
+                CodeText::Character(character) => unicode = character.encode_utf16(&mut [0; 2]).to_vec(),
+                CodeText::Unreadable => unicode = vec![0xfffd],
+            }
+        }
         if self.missing_file {
             let mut font_char_code = match self.to_font_char.get(charcode) {
                 Some(UniValue::Code(code)) if *code != 0 => *code,

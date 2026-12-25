@@ -42,3 +42,16 @@ test('holds a conflicting backup until the user chooses', () => {
   assert.equal(resolved.recovery?.diskChanged, true);
   assert.equal(resolved.recovery?.restored, false);
 });
+
+test("another device's draft is offered over the file on disk, and never taken or removed by opening it", () => {
+  const draft = { content: 'phone\n', expectedContent: 'saved\n', updatedAt: 5, otherDevice: true };
+  const offered = resolveEditorBackup('saved\n', draft);
+  assert.equal(offered.content, 'saved\n');
+  assert.equal(offered.recovery?.content, 'phone\n');
+  assert.equal(offered.recovery?.restored, false);
+  assert.equal(offered.recovery?.diskChanged, false);
+  assert.equal(offered.discardBackup, false);
+  const landed = resolveEditorBackup('phone\n', draft);
+  assert.equal(landed.recovery, null);
+  assert.equal(landed.discardBackup, false, 'the device that wrote it lets it go itself');
+});

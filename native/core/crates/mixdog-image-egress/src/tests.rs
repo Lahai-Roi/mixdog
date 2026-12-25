@@ -86,6 +86,16 @@ fn a_heic_goes_to_gemini_as_itself_and_everywhere_else_as_its_jpeg_rendition() {
 }
 
 #[test]
+fn a_picture_stored_on_its_side_goes_everywhere_as_its_upright_rendition() {
+    let mut photo = ImageFacts::for_test_with(ImageKind::Jpeg, 480, 640, 1, 4, Some((ImageKind::Jpeg, 480, 640, 3)));
+    assert_eq!(choice(Column::Chat, &photo), Ok(Choice::Original));
+    photo.rendition.as_mut().unwrap().turned = true;
+    for column in VISION {
+        assert_eq!(choice(column, &photo), Ok(Choice::Rendition), "{column:?}");
+    }
+}
+
+#[test]
 fn only_a_limit_the_destination_declares_refuses_and_a_fitting_rendition_stands_in() {
     let mut photo = facts(ImageKind::Jpeg, 1, true);
     photo.width = 20_000;

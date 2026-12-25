@@ -284,16 +284,25 @@ export function createRemoteStreamEngine(host: StreamEngineHost, streams: Readon
     return memory;
   };
 
+  function runCurrent(sessionId: string, stream: RemoteStream): boolean {
+    const current = stream.run;
+    if (!current) return false;
+    const guest = host.currentGuest(sessionId);
+    if (!guest || guest !== current.guest || guest.isDestroyed()) return false;
+    if (typeof current.port.isAttached === 'function' && !current.port.isAttached()) return false;
+    return current.documentId === browserDocumentId(state, guest) && current.size === sizeKey(stream);
+  }
+
   /** Push the page's facts, then reconcile the screencast and push what that changed. */
   async function check(sessionId: string, stream: RemoteStream): Promise<void> {
     publishFacts(sessionId, stream);
-    const loading = host.currentGuest(sessionId);
+    const guest = host.currentGuest(sessionId);
     // The load an input started is the page's reaction too.
-    if (Date.now() < stream.reactingUntil && loading && !loading.isDestroyed() && loading.isLoadingMainFrame()) {
+    if (Date.now() < stream.reactingUntil && guest && !guest.isDestroyed() && guest.isLoadingMainFrame()) {
       stream.reactingUntil = Date.now() + REACTION_MS;
     }
     stream.run?.readField();
-    if (stream.checking) return;
+    if (stream.checking || runCurrent(sessionId, stream)) return;
     stream.checking = true;
     try {
       await reconcile(sessionId, stream);

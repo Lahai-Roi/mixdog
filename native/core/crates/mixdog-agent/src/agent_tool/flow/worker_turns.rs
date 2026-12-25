@@ -23,6 +23,7 @@ use crate::agent_tool::board::JobBoard;
 use crate::agent_tool::board::JobMeta;
 use crate::agent_tool::board::JobOwner;
 use crate::agent_tool::board::NewJob;
+use crate::agent_tool::host::Sessions;
 use crate::agent_tool::scope::Scope;
 use crate::agent_tool::watchdog::WATCHDOG_STALL_FAILURE;
 use crate::agent_tool::watchdog::WATCHDOG_STOP_ERROR;
@@ -40,12 +41,18 @@ use super::seams::TurnStart;
 use super::seams::Unobserve;
 use super::seams::WorkerRows;
 use crate::agent_tool::stamp::iso_from_ms;
+use crate::cancel::AGENT_TASK_CANCEL;
 use crate::env::Clock;
 
 /// The row's `failureReason` for a turn the process exit cut off.
 pub const PROCESS_RESTART_FAILURE: &str = "process-restart";
 /// The row's `failureReason` for a turn whose compaction failed.
 pub const COMPACT_FAILED_FAILURE: &str = "compact-failed";
+/// What a follow-up's owner reads of a turn that did not finish and named no cause.
+pub const UNFINISHED_FOLLOWUP_ERROR: &str = "queued follow-up turn did not complete";
+/// What a follow-up's owner reads when a cancellation took it off the queue before any turn ran it.
+pub const DROPPED_FOLLOWUP_ERROR: &str =
+    "not run: the task this message was queued behind was cancelled, and its queued messages were dropped. Send it again if it is still needed.";
 
 /// Context for a follow-up queued behind a running worker turn: whichever turn runs it, as its own later turn or as steering,
 /// [`WorkerTurns`] delivers that turn's completion or failure notification to the owner unless the turn's own notice reaches
@@ -68,6 +75,8 @@ pub struct QueuedFollowup {
     /// The client submission id its prompt is queued under, which the turn that runs it reports; `None` from a queue that
     /// reports none.
     pub submission: Option<String>,
+    /// Where a cancellation of the follow-up's own task stops the turn that runs it; `None` when nothing can.
+    pub sessions: Option<Weak<dyn Sessions>>,
 }
 
 /// Disarms a pending [`QueuedFollowup`] watch unless [`Self::commit`] is called after enqueue succeeds.
@@ -133,13 +142,18 @@ impl Watched {
     }
 }
 
-/// A follow-up a settled turn took as steering before its send's acceptance returned: reported once the send commits.
+/// A follow-up that was over before its send's acceptance returned: reported once the send commits.
 struct Absorbed {
     followup: QueuedFollowup,
-    outcome: TurnOutcome,
-    agent: String,
-    stalled: bool,
+    end: AbsorbedEnd,
     at_ms: i64,
+}
+
+enum AbsorbedEnd {
+    /// A settled turn took it as steering.
+    Ran { outcome: TurnOutcome, agent: String, stalled: bool },
+    /// A cancellation took it off the queue ([`WorkerTurns::follow_ups_dropped`]).
+    Dropped,
 }
 
 #[derive(Default)]
@@ -270,7 +284,24 @@ fn take_turn_route(meta: &mut JobMeta, identity: Option<&mut Map<String, Value>>
     }
 }
 
-fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<String> {
+/// The cancellation of a follow-up's task `task_id`, which `turn_id` runs: that of any agent job
+/// ([`super::job_starter::JobStarter::start_job`]), so what waits behind the turn does not run after it.
+fn stop_hook(followup: &QueuedFollowup, task_id: &str, session_id: &str, turn_id: &str) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let (sessions, board) = (followup.sessions.clone()?, followup.board.clone());
+    let (task_id, session_id, turn_id) = (task_id.to_owned(), session_id.to_owned(), turn_id.to_owned());
+    Some(Arc::new(move || {
+        board.cancel_below(&task_id, AGENT_TASK_CANCEL);
+        let Some(sessions) = sessions.upgrade() else { return };
+        let (board, task_id, session_id, turn_id) = (board.clone(), task_id.clone(), session_id.clone(), turn_id.clone());
+        drop(mixdog_rt::spawn("agent-follow-up-cancel", mixdog_rt::TaskClass::Work, async move {
+            sessions.close_turn(&session_id, &turn_id, AGENT_TASK_CANCEL).await;
+            board.cancel_below(&task_id, AGENT_TASK_CANCEL);
+        }));
+    }))
+}
+
+/// The board row of a follow-up; `turn` (session, turn) is the one that runs it, which its cancellation stops.
+fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64, turn: Option<(&str, &str)>) -> Option<String> {
     let label = followup
         .meta
         .tag
@@ -278,16 +309,18 @@ fn register_queued_job(followup: &QueuedFollowup, started_at_ms: i64) -> Option<
         .filter(|t| !t.is_empty())
         .or_else(|| followup.meta.session_id.clone().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "send".to_owned());
+    let task_id = followup.board.new_task_id();
+    let cancel = turn.and_then(|(session_id, turn_id)| stop_hook(followup, &task_id, session_id, turn_id));
     let id = followup
         .board
         .register(NewJob {
-            task_id: None,
+            task_id: Some(task_id),
             operation: "send".to_owned(),
             label: Some(label),
             owner: followup.owner.clone(),
             meta: followup.meta.clone(),
             notify_on_cancel: true,
-            cancel: None,
+            cancel,
             block_task_cancel: false,
             started_at_ms: Some(started_at_ms),
             cwd: None,
@@ -366,7 +399,7 @@ fn settle_queued_job(followup: &QueuedFollowup, task_id: &str, outcome: &TurnOut
     followup.board.complete(
         task_id,
         Completion {
-            error: Some("queued follow-up turn did not complete".to_owned()),
+            error: Some(outcome.error.clone().unwrap_or_else(|| UNFINISHED_FOLLOWUP_ERROR.to_owned())),
             terminal_reason: Some("agent-queued-followup-failed".to_owned()),
             ..Completion::new("failed")
         },
@@ -375,7 +408,7 @@ fn settle_queued_job(followup: &QueuedFollowup, task_id: &str, outcome: &TurnOut
 
 /// A follow-up a bare turn took as steering is reported to its owner with that turn's outcome.
 fn settle_absorbed(followup: QueuedFollowup, session_id: &str, outcome: &TurnOutcome, agent: &str, stalled: bool, at_ms: i64) {
-    let Some(task_id) = register_queued_job(&followup, at_ms) else { return };
+    let Some(task_id) = register_queued_job(&followup, at_ms, None) else { return };
     let Some((prov, queued)) = followup.board.provenance().zip(followup.queued_task_id.clone()) else {
         settle_queued_job(&followup, &task_id, outcome, agent, stalled, false);
         return;
@@ -386,6 +419,29 @@ fn settle_absorbed(followup: QueuedFollowup, session_id: &str, outcome: &TurnOut
         prov.link_queued_task(&queued, &task_id).await;
         prov.bind_worker_turn(&task_id, &session_id, &outcome.turn_id).await;
         settle_queued_job(&followup, &task_id, &outcome, &agent, stalled, false);
+    }));
+}
+
+/// A follow-up that no turn runs, because the task it was queued behind was cancelled, is reported to its owner cancelled.
+fn settle_dropped(followup: QueuedFollowup, at_ms: i64) {
+    let Some(task_id) = register_queued_job(&followup, at_ms, None) else { return };
+    let settle = |followup: &QueuedFollowup, task_id: &str| {
+        followup.board.complete(
+            task_id,
+            Completion {
+                error: Some(DROPPED_FOLLOWUP_ERROR.to_owned()),
+                terminal_reason: Some("agent-queued-followup-dropped".to_owned()),
+                ..Completion::new("cancelled")
+            },
+        );
+    };
+    let Some((prov, queued)) = followup.board.provenance().zip(followup.queued_task_id.clone()) else {
+        settle(&followup, &task_id);
+        return;
+    };
+    drop(mixdog_rt::spawn("agent-dropped-followup", mixdog_rt::TaskClass::Work, async move {
+        prov.link_queued_task(&queued, &task_id).await;
+        settle(&followup, &task_id);
     }));
 }
 
@@ -461,7 +517,8 @@ impl WorkerTurns {
         if let Some(job) = &job {
             job.board().update_meta(job.task_id(), |meta| take_turn_route(meta, None, &start.route));
         }
-        let queued_task_id = queued_followup.as_ref().and_then(|f| register_queued_job(f, start.started_at_ms));
+        let queued_task_id =
+            queued_followup.as_ref().and_then(|f| register_queued_job(f, start.started_at_ms, Some((session_id.as_str(), start.turn_id.as_str()))));
         if let (Some(mut followup), Some(task_id)) = (queued_followup, queued_task_id.clone()) {
             bind_queued_provenance(&mut followup, &session_id, &start.turn_id, &task_id);
             let mut state = owner.state();
@@ -536,8 +593,8 @@ impl WorkerTurns {
                     if committed {
                         taken.push(followup);
                     } else {
-                        let absorbed = Absorbed { followup, outcome: outcome.clone(), agent: ending.agent.clone(), stalled: ending.stalled, at_ms };
-                        state.absorbed.insert(id, absorbed);
+                        let end = AbsorbedEnd::Ran { outcome: outcome.clone(), agent: ending.agent.clone(), stalled: ending.stalled };
+                        state.absorbed.insert(id, Absorbed { followup, end, at_ms });
                     }
                 }
             } else {
@@ -557,6 +614,37 @@ impl WorkerTurns {
         }
         for followup in taken {
             settle_absorbed(followup, &owner.session_id, &outcome, &agent, stalled, at_ms);
+        }
+    }
+
+    /// Follow-ups left the queue with no turn to run them. Those a cancellation of the running turn's task (its job's, or that
+    /// of the follow-up it runs) took with it are reported cancelled to their owners, unless that cancellation is itself told
+    /// to nobody.
+    fn follow_ups_dropped(&self, owner: &Owner, submissions: &[String]) {
+        let task = owner.state().current.as_ref().and_then(|current| {
+            let job = current.job.as_ref().map(|job| (job.board().clone(), job.task_id().to_owned()));
+            job.or_else(|| current.queued.as_ref().map(|(followup, task_id)| (followup.board.clone(), task_id.clone())))
+        });
+        let reported = task.is_some_and(|(board, task_id)| board.cancel_reported(&task_id));
+        let at_ms = self.inner.clock.now_ms();
+        let mut committed = Vec::new();
+        let dropped = {
+            let mut state = owner.state();
+            let mut dropped = state.take_watched(submissions);
+            if reported {
+                for watched in dropped.drain(..) {
+                    if watched.committed {
+                        committed.push(watched.followup);
+                    } else {
+                        state.absorbed.insert(watched.id, Absorbed { followup: watched.followup, end: AbsorbedEnd::Dropped, at_ms });
+                    }
+                }
+            }
+            dropped
+        };
+        drop(dropped);
+        for followup in committed {
+            settle_dropped(followup, at_ms);
         }
     }
 
@@ -603,8 +691,10 @@ impl WorkerTurns {
                     }
                     state.absorbed.remove(&id)
                 };
-                if let Some(Absorbed { followup, outcome, agent, stalled, at_ms }) = absorbed {
-                    settle_absorbed(followup, &owner.session_id, &outcome, &agent, stalled, at_ms);
+                let Some(Absorbed { followup, end, at_ms }) = absorbed else { return };
+                match end {
+                    AbsorbedEnd::Ran { outcome, agent, stalled } => settle_absorbed(followup, &owner.session_id, &outcome, &agent, stalled, at_ms),
+                    AbsorbedEnd::Dropped => settle_dropped(followup, at_ms),
                 }
             })),
         }
@@ -743,7 +833,8 @@ impl TurnListener for OwnerListener {
     }
 
     fn follow_ups_dropped(&self, submissions: &[String]) {
-        let dropped = self.owner.state().take_watched(submissions);
-        drop(dropped);
+        if let Some(inner) = self.turns.upgrade() {
+            WorkerTurns { inner }.follow_ups_dropped(&self.owner, submissions);
+        }
     }
 }

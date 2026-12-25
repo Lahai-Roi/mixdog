@@ -721,6 +721,24 @@ async fn a_hung_up_process_is_killed_as_itself_never_through_its_handle() {
     let _ = collect(&m, &h).await;
 }
 
+/// A hung-up process that has to be ended is ended alone: a program with a console of its own that it started lives on.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_a_hung_up_process_leaves_what_it_started() {
+    let m = manager();
+    let h = handle("hung-up-survivor");
+    let script = "$i = New-Object System.Diagnostics.ProcessStartInfo 'ping', '-n 120 127.0.0.1'; $i.UseShellExecute = $false; \
+                  $i.CreateNoWindow = $true; Write-Output \"CHILD=$([System.Diagnostics.Process]::Start($i).Id)\"; Start-Sleep 120";
+    let command = CommandSpec::Shell { script: script.to_owned(), shell: Some("powershell".to_owned()) };
+    m.spawn(pty_request(&h, command, PtySize { cols: 80, rows: 24 })).await.unwrap();
+    let child = tokio::time::timeout(WAIT, child_pid(&m, &h)).await.unwrap();
+    let _ = m.hang_up(&h).unwrap().kill();
+    tokio::time::timeout(WAIT, collect(&m, &h)).await.unwrap();
+    assert!(pid_alive(child), "the end of the shell took the program with it");
+    m.shutdown().await;
+    assert!(!pid_alive(child), "the shutdown ends the tree");
+}
+
 /// While a write larger than the queue is in progress (the process reads nothing, so it stays in progress), the process's write side is
 /// its own: another write is not queued between its pieces (Node's one `pty.write` per string, terminal-manager.ts:419), neither the
 /// immediate one nor a waiting one, which goes after it.

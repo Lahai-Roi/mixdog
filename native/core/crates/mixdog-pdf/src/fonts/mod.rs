@@ -3,5 +3,6 @@
 
 pub mod data;
 pub mod font;
+mod program_text;
 pub mod to_unicode;
 pub mod widths;

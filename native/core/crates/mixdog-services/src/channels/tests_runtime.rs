@@ -328,7 +328,7 @@ async fn a_rename_moves_the_row_keeps_history_and_rearms_only_when_timing_change
     e.admin.save_schedule(&recurring("a")).await.unwrap();
     let at = chrono::Utc::now();
     e.schedules.mark_success("a", at).await.unwrap();
-    e.schedules.mark_fired("a", at).await.unwrap();
+    assert!(e.schedules.claim_run("a", at, at, None).await.unwrap());
 
     let mut rename = recurring("a");
     rename["newName"] = json!("b");
@@ -562,13 +562,18 @@ async fn run_webhook_now_replays_the_latest_payload_behind_the_fence() {
     assert!(e.webhooks.load("gh").await.unwrap().unwrap().last_success_at.is_some());
 }
 
+/// A stored one-shot whose run has been claimed.
+async fn finished_one_shot(e: &Env, name: &str) {
+    let at = chrono::Utc::now();
+    e.schedules.upsert(&Schedule { when_cron: None, when_at: Some(at), ..sched(name) }).await.unwrap();
+    assert!(e.schedules.claim_one_shot(name, at, Some(at)).await.unwrap().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bridge_tools_start_and_stop_the_runtime_and_count_as_running_work() {
     let e = env().await;
     e.schedules.upsert(&sched("a")).await.unwrap();
-    let done = Schedule { status: ScheduleStatus::Done, ..sched("finished") };
-    e.schedules.upsert(&done).await.unwrap();
-    e.schedules.mark_done("finished").await.unwrap();
+    finished_one_shot(&e, "finished").await;
     let tools = ToolDispatch::new(e.runtime.clone(), e.work.clone(), Box::new(|| false));
 
     assert!(e.work.is_idle());
@@ -620,9 +625,10 @@ async fn automation_is_present_while_something_enabled_exists() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_one_shot_is_not_active_automation() {
     let e = env().await;
-    e.schedules.upsert(&sched("once")).await.unwrap();
+    e.schedules.upsert(&sched("a")).await.unwrap();
     assert!(e.admin.active_automation().await.unwrap(), "a schedule still to run is active");
-    e.schedules.mark_done("once").await.unwrap();
+    assert!(e.schedules.delete("a").await.unwrap());
+    finished_one_shot(&e, "once").await;
     assert!(e.schedules.get("once").await.unwrap().unwrap().enabled, "finishing leaves the switch on");
     assert!(!e.admin.active_automation().await.unwrap());
 }

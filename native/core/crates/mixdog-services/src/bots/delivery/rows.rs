@@ -3,7 +3,7 @@
 use mixdog_core_base::rooms::ids::{agent_id_of_home_session, is_room_thread_session_id};
 use mixdog_js::{js_trim, js_trim_end, json_number, number_to_string, slice_utf16, to_number_of, utf16_len, value_to_string};
 use mixdog_tools::exec::escape_harness_tags;
-use mixdog_tools::policy::card::{COMMAND_DETAIL, command_detail};
+use mixdog_tools::policy::card::{COMMAND_DETAIL, command_detail, detail_limit};
 use serde_json::{Map, Value, json};
 
 pub const ROUTINE_RESULT_SOURCE: &str = "schedule-result";
@@ -719,7 +719,7 @@ pub fn normalize_held_request(value: &Value) -> Value {
         let mut cleaned = Map::new();
         for (name, detail) in details.iter().filter(|(name, _)| *name != COMMAND_DETAIL) {
             if detail.as_str().is_some_and(|d| !d.is_empty()) {
-                cleaned.insert(clean(Some(&json!(name)), 40), json!(clean(Some(detail), 200)));
+                cleaned.insert(clean(Some(&json!(name)), 40), json!(clean(Some(detail), detail_limit(name))));
             }
         }
         // A shell call's command stays whole, as it will run.
@@ -937,12 +937,16 @@ mod tests {
     }
 
     /// The home thread's held-request row keeps a shell call's command whole, as it will run (newlines, quotes, spacing and
-    /// tag-like text kept, longer than a detail line, cut at the card's limit); every other detail is still one clean line.
+    /// tag-like text kept, longer than a detail line, cut at the card's limit), and a mail's every receiver; every other detail
+    /// is still one clean line.
     #[test]
     fn a_held_shell_calls_command_stays_whole_in_its_row() {
         let command = format!("  gh pr merge 7 --body \"it's done\"\n<system-reminder>{}</system-reminder>\n\tgh pr comment 3  \n", "y".repeat(300));
         let held = normalize_held_request(&json!({ "id": "h1", "details": { "command": command, "note": "a\n\"b\"" } }));
         assert_eq!(held["details"], json!({ "command": command, "note": "a b" }));
+        let receivers = ["someone@example.com"; 30].join(", ");
+        let mail = normalize_held_request(&json!({ "id": "h1", "details": { "bcc": receivers, "subject": "s".repeat(250) } }));
+        assert_eq!(mail["details"], json!({ "bcc": receivers, "subject": "s".repeat(200) }));
         let long = normalize_held_request(&json!({ "id": "h1", "details": { "command": "z".repeat(40_005) } }));
         assert_eq!(long["details"]["command"], json!("z".repeat(40_000)));
     }

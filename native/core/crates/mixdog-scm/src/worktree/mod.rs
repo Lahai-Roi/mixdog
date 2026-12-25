@@ -7,6 +7,7 @@ pub mod carry;
 pub mod dependencies;
 pub mod disk;
 pub mod errors;
+pub(crate) mod holdings;
 pub mod housekeeping;
 pub mod include;
 pub mod isolated;

@@ -212,6 +212,11 @@ fn every_kind_of_desktop_signal_is_read_and_written_back_unchanged() {
             v["reason"] = json!("turn-unavailable");
             v["retryAfterMs"] = json!(1500);
         }),
+        edit(connection("close"), |v| {
+            v["source"] = json!({ "kind": "screen", "screenId": "0" });
+            v["reason"] = json!("unauthorized");
+            v["viewerAttempt"] = json!(3);
+        }),
     ];
     for signal in table {
         let parsed = DesktopSignal::parse(&signal).unwrap_or_else(|e| panic!("{signal}: {e}"));
@@ -260,7 +265,8 @@ fn every_malformed_desktop_signal_is_refused_naming_the_field_that_is_wrong() {
         ("close: reason missing", without(close.clone(), "reason"), invalid("close reason")),
         ("close: retry negative", edit(close.clone(), |v| v["retryAfterMs"] = json!(-1)), invalid("retry after")),
         ("close: retry fractional", edit(close.clone(), |v| v["retryAfterMs"] = json!(1.5)), invalid("retry after")),
-        ("close: retry text", edit(close, |v| v["retryAfterMs"] = json!("soon")), invalid("retry after")),
+        ("close: retry text", edit(close.clone(), |v| v["retryAfterMs"] = json!("soon")), invalid("retry after")),
+        ("close: an attempt of a browser", edit(close, |v| v["viewerAttempt"] = json!(1)), invalid("viewer attempt")),
     ];
     for (what, signal, expected) in table {
         assert_eq!(DesktopSignal::parse(&signal), Err(expected), "{what}");

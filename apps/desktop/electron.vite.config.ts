@@ -9,6 +9,7 @@ import type { OutputAsset, OutputChunk } from 'rollup';
 import { isFileLoadingAllowed, type Plugin, searchForWorkspaceRoot } from 'vite';
 import { stampRendererShell } from './scripts/renderer-shell';
 import { bootChunks } from './scripts/boot-chunks';
+import { compactProtocolMethodTable } from './scripts/compact-method-table';
 import { chunkPrefetchPlugin } from './scripts/chunk-prefetch';
 import { linkedModuleRoots, otherDriveAssets } from './scripts/dev-linked-assets';
 import { cssSubjectBuckets } from './scripts/css-subject-buckets';
@@ -248,14 +249,12 @@ const DESKTOP_FIRST_SCREEN_HIGH_PRIORITY_CHUNKS = new Set([
 ]);
 // Launch faces always consumed on the packaged desktop first frame:
 // Pretendard 89/90 ('글'/'한') + JetBrains Mono Latin (bootstrap.tsx),
-// Pretendard 91 (Latin + top Hangul when using the built-in UI stack),
-// and codicon (always-visible chrome icons, font-display: block).
+// Pretendard 91 (Latin + top Hangul when using the built-in UI stack).
 const DESKTOP_CRITICAL_FONT_SPECS = [
   { pattern: /(?:^|\/)jetbrains-mono-latin-wght-normal(?:-[^/?#]+)?\.woff2$/i, type: 'font/woff2' },
   { pattern: /(?:^|\/)PretendardVariable\.subset\.89(?:-[^/?#]+)?\.woff2$/i, type: 'font/woff2' },
   { pattern: /(?:^|\/)PretendardVariable\.subset\.90(?:-[^/?#]+)?\.woff2$/i, type: 'font/woff2' },
   { pattern: /(?:^|\/)PretendardVariable\.subset\.91(?:-[^/?#]+)?\.woff2$/i, type: 'font/woff2', role: 'ui' },
-  { pattern: /(?:^|\/)codicon(?:-[^/?#]+)?\.ttf$/i, type: 'font/ttf' },
 ] as const;
 
 type FirstScreenBundle = Record<string, OutputChunk | OutputAsset>;
@@ -646,7 +645,13 @@ export default defineConfig({
               peer: [['remote-transport-peer.html']],
             },
             apps: ['desktop', 'web'],
-            opensPanes: ['MarkdownBody.tsx', 'bootstrap.tsx'],
+            opensPanes: [
+              'MarkdownBody.tsx',
+              'bootstrap.tsx',
+              'remote-shim.ts',
+              'native-download-hook.ts',
+              'core-direct/install.ts',
+            ],
             names: {
               'i18n.ts': 'i18n',
               'core-direct/install.ts': 'install',
@@ -682,6 +687,7 @@ export default defineConfig({
     // it on every element (scripts/css-subject-buckets.ts).
     css: { postcss: { plugins: [cssSubjectBuckets()] } },
     plugins: [
+      compactProtocolMethodTable(resolve(__dirname, '../..')),
       localFontDisplayFallback,
       inlineBootScript,
       remoteWebrtcSenderCspPlugin(),

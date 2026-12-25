@@ -16,6 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use mixdog_core_base::rooms::ids::MIXY_AGENT_ID;
+use mixdog_mcp::permissions::agent_manifest_turn;
 use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
 use mixdog_rt::InteractiveIo;
@@ -221,21 +222,24 @@ impl AgentRoutes {
         Ok(manifest.and_then(|m| m.get("route").cloned()).filter(is_complete))
     }
 
-    /// Stores (or with `None` removes) the route in the bot's `agent.json`; every other key stays.
+    /// Stores (or with `None` removes) the route in the bot's `agent.json`; every other key stays. Read and written as one
+    /// turn of the manifests' writers; a file that cannot be read is an error and is left alone.
     async fn write_bot_route(&self, bot: &str, route: Option<Value>) -> Result<(), ConfigError> {
         let file = self.data_dir.join(BOTS_DIR).join(bot).join("agent.json");
-        let read_file = file.clone();
-        let manifest = on_lane(self.config.lanes.read, move |lane| read_json(lane, &read_file)).await?;
-        let mut manifest = manifest.unwrap_or_default();
-        match route {
-            Some(route) => {
-                manifest.insert("route".into(), route);
+        on_lane(self.config.lanes.write, move |lane| {
+            let _turn = agent_manifest_turn();
+            let mut manifest = manifest_for_update(lane, &file)?;
+            match route {
+                Some(route) => {
+                    manifest.insert("route".into(), route);
+                }
+                None => {
+                    manifest.shift_remove("route");
+                }
             }
-            None => {
-                manifest.shift_remove("route");
-            }
-        }
-        on_lane(self.config.lanes.write, move |lane| write_json(lane, &file, &manifest)).await?
+            write_json(lane, &file, &manifest)
+        })
+        .await?
     }
 }
 
@@ -455,6 +459,22 @@ fn read_json(_lane: &InLane<InteractiveIo>, file: &Path) -> Option<Map<String, V
         _ => None,
     };
     parse(file).or_else(|| parse(&backup_of(file)))
+}
+
+/// An `agent.json` read to be written back: its last good copy when it is damaged or missing, as [`read_json`] shows it, `{}`
+/// when it is missing with none, and an error when it cannot be read or is damaged with none.
+#[allow(clippy::disallowed_methods, reason = "an io-durability job body: the proof says it runs there")]
+fn manifest_for_update(lane: &InLane<DurabilityIo>, file: &Path) -> Result<Map<String, Value>, ConfigError> {
+    let object = |value: &Value| if value.is_object() { Ok(()) } else { Err(mixdog_statefile::Invalid::Damaged("not a JSON object".into())) };
+    let opts = mixdog_statefile::Opts { keep_without_backup: true, mode: 0o644, ..mixdog_statefile::Opts::default() };
+    match mixdog_statefile::read_json(lane, file, Some(&object), &opts)? {
+        Some(Value::Object(manifest)) => Ok(manifest),
+        _ if !file.exists() => match mixdog_statefile::peek(lane, &backup_of(file), Some(&object))? {
+            mixdog_statefile::Peek::Value(Value::Object(manifest)) => Ok(manifest),
+            _ => Ok(Map::new()),
+        },
+        _ => Err(std::io::Error::other(format!("{} is damaged and has no good copy to restore; it was left untouched", file.display())).into()),
+    }
 }
 
 fn backup_of(file: &Path) -> PathBuf {

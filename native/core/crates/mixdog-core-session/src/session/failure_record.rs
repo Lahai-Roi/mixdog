@@ -834,6 +834,9 @@ pub(crate) fn failure_text(error: &TurnError, route: &Route<'_>) -> String {
     failure_record(error, route).ok().and_then(|record| record.get("detail").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default()
 }
 
+/// The text an agent task hands its spawner when its turn was stopped.
+pub(crate) const TURN_INTERRUPTED: &str = "The turn was interrupted";
+
 /// The text an agent task hands its spawner: [`failure_text`], and for a rate limit or a spent quota the provider by name with its
 /// own message, so the spawner can tell what to do about it.
 pub(crate) fn task_failure_text(error: &TurnError, route: &Route<'_>) -> String {

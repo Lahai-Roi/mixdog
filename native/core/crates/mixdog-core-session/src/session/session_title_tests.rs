@@ -232,12 +232,12 @@ impl World {
         self.handle.cell.stop_ledger.lock().unwrap().iter().filter(|event| **event == read).count()
     }
 
-    fn delete(&self, idle: bool) -> oneshot::Receiver<Result<(), &'static str>> {
+    fn delete(&self, spare: super::control::Spare) -> oneshot::Receiver<Result<(), &'static str>> {
         let (closed, refused) = oneshot::channel();
         let (_mark, mark) = oneshot::channel();
         let (marked, _) = oneshot::channel();
         let abort = mixdog_agent::cancel::Abort::close_session(self.handle.id.as_str(), "test-delete");
-        assert!(self.handle.cell.ctl_tx.try_send(Ctl::Delete { abort, idle, guard: None, closed, mark, marked }).is_ok(), "the control lane takes the delete");
+        assert!(self.handle.cell.ctl_tx.try_send(Ctl::Delete { abort, spare, guard: None, closed, mark, marked }).is_ok(), "the control lane takes the delete");
         refused
     }
 }
@@ -350,7 +350,7 @@ async fn a_close_or_an_accepted_delete_drops_the_running_title() {
             world.handle.cell.deliver(Ctl::Closed(taken));
             None
         } else {
-            Some(world.delete(false))
+            Some(world.delete(super::control::Spare::Nothing))
         };
         awaiting(|| format!("the generation's cancel (close: {close})"), asked.cancel.cancelled()).await;
         let _ = asked.answer.send(Ok("Late title".into()));
@@ -367,7 +367,7 @@ async fn a_refused_delete_cancels_no_title_work() {
     turn(&world.handle, PROMPT, "op-1").await;
     let asked = world.asked().await;
     world.patch(json!({ "favoriteAt": 1_793_306_570_000_i64 })).await;
-    let refused = world.delete(true);
+    let refused = world.delete(super::control::Spare::WorkAndFavorites);
     assert_eq!(awaiting(|| "the delete's answer".to_owned(), refused).await.expect("the actor answers"), Err("favorite"));
     assert!(!asked.cancel.is_cancelled(), "the refused delete cancelled the generation");
     let _ = asked.answer.send(Ok("Parser crash fix".into()));

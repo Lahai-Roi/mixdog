@@ -433,6 +433,99 @@ fn cursor_usage(dir: &tempfile::TempDir, store: AccountStore, net: Arc<Net>, io:
     })
 }
 
+/// Why a usage could not be read is told apart, whatever step it failed at: a dead sign-in (its renewal refused, its file
+/// gone or broken) is the user's to repair, a refused question and an answer that is no usage are as they are, and what
+/// nobody answered says nothing. A file that is there and cannot be read now is no sign-out.
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test: puts a directory where the credential file is read")]
+async fn a_dead_sign_in_a_refused_question_and_no_answer_are_told_apart() {
+    use crate::service::oauth_usage::{RouteInfo, Unread};
+
+    const OPENAI: &str = "openai-oauth";
+    const ANTIGRAVITY: &str = usage_antigravity::PROVIDER_ID;
+    const WHAM: &str = "https://chatgpt.com/backend-api/wham/usage";
+    const DIRECTORY: &str = "a directory";
+    let login = |until: u64| Some(json!({ "access_token": "fixture-a", "refresh_token": "fixture-r", "expires_at": until, "project_id": "p" }).to_string());
+    let (dead, live) = (1, 4_000_000_000_000);
+    let muse = || Some(r#"{"accessToken":"t","apiKey":"k"}"#.to_owned());
+    let answered = |url: &str, status: u16| json!([{ "url": url, "status": status, "body": "" }]);
+    let refused = |url: &str| json!([{ "url": url, "status": 400, "body": { "error": "invalid_grant" } }]);
+    let cases = [
+        ("a dead grant", OPENAI, login(dead), refused(crate::providers::openai::oauth::TOKEN_URL), "signed out"),
+        ("a dead grant", ANTIGRAVITY, login(dead), refused(crate::providers::google::auth::antigravity::TOKEN_URL), "signed out"),
+        ("no file", OPENAI, None, json!([]), "signed out"),
+        ("no file", ANTIGRAVITY, None, json!([]), "signed out"),
+        ("a broken file", OPENAI, Some("[ half".to_owned()), json!([]), "signed out"),
+        ("a broken file", ANTIGRAVITY, Some("[ half".to_owned()), json!([]), "signed out"),
+        ("a file that cannot be read", OPENAI, Some(DIRECTORY.to_owned()), json!([]), "unreached"),
+        ("a file that cannot be read", ANTIGRAVITY, Some(DIRECTORY.to_owned()), json!([]), "unreached"),
+        ("400", OPENAI, login(live), answered(WHAM, 400), "refused"),
+        ("404", OPENAI, login(live), answered(WHAM, 404), "refused"),
+        ("429", OPENAI, login(live), answered(WHAM, 429), "refused"),
+        ("404", ANTIGRAVITY, login(live), answered(usage_antigravity::QUOTA_URL, 404), "refused"),
+        ("404", usage_muse_code::PROVIDER_ID, muse(), answered(usage_muse_code::KEY_URL, 404), "refused"),
+        ("an answer that is no usage", OPENAI, login(live), answered(WHAM, 200), "refused"),
+        ("an answer that is no usage", ANTIGRAVITY, login(live), answered(usage_antigravity::QUOTA_URL, 200), "refused"),
+        ("an answer that is no usage", usage_muse_code::PROVIDER_ID, muse(), answered(usage_muse_code::KEY_URL, 200), "refused"),
+        ("408", OPENAI, login(live), answered(WHAM, 408), "unreached"),
+        ("503", OPENAI, login(live), answered(WHAM, 503), "unreached"),
+        ("no network", OPENAI, login(live), json!([]), "unreached"),
+        ("no network for the renewal", OPENAI, login(dead), json!([]), "unreached"),
+    ];
+    for (name, provider, stored, replies, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
+        let store = AccountStore::new(dir.path().to_path_buf(), io);
+        if let Some(stored) = stored {
+            let path = store.credential_file(provider, "default").unwrap().path().to_owned();
+            io.write_job(move |lane| {
+                if stored == DIRECTORY {
+                    return std::fs::create_dir(&path);
+                }
+                mixdog_statefile::write_file(lane, &path, stored.as_bytes(), &mixdog_statefile::Opts::default())
+                    .map(drop)
+                    .map_err(|error| std::io::Error::other(error.to_string()))
+            })
+            .await
+            .unwrap();
+        }
+        let usage = cursor_usage(&dir, store, Net::from(&replies), io);
+        let route = RouteInfo { provider: provider.into(), model: String::new(), account_id: "default".into() };
+        let told = match usage.measure_now(&route).await.expect_err(name) {
+            Unread::Unreached(_) => "unreached",
+            Unread::SignedOut(_) => "signed out",
+            Unread::Refused(_) => "refused",
+        };
+        assert_eq!(told, expected, "{provider}: {name}");
+    }
+}
+
+/// Muse Code tells a failure again for some minutes without asking the server. That is the answer that counted when it came:
+/// no second refusal, and no second dead sign-in.
+#[tokio::test]
+async fn a_muse_code_failure_told_again_is_no_second_answer() {
+    use crate::service::oauth_usage::{RouteInfo, Unread};
+
+    for (status, signed_out) in [(200, false), (404, false), (401, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = mixdog_rt::testing::tokens();
+        let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
+        let store = AccountStore::new(dir.path().to_path_buf(), io);
+        store.credential_file(usage_muse_code::PROVIDER_ID, "default").unwrap().save(&json!({ "accessToken": "t", "apiKey": "k" })).await.unwrap();
+        let net = Net::from(&json!([{ "url": usage_muse_code::KEY_URL, "status": status, "body": "" }]));
+        let usage = cursor_usage(&dir, store, net.clone(), io);
+        let route = RouteInfo { provider: usage_muse_code::PROVIDER_ID.into(), model: String::new(), account_id: "default".into() };
+
+        let answered = usage.measure_now(&route).await.expect_err("no usage was read");
+        let as_answered = if signed_out { matches!(answered, Unread::SignedOut(_)) } else { matches!(answered, Unread::Refused(_)) };
+        assert!(as_answered, "{status}: {answered:?}");
+        let again = usage.measure_now(&route).await.expect_err("nor now");
+        assert!(matches!(again, Unread::Unreached(_)), "{status}: {again:?}");
+        assert_eq!(net.seen.lock().unwrap().len(), 1, "{status}: the server was asked once");
+    }
+}
+
 /// The bearers the Cursor usage requests went out with, in order.
 fn cursor_bearers(net: &Net) -> Vec<String> {
     let path = format!("{}{}", crate::providers::cursor::API_URL, usage_cursor::USAGE_PATH);

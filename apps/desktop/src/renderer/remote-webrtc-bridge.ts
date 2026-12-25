@@ -2,11 +2,11 @@
 // on a paired phone's api only, and only while the connected host advertised
 // `browserWebrtc`. The desktop's own preload has none of them.
 import type { DesktopApi, DesktopRemoteBrowserControl } from '../shared/contract';
-import {
-  REMOTE_WEBRTC_VERSION,
-  type RemoteWebrtcClientSignal,
-  type RemoteWebrtcDesktopSignal,
-  type RemoteWebrtcRelayInputOrder,
+import { REMOTE_WEBRTC_VERSION } from '../shared/remote-webrtc-version';
+import type {
+  RemoteWebrtcClientSignal,
+  RemoteWebrtcDesktopSignal,
+  RemoteWebrtcRelayInputOrder,
 } from '../shared/remote-webrtc';
 
 export interface RemoteWebrtcBridge {

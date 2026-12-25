@@ -6,7 +6,6 @@ import { devInfo } from './dev-console';
 import { earlyUiT } from './early-ui-i18n';
 import { isInstalledMobileWebAppSurface } from './mobile-surface';
 import { REMOTE_NATIVE_PUSH_GLOBAL, createNativePushHost, installNativePushBridge } from './native-push-bridge';
-import { installPushSubscriptionSync } from './push-notification-bridge';
 import {
   markRemoteApprovalReason,
   setRemoteConnectionState,
@@ -29,8 +28,34 @@ export function installPhoneShim(adapters: readonly PhoneProtocolAdapter[]): voi
   const ctx = createRemoteShimContext();
   installRemotePairing(ctx);
   w.mixdogDesktop = Object.freeze(createPhoneApi(ctx, adapters, phoneEnv(ctx)));
-  // A renewed subscription reaches the desktop without a trip through Settings.
-  installPushSubscriptionSync(w.mixdogDesktop, REMOTE_CONNECTION_READY_EVENT);
+  // A renewed subscription reaches the desktop without a trip through Settings. Asked for on each connection and at the
+  // worker's first word, so a permission granted after the page started counts too.
+  const worker = typeof navigator === 'undefined' ? undefined : navigator.serviceWorker;
+  let pushSyncInstalled = false;
+  const startPushSync = () => {
+    if (pushSyncInstalled || !w.mixdogDesktop) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    pushSyncInstalled = true;
+    void import('./push-notification-bridge')
+      .then(({ installPushSubscriptionSync }) => {
+        window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, startPushSync);
+        worker?.removeEventListener('message', startPushSync);
+        // The connection or the renewal that asked for it came before it loaded.
+        installPushSubscriptionSync(
+          w.mixdogDesktop,
+          REMOTE_CONNECTION_READY_EVENT,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
+      })
+      .catch(() => {
+        pushSyncInstalled = false;
+      });
+  };
+  window.addEventListener(REMOTE_CONNECTION_READY_EVENT, startPushSync);
+  worker?.addEventListener('message', startPushSync);
   // The phone app's APNs/FCM token reaches the host over this same channel.
   (w as unknown as Record<string, unknown>)[REMOTE_NATIVE_PUSH_GLOBAL] = Object.freeze(createNativePushHost(ctx));
   installNativePushBridge();

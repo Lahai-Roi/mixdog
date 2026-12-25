@@ -105,6 +105,13 @@ impl PromptHost for AppState {
 
     fn restore_queued(&mut self) -> Reply<Option<RestoredQueue>> {
         let answer = self.store.restore_queued("");
+        if let Ok(value) = &answer
+            && let Some(ids) = value.get("submissionIds").and_then(Value::as_array)
+        {
+            for id in ids.iter().filter_map(Value::as_str) {
+                self.own_submits.remove(id);
+            }
+        }
         Reply::Ready(answer.map(|answer| restored_queue(&answer)))
     }
 

@@ -20,7 +20,7 @@ export function pasteRichMarkdown(editor: Editor, event: ClipboardEvent): boolea
   // the editor cannot represent faithfully goes in as literal text.
   const codec = richMarkdownCodecFor(editor.schema, editor.markdown!);
   if (richMarkdownBodySupport(plain).ok && checkRichMarkdownRoundTrip(codec, plain).ok) {
-    return editor.chain().focus().insertContent(plain, { contentType: 'markdown' }).run();
+    return editor.chain().focus().insertContent(codec.parse(plain)).run();
   }
   // One paragraph per line; empty lines stay as empty paragraphs.
   const lines = plain.split(/\r\n?|\n/);

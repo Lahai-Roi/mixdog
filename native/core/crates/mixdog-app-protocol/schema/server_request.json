@@ -387,7 +387,7 @@
     "BrowserSignInOp": {
       "oneOf": [
         {
-          "description": "Before a click, fill or type is sent.",
+          "description": "Before an action a page can answer with a download is sent.",
           "enum": [
             "beforeAction"
           ],
@@ -2851,6 +2851,13 @@
         },
         {
           "properties": {
+            "account": {
+              "description": "The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "method": {
               "enum": [
                 "quotaUsable"

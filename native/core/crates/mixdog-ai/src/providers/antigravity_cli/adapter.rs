@@ -63,6 +63,7 @@ use super::acp_wire::EFFORT_TIERS;
 use super::acp_wire::ParsedSessionConfig;
 use super::acp_wire::apply_context_window_cap;
 use super::acp_wire::classify_acp_error;
+use super::acp_wire::classify_exit;
 use super::acp_wire::effort_preference;
 use super::acp_wire::is_disabled_model_entry;
 #[cfg(test)]
@@ -623,16 +624,11 @@ fn map_probe_rpc_error(err: AcpRpcError) -> ProviderError {
             err
         }
         AcpRpcError::Closed { exit_code, stderr_tail } => {
-            let trimmed = stderr_tail.trim();
-            if !trimmed.is_empty()
-                && let AcpSessionError::Provider(mut err) = classify_acp_error(trimmed, None)
-                && err.kind != ErrorKind::Unknown
-            {
+            if let Some(mut err) = classify_exit(&stderr_tail) {
                 err.delivery = DeliveryState::NotSent;
-                err.message = sanitize_diagnostic(&err.message);
                 return err;
             }
-            let sanitized = sanitize_diagnostic(trimmed);
+            let sanitized = sanitize_diagnostic(stderr_tail.trim());
             let detail = if sanitized.is_empty() {
                 format!("Antigravity CLI probe exited unexpectedly (code={exit_code:?})")
             } else {
@@ -2044,6 +2040,8 @@ mod tests {
         assert_eq!(rpc_err.kind, ErrorKind::Auth);
         assert!(rpc_err.reauth_required);
         assert!(!rpc_err.message.contains("ya29.probe-secret-xyz"), "probe token leaked: {}", rpc_err.message);
+        let crashed = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.\npanic: runtime error".to_owned();
+        assert_eq!(map_probe_rpc_error(AcpRpcError::Closed { exit_code: Some(2), stderr_tail: crashed }).kind, ErrorKind::Transient);
 
         let codec = AntigravityCliCodec;
         let classified = codec.classify(&ErrorResponse {

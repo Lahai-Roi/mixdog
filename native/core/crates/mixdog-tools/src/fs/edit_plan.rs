@@ -38,14 +38,31 @@ fn edit_failed(matches: u32, message: &str, content: &str, old: &str) -> ToolErr
     conflict(matches, format!("Error: edit failed ({message}){}", failure_excerpt(content, old, message)))
 }
 
-/// Trailing spaces and tabs of lines that end with a line break inside `text`; the final
-/// unterminated segment is kept verbatim because the replacement may end mid-line.
-fn strip_trailing_blanks(text: &str) -> String {
-    let last = text.split('\n').count() - 1;
-    text.split('\n')
+/// The spaces and tabs before the line break `line` was cut at.
+fn trailing_blanks(line: &str) -> &str {
+    let body = line.strip_suffix('\r').unwrap_or(line);
+    &body[body.trim_end_matches([' ', '\t']).len()..]
+}
+
+/// `new` without the trailing spaces and tabs of its lines that end with a line break, but for those a line of `old` ends
+/// with in `content`: they are the file's own. The final unterminated segment is kept verbatim because the replacement may
+/// end mid-line.
+fn strip_trailing_blanks(content: &str, old: &str, new: &str) -> String {
+    let own = std::cell::LazyCell::new(|| {
+        let mut own: Vec<&str> = old.split('\n').map(trailing_blanks).collect();
+        let plan = plan_eol(content, old);
+        let mid_line = |at: &usize| content[at + plan.old.len()..].starts_with(|c: char| !matches!(c, '\r' | '\n'));
+        if !plan.positions.is_empty() && plan.positions.iter().all(mid_line) {
+            own.pop();
+        }
+        own
+    });
+    let last = new.split('\n').count() - 1;
+    new.split('\n')
         .enumerate()
         .map(|(i, seg)| {
-            if i == last {
+            let blanks = trailing_blanks(seg);
+            if i == last || blanks.is_empty() || own.contains(&blanks) {
                 return seg.to_owned();
             }
             match seg.strip_suffix('\r') {
@@ -207,9 +224,6 @@ pub(super) fn dialect(
     mut new: String,
     replace_all: bool,
 ) -> Result<(String, String, bool), ToolError> {
-    if !preserve_trailing_blanks {
-        new = strip_trailing_blanks(&new);
-    }
     let mut typographic = false;
     if !content.contains(&old)
         && let Some((span, styled)) = typographic_rematch(content, &old, &new, replace_all)?
@@ -217,6 +231,9 @@ pub(super) fn dialect(
         old = span;
         new = styled;
         typographic = true;
+    }
+    if !preserve_trailing_blanks {
+        new = strip_trailing_blanks(content, &old, &new);
     }
     Ok((old, new, typographic))
 }
@@ -1028,6 +1045,24 @@ mod tests {
 
         let (multi, _) = run("old\n", false, "old", "let a = 1;  \nlet b = ", false).unwrap();
         assert_eq!(multi, "let a = 1;\nlet b = \n");
+    }
+
+    /// Spaces and tabs at the end of a line belong to the file where the text replaced ends a line with them: an empty last
+    /// column, a line break in prose. Those only the new text has are dropped.
+    #[test]
+    fn trailing_blanks_of_the_text_replaced_are_kept() {
+        for (content, old, new, want) in [
+            ("a\t\nb\t1\t\nc\n", "a\t\nb\t1\t\nc", "a\t\nb\t2\t\nc", "a\t\nb\t2\t\nc\n"),
+            ("a\t\nc\n", "a\t", "a\t\nb\t", "a\t\nb\t\nc\n"),
+            ("one  \ntwo\n", "one  \ntwo", "one  \n2", "one  \n2\n"),
+            ("a\t\r\nb\r\n", "a\t\nb", "a\t\nB", "a\t\r\nB\r\n"),
+            ("\u{201C}a\u{201D}\t\nb\n", "\"a\"\t\nb", "\"a\"\t\nB", "\u{201C}a\u{201D}\t\nB\n"),
+            ("a\t\nb\n", "a\t\nb", "a\t\nx  \nb", "a\t\nx\nb\n"),
+            // The text replaced ends mid-line: its last space is not the end of a line.
+            ("f(a, b)\n", "f(a, ", "f(a, \n  ", "f(a,\n  b)\n"),
+        ] {
+            assert_eq!(run(content, false, old, new, false).unwrap(), (want.to_owned(), 1), "{old:?} -> {new:?}");
+        }
     }
 
     #[test]

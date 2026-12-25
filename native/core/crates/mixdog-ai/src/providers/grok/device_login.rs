@@ -266,7 +266,7 @@ impl GrokDeviceLogin {
 async fn poll_for_grant(http: &dyn HttpSend, pace: &dyn Pace, endpoint: &str, device: &Device, now_ms: u64) -> Result<JsonValue, LoginFailure> {
     // A poll straight after the code was issued only answers authorization_pending: the first one waits.
     let schedule =
-        Schedule { interval: device.interval, deadline_ms: Some(now_ms + device.expires_in.as_millis() as u64), wait_first: true, ..Schedule::default() };
+        Schedule { interval: device.interval, deadline_ms: Some(device::deadline_ms(now_ms, device.expires_in)), wait_first: true, ..Schedule::default() };
     device::run(pace, schedule, || async {
         let polled = try_call_under(
             http,
@@ -322,7 +322,7 @@ impl LoginFlow for GrokDeviceLogin {
         let first = LoginState::DeviceCode {
             user_code: device.user_code.clone(),
             verification_uri: device.verification_url.clone(),
-            expires_at: Some(UNIX_EPOCH + Duration::from_millis(now_ms) + device.expires_in),
+            expires_at: (UNIX_EPOCH + Duration::from_millis(now_ms)).checked_add(device.expires_in),
         };
         let (http, file, pace, endpoint) = (self.http.clone(), self.file.clone(), self.pace.clone(), self.token_endpoint.to_string());
         Ok(start_session(guard, first, false, move |ctx, _| async move {

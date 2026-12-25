@@ -15,11 +15,7 @@ type FontLoadRequest = readonly [font: string, text?: string];
 
 // Local desktop lets the browser resolve unicode-range via FontFaceSet.load so
 // baseline mono/icon faces stay warm while rare subsets remain demand-driven.
-const LOCAL_BASE_BATCH: readonly FontLoadRequest[] = [
-  ['400 13px "JetBrains Mono Variable"'],
-  ['16px "codicon"'],
-  ['16px "seti"'],
-];
+const LOCAL_BASE_BATCH: readonly FontLoadRequest[] = [['400 13px "JetBrains Mono Variable"'], ['16px "seti"']];
 // Korean IME composition draws standalone modern Jamo before a syllable
 // commits; the core syllables cover the top Pretendard buckets alongside them.
 const LOCAL_KOREAN_BATCHES: readonly (readonly FontLoadRequest[])[] = [
@@ -74,7 +70,7 @@ export function scheduleFontWarmup(): void {
       fonts.forEach((face) => {
         if (face.status !== 'unloaded') return;
         if (!warmHangul && isPretendard(face)) return;
-        // Math loads the faces it actually uses. Its styles are already present for the first equation.
+        // Math loads the faces it actually uses. Its styles come with the first equation (katex-styles-loader.ts).
         if (/katex/i.test(face.family)) return;
         // A pick of the font settings: its own text loads it.
         if (/openmono/i.test(face.family)) return;

@@ -7,6 +7,7 @@ import {
   syncNativePush,
 } from './native-push-bridge.ts';
 import { withPhoneApi } from './test-support/phone-api-rig.mjs';
+import { remotePairingKeys } from './remote-pairing-recovery.ts';
 
 /** What the stand-ins below changed (a parked action acknowledged, an answer attempted): each change re-checks the waits. */
 const changes = new Set();
@@ -217,6 +218,68 @@ test('only the connected host takes its actions; other hosts stay parked, and ac
     items.map((a) => a.id),
     ['h-b1']
   );
+});
+
+test('a tap on another paired PC moves the app there once and stays parked for that PC', async (t) => {
+  const [pcA, pcB] = ['a', 'b'].map((digit) => digit.repeat(32));
+  const origin = 'https://relay.mixdog.test';
+  const stored = new Map();
+  const keys = remotePairingKeys(origin, pcB);
+  stored.set(keys.token, 'b'.repeat(64)).set(keys.e2eePublicKey, 'p'.repeat(87)).set(keys.e2eeSecret, 's'.repeat(43));
+  const session = new Map();
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: (key) => session.get(key) ?? null, setItem: (key, value) => session.set(key, value) },
+  });
+  t.after(() =>
+    before ? Object.defineProperty(globalThis, 'sessionStorage', before) : delete globalThis.sessionStorage
+  );
+  const items = [{ id: 'tap-b', action: 'open', sessionId: 'on-b', hostId: pcB, createdAt: '20' }];
+  const moved = [];
+  const opened = [];
+  const stop = subscribeNativeNotificationActions((action) => opened.push(action.sessionId));
+  t.after(stop);
+  opened.length = 0;
+  const drain = () =>
+    drainNativeNotificationActions({
+      native: parkedShell(items),
+      host: answering('settled').host,
+      hostId: pcA,
+      pushHosts: {
+        origin,
+        currentHostId: pcA,
+        hostIds: [pcA, pcB],
+        storage: { getItem: (key) => stored.get(key) ?? null, setItem() {} },
+      },
+      switchHost: (url) => moved.push(url),
+    });
+  await drain();
+  assert.deepEqual([moved, opened], [[`/d/${pcB}/`], []], 'never opened on the PC this page shows');
+  assert.equal(items.length, 1, 'PC B’s own page takes it');
+  await drain();
+  assert.equal(moved.length, 1, 'coming back to PC A stays on PC A');
+  // An older tap for B never moves the app off a newer one for A.
+  items.push(
+    { id: 'tap-b2', action: 'open', sessionId: 'on-b2', hostId: pcB, createdAt: '30' },
+    { id: 'tap-a', action: 'open', sessionId: 'on-a', hostId: pcA, createdAt: '40' }
+  );
+  await drain();
+  assert.deepEqual([moved.length, opened], [1, ['on-a']]);
+});
+
+test('a tap on the notification of a push the shell could not read opens the app and names no conversation', async () => {
+  const items = [{ id: 'generic-1', action: 'open', sessionId: 'mixdog-generic' }];
+  const opened = [];
+  const stop = subscribeNativeNotificationActions((action) => opened.push(action.sessionId));
+  opened.length = 0;
+  await drainNativeNotificationActions({
+    native: parkedShell(items),
+    host: answering('settled').host,
+    hostId: 'hostA',
+  });
+  stop();
+  assert.deepEqual([opened, items], [[], []]);
 });
 
 test('an approval nobody answered stays parked and is retried by the next drain', async () => {

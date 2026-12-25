@@ -69,7 +69,8 @@ export function appUpdateView(
   const version = state.version ?? '';
   switch (state.status) {
     case 'available':
-      if (state.dismissed || !version) return null;
+      // One that waits for Wi-Fi downloads by itself: no toast either.
+      if (state.dismissed || state.waiting || !version) return null;
       return versionRow('available', version, { id: 'start', label: t('Update') });
     case 'downloading': {
       // The shell downloads on its own: progress lives in Settings, not a toast.

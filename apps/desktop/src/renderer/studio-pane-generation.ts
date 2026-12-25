@@ -81,6 +81,14 @@ export function fileInputKind(file: File): StudioInput | null {
 
 /** Per-pane in-flight `generate()` starts, keyed by the pane's stable `setJobs` setter. */
 const startingGenerations = new WeakSet<Dispatch<SetStateAction<StudioMediaJob[]>>>();
+/** Starts that ended without a job. One whose answer was lost on the way may be running and paid for: the same request
+ *  pressed again goes out under the same id, which the core answers with the job it already started. */
+const unansweredStarts = new WeakMap<
+  Dispatch<SetStateAction<StudioMediaJob[]>>,
+  Array<{ input: object; requestId: string }>
+>();
+const newRequestId = () =>
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 /** Synchronous capture so `StudioComposer` observes `generate()` even when wrapped as `() => void generate()`. */
 let activeGenerateCapture: ((promise: Promise<boolean>) => void) | null = null;
@@ -428,29 +436,37 @@ export function createStudioGenerationActions({
     setError('');
     // A run joins the board it was queued for; a fresh one, the open board.
     const request = { ...queued, boardId: queued.boardId ?? boardId };
+    const input = {
+      ...(request.boardId ? { boardId: request.boardId } : {}),
+      lane: request.lane,
+      kind: request.kind,
+      model: request.model,
+      prompt: request.prompt,
+      options: { ...request.options },
+      references: request.references.map((ref) => ({
+        base64: ref.base64,
+        mime: ref.mime,
+      })),
+      ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
+      ...(request.edit ? { edit: request.edit } : {}),
+    };
+    const asked = JSON.stringify(input);
+    const unanswered = unansweredStarts.get(setJobs) ?? [];
+    unansweredStarts.set(setJobs, unanswered);
+    const again = unanswered.findIndex((start) => JSON.stringify(start.input) === asked);
+    const start = again < 0 ? { input, requestId: newRequestId() } : unanswered.splice(again, 1)[0];
     try {
-      const started = (await callCapability(api, 'startMediaJob', [
-        {
-          ...(request.boardId ? { boardId: request.boardId } : {}),
-          lane: request.lane,
-          kind: request.kind,
-          model: request.model,
-          prompt: request.prompt,
-          options: { ...request.options },
-          references: request.references.map((ref) => ({
-            base64: ref.base64,
-            mime: ref.mime,
-          })),
-          ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
-          ...(request.edit ? { edit: request.edit } : {}),
-        },
-      ])) as MediaJob | undefined;
+      const started = (await callCapability(api, 'startMediaJob', [{ ...input, requestId: start.requestId }])) as
+        | MediaJob
+        | undefined;
       if (started) {
-        setJobs((current) => [{ ...started, request }, ...current]);
+        setJobs((current) => [{ ...started, request }, ...current.filter((entry) => entry.id !== started.id)]);
         return true;
       }
+      unanswered.push(start);
       setError(t("Couldn't start generation."));
     } catch (reason) {
+      unanswered.push(start);
       setError(rawNotice(reason));
     }
     return false;

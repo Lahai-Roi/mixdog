@@ -1695,6 +1695,90 @@ mod unloading {
         assert_eq!(seeded.get(harness::HEADER_KNOBS), None, "no knobs outlive the pin they were frozen with");
     }
 
+    /// Composes as [`Pinning`] does for a preset that can no longer be read.
+    struct Lost;
+    #[async_trait]
+    impl PromptRebuild for Lost {
+        async fn rebuild(&self, request: RebuildRequest) -> Result<SessionPrompt, String> {
+            Pinning("").rebuild(request).await
+        }
+
+        async fn harness_applies(&self, _: &PresetPin, _: &str, _: &str) -> bool {
+            false
+        }
+
+        async fn harness_lost(&self, _: &PresetPin) -> bool {
+            true
+        }
+    }
+
+    /// A conversation whose preset can no longer be read keeps the prompt it has, at a turn start with a fold owed and at a
+    /// compaction; one that composes no preset folds as ever.
+    #[tokio::test]
+    async fn a_conversation_whose_preset_is_lost_keeps_its_prompt() {
+        let marks = json!({ "compactionFoldPending": true, "harnessPresetId": "mine", "harnessRevision": "rev-1", "harnessAppliedRevision": "rev-1" });
+        let kept = |header: &Header| (header["bp3CoreContext"].clone(), harness_keys(header));
+        let store = Arc::new(Store(Mutex::new(compacted(marks))));
+        let host = host_with(store.clone(), Arc::new(Lost), Arc::new(PlainWorkflow));
+        host.reconcile(&ThreadId::from("t"), true).await.expect("a turn start");
+        host.fold_compacted(&ThreadId::from("t")).await.expect("the fold").expect("the header as it stands");
+        let pinned = [Some(json!("mine")), Some(json!("rev-1")), Some(json!("rev-1"))];
+        assert_eq!(kept(&store.0.lock().expect("store")), (json!("old core"), pinned));
+
+        let plain = Arc::new(Store(Mutex::new(compacted(json!({ "compactionFoldPending": true })))));
+        host_with(plain.clone(), Arc::new(Lost), Arc::new(PlainWorkflow)).fold_compacted(&ThreadId::from("t")).await.expect("the fold");
+        assert_eq!(plain.0.lock().expect("store")["bp3CoreContext"], "new core");
+    }
+
+    /// An empty pinned Lead conversation whose preset became unreadable after its first composition keeps its stored prompt
+    /// and pin when `empty_surface_change` runs; one never composed yet drops the unreadable pin instead of keeping it.
+    #[tokio::test]
+    async fn an_empty_pinned_lead_keeps_its_prompt_when_its_preset_is_lost() {
+        let composed = compacted(json!({
+            "harnessPresetId": "mine",
+            "harnessRevision": "rev-1",
+            "harnessAppliedRevision": "rev-1",
+            "promptSettings": { "revision": "ps-1" }
+        }));
+        let store = Arc::new(Store(Mutex::new(composed.clone())));
+        let host = host_with(store.clone(), Arc::new(Lost), Arc::new(PlainWorkflow));
+        let (change, _) = host.empty_surface_change(&ThreadId::from("e"), &composed, false, None).await.expect("empty surface");
+        let after = with_change(composed, change);
+        assert_eq!(after["bp3CoreContext"], json!("old core"));
+        assert_eq!(harness_keys(&after), [Some(json!("mine")), Some(json!("rev-1")), Some(json!("rev-1"))]);
+
+        let fresh = compacted(json!({
+            "harnessPresetId": "mine",
+            "harnessRevision": "rev-1"
+        }));
+        let fresh_store = Arc::new(Store(Mutex::new(fresh.clone())));
+        let fresh_host = host_with(fresh_store, Arc::new(Lost), Arc::new(PlainWorkflow));
+        let (change, _) = fresh_host.empty_surface_change(&ThreadId::from("f"), &fresh, false, None).await.expect("empty surface");
+        let after_fresh = with_change(fresh, change);
+        assert_eq!(harness_keys(&after_fresh), [None, None, None]);
+    }
+
+    /// An empty composed Lead whose preset became unreadable keeps its prompt and pin even when its first turn moves to
+    /// another route (the lost check runs before `first_turn_pin` can withdraw the pin).
+    #[tokio::test]
+    async fn an_empty_pinned_lead_keeps_its_prompt_when_its_preset_is_lost_across_a_route_change() {
+        let composed = compacted(json!({
+            "harnessPresetId": "mine",
+            "harnessRevision": "rev-1",
+            "harnessAppliedRevision": "rev-1",
+            "harnessAppliedRoute": "anthropic-oauth:claude-opus-5-5",
+            "provider": "openai",
+            "model": "gpt-6.3-astra",
+            "promptSettings": { "revision": "ps-1" }
+        }));
+        let store = Arc::new(Store(Mutex::new(composed.clone())));
+        let host = host_with(store, Arc::new(Lost), Arc::new(PlainWorkflow));
+        let (change, _) = host.empty_surface_change(&ThreadId::from("r"), &composed, true, None).await.expect("empty surface");
+        let after = with_change(composed, change);
+        assert_eq!(after["bp3CoreContext"], json!("old core"));
+        assert_eq!(harness_keys(&after), [Some(json!("mine")), Some(json!("rev-1")), Some(json!("rev-1"))]);
+    }
+
     /// The knobs a delegated role is pinned with: an eager list naming write and delegation tools, and the Freedog wording.
     fn role_knobs() -> HarnessKnobs {
         HarnessKnobs {
@@ -1752,7 +1836,7 @@ mod unloading {
             self.roles.contains(&role).then(|| ("freedog".to_owned(), role_knobs(), "seed-rev".to_owned()))
         }
 
-        async fn harness_applies(&self, _: &str, _: &str, _: &str) -> bool {
+        async fn harness_applies(&self, _: &PresetPin, _: &str, _: &str) -> bool {
             self.applies
         }
     }

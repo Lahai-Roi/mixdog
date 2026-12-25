@@ -10,6 +10,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use mixdog_core_api::CoreError;
@@ -28,7 +30,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::declaration_cache::DeclarationCache;
+use crate::plugin_admin::HoldServers;
 use crate::plugin_admin::PluginAdmin;
+use crate::plugin_admin::PluginAdminError;
 use crate::plugin_admin::clean;
 use crate::plugin_admin::truthy;
 use crate::plugin_servers::Catalog;
@@ -86,6 +90,14 @@ pub trait ExtensionHost: Send + Sync {
     async fn reconnect_mcp_and_announce(&self, only: Option<&str>, enabled: bool, drop: &[String]) -> Value;
     /// `reconnectMcpAndAnnounce()`: every configured server reconnects, then `mcp` is announced.
     async fn reconnect_all_mcp_and_announce(&self) -> Value;
+    /// An explicit reconnect of the server `only`, or of every server: also of a connection several conversations share,
+    /// which the reconnects above leave alone. `cut`: a server with calls running restarts too, which cuts them.
+    async fn restart_mcp_and_announce(&self, only: Option<&str>, _cut: bool) -> Value {
+        match only {
+            Some(_) => self.reconnect_mcp_and_announce(only, true, &[]).await,
+            None => self.reconnect_all_mcp_and_announce().await,
+        }
+    }
     /// `scheduleMcpToggle(name, enabled)`: the heavy reconnect of a toggle, one chain per server,
     /// converging on the last requested state; answers the MCP status.
     async fn schedule_mcp_toggle(&self, name: &str, enabled: bool) -> Value;
@@ -96,6 +108,10 @@ pub trait ExtensionHost: Send + Sync {
     /// `connectConfiguredMcp({ only, enabled })`: connect or disconnect one server in this
     /// process; answers the MCP status.
     async fn connect_configured_mcp(&self, only: &str, enabled: bool) -> Value;
+    /// Ends the MCP servers that run from the files of `plugin` (its id), and starts none of them until the answer is dropped.
+    async fn hold_plugin_servers(&self, _plugin: &str) -> Box<dyn Send> {
+        Box::new(())
+    }
     /// Drops the skills cache (and the recursive watchers on plugin roots).
     fn invalidate_skills(&self);
     /// Persists debounced skill-state writes now.
@@ -203,6 +219,18 @@ pub fn decorate_skills(status: &Value, scopes: &ExtensionScopes, cwd: &Path) -> 
     })
 }
 
+/// Waits, inside a lane job, for `future`, which a task of `runtime` runs. An inline lane (tests) runs the job on the runtime's own
+/// thread, where `block_on` panics; the wait there gives that thread's tasks to another.
+#[allow(clippy::disallowed_methods, reason = "runs inside a lane job; an inline lane's runtime worker hands off its tasks first")]
+fn wait_in_job<T: Send + 'static>(runtime: &tokio::runtime::Handle, future: impl Future<Output = T> + Send + 'static) -> T {
+    let (tell, told) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tell.send(future.await);
+    });
+    let wait = || told.recv().expect("the task answers unless its runtime ended");
+    if tokio::runtime::Handle::try_current().is_ok() { tokio::task::block_in_place(wait) } else { wait() }
+}
+
 impl PluginsService {
     pub fn new(
         admin: Arc<PluginAdmin>,
@@ -217,6 +245,26 @@ impl PluginsService {
     async fn on_lane<T: Send + 'static>(&self, work: impl FnOnce(&InLane<MaintenanceIo>) -> T + Send + 'static) -> Result<T, CoreError> {
         let job = self.maintenance.submit(&CancellationToken::new(), work)?;
         job.await.map_err(|_| CoreError::Cancelled { by: "maintenance lane".into() })
+    }
+
+    /// [`on_lane`](Self::on_lane) for work that moves or deletes a plugin's files, given what ends the plugin's servers first.
+    /// When it fails after that, the servers are reconciled here: they come back, or go with the plugin.
+    async fn on_files<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&InLane<MaintenanceIo>, &HoldServers) -> Result<T, PluginAdminError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (host, runtime, stopping) = (Arc::clone(&self.host), tokio::runtime::Handle::current(), Arc::clone(&stopped));
+        let hold = move |plugin: &str| {
+            stopping.store(true, Ordering::Release);
+            let (host, plugin) = (Arc::clone(&host), plugin.to_owned());
+            wait_in_job(&runtime, async move { host.hold_plugin_servers(&plugin).await })
+        };
+        let changed = self.on_lane(move |lane| work(lane, &hold)).await?;
+        if changed.is_err() && stopped.load(Ordering::Acquire) {
+            self.host.reconcile_plugins_and_announce().await;
+        }
+        changed.map_err(|e| domain_error("plugins", e.0))
     }
 
     /// `pluginsStatus()` of the runtime serving `thread`. A runtime that cannot read its MCP summary still
@@ -276,7 +324,7 @@ impl PluginsService {
 
     async fn add_plugin(&self, params: &Value, thread: Option<&str>) -> Result<Value, CoreError> {
         let (admin, source) = (Arc::clone(&self.admin), field(params, "source").clone());
-        let plugin = self.on_lane(move |lane| admin.add_plugin(lane, &source, None)).await?.map_err(|e| domain_error("plugins", e.0))?;
+        let plugin = self.on_files(move |lane, hold| admin.add_plugin(lane, &source, None, hold)).await?;
         self.adopt_plugin_server_copies(thread, |config| config).await?;
         self.host.reconcile_plugins_and_announce().await;
         Ok(json!({"plugin": plugin, "status": self.status(thread).await?}))
@@ -286,7 +334,7 @@ impl PluginsService {
         self.host.invalidate_skills();
         let key = plugin_key(field(params, "plugin")).map_err(|m| domain_error("plugins", m))?;
         let admin = Arc::clone(&self.admin);
-        let updated = self.on_lane(move |lane| admin.update_plugin(lane, &json!(key))).await?.map_err(|e| domain_error("plugins", e.0))?;
+        let updated = self.on_files(move |lane, hold| admin.update_plugin(lane, &json!(key), hold)).await?;
         self.adopt_plugin_server_copies(thread, |config| config).await?;
         self.host.reconcile_plugins_and_announce().await;
         Ok(json!({"plugin": updated, "status": self.status(thread).await?}))
@@ -312,7 +360,7 @@ impl PluginsService {
         self.adopt_plugin_server_copies(thread, |config| if owner_id.is_empty() { config } else { without_plugin_intents(&config, &owner_id) }).await?;
         let key = plugin_key(plugin).map_err(|m| domain_error("plugins", m))?;
         let admin = Arc::clone(&self.admin);
-        let removed = self.on_lane(move |lane| admin.remove_plugin(lane, &json!(key))).await?.map_err(|e| domain_error("plugins", e.0))?;
+        let removed = self.on_files(move |lane, hold| admin.remove_plugin(lane, &json!(key), hold)).await?;
         if let Some(root) = removed.get("root").and_then(Value::as_str).filter(|root| !root.is_empty()) {
             self.declarations.forget(Path::new(root));
         }

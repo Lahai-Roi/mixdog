@@ -49,6 +49,8 @@ test('worktree capability arguments of the right shape are accepted', () => {
   );
   assert.doesNotThrow(() => request('deleteWorktree', { entryId: 'fix-login' }));
   assert.doesNotThrow(() => request('deleteWorktree', { entryId: 'fix-login', force: true }));
+  assert.doesNotThrow(() => request('removeWorktree', { confirmedFound: '0a1b' }));
+  assert.doesNotThrow(() => request('deleteWorktree', { entryId: 'fix-login', confirmedFound: '0a1b' }));
 });
 
 test('worktree capability arguments of the wrong shape are rejected', () => {
@@ -110,6 +112,8 @@ test('worktree capability arguments of the wrong shape are rejected', () => {
     ['deleteWorktree'],
     ['deleteWorktree', {}],
     ['deleteWorktree', { entryId: 'x', force: 'yes' }],
+    ['deleteWorktree', { entryId: 'x', confirmedFound: '' }],
+    ['removeWorktree', { confirmedFound: true }],
     ['deleteWorktree', { entryId: 'x', sessionId: 's' }],
   ]) {
     assert.throws(() => request(capability, ...args), TypeError, `${capability} ${JSON.stringify(args)}`);

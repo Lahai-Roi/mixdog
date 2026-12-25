@@ -90,8 +90,15 @@ export function useAppWorkbenchViewWiring(
     closeSidebarForNavigation,
     resolvedDraftPrefsFor,
   } = nav;
-  const { prefetchSession, renameSession, archiveSession, favoriteSession, moveSessionToProject, deleteSession } =
-    commands;
+  const {
+    prefetchSession,
+    renameSession,
+    archiveSession,
+    favoriteSession,
+    moveSessionToProject,
+    deleteSession,
+    deleteArchivedSessions,
+  } = commands;
   const { sessionTitle, workbenchWorkspace, selectToolProject } = context;
   const {
     dockOpenFile,
@@ -164,6 +171,7 @@ export function useAppWorkbenchViewWiring(
     favoriteSession,
     moveSessionToProject,
     deleteSession,
+    deleteArchivedSessions,
     sideViewDescriptors,
     renderSidebarPanel,
     mountedSidebarPanels: shellPanels.mountedSidebarPanels,

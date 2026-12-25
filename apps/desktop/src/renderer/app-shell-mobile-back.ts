@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type MutableRefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { DesktopUpdaterState } from '../shared/contract';
 import { drawerIntentOpen } from './drawer-intent';
 import { useMobileRemoteSurface } from './mobile-surface';
@@ -129,26 +129,27 @@ export function useAppMobileBack({
 
 export function useAppMobileInitialClose({
   applySidebarOpen,
-  closeFocusedPaneDock,
-  setBottomPanelOpen,
-  focusedLeafIdRef,
+  closeDock,
 }: {
   applySidebarOpen: (open: boolean, motion?: 'animated' | 'instant') => void;
-  closeFocusedPaneDock: (leafId: string) => void;
-  setBottomPanelOpen: (open: boolean, motion?: 'animated' | 'instant') => void;
-  focusedLeafIdRef: MutableRefObject<string>;
+  /** Closes the focused pane's side dock; the result opens it again if it was open. */
+  closeDock: () => () => void;
 }) {
   const mobile = useMobileRemoteSurface();
-  const mobileStartedClosed = useRef(false);
+  const wasMobile = useRef<boolean | null>(null);
+  const reopenDock = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
+    const before = wasMobile.current;
+    if (before === mobile) return;
+    wasMobile.current = mobile;
     if (!mobile) {
-      mobileStartedClosed.current = false;
+      reopenDock.current?.();
+      reopenDock.current = null;
       return;
     }
-    if (mobileStartedClosed.current) return;
-    mobileStartedClosed.current = true;
     applySidebarOpen(false, 'instant');
-    closeFocusedPaneDock(focusedLeafIdRef.current);
-    setBottomPanelOpen(false, 'instant');
-  }, [mobile, applySidebarOpen, closeFocusedPaneDock, focusedLeafIdRef, setBottomPanelOpen]);
+    const reopen = closeDock();
+    // A dock a phone launch closes was left open by an earlier run, not by an unfolded screen of this one.
+    if (before === false) reopenDock.current = reopen;
+  }, [mobile, applySidebarOpen, closeDock]);
 }

@@ -8,20 +8,22 @@ use serde_json::Value;
 use crate::adapter::{FormView, OperationSet, apply_pdf_batch};
 use crate::content_ops::ContentOperations;
 use crate::document::AnalysisError;
+use crate::edit_document::MadeFiles;
 use crate::forms::{PdfForm, minimum_field_size, rectangles_overlap};
 use crate::structure::StructureOperations;
 
-/// `applyPdfBatch(path, operations, context)`: the content operations and the structure operations of one batch.
+/// `applyPdfBatch(path, operations, context)`: the content operations and the structure operations of one batch. Answers the
+/// result rows and the files the batch made beside the document.
 pub fn apply_batch<P: WriteProof>(
     proof: &P,
     note: &dyn WriteNote,
     path: &Path,
     operations: &[Value],
     content: &ContentOperations,
-) -> Result<Vec<Value>, AnalysisError> {
+) -> Result<(Vec<Value>, MadeFiles), AnalysisError> {
     let structure = StructureOperations;
     let sets: [&dyn OperationSet<P>; 2] = [content, &structure];
-    apply_pdf_batch(proof, note, path, operations, &sets)
+    apply_pdf_batch(proof, note, path, operations, &sets, content.guard())
 }
 
 /// The form vocabulary of the session surface over the forms module: the fields of a document described, the smallest

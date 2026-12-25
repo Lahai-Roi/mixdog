@@ -11,6 +11,7 @@
 //! session, so Node's `forgotten` step after a delete has nothing to do.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -355,19 +356,36 @@ impl AgentOnlyIndex for SqliteStore {
     }
 
     async fn agent_only_rows(&self) -> Result<Vec<(String, Header)>, CoreError> {
-        let rows = self.agent_only_sessions().await.map_err(|e| internal("agent-only", &e))?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| match serde_json::from_str::<Value>(row).ok()? {
-                Value::Object(row) => Some((row.get("id")?.as_str()?.to_owned(), row)),
-                _ => None,
-            })
-            .collect())
+        self.agent_only_retention_rows().await.map_err(|e| internal("agent-only", &e))
     }
 }
 
 fn internal(step: &str, error: &dyn std::fmt::Display) -> CoreError {
     CoreError::Internal { incident_id: format!("sub-agent-retention-{step}: {error}").into() }
+}
+
+/// Compact in-memory representation of a cached retention entry (~50 B in shared zstd slabs).
+#[derive(Clone)]
+struct CompactKept {
+    stamp: Box<str>,
+    /// The stamp currently stored under the monolithic `KEPT_META_KEY` (so stale deltas never override a v1.5.8 rewrite).
+    base_stamp: Option<Box<str>>,
+    header: mixdog_store::compact_json::SlabRow,
+}
+
+impl CompactKept {
+    fn new(stamp: String, base_stamp: Option<Box<str>>, header: &Header) -> Self {
+        Self { stamp: stamp.into_boxed_str(), base_stamp, header: mixdog_store::compact_json::SlabRow::pack_one(header) }
+    }
+
+    fn from_slab(stamp: String, header: mixdog_store::compact_json::SlabRow) -> Self {
+        let boxed: Box<str> = stamp.into_boxed_str();
+        Self { base_stamp: Some(boxed.clone()), stamp: boxed, header }
+    }
+
+    fn header(&self) -> Header {
+        self.header.decode()
+    }
 }
 
 /// [`RetentionHost`] over the session directory.
@@ -379,9 +397,8 @@ pub struct DirectoryRetention {
     /// from the same `lastArchiveStamp` as an explicit one (`desktop-session-metadata.ts:142`).
     stamps: Arc<ArchiveStamps>,
     /// The record each pass read last ([`KEPT_FIELDS`] of it), by id, with the index's stamp of it ([`record_stamp`]): a record
-    /// whose stamp has not moved since is not opened again. Opening a stored record reads its log's head and tail (about 2 MB
-    /// here), and a pass reads every agent-only session, a thousand of them every five minutes.
-    read: std::sync::Mutex<HashMap<String, (String, Header)>>,
+    /// whose stamp has not moved since is not opened again.
+    read: std::sync::Mutex<HashMap<String, CompactKept>>,
     /// The index stamps of the current pass, taken with its id listing and dropped when the pass ends.
     current: std::sync::Mutex<HashMap<String, String>>,
     /// The archive entry each trusted session's state was judged from in the current pass ([RetentionHost::trusted] is asked as
@@ -392,13 +409,29 @@ pub struct DirectoryRetention {
     persist: Option<mixdog_store::state::CoreState>,
     /// `read` was taken from the file (or there was none to take).
     loaded: std::sync::atomic::AtomicBool,
-    /// `read` moved since it was last written.
+    /// Deterministic tag (FNV-1a 64 + byte length) of the monolithic `KEPT_META_KEY` value currently on disk.
+    /// Any external/v1.5.8 rewrite of `KEPT_META_KEY` changes this tag, invalidating all leftover delta keys.
+    base_tag: std::sync::Mutex<Option<String>>,
+    /// Monolithic `KEPT_META_KEY` must be rewritten (first persistence or removal of deleted/pruned entries).
     dirty: std::sync::atomic::AtomicBool,
+    /// Keys whose stamp/header were added or updated relative to `KEPT_META_KEY`: persisted via per-id delta keys.
+    dirty_deltas: std::sync::Mutex<HashSet<String>>,
+}
+
+/// Deterministic content tag over the raw `KEPT_META_KEY` JSON text (stable across processes and restarts).
+fn stable_base_tag(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}:{}", text.len())
 }
 
 /// The `meta` key of `state/core.sqlite` the kept records are written under, and the version of what it holds (another
 /// version is not read).
 const KEPT_META_KEY: &str = "sub-agent-retention-kept";
+const KEPT_DELTA_PREFIX: &str = "sub-agent-retention-kept:";
 const KEPT_FILE_VERSION: u64 = 1;
 
 impl DirectoryRetention {
@@ -412,7 +445,9 @@ impl DirectoryRetention {
             judged: std::sync::Mutex::default(),
             persist: None,
             loaded: std::sync::atomic::AtomicBool::new(false),
+            base_tag: std::sync::Mutex::default(),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            dirty_deltas: std::sync::Mutex::default(),
         }
     }
 
@@ -429,36 +464,122 @@ impl DirectoryRetention {
             return;
         }
         let Some(state) = &self.persist else { return };
-        let Ok(Some(text)) = state.meta(KEPT_META_KEY).await else { return };
-        let Ok(Value::Object(file)) = serde_json::from_str::<Value>(&text) else { return };
-        if file.get("version").and_then(Value::as_u64) != Some(KEPT_FILE_VERSION) {
-            return;
+        let mut loaded_tag: Option<String> = None;
+        if let Ok(Some(text)) = state.meta(KEPT_META_KEY).await
+            && let Ok(Value::Object(file)) = serde_json::from_str::<Value>(&text)
+            && file.get("version").and_then(Value::as_u64) == Some(KEPT_FILE_VERSION)
+            && let Some(Value::Object(entries)) = file.get("entries")
+        {
+            let tag = stable_base_tag(&text);
+            *self.base_tag.lock().unwrap_or_else(|p| p.into_inner()) = Some(tag.clone());
+            loaded_tag = Some(tag);
+            let mut packer: mixdog_store::compact_json::SlabPacker<(String, String)> = mixdog_store::compact_json::SlabPacker::with_capacity(entries.len());
+            for (id, entry) in entries {
+                if let (Some(stamp), Some(Value::Object(header))) = (entry.get("stamp").and_then(Value::as_str), entry.get("header")) {
+                    let narrowed = kept(header);
+                    packer.push((id.clone(), stamp.to_owned()), &narrowed);
+                }
+            }
+            let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            for ((id, stamp), slab) in packer.finish() {
+                read.entry(id).or_insert_with(|| CompactKept::from_slab(stamp, slab));
+            }
         }
-        let Some(Value::Object(entries)) = file.get("entries") else { return };
-        let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
-        for (id, entry) in entries {
-            if let (Some(stamp), Some(Value::Object(header))) = (entry.get("stamp").and_then(Value::as_str), entry.get("header")) {
-                read.entry(id.clone()).or_insert_with(|| (stamp.to_owned(), kept(header)));
+        if let Some(expected_tag) = loaded_tag
+            && let Ok(deltas) = state.meta_prefix(KEPT_DELTA_PREFIX).await
+        {
+            let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, text) in deltas {
+                let Some(id) = key.strip_prefix(KEPT_DELTA_PREFIX) else { continue };
+                let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&text) else { continue };
+                if entry.get("baseTag").and_then(Value::as_str) != Some(expected_tag.as_str()) {
+                    continue;
+                }
+                let delta_base = entry.get("baseStamp").and_then(Value::as_str);
+                if let (Some(stamp), Some(Value::Object(header))) = (entry.get("stamp").and_then(Value::as_str), entry.get("header")) {
+                    if let Some(existing) = read.get_mut(id) {
+                        if delta_base.is_some() && existing.base_stamp.as_deref() == delta_base {
+                            let narrowed = kept(header);
+                            existing.stamp = stamp.into();
+                            existing.header = mixdog_store::compact_json::SlabRow::pack_one(&narrowed);
+                        }
+                    } else if delta_base.is_none() {
+                        let narrowed = kept(header);
+                        read.insert(id.to_owned(), CompactKept::new(stamp.to_owned(), None, &narrowed));
+                    }
+                }
             }
         }
     }
 
     async fn write_kept(&self) {
         let Some(state) = &self.persist else { return };
-        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let mut rewrite_whole = self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let deltas: Vec<String> = std::mem::take(&mut *self.dirty_deltas.lock().unwrap_or_else(|p| p.into_inner())).into_iter().collect();
+        if !rewrite_whole && deltas.is_empty() {
             return;
         }
-        let entries: Map<String, Value> = self
-            .read
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(id, (stamp, header))| (id.clone(), json!({ "stamp": stamp, "header": header })))
-            .collect();
-        let text = json!({ "version": KEPT_FILE_VERSION, "entries": entries }).to_string();
-        if state.write(move |tx| tx.put_meta(KEPT_META_KEY, &text)).await.is_err() {
-            // Owed to the next pass.
-            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        let current_tag = self.base_tag.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if !rewrite_whole && current_tag.is_none() {
+            rewrite_whole = true;
+        }
+        if rewrite_whole {
+            let entries: Map<String, Value> = self
+                .read
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|(id, entry)| (id.clone(), json!({ "stamp": &*entry.stamp, "header": entry.header() })))
+                .collect();
+            let text = json!({ "version": KEPT_FILE_VERSION, "entries": entries }).to_string();
+            let new_tag = stable_base_tag(&text);
+            let ok = state
+                .write(move |tx| {
+                    tx.put_meta(KEPT_META_KEY, &text)?;
+                    tx.delete_meta_prefix(KEPT_DELTA_PREFIX)?;
+                    Ok(())
+                })
+                .await
+                .is_ok();
+            if ok {
+                *self.base_tag.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_tag);
+                let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+                for entry in read.values_mut() {
+                    entry.base_stamp = Some(entry.stamp.clone());
+                }
+            } else {
+                self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        } else {
+            let tag = current_tag.expect("checked above");
+            let mut puts: Vec<(String, String)> = Vec::with_capacity(deltas.len());
+            {
+                let read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+                for id in &deltas {
+                    let Some(entry) = read.get(id) else { continue };
+                    let key = format!("{KEPT_DELTA_PREFIX}{id}");
+                    let val = match entry.base_stamp.as_deref() {
+                        Some(base_stamp) => json!({ "stamp": &*entry.stamp, "baseTag": &tag, "baseStamp": base_stamp, "header": entry.header() }).to_string(),
+                        None => json!({ "stamp": &*entry.stamp, "baseTag": &tag, "baseStamp": Value::Null, "header": entry.header() }).to_string(),
+                    };
+                    puts.push((key, val));
+                }
+            }
+            if puts.is_empty() {
+                return;
+            }
+            let ok = state
+                .write(move |tx| {
+                    for (key, val) in &puts {
+                        tx.put_meta(key, val)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .is_ok();
+            if !ok {
+                self.dirty_deltas.lock().unwrap_or_else(|p| p.into_inner()).extend(deltas);
+            }
         }
     }
 
@@ -471,6 +592,7 @@ impl DirectoryRetention {
     fn forget_deleted(&self, id: &str) {
         let _ = self.judged.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         let removed_current = self.current.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        let _ = self.dirty_deltas.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         let removed_read = {
             let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
             let removed = read.remove(id);
@@ -484,7 +606,7 @@ impl DirectoryRetention {
     }
 }
 
-fn shrink_read(read: &mut HashMap<String, (String, Header)>) {
+fn shrink_read(read: &mut HashMap<String, CompactKept>) {
     if read.is_empty() {
         *read = HashMap::new();
     } else if read.capacity() > read.len().saturating_mul(4) {
@@ -565,17 +687,25 @@ impl RetentionHost for DirectoryRetention {
         let loaded = self.directory.handle(&thread).is_some();
         if !loaded
             && let Some(stamp) = &stamp
-            && let Some((held, header)) = self.read.lock().unwrap_or_else(|p| p.into_inner()).get(id)
-            && held == stamp
+            && let Some(entry) = self.read.lock().unwrap_or_else(|p| p.into_inner()).get(id)
+            && &*entry.stamp == stamp.as_str()
         {
-            return Ok(Some(self.directory.archive_resolved(id, header)));
+            let header = entry.header();
+            return Ok(Some(self.directory.archive_resolved(id, &header)));
         }
         // Only the fields a pass reads are answered (and kept), so a fresh read and a kept one answer alike.
         let header = self.directory.try_stored_header(&thread).await?.map(|header| kept(&header));
         match (loaded, stamp, header.as_ref()) {
             (false, Some(stamp), Some(header)) => {
-                self.read.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), (stamp, header.clone()));
-                self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+                let prev_base = read.get(id).and_then(|e| e.base_stamp.clone());
+                read.insert(id.to_owned(), CompactKept::new(stamp, prev_base, header));
+                drop(read);
+                if self.base_tag.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    self.dirty_deltas.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned());
+                } else {
+                    self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             (_, _, None) => {
                 self.forget_deleted(id);
@@ -1081,5 +1211,86 @@ mod directory_retention_tests {
 
         host.pass_ended().await;
         assert_pass_indexes_empty(&host);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retention_delta_respects_v158_monolithic_rewrite_and_picks_same_conversations() {
+        let rig = Rig::new();
+        rig.store.listed.store(true, Ordering::SeqCst);
+        let directory = Arc::new(SessionDirectory::new(rig.deps_on(rig.store.clone())));
+
+        let _fresh = seed_unloaded(&directory, "sess_ret_fresh", 1.0).await;
+        let _archive = seed_unloaded(&directory, "sess_ret_arch", 4.0).await;
+        let _delete = seed_unloaded(&directory, "sess_ret_del", 8.0).await;
+        let index = FakeIndex::new(vec![
+            ("sess_ret_fresh".to_owned(), stamp_row(10, 100, 1000)),
+            ("sess_ret_arch".to_owned(), stamp_row(20, 200, 2000)),
+            ("sess_ret_del".to_owned(), stamp_row(30, 300, 3000)),
+        ]);
+
+        // Pass 1 populates monolithic KEPT_META_KEY and applies expected archive/delete decisions.
+        let host = DirectoryRetention::new(directory.clone(), index.clone(), Arc::default()).persisted(rig.state.clone());
+        let first = sweep(&host, NOW, &CancellationToken::new()).await.expect("first pass");
+        assert_eq!(first.archived, ["sess_ret_arch"]);
+        assert_eq!(first.deleted, ["sess_ret_del"]);
+
+        // Updating an existing entry's stamp writes a per-id delta key with baseStamp instead of rewriting the whole key.
+        index.set_rows(vec![("sess_ret_fresh".to_owned(), stamp_row(11, 101, 1001)), ("sess_ret_arch".to_owned(), stamp_row(20, 200, 2000))]);
+        let _ = sweep(&host, NOW, &CancellationToken::new()).await.expect("delta pass");
+        let delta_key = format!("{KEPT_DELTA_PREFIX}sess_ret_fresh");
+        assert!(rig.state.meta(&delta_key).await.expect("meta").is_some(), "expected delta key written");
+
+        // Simulate v1.5.8 rewriting monolithic KEPT_META_KEY with a newer stamp without deleting our delta key.
+        let v158_header = worker_header(0.5);
+        let v158_kept = json!({
+            "version": KEPT_FILE_VERSION,
+            "entries": {
+                "sess_ret_fresh": { "stamp": "99|999|9999", "header": v158_header },
+                "sess_ret_arch": { "stamp": "20|200|2000", "header": worker_header(4.0) }
+            }
+        })
+        .to_string();
+        rig.state.write(move |tx| tx.put_meta(KEPT_META_KEY, &v158_kept)).await.expect("v158 write");
+
+        // Reloading ignores the stale delta (whose baseStamp no longer matches KEPT_META_KEY) and keeps v1.5.8's entry.
+        index.set_rows(vec![("sess_ret_fresh".to_owned(), stamp_row(99, 999, 9999)), ("sess_ret_arch".to_owned(), stamp_row(20, 200, 2000))]);
+        let reloaded = DirectoryRetention::new(directory.clone(), index.clone(), Arc::default()).persisted(rig.state.clone());
+        let _ = reloaded.agent_only_ids().await.expect("reload");
+        let kept_stamp = reloaded.read.lock().unwrap().get("sess_ret_fresh").expect("kept").stamp.clone();
+        assert_eq!(&*kept_stamp, "99|999|9999", "v1.5.8 monolithic rewrite must beat stale delta key");
+
+        // Addition delta (baseStamp: null) persists without rewriting KEPT_META_KEY and reloads cleanly.
+        let _added = seed_unloaded(&directory, "sess_ret_new", 1.0).await;
+        let base_before = rig.state.meta(KEPT_META_KEY).await.expect("base").expect("some");
+        index.set_rows(vec![
+            ("sess_ret_fresh".to_owned(), stamp_row(99, 999, 9999)),
+            ("sess_ret_arch".to_owned(), stamp_row(20, 200, 2000)),
+            ("sess_ret_new".to_owned(), stamp_row(50, 500, 5000)),
+        ]);
+        let _ = sweep(&reloaded, NOW, &CancellationToken::new()).await.expect("add delta pass");
+        let base_after = rig.state.meta(KEPT_META_KEY).await.expect("base after").expect("some");
+        assert_eq!(base_before, base_after, "addition must use delta key, not rewrite monolithic KEPT_META_KEY");
+        assert!(rig.state.meta(&format!("{KEPT_DELTA_PREFIX}sess_ret_new")).await.expect("add delta").is_some());
+
+        let reloaded2 = DirectoryRetention::new(directory.clone(), index.clone(), Arc::default()).persisted(rig.state.clone());
+        let _ = reloaded2.agent_only_ids().await.expect("reload2");
+        assert!(reloaded2.read.lock().unwrap().contains_key("sess_ret_new"));
+
+        // Simulate v1.5.8 rewriting KEPT_META_KEY without sess_ret_new (e.g. after v1.5.8 deleted it)
+        // while leaving our addition delta key behind: baseTag mismatch must prevent resurrection.
+        let v158_dropped = json!({
+            "version": KEPT_FILE_VERSION,
+            "entries": {
+                "sess_ret_fresh": { "stamp": "99|999|9999", "header": worker_header(0.5) }
+            }
+        })
+        .to_string();
+        rig.state.write(move |tx| tx.put_meta(KEPT_META_KEY, &v158_dropped)).await.expect("v158 drop write");
+        let reloaded3 = DirectoryRetention::new(directory, index, Arc::default()).persisted(rig.state.clone());
+        reloaded3.load_kept().await;
+        assert!(
+            !reloaded3.read.lock().unwrap().contains_key("sess_ret_new"),
+            "v1.5.8 monolithic rewrite must invalidate leftover addition delta key via baseTag"
+        );
     }
 }

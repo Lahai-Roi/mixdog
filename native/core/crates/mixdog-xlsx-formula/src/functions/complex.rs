@@ -210,7 +210,7 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
                 return Ok(V::Error(E::Value));
             }
             let (mut re, mut im) = (0.0, 0.0);
-            for v in flatten(a) {
+            for v in flatten(a).into_iter().filter(is_defined) {
                 re += to_js_number(&coefficient(&v, false));
                 im += to_js_number(&coefficient(&v, true));
             }

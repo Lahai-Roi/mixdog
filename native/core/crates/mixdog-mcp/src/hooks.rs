@@ -14,8 +14,6 @@ use std::sync::Arc;
 
 use mixdog_js::JsRegex;
 use mixdog_js::js_trim;
-use mixdog_rt::InLane;
-use mixdog_rt::MaintenanceIo;
 use serde_json::Value;
 
 use crate::plugins::RegisteredPlugin;
@@ -170,31 +168,13 @@ fn clean_hook_id(value: &str) -> String {
 }
 
 /// Projects the user approved to run executable handlers from their own `.mixdog/hooks.json`:
-/// `trustedProjects` (or `hooks.trustedProjects`) in `config.json` / `settings.json`. A
-/// malformed file contributes nothing: the project stays untrusted.
-pub fn read_trusted_projects(_lane: &InLane<MaintenanceIo>, data_dir: &Path) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for name in ["config.json", "settings.json"] {
-        if let Ok(Some(bytes)) = mixdog_statefile::read_content(&data_dir.join(name)) {
-            collect_trusted_projects_bytes(&bytes, &mut out);
-        }
-    }
-    out
-}
-
-pub(crate) fn collect_trusted_projects_bytes(bytes: &[u8], out: &mut HashSet<String>) {
-    let Ok(text) = std::str::from_utf8(bytes) else { return };
-    let Ok(parsed) = serde_json::from_str::<Value>(text) else { return };
+/// `trustedProjects` (or `hooks.trustedProjects`, which a null list falls back to) of `config.json` or `settings.json`,
+/// whose content is `bytes`. `None`: the file is damaged.
+pub(crate) fn trusted_projects_of(bytes: &[u8]) -> Option<Vec<String>> {
+    let parsed = mixdog_statefile::parse_json_text(bytes).ok()?;
     let list = parsed.get("trustedProjects").filter(|v| !v.is_null()).or_else(|| parsed.pointer("/hooks/trustedProjects"));
-    for item in list.and_then(Value::as_array).into_iter().flatten() {
-        let raw = js_trim(item.as_str().unwrap_or_default());
-        if raw.is_empty() {
-            continue;
-        }
-        if let Ok(absolute) = std::path::absolute(raw) {
-            out.insert(path_key(&absolute));
-        }
-    }
+    let raw = list.and_then(Value::as_array).into_iter().flatten().map(|item| js_trim(item.as_str().unwrap_or_default())).filter(|raw| !raw.is_empty());
+    Some(raw.filter_map(|raw| std::path::absolute(raw).ok()).map(|path| path_key(&path)).collect())
 }
 
 /// The hooks files a plugin root is loaded from (`hook-bus/config.mjs`), relative to the root; the
@@ -383,24 +363,6 @@ pub fn merge_events(target: &mut HookEvents, source: HookEvents) {
     }
 }
 
-/// Reads every applicable hooks file and merges the standard ones. Files that are missing or
-/// not standard are skipped; the report of each readable file is returned beside the events.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn load_catalog(_lane: &InLane<MaintenanceIo>, entries: &[HookConfigEntry]) -> (HookEvents, Vec<(PathBuf, ConfigReport)>) {
-    let mut events = HookEvents::new();
-    let mut reports = Vec::new();
-    for entry in entries {
-        let Ok(text) = std::fs::read_to_string(&entry.path) else { continue };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
-        let report = config_report(&parsed);
-        if report.standard {
-            merge_events(&mut events, parse_standard(&parsed, &entry.path, entry));
-        }
-        reports.push((entry.path.clone(), report));
-    }
-    (events, reports)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +377,15 @@ mod tests {
         let re = Matcher::parse(Some("^mcp__.*"));
         assert!(re.fires("mcp__a__b") && !re.fires("read"));
         assert!(matches!(Matcher::parse(Some("(")), Matcher::Invalid));
+    }
+
+    /// `parsed?.trustedProjects ?? parsed?.hooks?.trustedProjects`: a null list falls back, as an absent one does.
+    #[test]
+    fn trusted_projects_fall_back_to_the_hooks_list_and_a_damaged_file_has_none_to_tell() {
+        let nested = json!({"trustedProjects": null, "hooks": {"trustedProjects": ["/some/proj", " ", 3]}}).to_string();
+        assert_eq!(trusted_projects_of(nested.as_bytes()).map(|list| list.len()), Some(1));
+        assert_eq!(trusted_projects_of(b"{}"), Some(Vec::new()));
+        assert_eq!(trusted_projects_of(b"{ half"), None);
     }
 
     #[test]

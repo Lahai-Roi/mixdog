@@ -505,10 +505,20 @@ pub async fn run_exec(opts: ExecOptions, host: Host<'_>, mut signal: Signal) -> 
     let (mut code, mut text, mut result, mut error) = (1, String::new(), ResultInfo::default(), None);
     match outcome {
         Ok((answer, info)) => {
-            if !opts.json && !answer.is_empty() {
-                sink.out(&if answer.ends_with('\n') { answer.clone() } else { format!("{answer}\n") });
+            let write_error = if !opts.json && !answer.is_empty() {
+                let line = if answer.ends_with('\n') { answer.clone() } else { format!("{answer}\n") };
+                sink.try_out(&line).err()
+            } else {
+                None
+            };
+            match write_error {
+                None => (code, text, result) = (0, answer, info),
+                Some(err) => {
+                    let message = format!("stdout write failed: {err}");
+                    sink.err(&format!("mixdog: {message}\n"));
+                    error = Some(message);
+                }
             }
-            (code, text, result) = (0, answer, info);
         }
         Err(message) => {
             sink.err(&format!("mixdog: {message}\n"));
@@ -550,6 +560,12 @@ pub async fn run_exec(opts: ExecOptions, host: Host<'_>, mut signal: Signal) -> 
             lifecycle.succeed(&state.stats, &text, &result);
         } else {
             lifecycle.fail(&state.stats, error.as_deref().unwrap_or("execution failed"));
+        }
+        if let Some(err) = lifecycle.take_write_error() {
+            sink.err(&format!("mixdog: stdout write failed: {err}\n"));
+            if code == 0 {
+                code = 1;
+            }
         }
     }
     interrupt.map_or(code, |arrived| arrived.code)

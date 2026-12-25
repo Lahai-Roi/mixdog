@@ -239,15 +239,18 @@ export function WorkspaceTabStrip({
 
   // Global Ctrl+W close shortcut (App owns the key handler). Keep this path
   // immediate; keyboard close should not wait for the 200ms pointer animation.
+  const closeActiveStateRef = useRef({ activeKey, tabs, onCloseTab });
+  closeActiveStateRef.current = { activeKey, tabs, onCloseTab };
   useEffect(() => {
+    if (!focused) return undefined;
     const closeActive = () => {
-      if (!focused) return;
-      const active = tabs.find((tab) => tab.key === activeKey);
-      if (active) onCloseTab(active);
+      const { activeKey: currentKey, tabs: currentTabs, onCloseTab: currentClose } = closeActiveStateRef.current;
+      const active = currentTabs.find((tab) => tab.key === currentKey);
+      if (active) currentClose(active);
     };
     window.addEventListener('mixdog:close-active-tab', closeActive);
     return () => window.removeEventListener('mixdog:close-active-tab', closeActive);
-  }, [activeKey, focused, onCloseTab, tabs]);
+  }, [focused]);
 
   const {
     draggingKey,
@@ -265,17 +268,10 @@ export function WorkspaceTabStrip({
 
   // Chromium CalculateTabBounds output for the current strip input; the
   // per-tab width variable pins basis/min/max exactly like gfx::Rect bounds.
+  const activeTabIndex = tabs.findIndex((tab) => tab.key === activeKey);
+  const tabIndexByTab = new Map(tabs.map((tab, index) => [tab, index]));
   const widthsIn = (available: number) =>
-    available > 0
-      ? calculateChromeTabWidths(
-          tabs.length,
-          Math.max(
-            0,
-            tabs.findIndex((tab) => tab.key === activeKey)
-          ),
-          available
-        )
-      : null;
+    available > 0 ? calculateChromeTabWidths(tabs.length, Math.max(0, activeTabIndex), available) : null;
   const chromeWidths = widthsIn(stripAvailable);
   const targetWidth = chromeWidths && runWidth(chromeWidths);
   sizeRun.current = (available) => {
@@ -295,7 +291,7 @@ export function WorkspaceTabStrip({
     availableWidth: stripAvailable,
     targetWidth,
   });
-  const activeTitle = (tabs.find((tab) => tab.key === activeKey) ?? tabs[0])?.title ?? '';
+  const activeTitle = (activeTabIndex >= 0 ? tabs[activeTabIndex] : tabs[0])?.title ?? '';
   return (
     <div
       ref={shellNode}
@@ -371,7 +367,7 @@ export function WorkspaceTabStrip({
           {displayTabs.map(({ tab, closing, active: closedActive }) => {
             // A closing tab stays the very cell that was open (same element
             // type and key), so its width transition starts from where it stands.
-            const index = tabs.indexOf(tab);
+            const index = tabIndexByTab.get(tab) ?? -1;
             const active = closing ? closedActive : tab.key === activeKey;
             const dropLeft = draggingKey && dropIndex !== null && tabs[dropIndex - 1]?.key === tab.key;
             const dropRight = draggingKey && dropIndex !== null && tabs[dropIndex]?.key === tab.key;

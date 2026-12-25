@@ -2,6 +2,7 @@
 //! `getBranchMenu`) and the sessions holding worktree work (`worktree-maintenance.mjs`
 //! `getSessionWorktreeWork`).
 
+use mixdog_scm::worktree::carry::CARRIED_CHANGES;
 use mixdog_scm::worktree::manager::entry_json;
 
 use super::*;
@@ -67,14 +68,23 @@ impl Inner {
             }
         };
         let retained = &menu["retainedWorktree"];
+        // Creation notes of the retained worktree (submodules, include entries).
+        let mut warnings = retained["warnings"].as_array().cloned().unwrap_or_default();
+        // Committed or discarded there by hand, the project folder's changes are no more to be told of. Only a record that names
+        // them costs the look.
+        if warnings.iter().any(|warning| warning == CARRIED_CHANGES) {
+            let (path, subdir) = (retained["path"].as_str().unwrap_or_default(), retained["projectSubdir"].as_str().unwrap_or_default());
+            if self.ops.wt.uncommitted_changes(std::path::Path::new(path), subdir, cancel).await.is_ok_and(|files| files.is_empty()) {
+                warnings.retain(|warning| warning != CARRIED_CHANGES);
+            }
+        }
         Ok(json!({
             "workspace": view.to_value(),
             "pendingWorktree": pending,
             "branches": branch_menu_entries(&menu),
             "occupancy": menu["occupancy"],
             "retainedWorktree": selected.unwrap_or_else(|| retained.clone()),
-            // Creation notes of the retained worktree (submodules, include entries).
-            "warnings": retained["warnings"].as_array().cloned().unwrap_or_default(),
+            "warnings": warnings,
         }))
     }
 

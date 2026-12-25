@@ -27,7 +27,7 @@ export function useStudioJobReveal({
   // The failed tile, with its reason, stays until the new run has started.
   const retrying = useRef(new Set<string>());
   const retryJob = (entry: StudioMediaJob) => {
-    if (!entry.request || retrying.current.has(entry.id)) return;
+    if (!entry.request || entry.recoverable || retrying.current.has(entry.id)) return;
     retrying.current.add(entry.id);
     void startQueuedRequest(entry.request).then((started) => {
       retrying.current.delete(entry.id);

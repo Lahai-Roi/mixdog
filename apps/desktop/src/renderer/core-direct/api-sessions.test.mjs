@@ -192,6 +192,7 @@ test('requests equal what the IPC handlers sent', async () => {
     ['setSessionFavorite', [S1, true], [['thread/metadata/update', { threadId: S1, favorite: true }]]],
     ['setSessionProject', [S1, 'C:/p'], [['thread/metadata/update', { threadId: S1, projectPath: 'C:/p' }]]],
     ['deleteSession', [S1], [['thread/delete', { threadId: S1 }]]],
+    ['deleteSession', [S1, { ifArchived: true }], [['thread/delete', { threadId: S1, ifArchived: true }]]],
     [
       'continueSessionInModel',
       [S1, { provider: 'p', model: 'm' }],

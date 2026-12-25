@@ -96,11 +96,11 @@ export function scrollTabListByWheel(
  *  owning dock through this window event rather than a context. A session
  *  surface names its session, which picks the dock; otherwise the focused
  *  dock takes it. */
-export const PANE_DOCK_CLOSE_EVENT = 'mixdog:pane-dock-close';
-export type PaneDockCloseSurface = 'browser' | 'terminal' | 'session-diff' | 'visualize' | 'agent-session';
-export function requestPaneDockClose(surface: PaneDockCloseSurface, sessionId?: string): void {
-  window.dispatchEvent(new CustomEvent(PANE_DOCK_CLOSE_EVENT, { detail: { surface, sessionId } }));
-}
+export {
+  PANE_DOCK_CLOSE_EVENT,
+  requestPaneDockClose,
+  type PaneDockCloseSurface,
+} from './pane-dock-close-event';
 
 const MENU_ITEM_HEIGHT = 28;
 const MENU_ITEM_SEPARATOR = 5;

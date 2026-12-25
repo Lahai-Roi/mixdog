@@ -3,7 +3,6 @@ import {
   useEffect,
   useMemo,
   useState,
-  useSyncExternalStore,
   type Dispatch,
   type SetStateAction,
 } from 'react';
@@ -13,110 +12,15 @@ import { MAIN_BROWSER_PAGE_PREFIX } from '../shared/contract-browser';
 import {
   EGO_REMOTE_HOME_TAB_ID,
   egoEntryTab,
-  egoRemoteAdvertised,
   isEgoRemoteTabId,
   remoteTabsForPage,
 } from '../shared/ego-remote';
 import { normalizeAddressInput } from './browser-address';
 import type { BrowserStripTab } from './browser-pane-borrowed-tab';
 import { egoNoticeText } from './ego-agent-control';
-import { REMOTE_CONNECTION_READY_EVENT } from './use-remote-browser-stream';
-interface TabWatcher {
-  onTabs(tabs: DesktopRemoteBrowserTab[]): void;
-  /** The host did not answer a refresh: `latest` may be another connection's. */
-  onUnanswered?(): void;
-}
-/** One host-side watch per client, shared by every pane watching: the first starts it (the answer, then every push),
- *  later ones are handed the newest list, and the last to leave stops it. */
-interface SharedTabWatch {
-  listeners: Set<TabWatcher>;
-  latest: DesktopRemoteBrowserTab[] | null;
-  unanswered: boolean;
-  stop(): void;
-}
-const sharedTabWatches = new WeakMap<object, SharedTabWatch>();
+import { useEgoRemoteAdvertised, watchRemoteBrowserTabs } from './remote-browser-tab-watch';
 
-/** Watches the host's whole tab list; returns the stop. A refresh that fails leaves the list as it was, and says so. */
-export function watchRemoteBrowserTabs(
-  api: NonNullable<typeof window.mixdogDesktop>,
-  onTabs: TabWatcher['onTabs'],
-  onUnanswered?: () => void
-): () => void {
-  if (!api.remoteBrowserTabs || !api.onRemoteBrowserTabs) return () => {};
-  let shared = sharedTabWatches.get(api);
-  if (!shared) {
-    const created: SharedTabWatch = { listeners: new Set(), latest: null, unanswered: false, stop: () => {} };
-    const deliver = (list: DesktopRemoteBrowserTab[]) => {
-      created.latest = list;
-      created.unanswered = false;
-      for (const listener of [...created.listeners]) listener.onTabs(list);
-    };
-    const unanswered = () => {
-      created.unanswered = true;
-      for (const listener of [...created.listeners]) listener.onUnanswered?.();
-    };
-    let asked = 0;
-    const watch = () => {
-      asked += 1;
-      const ask = asked;
-      // A request lost with an earlier connection may fail after a later one was answered.
-      api.remoteBrowserTabs?.(true).then(deliver, () => {
-        if (ask === asked) unanswered();
-      });
-    };
-    const unsubscribe = api.onRemoteBrowserTabs(deliver);
-    window.addEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
-    created.stop = () => {
-      unsubscribe();
-      window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, watch);
-      sharedTabWatches.delete(api);
-      api.remoteBrowserTabs?.(false).catch(() => {});
-    };
-    sharedTabWatches.set(api, created);
-    shared = created;
-    watch();
-  }
-  const watching = shared;
-  const watcher: TabWatcher = { onTabs, onUnanswered };
-  watching.listeners.add(watcher);
-  if (watching.latest) onTabs(watching.latest);
-  if (watching.unanswered) onUnanswered?.();
-  return () => {
-    watching.listeners.delete(watcher);
-    if (watching.listeners.size === 0) watching.stop();
-  };
-}
-
-const tabWatchSupported = (): boolean => {
-  const api = window.mixdogDesktop;
-  return Boolean(api?.remoteBrowserTabs && api.onRemoteBrowserTabs);
-};
-const subscribeConnectionReady = (listener: () => void) => {
-  window.addEventListener(REMOTE_CONNECTION_READY_EVENT, listener);
-  return () => window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, listener);
-};
-
-/** The Ego Lite lobby is in the host's tab list: this PC lets the phone use Ego Lite. Watches only while `watching`
- *  (the ⋯ menu is open, or the strip has a button for it); the last answer stays between openings. */
-export function useEgoRemoteAdvertised(enabled: boolean, watching: boolean): boolean {
-  const [advertised, setAdvertised] = useState(false);
-  // Known only once the host has answered the handshake, and another host may answer the next one.
-  const supported = useSyncExternalStore(subscribeConnectionReady, tabWatchSupported, () => false);
-  useEffect(() => {
-    const api = window.mixdogDesktop;
-    if (!enabled || !api || !supported) {
-      setAdvertised(false);
-      return undefined;
-    }
-    if (!watching) return undefined;
-    return watchRemoteBrowserTabs(
-      api,
-      (list) => setAdvertised(egoRemoteAdvertised(list)),
-      () => setAdvertised(false)
-    );
-  }, [enabled, watching, supported]);
-  return advertised;
-}
+export { useEgoRemoteAdvertised, watchRemoteBrowserTabs };
 
 /** The host's sibling main-workspace tabs this pane may roam over: the watch,
  *  selection (which retargets the stream), and open/close. */

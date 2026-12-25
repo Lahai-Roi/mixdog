@@ -298,6 +298,15 @@ impl Inner {
         }
     }
 
+    /// Refuses a patch replay over a path [`Inner::held_by_unsettled_runs`] keeps: it is all-or-nothing.
+    async fn refuse_held(&self, abs_paths: &[String]) -> Result<(), ReviewError> {
+        let held = self.held_by_unsettled_runs(abs_paths).await;
+        match abs_paths.iter().zip(held).find_map(|(path, detail)| Some((path, detail?))) {
+            Some((path, detail)) => Err(ReviewError::coded_path(TurnReviewErrorCode::NotRevertable, path.clone(), format!("{path}: {detail}"))),
+            None => Ok(()),
+        }
+    }
+
     /// Reverse-apply (`reverse`) or forward-apply the record files `targets` against the current
     /// disk, all-or-nothing. Then their state is recorded. Resolves to `(updated_record, merged_keys)`
     /// where `merged_keys` are path keys whose live content differed from the recorded fingerprint
@@ -319,7 +328,9 @@ impl Inner {
             };
             return Err(ReviewError::coded_path(non_revertable_code(blocked), path, format!("{path} cannot be {verb}: {reason}")));
         }
-        let _path_guards = self.acquire_abs_path_locks(&record_file_paths(obj_str(record, "root"), targets)).await;
+        let paths = record_file_paths(obj_str(record, "root"), targets);
+        let _path_guards = self.acquire_abs_path_locks(&paths).await;
+        self.refuse_held(&paths).await?;
         let scope = ReplayRoot { root: obj_str(record, "root"), kind: obj_str(record, "kind"), counts: obj_str(record, "counts") };
         let (_, changed) = apply_turn_change_files(self.disk.as_ref(), self.git.as_ref(), &scope, targets, reverse).await?;
         let merged_keys: HashSet<String> = changed.iter().map(|p| change_path_key(p)).collect();
@@ -419,6 +430,7 @@ impl Inner {
         }
         let paths = record_file_paths(&root.root, &files);
         let _path_guards = self.acquire_abs_path_locks(&paths).await;
+        self.refuse_held(&paths).await?;
         let scope = ReplayRoot { root: &root.root, kind: if root.git { "git" } else { "tracked" }, counts: "own" };
         apply_turn_change_files(self.disk.as_ref(), self.git.as_ref(), &scope, &files, true).await?;
         {
@@ -503,7 +515,7 @@ impl Inner {
         let inner = self.clone();
         let (worktree_owned, file_owned, expected_owned) = (worktree.to_owned(), file.map(str::to_owned), expected.to_owned());
         let owner_for_task = owner.clone();
-        self.reconcile_startup_recovery().await;
+        self.reconcile_recovery().await;
         self.serialize_mutation(&owner, async move {
             let _root_guard = inner.enter_root_op_async(&worktree_owned).await;
             // A seal still freezing would record the pre-restore state after this.
@@ -548,7 +560,7 @@ impl Inner {
         let file = file.map(str::to_owned);
         let inner = self.clone();
         let owner2 = owner.clone();
-        self.reconcile_startup_recovery().await;
+        self.reconcile_recovery().await;
         self.serialize_mutation(&owner, async move {
             if inner.session_turn_busy(&owner2) {
                 return Err(ReviewError::coded(TurnReviewErrorCode::TurnRunning, "turn changes cannot change while this session is running a turn"));

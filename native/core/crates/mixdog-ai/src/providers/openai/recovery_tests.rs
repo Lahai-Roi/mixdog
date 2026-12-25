@@ -405,6 +405,19 @@ async fn visible_reasoning_ends_the_send_without_reconnect_refresh_or_fallback()
     }
 }
 
+/// The wait a failure inside the socket names in its own headers is the one waited before the next socket.
+#[tokio::test]
+async fn a_failure_inside_the_socket_is_retried_after_the_wait_its_headers_name() {
+    const BUSY: &str = r#"{"type":"error","status":503,"error":{"code":"server_error","message":"busy"},"headers":{"retry-after":"7"}}"#;
+    let pace = Arc::new(crate::oauth::pace::FakePace::default());
+    let ctx = Arc::new(SessionContext::with_sources(|| 0, || "request-id".into()).with_var(|_| None).with_retry_pace(pace.clone()));
+    let dial = ScriptedDial::with(vec![socket(&[CREATED, BUSY]), socket(&[DONE])]);
+    let adapter = adapter(TransportKind::WebSocket, TransportMode::WsDelta, ctx, Arc::new(Keys::default()), dial, Arc::new(Http::default()));
+    let (_, error) = result(&adapter, request()).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(*pace.waits.lock().unwrap(), [std::time::Duration::from_secs(7)]);
+}
+
 fn with_update(mut request: ModelRequest, index: usize) -> ModelRequest {
     request.options.effort = Some("high".into());
     request.options.effort_projection =

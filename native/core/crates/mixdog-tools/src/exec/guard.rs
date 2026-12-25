@@ -343,17 +343,43 @@ fn git_refusal_of(words: &[String]) -> Option<String> {
 /// command and the scripts its PowerShell `-EncodedCommand` carries, without heredoc bodies and comments, read as PowerShell reads
 /// them when `powershell` and as a POSIX shell does otherwise.
 fn program_stages(command: &str, needle: &str, powershell: bool) -> Vec<Vec<String>> {
-    command_texts(command)
-        .iter()
-        .filter(|text| text.to_ascii_lowercase().contains(needle))
-        .flat_map(|text| {
-            split_segments_as(&without_data(text, powershell), powershell)
-                .iter()
-                .flat_map(|segment| split_pipeline_segments_as(segment, powershell))
-                .filter_map(|stage| program_words(&stage, powershell))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    command_texts(command).iter().filter(|text| text.to_ascii_lowercase().contains(needle)).flat_map(|text| text_stages(text, powershell)).collect()
+}
+
+/// [`program_stages`] of one text.
+fn text_stages(text: &str, powershell: bool) -> Vec<Vec<String>> {
+    pipeline_stages(text, powershell).iter().filter_map(|stage| program_words(stage, powershell)).collect()
+}
+
+/// The text of every pipeline stage of `text`, without its heredoc bodies and comments.
+fn pipeline_stages(text: &str, powershell: bool) -> Vec<String> {
+    split_segments_as(&without_data(text, powershell), powershell).iter().flat_map(|segment| split_pipeline_segments_as(segment, powershell)).collect()
+}
+
+/// What [`with_literal_dollars`] writes for a `$` no shell expands.
+const LITERAL_DOLLAR: char = '\0';
+
+/// `stage` with each `$` between single quotes, which is no expansion, written as [`LITERAL_DOLLAR`]: its words no longer say how
+/// they were quoted.
+fn with_literal_dollars(stage: &str, powershell: bool) -> String {
+    let chars: Vec<char> = stage.chars().collect();
+    let (mut quote, mut escaped) = (None::<char>, false);
+    let mut out = String::with_capacity(stage.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if std::mem::take(&mut escaped) {
+            out.push(ch);
+            continue;
+        }
+        if super::benign::escape_at(&chars, i, quote, powershell) {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && (ch == '\'' || ch == '"') {
+            quote = Some(ch);
+        }
+        out.push(if ch == '$' && quote == Some('\'') { LITERAL_DOLLAR } else { ch });
+    }
+    out
 }
 
 /// Why `command`'s git does not run from the shell, or `None`.
@@ -386,19 +412,43 @@ const GH_API_VALUE_FLAGS: [&str; 17] = [
     "--cache",
 ];
 const GH_API_FIELD_FLAGS: [&str; 5] = ["-f", "--raw-field", "-F", "--field", "--input"];
+/// The options of `gh api` that take no value.
+const GH_API_SWITCHES: [&str; 6] = ["-i", "--include", "--paginate", "--slurp", "--silent", "--verbose"];
+/// The `gh` commands that only read, whatever their arguments: a group and its actions.
+const GH_READS: [(&str, &[&str]); 14] = [
+    ("auth", &["status"]),
+    ("cache", &["list", "ls"]),
+    ("gist", &["list", "ls", "view"]),
+    ("issue", &["list", "ls", "status", "view"]),
+    ("label", &["list", "ls"]),
+    ("pr", &["checks", "diff", "list", "ls", "status", "view"]),
+    ("release", &["list", "ls", "view"]),
+    ("repo", &["list", "ls", "view"]),
+    ("ruleset", &["check", "list", "ls", "view"]),
+    ("run", &["list", "ls", "view", "watch"]),
+    ("search", &["code", "commits", "issues", "prs", "repos"]),
+    ("secret", &["list", "ls"]),
+    ("variable", &["get", "list", "ls"]),
+    ("workflow", &["list", "ls", "view"]),
+];
+
+/// A `gh api` word as its flag and the value attached to it (`--field=k=v`, `-fk=v`).
+fn split_flag(word: &str) -> (&str, Option<&str>) {
+    match word.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+        _ if !word.starts_with("--") && word.starts_with('-') && word.len() > 2 && word.is_char_boundary(2) => (&word[..2], Some(&word[2..])),
+        _ => (word, None),
+    }
+}
 
 /// What a `gh api` request does outside the machine, read from its method and endpoint when both are unmistakable.
 fn gh_api_kind(args: &[String]) -> Option<ActionKind> {
     let (mut method, mut fields, mut endpoint) = (None::<String>, false, None::<&str>);
     let mut words = args.iter();
     while let Some(word) = words.next() {
-        let (flag, attached) = match word.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
-            _ if !word.starts_with("--") && word.starts_with('-') && word.len() > 2 && word.is_char_boundary(2) => (&word[..2], Some(word[2..].to_owned())),
-            _ => (word.as_str(), None),
-        };
+        let (flag, attached) = split_flag(word);
         if GH_API_VALUE_FLAGS.contains(&flag) {
-            let value = attached.or_else(|| words.next().cloned());
+            let value = attached.or_else(|| words.next().map(String::as_str));
             if flag == "-X" || flag == "--method" {
                 method = value.map(|value| value.trim_start_matches('=').to_uppercase());
             }
@@ -464,6 +514,90 @@ fn precise_writes(command: &str, powershell: bool) -> Vec<GhWrite> {
     program_stages(command, "gh", powershell).into_iter().filter_map(|words| gh_write_of(&words)).collect()
 }
 
+/// Whether the `gh` a stage's `words` run only reads: a command of [`GH_READS`] or an `api` request ([`gh_api_only_reads`]).
+fn gh_only_reads(words: &[String]) -> bool {
+    let (mut group, mut index) = (None::<&str>, 1);
+    while let Some(word) = words.get(index).map(String::as_str) {
+        let names_repo = GH_REPO_FLAGS.contains(&word);
+        index += if names_repo { 2 } else { 1 };
+        match group {
+            _ if names_repo || word.starts_with("--repo=") => {}
+            None if word == "api" => return gh_api_only_reads(&words[index..]),
+            None => group = Some(word),
+            Some(group) => return GH_READS.iter().any(|(name, actions)| *name == group && actions.contains(&word)),
+        }
+    }
+    false
+}
+
+/// Whether a `gh api` request with `args` changes nothing: it sends no fields, or sends them with a `GET`, or they are a GraphQL
+/// query written out in them. Anything in it this does not know, or that a shell may read as more arguments, makes it a write; a
+/// query holds the `$` of its variables between single quotes alone ([`with_literal_dollars`]), or the shell writes a part of it.
+fn gh_api_only_reads(args: &[String]) -> bool {
+    let expands = |word: &str| word.contains(['$', '`', LITERAL_DOLLAR]) || word.starts_with(['(', '@']);
+    let (mut get, mut fields, mut query, mut endpoint) = (false, false, false, None::<&str>);
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            if expands(word) || may_hold_flags(word) || endpoint.replace(word).is_some() {
+                return false;
+            }
+            continue;
+        }
+        if GH_API_SWITCHES.contains(&word) {
+            continue;
+        }
+        let (flag, attached) = split_flag(word);
+        let known = GH_API_VALUE_FLAGS.contains(&flag) && flag != "--input";
+        let Some(value) = attached.or_else(|| words.next()).filter(|value| known && !may_hold_flags(value)) else { return false };
+        let field = GH_API_FIELD_FLAGS.contains(&flag);
+        fields |= field;
+        if let Some(document) = value.strip_prefix("query=").filter(|_| field).map(str::trim_start) {
+            query = document.contains('{')
+                && (document.starts_with('{') || document.starts_with("query"))
+                && !document.contains("mutation")
+                && !document.contains(['$', '`']);
+            if !query {
+                return false;
+            }
+        } else if expands(value) {
+            return false;
+        } else if flag == "-X" || flag == "--method" {
+            get = value.trim_start_matches('=').eq_ignore_ascii_case("get");
+            if !get {
+                return false;
+            }
+        }
+    }
+    endpoint.is_some_and(|endpoint| !fields || get || query && endpoint == "graphql")
+}
+
+/// Whether a shell may read flags out of `word`: in a brace or array list, after a double quote in it that Windows PowerShell hands
+/// on unescaped, or through a Unicode quotation mark PowerShell reads as a quote.
+fn may_hold_flags(word: &str) -> bool {
+    word.contains(",-")
+        || word.contains("{-")
+        || word.chars().any(|c| !c.is_ascii() && is_loose_quote(c))
+        || word.contains('"') && word.split_whitespace().any(|part| part.trim_start_matches('"').starts_with('-'))
+}
+
+/// How many `gh` commands `text` runs, when read as PowerShell and as a POSIX shell each is a stage's program, called by its plain
+/// name, and only reads ([`gh_only_reads`]). None otherwise, and with an operator the precise reading does not know (`>|`, `<<<`).
+fn gh_reads(text: &str) -> Option<usize> {
+    if text.contains(">|") || text.contains("<<<") {
+        return None;
+    }
+    let reads = |powershell: bool| {
+        let mut stages: Vec<Vec<String>> =
+            pipeline_stages(text, powershell).iter().filter_map(|stage| program_words(&with_literal_dollars(stage, powershell), powershell)).collect();
+        stages.retain(|words| words.first().is_some_and(|word| program_name(word) == "gh"));
+        let plain = |word: &str| word.eq_ignore_ascii_case("gh") || word.eq_ignore_ascii_case("gh.exe");
+        stages.iter().all(|words| plain(&words[0]) && gh_only_reads(words)).then_some(stages.len())
+    };
+    let count = reads(false)?;
+    (reads(true) == Some(count)).then_some(count)
+}
+
 /// `text` with its ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\NNN`) read as the characters they stand for.
 fn ansi_c_decoded(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -527,21 +661,30 @@ fn is_loose_quote(c: char) -> bool {
 /// (backslash or backtick before a line end) joined or not, and with a backslash dropped (an escape) or read as a separator (a
 /// Windows path); words end at spaces, separators, redirections, braces, `=`, `,`, `/` and `:`. When a word of it is a `gh`
 /// program, a word that is not a flag and holds `merge` or `delete` counts as a deletion, `comment` as a comment, `review` as a
-/// review, and an `api` with a method or field flag, also bundled with other short flags (`-iX`), as a deletion. A mention is
-/// read as the write: a search term, an endpoint path, a commit message or a help request asks too.
+/// review, and an `api` with a method or field flag, also bundled with `-i` (`-iX`), as a deletion. A flag whose value is attached
+/// as letters alone (PowerShell's `-First`) is no field: `gh` takes a field only as `key=value`. A mention is read as the write (a
+/// commit message or a help request asks too), except in a text whose every `gh` word is a command that only reads ([`gh_reads`]).
 fn loose_kinds(command: &str) -> Vec<ActionKind> {
     let mut kinds = Vec::new();
     for text in command_texts(command) {
+        let reads = gh_reads(&text);
         let text = powershell_unicode_decoded(&ansi_c_decoded(&text));
         let joined = text.replace("\\\r\n", "").replace("\\\n", "").replace("`\r\n", "").replace("`\n", "");
         for (variant, backslash_splits) in [(&text, false), (&text, true), (&joined, false), (&joined, true)] {
-            let plain: String = variant.chars().filter(|c| !is_loose_quote(*c) && (backslash_splits || *c != '\\')).flat_map(char::to_lowercase).collect();
+            let quoted: String = variant
+                .chars()
+                .filter(|c| backslash_splits || *c != '\\')
+                .map(|c| if is_loose_quote(c) { '"' } else { c })
+                .flat_map(char::to_lowercase)
+                .collect();
+            let plain = quoted.replace('"', "");
             let words: Vec<&str> = plain
                 .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '=' | ',' | '/' | ':' | '\\'))
                 .map(|word| word.trim_start_matches('$'))
                 .filter(|word| !word.is_empty())
                 .collect();
-            if !words.iter().any(|word| program_name(word) == "gh") {
+            let named = words.iter().filter(|word| program_name(word) == "gh").count();
+            if named == 0 || reads == Some(named) {
                 continue;
             }
             let mentions = |needle: &str| words.iter().any(|word| !word.starts_with('-') && word.contains(needle));
@@ -554,11 +697,9 @@ fn loose_kinds(command: &str) -> Vec<ActionKind> {
             if mentions("review") {
                 kinds.push(ActionKind::Review);
             }
-            let sends = |word: &&str| match word.strip_prefix("--") {
-                Some(long) => ["method", "field", "raw-field", "input"].contains(&long),
-                None => word.strip_prefix('-').is_some_and(|short| short.chars().take_while(char::is_ascii_alphabetic).any(|c| c == 'x' || c == 'f')),
-            };
-            if words.contains(&"api") && words.iter().any(sends) {
+            let sends = words.iter().any(|word| ["--method", "--field", "--raw-field", "--input"].contains(word))
+                || lazy_re!(r#"(?:^|[\s;&|(){}<>=,/:\\"$])-"*(?:i"*)*(?:x|f(?![a-z]+(?:[\s;&|)]|$)))"#, "").is_match(&quoted);
+            if words.contains(&"api") && sends {
                 kinds.push(ActionKind::Delete);
             }
         }
@@ -1199,8 +1340,8 @@ mod tests {
 
     /// The classification fails closed: whatever grammar the precise reading misreads (quotes and their escapes, comments,
     /// heredoc and here-string forms, substitutions, continuations, CRs, an escaped program name), a write any `gh` word in the
-    /// text spells is outbound in every shell, and a `-h` that is only text excuses none. Read-only `gh`, a standalone `--help`
-    /// and commands without `gh` stay allowed; a command that only mentions a write asks too.
+    /// text spells is outbound in every shell, and a `-h` that is only text excuses none. Read-only `gh`, whatever its arguments
+    /// and the commands it is joined with say, and commands without `gh` stay allowed; a command that only mentions a write asks too.
     #[test]
     fn a_gh_write_the_precise_reading_misreads_is_still_outbound() {
         use ActionKind::{Comment, Delete};
@@ -1279,9 +1420,56 @@ mod tests {
             ("& 'C:\\bin\\gh.exe' pr `\n  merge 7", Delete),
             ("$x=gh pr merge 7", Delete),
             ("gh pr {--repo=o/r,merge} 7", Delete),
-            // An endpoint path or a search term asks too.
-            ("gh api repos/o/r/issues/3/comments", Comment),
-            ("gh pr list --search merge", Delete),
+            // A read beside, before or after a write hides none of it.
+            ("gh pr view 7 --json mergeable; gh pr merge 7", Delete),
+            ("gh pr view 7 --json mergeable && gh pr merge 7 --squash", Delete),
+            ("gh pr list --json number -q '.[].number' | xargs -I{} gh pr merge {}", Delete),
+            ("gh api repos/o/r/branches | Select-Object -First 5 && gh repo delete o/r --yes", Delete),
+            ("gh pr view 7 & gh pr merge 7", Delete),
+            ("gh pr view 7&gh pr merge 7", Delete),
+            ("gh pr view 7 'a\\' ; gh pr merge 7 #'", Delete),
+            ("gh pr view 7 #'\ngh pr merge 7 #'", Delete),
+            ("gh pr view 7 \"$(gh pr merge 7)\"", Delete),
+            ("gh pr view 7 -t `gh pr merge 7`", Delete),
+            ("$g='gh'; & $g pr merge 7; gh pr view 7", Delete),
+            ("& 'C:\\bin\\gh.exe' pr view 7; echo $(g\\h pr merge 7)", Delete),
+            // What stands where a read names its action does not make it one.
+            ("gh pr <<< list merge 7", Delete),
+            ("gh pr 2>list merge 7", Delete),
+            ("gh pr $(: list) merge 7", Delete),
+            ("gh -R view pr merge 7", Delete),
+            ("echo 'pr merge 7' | xargs gh", Delete),
+            // An `api` request writes wherever its method or fields stand.
+            ("gh api repos/{owner}/{repo}/git/refs/heads/x -X DELETE", Delete),
+            ("gh api repos/o/r/git/refs/heads/x > out.json -X DELETE", Delete),
+            ("gh api repos/o/r/git/refs/heads/x >| out.json -X DELETE", Delete),
+            ("gh api repos/o/r/git/refs/heads/x 2>&1 -X DELETE", Delete),
+            ("gh api repos/o/r/git/refs/heads/x &> out.json -X DELETE", Delete),
+            ("gh api 'repos/o/r;x' --method=DELETE", Delete),
+            ("gh api repos/o/r/x -X GET -X DELETE", Delete),
+            ("gh api repos/o/r/x -\\X DELETE", Delete),
+            ("gh api repos/o/r/x {-X,DELETE}", Delete),
+            ("gh api {repos/o/r/x,-X,DELETE}", Delete),
+            ("gh api repos/o/r/x -q ('.', '-X', 'DELETE')", Delete),
+            ("gh api repos/o/r/x -q '.a\" -X DELETE \"'", Delete),
+            ("a='-X DELETE'; gh api repos/o/r/x $a", Delete),
+            ("$a='-X','DELETE'; gh api repos/o/r/x @a", Delete),
+            ("echo '-X DELETE' | xargs gh api repos/o/r/x", Delete),
+            ("iex ('gh api repos/o/r/x ' + '-X DELETE')", Delete),
+            ("gh api repos/o/r/issues -f title='use -X GET'", Delete),
+            ("gh api repos/o/r/issues -f\"my title=x\"", Delete),
+            ("gh api repos/o/r/dispatches --input x.json", Delete),
+            ("gh api graphql -f query='mutation { deleteRef(input: {}) { clientMutationId } }'", Delete),
+            ("gh api graphql -f query='{ viewer { login } }' -F query=@merge.graphql", Delete),
+            ("gh api graphql -f query=$q", Delete),
+            // What the shell writes into a query may be a mutation.
+            ("gh api graphql -f query=\"query { viewer { login } } $(cat mut.gql)\"", Delete),
+            ("gh api graphql -f query=\"query { viewer { login } } ${m}\"", Delete),
+            ("gh api graphql -f query=\"query { viewer { login } } $m\"", Delete),
+            ("gh api graphql -f query=\"query { viewer { login } } `cat mut.gql`\"", Delete),
+            ("gh api graphql -f query='query { viewer { login } }'\"$m\"", Delete),
+            ("gh api graphql -f query='query { viewer { login } }'$m", Delete),
+            ("gh api graphql -f query=\"query { a(x: '$m') { b } }\"", Delete),
             // A help request asks too.
             ("gh pr merge --help", Delete),
             // A mention asks too: a commit message, a heredoc writing a script.
@@ -1304,6 +1492,27 @@ mod tests {
             "gh pr checks 7 && gh run view 99 --log-failed",
             "gh api repos/o/r/pulls/3 --jq '.[] | .state'",
             "gh issue view 5 --comments",
+            // What a read asks for or is searched for writes nothing, nor do the flags of the commands it is joined with.
+            "gh pr list --search merge",
+            "gh pr view 7 --json mergeable,mergeStateStatus,mergedAt,reviewDecision",
+            "gh -R o/r pr view 7 --json reviews --jq '.reviews[] | select(.state == \"APPROVED\")'",
+            "gh pr diff 7 > C:\\tmp\\merge.diff",
+            "gh run list --limit 20 | Select-String merge; gh pr list --state merged",
+            "gh pr view 7 --json mergeable && gh run view 99 --log-failed || echo 'not merged'",
+            "gh repo view o/r --json deleteBranchOnMerge",
+            "$prs = gh pr list --json number,mergedAt | ConvertFrom-Json",
+            "(gh pr view 7 --json mergeable | ConvertFrom-Json).mergeable",
+            "gh api repos/o/r/issues/3/comments",
+            "gh api 'repos/o/r/pulls?state=closed' --jq '.[] | .merged_at' | Select-Object -First 5",
+            "gh api 'repos/o/r/compare/v1...v2' --jq '[.commits[] | {sha: .sha[0:8], msg: (.commit.message | split(\"\\n\")[0])}]' 2>&1 | Select-Object -First 60",
+            "gh api --paginate repos/{owner}/{repo}/pulls | Out-File -FilePath out.json -Force",
+            "gh api \"repos/$repo/pulls\" | Select-Object -First 5 -ExpandProperty title",
+            "gh api -X GET search/issues -f q='is:merged repo:o/r'",
+            "gh api graphql -F n=7 -f query='query($n: Int!) { repository(owner: \"o\", name: \"r\") { pullRequest(number: $n) { reviewThreads(first: 9) { nodes { isResolved } } } } }'",
+            "$r = gh api graphql -f query='query($n: Int!) { viewer { repositories(first: $n) { totalCount } } }' -F n=7 | ConvertFrom-Json",
+            "gh api graphql -f query=\"query { viewer { login } }\"",
+            // A search for the words runs no `gh`.
+            "git clone https://github.com/o/r x; rg -n \"loose_kinds|gh api\" x | Select-Object -First 30",
         ] {
             for shells in shells {
                 assert_eq!(gh_outbound_kind(command, shells), None, "{command:?} {shells:?}");

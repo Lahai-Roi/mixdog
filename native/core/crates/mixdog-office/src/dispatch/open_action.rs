@@ -15,6 +15,7 @@ use crate::render::RenderEngine;
 use crate::session::create::{create_session, initial_office_operations, remove_failed_create};
 use crate::session::open::{OpenedSession, SessionCloser, SessionEnv, open_session};
 use crate::session::registry::lock;
+use crate::session::working_copy::OwnCopy;
 use crate::session::{EnsureOptions, Session, SessionHandle, ensure_office_session_design};
 use crate::snapshot::snapshot;
 use crate::transactions::TransactionError;
@@ -98,13 +99,9 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         if action == "create" {
             remove_failed_create(self.design().lane, opened, initial_edit_settled);
         } else {
-            let remove_copy = {
-                let session = lock(&opened.handle);
-                session.working_copy_created && session.snapshot_version == 0 && session.has_working_copy()
-            };
-            if remove_copy {
-                let target = lock(&opened.handle).target.clone();
-                let _ = mixdog_fsio::remove_file(self.design().lane, &target);
+            let unedited = OwnCopy::unedited(&lock(&opened.handle));
+            if let Some(copy) = unedited {
+                copy.remove(self.design().lane);
             }
         }
     }
@@ -138,25 +135,24 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             }
         };
         let handle = opened.handle.clone();
-        {
+        let ensured = {
             let mut session = lock(&handle);
             let created = session.created;
-            ensure_office_session_design(
-                self.design(),
-                self.data_dir(),
-                &mut session,
-                &args,
-                EnsureOptions { created: Some(created), ..EnsureOptions::default() },
-            )?;
+            let options = EnsureOptions { created: Some(created), ..EnsureOptions::default() };
+            let ensured = ensure_office_session_design(self.design(), self.data_dir(), &mut session, &args, options);
             session.active_signal = signal.cloned();
-        }
+            ensured
+        };
         let mut settled = false;
-        let outcome = self.open_flow(&opened, action, &args, operations, cwd, started, &mut settled).await;
+        let outcome = match ensured {
+            Ok(_) => self.open_flow(&opened, action, &args, operations, cwd, started, &mut settled).await,
+            Err(error) => Err(error.into()),
+        };
         lock(&handle).active_signal = None;
         if outcome.is_err() {
             self.discard_failed_session(&opened, action, settled).await;
         }
-        outcome
+        self.settle_replaced(&opened, outcome).await
     }
 
     #[allow(clippy::too_many_arguments)]

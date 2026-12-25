@@ -9,11 +9,7 @@
  * conditional rule.
  */
 
-/* KaTeX layer for worker-rendered $$ display math (font faces + its classes,
-   no conditional rules). Imported from CSS (not the markdown chunks) because
-   the tsx test loader cannot evaluate css module imports outside the DOM
-   harness. */
-@import "../../node_modules/katex/dist/katex.min.css";
+/* KaTeX styles load on demand via katex-styles.ts when math is detected. */
 
 /* Seti icon font — bundled file icon theme; attribution and license in
    LICENSES/editor-assets-NOTICE.txt and THIRD-PARTY-NOTICES.txt. */

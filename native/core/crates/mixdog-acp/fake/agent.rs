@@ -177,7 +177,7 @@ fn setting(name: &str) -> Option<String> {
 const SIGN_IN_LINE: &str = "Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/auth?state=acp";
 
 /// `FAKE_AGENT_NEW_UNTIL` (a session opens), `FAKE_AGENT_RESUME_UNTIL` (a session is reopened),
-/// `FAKE_AGENT_LOGOUT_UNTIL` (a sign-out answers): what the setting `name`
+/// `FAKE_AGENT_CANCEL_UNTIL` (a rollover's cancel is answered), `FAKE_AGENT_LOGOUT_UNTIL` (a sign-out answers): what the setting `name`
 /// holds back waits until the file it names is there.
 fn wait_for(name: &str) {
     if let Some(file) = setting(name) {
@@ -826,7 +826,22 @@ impl Agent {
                 };
                 log(if refused { "withdraw-refused" } else { "withdraw-ok" });
                 self.update(json!({ "sessionUpdate": "usage_update", "used": low_used, "size": size }));
+                wait_for("FAKE_AGENT_CANCEL_UNTIL");
                 answer(&id, json!({ "stopReason": "cancelled" }));
+            }
+            // Crosses the trigger while a call of its own runs, and goes on to finish its answer although its prompt is
+            // cancelled once that call ends.
+            "lateanswer" => {
+                let mut parts = rest.split_whitespace();
+                let used: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(260_687);
+                let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1_048_576);
+                self.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "l1", "title": "Read a.txt", "kind": "read", "status": "in_progress" }));
+                self.update(json!({ "sessionUpdate": "usage_update", "used": used, "size": size }));
+                self.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "l1", "status": "completed" }));
+                wait_for("FAKE_AGENT_CANCEL_UNTIL");
+                self.say("The late ");
+                self.say("answer.");
+                self.end(&id);
             }
             // Agent that reaches the trigger while quiet, never self-compacts, starts a tool call (not cancelled on stale
             // info), reports high usage again while in flight, and rolls over once when that tool finishes.
@@ -1889,6 +1904,7 @@ impl Agent {
                 if refused {
                     log("round2-refused");
                     log(&format!("round2-refusal={resp:?}"));
+                    wait_for("FAKE_AGENT_CANCEL_UNTIL");
                     // As the official server answers a cancel: in the agent's own voice, before the prompt closes.
                     self.say("The request was cancelled by the client.");
                     answer(&prompt, json!({ "stopReason": "cancelled" }));

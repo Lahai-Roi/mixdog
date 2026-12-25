@@ -10,6 +10,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -97,6 +98,73 @@ pub fn pid_alive_or_unknown(pid: Option<u32>) -> bool {
     }
 }
 
+/// Whether the writer of a file that names `pid` and was last written at `written` may still run. The pid alone may name another
+/// process by now: one that started after the file was written took the pid since.
+pub fn writer_alive_or_unknown(pid: Option<u32>, written: Option<SystemTime>) -> bool {
+    let secs = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    pid_alive_or_unknown(pid) && !pid.zip(written).is_some_and(|(pid, written)| taken_since(started(pid), secs(written), secs(SystemTime::now())))
+}
+
+/// Whether a process that started at `start` took its pid after a file was `written`, in whole seconds since the epoch. A file
+/// system may keep a file's time up to two seconds behind (FAT's step), so a start that close may be the writer's own. A start
+/// later than `now` was read off a clock set back since, and proves nothing.
+fn taken_since(start: Option<u64>, written: u64, now: u64) -> bool {
+    const COARSEST_FILE_TIME: u64 = 2;
+    start.is_some_and(|start| written.saturating_add(COARSEST_FILE_TIME) < start && start <= now)
+}
+
+/// When the process `pid` names started, in whole seconds since the epoch; `None` when there is none or the OS does not tell.
+#[cfg(windows)]
+fn started(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    // 100 ns intervals from 1601-01-01 to the epoch.
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let unset = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (unset, unset, unset, unset);
+    // SAFETY: plain handle calls; the handle is closed before returning.
+    let read = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let read = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        read
+    };
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    read.then(|| ticks.saturating_sub(EPOCH) / 10_000_000)
+}
+
+#[cfg(target_os = "linux")]
+fn started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name (field 2) is in parentheses and may hold spaces and parentheses itself; the start (field 22) is in ticks after the boot.
+    let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let boot: u64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let a_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|ticks| *ticks > 0)?;
+    Some(boot + ticks / a_second)
+}
+
+#[cfg(target_os = "macos")]
+fn started(pid: u32) -> Option<u64> {
+    // SAFETY: zeroed is a valid initial state for this plain-data struct.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is an out-parameter of `size` bytes.
+    let read = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then_some(info.pbi_start_tvsec)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn started(_pid: u32) -> Option<u64> {
+    None
+}
+
 pub(crate) fn lease_path(data_dir: &Path, record: &WorktreeRecord) -> PathBuf {
     managed_root(data_dir, Path::new(&record.repo_common_dir)).join(".owners").join(format!("{}.json", record.id))
 }
@@ -148,6 +216,23 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!pid_alive_or_unknown(Some(pid)));
+    }
+
+    /// Our own pid stands for one handed out again: what was written before this process started is not its writing.
+    #[test]
+    fn a_process_that_started_after_the_file_was_written_is_not_its_writer() {
+        let own = Some(std::process::id());
+        let long_ago = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        assert!(!writer_alive_or_unknown(own, Some(long_ago)));
+        assert!(writer_alive_or_unknown(own, Some(SystemTime::now())));
+        assert!(writer_alive_or_unknown(own, None), "a file whose time is not known");
+
+        assert!(taken_since(Some(103), 100, 200));
+        for start in [100, 101, 102] {
+            assert!(!taken_since(Some(start), 100, 200), "a file written as its writer starts may be stamped up to two seconds before: {start}");
+        }
+        assert!(!taken_since(Some(300), 100, 200), "the clock was set back since the process started");
+        assert!(!taken_since(None, 100, 200));
     }
 
     #[test]

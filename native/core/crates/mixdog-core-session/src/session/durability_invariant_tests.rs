@@ -594,15 +594,15 @@ impl World {
     }
 
     /// `thread/delete` whose delete mark's write fails (or the detach before it, while the log's writes fail): the delete
-    /// answers `false` and the session stays open with what it holds.
+    /// is a failure and the session stays open with what it holds.
     async fn delete(&mut self, n: usize) {
         MARK_FAILS.store(1, SeqCst);
         let (directory, old) = (self.directory(), self.handle.clone());
         let op = format!("op-delete-{n}");
         let reply = mixdog_core_api::ThreadDirectory::request(&*directory, request("thread/delete", json!({ "threadId": old.id, "opId": op }), &op)).await;
         MARK_FAILS.store(0, SeqCst);
-        if !matches!(reply, Ok(Reply::Value(Value::Bool(false)))) {
-            self.fail(format!("a delete whose mark failed answered {:?}", reply.map(|_| "a reply other than false")));
+        if !matches!(&reply, Err(mixdog_core_api::CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED") {
+            self.fail(format!("a delete whose mark failed answered {reply:?}"));
         }
         if !directory.handle(&old.id).is_some_and(|handle| Arc::ptr_eq(&handle.cell, &old.cell)) {
             self.fail("a delete whose mark failed let the session go".to_owned());

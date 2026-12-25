@@ -1,4 +1,4 @@
-import { safeLocalStorage } from '../local-storage';
+import { readChoice, writeChoice } from '../local-storage';
 
 export type FontSettings = {
   /** UI family; '' = the built-in stack. */
@@ -103,7 +103,7 @@ export function normalizeFontSettings(input: Partial<Record<keyof FontSettings, 
 
 export function getFontSettings(): FontSettings {
   try {
-    return normalizeFontSettings(JSON.parse(safeLocalStorage()?.getItem(FONTS_KEY) || 'null'));
+    return normalizeFontSettings(JSON.parse(readChoice(FONTS_KEY) || 'null'));
   } catch {
     return { ...DEFAULT_FONT_SETTINGS };
   }
@@ -134,7 +134,7 @@ export function applyFontSettings(settings: FontSettings = getFontSettings()): v
 
 export function setFontSettings(patch: Partial<FontSettings>): FontSettings {
   const next = normalizeFontSettings({ ...getFontSettings(), ...patch });
-  safeLocalStorage()?.setItem(FONTS_KEY, JSON.stringify(next));
+  writeChoice(FONTS_KEY, JSON.stringify(next));
   applyFontSettings(next);
   window.dispatchEvent(new window.Event(CHANGE_EVENT));
   return next;
@@ -149,7 +149,7 @@ export function stepUiScale(direction: -1 | 0 | 1): FontSettings {
 }
 
 export function resetFontSettings(): void {
-  safeLocalStorage()?.removeItem(FONTS_KEY);
+  writeChoice(FONTS_KEY, null);
   applyFontSettings({ ...DEFAULT_FONT_SETTINGS });
   window.dispatchEvent(new window.Event(CHANGE_EVENT));
 }

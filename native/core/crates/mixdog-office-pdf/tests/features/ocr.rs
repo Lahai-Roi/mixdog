@@ -99,7 +99,7 @@ fn scanned(name: &str) -> PathBuf {
     path
 }
 
-fn scripted_context(data_dir: PathBuf) -> OcrContext {
+pub fn scripted_context(data_dir: PathBuf) -> OcrContext {
     OcrContext {
         lanes: mixdog_rt::testing::tokens(),
         registry: Arc::new(Registry::new()),

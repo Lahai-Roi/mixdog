@@ -12,6 +12,19 @@ const TERMINATION_RECHECK: Duration = Duration::from_millis(5_000);
 /// The error of a background job a runtime that is gone left running (`reconcileRecoveredShellJobCompletions`).
 const OUTCOME_LOST: &str = "daemon restarted while this shell task was running; its outcome was lost. Re-run the command if the result is still needed.";
 
+/// How much later than its record's last write a job's process may read as started: the allowance `pg_ctl` gives between two
+/// times read off the host's clock, one of them a file's (`mixdog-services` `memory/pg/cluster.rs` `START_SKEW`).
+const START_SKEW_MS: u64 = 2_000;
+
+/// A job an earlier runtime left running whose process still lives.
+struct LeftRunning {
+    /// Its hold on its launcher's turn loop.
+    lease: Option<mixdog_core_api::work_provenance::WorkLease>,
+    kept: KeptJob,
+    /// When its record was last written, in Unix ms.
+    written_ms: Option<u64>,
+}
+
 /// A job's ownership record, as a runtime that does not hold the job reads it (`readShellJobRecord`).
 pub(crate) struct KeptJob {
     pub(crate) id: String,
@@ -59,6 +72,13 @@ impl KeptJob {
     /// The job's own process (`record.pid`): 0 when the record names none.
     fn job_pid(&self) -> u32 {
         self.number("pid").and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0)
+    }
+
+    /// Whether the job's own process runs ([`ExecRuntime::reconcile_lost_jobs`] tells `started`): one that started after the
+    /// record naming it was last written (`written_ms`) has its pid since and is none of the job's.
+    fn process_lives(&self, written_ms: Option<u64>, started: &(dyn Fn(u32) -> Option<u64> + Send + Sync)) -> bool {
+        let pid = self.job_pid();
+        pid > 0 && started(pid).is_some_and(|at| written_ms.is_none_or(|written| at <= written.saturating_add(START_SKEW_MS)))
     }
 
     fn owner(&self) -> ThreadId {
@@ -1526,8 +1546,9 @@ impl ExecRuntime {
 
     /// Once at start: every background job a runtime that is gone left running (its record says it runs, this runtime
     /// does not hold it, and the job's own process is gone) ends as failed ([`Self::end_lost`]); one whose process still
-    /// lives is adopted, and ends the same way once a probe finds it gone. `alive` is whether a process exists.
-    pub async fn reconcile_lost_jobs(&self, alive: Arc<dyn Fn(u32) -> bool + Send + Sync>) {
+    /// lives is adopted, and ends the same way once a probe finds it gone. `started` is when the process of a pid started, in
+    /// Unix ms: `None` for a pid no process has, 0 for a start that cannot be read.
+    pub async fn reconcile_lost_jobs(&self, started: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>) {
         // The shell jobs an earlier runtime left hold their loops until this pass has told their owners what became of them: a
         // lost one by its report (which holds on by its own lease), one this runtime cannot watch by nothing more. One still
         // alive holds on until its process is gone; any other ended by the time its runtime was last seen alive (one that never
@@ -1541,15 +1562,26 @@ impl ExecRuntime {
             .collect();
         let mut live = Vec::new();
         let cancel = CancellationToken::new();
-        let (records, mut whole) = spill::scan_records(self.config.lanes.maintenance, &cancel, &self.config.spill_dir, None).await;
+        let (lane, dir) = (self.config.lanes.maintenance, self.config.spill_dir.as_path());
+        let (mut records, mut whole) = spill::scan_records(lane, &cancel, dir, None).await;
+        // On Windows a record whose id holds a `:` or a `/` lies in a stream or a folder, which no listing names: the work it
+        // held does.
+        let unlisted: Vec<String> = {
+            let listed: HashSet<&str> = records.iter().map(|(id, _)| id.as_str()).collect();
+            leases.keys().filter(|id| !listed.contains(id.as_str())).cloned().collect()
+        };
+        for id in unlisted {
+            records.extend(spill::read_record(lane, &cancel, dir, &id).await.map(|record| (id, record)));
+        }
         for (id, record) in records {
             let kept = KeptJob { id, record };
             if !kept.left_running() || lock(&self.jobs).contains_key(&kept.id) || lock(&self.adopted).contains_key(&kept.id) {
                 continue;
             }
-            if kept.job_pid() > 0 && alive(kept.job_pid()) {
+            let written_ms = spill::record_written_ms(lane, &cancel, dir, &kept.id).await;
+            if kept.process_lives(written_ms, &*started) {
                 lock(&self.adopted).insert(kept.id.clone(), kept.owner());
-                live.push((leases.remove(&kept.id), kept));
+                live.push(LeftRunning { lease: leases.remove(&kept.id), kept, written_ms });
                 continue;
             }
             whole &= self.end_lost(kept).await;
@@ -1561,7 +1593,7 @@ impl ExecRuntime {
         if !whole {
             tracing::warn!("[shell] the records of the jobs an earlier runtime left were not all read and settled; completion receipts stay");
         }
-        self.watch_adopted(live, alive);
+        self.watch_adopted(live, started);
         self.reconciled.send_replace(Some(whole));
     }
 
@@ -1587,7 +1619,7 @@ impl ExecRuntime {
     /// The jobs an earlier runtime left running whose process still lives: no child of this runtime, their exits send no event
     /// here, so they are probed at the survivors' re-check cadence. One found gone ends as a lost one does, and lets go of the
     /// loops it holds only then: before that, its owner would read as having nothing left to wait for.
-    fn watch_adopted(&self, mut live: Vec<(Option<mixdog_core_api::work_provenance::WorkLease>, KeptJob)>, alive: Arc<dyn Fn(u32) -> bool + Send + Sync>) {
+    fn watch_adopted(&self, mut live: Vec<LeftRunning>, started: Arc<dyn Fn(u32) -> Option<u64> + Send + Sync>) {
         if live.is_empty() {
             return;
         }
@@ -1595,13 +1627,13 @@ impl ExecRuntime {
         drop(mixdog_rt::spawn("shell-earlier-alive", TaskClass::Work, async move {
             while !live.is_empty() {
                 mixdog_rt::time::sleep(TERMINATION_RECHECK).await;
-                let (gone, running): (Vec<_>, Vec<_>) = live.into_iter().partition(|(_, kept)| !alive(kept.job_pid()));
+                let (gone, running): (Vec<_>, Vec<_>) = live.into_iter().partition(|left| !left.kept.process_lives(left.written_ms, &*started));
                 live = running;
                 let Some(runtime) = weak.upgrade() else { return };
                 let at = runtime.now_ms();
-                for (lease, kept) in gone {
-                    runtime.end_adopted(kept).await;
-                    if let Some(lease) = lease {
+                for left in gone {
+                    runtime.end_adopted(left.kept).await;
+                    if let Some(lease) = left.lease {
                         lease.end_at(at);
                     }
                 }

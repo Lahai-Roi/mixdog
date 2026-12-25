@@ -173,6 +173,83 @@ test('a state change withdraws either delete confirmation before a stale approva
   }
 });
 
+test('the second delete question names the ignored files the folder holds', async () => {
+  for (const [details, work] of [
+    [{ reason: 'ignored', count: 0 }, false],
+    [{ count: 2 }, true],
+  ]) {
+    const root = createRoot(document.getElementById('root'));
+    const asked = [];
+    deleteFailure = Object.assign(new Error('refused'), {
+      code: 'WORKTREE_DIRTY',
+      details: { ...details, ignored: ['.env.local', '메모 [1].txt'] },
+    });
+    overrideConfirmAction((message) => asked.push(message) === 1);
+    try {
+      await act(async () => root.render(React.createElement(WorktreeList)));
+      await settle();
+      await act(async () => deleteButton().click());
+      await settle();
+      assert.equal(asked.length, 2);
+      assert.match(asked[1], /cannot be restored:\n\.env\.local\n메모 \[1\]\.txt$/);
+      assert.equal(/uncommitted or unmerged/.test(asked[1]), work);
+    } finally {
+      deleteFailure = undefined;
+      overrideConfirmAction(null);
+      await act(async () => root.unmount());
+    }
+  }
+});
+
+test('each yes to a delete covers what its question named and nothing found later', async () => {
+  const root = createRoot(document.getElementById('root'));
+  const sent = [];
+  const asked = [];
+  const refusals = [
+    { reason: 'ignored', count: 0, ignored: ['a.local'], ignoredCount: 12_000, found: 'f1' },
+    { count: 1, ignored: ['a.local', 'b.local'], ignoredCount: 2, found: 'f2' },
+    { count: 0, submodules: ['lib/하위'], found: 'f3' },
+    { reason: 'ignored', count: 0, unreadable: ['잠긴 폴더'], found: 'f4' },
+    { count: 1 },
+  ];
+  const invoke = window.mixdogDesktop.invokeCapability;
+  window.mixdogDesktop.invokeCapability = async (request) => {
+    if (request.capability !== 'deleteWorktree') return invoke(request);
+    sent.push(request.args[0]);
+    const details = refusals[sent.length - 1];
+    if (details) throw Object.assign(new Error('refused'), { code: 'WORKTREE_DIRTY', details });
+    return invoke(request);
+  };
+  overrideConfirmAction((message) => Boolean(asked.push(message)));
+  try {
+    await act(async () => root.render(React.createElement(WorktreeList)));
+    await settle();
+    await act(async () => deleteButton().click());
+    await settle();
+    const entryId = sent[0].entryId;
+    assert.deepEqual(sent, [
+      { entryId },
+      { entryId, confirmedFound: 'f1' },
+      { entryId, confirmedFound: 'f2' },
+      { entryId, confirmedFound: 'f3' },
+      { entryId, confirmedFound: 'f4' },
+      // An older core names no `found`.
+      { entryId, force: true },
+    ]);
+    assert.deepEqual(
+      asked.map((message) => /uncommitted or unmerged/.test(message)),
+      [false, false, true, true, false, true]
+    );
+    assert.match(asked[1], /a\.local\n… \(\+11999\)$/);
+    assert.match(asked[3], /commits or stashes that exist only here.*:\nlib\/하위$/);
+    assert.match(asked[4], /could not be looked into.*:\n잠긴 폴더$/);
+  } finally {
+    window.mixdogDesktop.invokeCapability = invoke;
+    overrideConfirmAction(null);
+    await act(async () => root.unmount());
+  }
+});
+
 test('the refresh icon button in the list header reads the list again', async () => {
   const root = createRoot(document.getElementById('root'));
   try {

@@ -1,5 +1,7 @@
 // Shared HTTP/WebSocket request helpers for the relay: origin checks, caller
 // identity, phone-leg capacity, and the trust-on-first-use upgrade authenticator.
+import { isIP } from 'node:net';
+
 import { isRoutingId } from './ids.mjs';
 
 export const MAX_PHONE_CONNECTIONS_PER_MINUTE = 120;
@@ -31,8 +33,40 @@ export function browserSocketOriginAllowed(request) {
   }
 }
 
+const LOOPBACK = /^(?:::ffff:)?127\.|^::1$/i;
+
+/** The IPv4 address, or the /56 of an IPv6 one: a single subscriber holds that
+ *  many addresses, so counting each alone would limit nobody. */
+function sourceNetwork(address) {
+  if (isIP(address) !== 6) return address;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (mapped) return mapped[1];
+  const [head, tail] = address.split('%')[0].split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const end = tail ? tail.split(':') : [];
+    const endGroups = end.length + (tail.includes('.') ? 1 : 0);
+    groups.push(...Array(8 - groups.length - endGroups).fill('0'), ...end);
+  }
+  const prefix = groups.slice(0, 4).map((group) => Number.parseInt(group, 16));
+  prefix[3] &= 0xff00;
+  return `${prefix.map((group) => group.toString(16)).join(':')}::/56`;
+}
+
+/** Takes the caller from `X-Forwarded-For` when the operator runs a proxy on
+ *  this machine and the request came from there. Only the last address is that
+ *  proxy's own word; anything before it is what the caller sent. */
+export function noteProxiedCaller(request) {
+  if (!LOOPBACK.test(request.socket?.remoteAddress || '')) return;
+  const forwarded = String(request.headers['x-forwarded-for'] || '')
+    .split(',')
+    .at(-1)
+    .trim();
+  if (isIP(forwarded)) request.proxiedCaller = sourceNetwork(forwarded);
+}
+
 export function clientIp(request) {
-  return request.socket?.remoteAddress || 'unknown';
+  return request.proxiedCaller || request.socket?.remoteAddress || 'unknown';
 }
 
 /** Whether a desktop leg entry exists and its socket is still open. */

@@ -142,6 +142,51 @@ async fn a_provider_models_announcement_carries_the_trimmed_origin_and_a_bad_ori
     assert!(announced.lock().unwrap().is_empty());
 }
 
+/// The environment and header values of MCP servers and plugins are in no answer and no announced section, whichever path is
+/// read or written; the rest of the `agent` section is.
+#[tokio::test]
+async fn no_client_is_shown_the_values_of_an_mcp_server_or_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mixdog-config.json");
+    let server = json!({ "command": "node", "env": { "TOKEN": "hush" }, "headers": { "Authorization": "hush" } });
+    let agent = json!({
+        "autoClear": { "enabled": true },
+        "mcpServers": { "demo": server },
+        "mcpProjectOverrides": { "/work": { "demo": server } },
+        "pluginMcp": { "alpha": { "tool": server } },
+    });
+    std::fs::write(&file, json!({ "agent": agent }).to_string()).unwrap();
+    let tokens = mixdog_rt::testing::tokens();
+    let lanes = ConfigLanes { read: tokens.interactive_io, write: tokens.durability_io };
+    let publisher = Arc::new(MockStatePublisher::default());
+    let (config, _) = Config::open(file, publisher.clone(), lanes).await.unwrap();
+
+    let whole = config.get_shown("agent").unwrap();
+    assert_eq!(whole["autoClear"]["enabled"], true);
+    assert!(!whole.to_string().contains("hush"), "{whole}");
+    for path in ["agent.mcpServers", "agent.mcpServers.demo.env.TOKEN", "agent.mcpProjectOverrides", "agent.pluginMcp.alpha"] {
+        assert_eq!(config.get_shown(path), None, "{path}");
+    }
+    let answer = value_write(&config, &json!({ "opId": "op-1", "path": "agent.autoClear.enabled", "value": false }), false).await.unwrap();
+    assert!(!answer.to_string().contains("hush"), "{answer}");
+    // The servers have no config key: the MCP service saves them as an edit of the agent section.
+    let before = config.agent();
+    let mut after = before.clone();
+    after["mcpServers"]["demo"]["env"]["TOKEN"] = json!("hush2");
+    config.save_agent_config(&before, &after, false).await.unwrap();
+    assert_eq!(config.get("agent.mcpServers.demo.env.TOKEN"), Some(json!("hush2")), "the core itself reads it");
+    let sent: Vec<String> = publisher
+        .published()
+        .into_iter()
+        .filter_map(|(_, _, change)| match change {
+            mixdog_core_api::state::SectionChange::Set(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(sent.iter().any(|value| value.contains("autoClear")), "the section is still announced");
+    assert!(sent.iter().all(|value| !value.contains("hush")), "{sent:?}");
+}
+
 #[tokio::test]
 async fn session_auto_delete_checkpoints_writes_through_desktop_settings_path() {
     let dir = tempfile::tempdir().unwrap();

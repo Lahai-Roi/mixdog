@@ -7,7 +7,7 @@
 //! - `process/spawn` result `{processHandle, pid}`; its `owner` is `"internal"`, or an object with
 //!   a `kind` of `tool{threadId,toolCallId}`, `terminalTab{tabId}`, `lsp{root,lang}`,
 //!   `internal`; the same kinds as a single-key object work too.
-//! - `terminal/ensure` options `{profile?, cwd?, cols?, rows?}`; result `{id, replay,
+//! - `terminal/ensure` options `{profile?, cwd?, cols?, rows?, opener?}` (`opener`: [`crate::terminal::EnsureRequest::opener`]); result `{id, replay,
 //!   sizeOwner, client, terminal}` and `terminal/attach` result the same (a tab that is not running answers `null`), where
 //!   `sizeOwner` is `{cols, rows, own}` for the calling connection, or `null`, and `terminal` is `{core, incarnation}`
 //!   (`terminal_json`): which terminal of the id, as the tab list and the terminal lane's `process/exited` name it too.

@@ -41,6 +41,13 @@ export interface RowControls {
   onDelete(): void;
 }
 
+/** The line under a routine whose latest runs were missed. */
+function missedText({ at, count }: NonNullable<RoutineHealth['missed']>): string {
+  return count > 1
+    ? t('Missed {{n}} in a row · Latest {{time}}', { n: count, time: when(at) })
+    : t('Missed: {{time}}', { time: when(at) });
+}
+
 /** An armed delete falls back to idle after this long. */
 const DELETE_CONFIRM_MS = 4000;
 
@@ -80,6 +87,7 @@ export function RoutineItem({
     const timer = setTimeout(() => setConfirming(false), DELETE_CONFIRM_MS);
     return () => clearTimeout(timer);
   }, [confirming]);
+  const missed = health.missed && missedText(health.missed);
   const stopped = health.pausedAfter !== null;
   const failed = health.deliveryFailed !== null || last?.ok === false;
   const idleState = enabled && !held ? 'ok' : 'paused';
@@ -130,6 +138,11 @@ export function RoutineItem({
       <span className="routines-sub" title={running ? undefined : detail}>
         {running ? t('Running') : detail}
       </span>
+      {missed && (
+        <span className="routines-sub routines-missed" title={missed}>
+          {missed}
+        </span>
+      )}
     </>
   );
   return (

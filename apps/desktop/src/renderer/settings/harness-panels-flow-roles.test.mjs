@@ -171,6 +171,8 @@ test('WorkPanel: instruction files keep exact file names and fail closed to Off 
     makeContext({ toolModules: undefined, loadedSections: ['instructionFiles', 'harnessMeta'], run })
   );
   assert.equal(triggerText(host), 'Off');
+  assert.match(host.textContent, /rules from your home folder and the project folder in new sessions/);
+  assert.match(host.textContent, /web fetch tools to new sessions/);
 
   await render(makeContext({ toolModules: {}, run }));
   assert.equal(triggerText(host), 'Off');

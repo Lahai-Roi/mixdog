@@ -19,7 +19,7 @@ import { openAttachmentSource, useAttachmentContextMenu } from './attachment-con
 import { MarkdownOpenFileContext, MarkdownSessionContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
-import { VISUALIZE_TWEAKS_MARK } from './visualize-feedback-store';
+import { VISUALIZE_TWEAKS_MARK } from './visualize-feedback-bridge';
 import { imagePreviewCache, imagePreviewKey, sentImagePreview, sentImageSlot } from './transcript-metrics';
 import { registerIdleReclaim } from './idle-reclaim';
 import { RendererLruCache } from './renderer-lru-cache';

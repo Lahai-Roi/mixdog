@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Suspense, useMemo, useRef } from 'react';
+import { Suspense, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { isAgentChatSession } from './agent-chat-mode';
 import { SideMarkdownPreview } from './lazy-widgets';
 import type { PaneLeaf } from './pane-layout';
@@ -10,20 +10,100 @@ import {
   paneDockFileCloseEndsDock,
   paneDockOpenNow,
   paneDockOwnerOf,
-  PaneSideDock,
-  type PaneSideDockFile,
-} from './pane-side-dock';
+} from './pane-side-dock-model';
+import type { PaneSideDock as PaneSideDockComponent } from './pane-side-dock';
 import { PaneDockToggles } from './pane-dock-toggles';
+import { isWideTouchRemoteSurface, useMobileRemoteSurface } from './mobile-surface';
+import { getSessionPanelShown, subscribeSessionPanelShown } from './side-panel-preferences';
+import { useSidePanelPlacement } from './pane-side-dock-hooks';
+import { clampSessionRailWidth, sessionRailFit, useSessionRailWidth } from './session-rail-layout';
+import { SessionRailCard } from './SessionRailCard';
 import { agentChatStripGroups, codingStripGroups, paneRightGroupsFor } from './routines-tile';
 import type { PaneDockFilesSurface as PaneDockFilesSurfaceComponent } from './pane-dock-files';
-import { useDeferredModule } from './deferred-module';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import { paneDockFilesModule } from './first-screen-deferred';
 import { DeferredPersistentSurface } from './PaneSurfaceGate';
 import { EDITOR_STARTUP_DELAY_MS, ReadyEditorPane } from './app-shell-components';
 import { DesktopLoadingSurface } from './RendererRecovery';
 import { t } from './i18n';
 import { sideFileDirtyKey, type createSideFileGuard } from './side-file-guard';
-import { sideFileKey, sideFileTabDirtyKey } from './side-file-tabs';
+import { sideFileKey, sideFileTabDirtyKey, type PaneSideDockFile } from './side-file-tabs';
+
+const paneSideDockModule = deferredModule(() => import('./pane-side-dock'));
+
+function LazyPaneSideDock(props: React.ComponentProps<typeof PaneSideDockComponent>) {
+  const openNow = paneDockOpenNow(props.entry);
+  const wantsFull = openNow || Boolean(props.prewarm) || Boolean(props.incomingRail?.dockOpen);
+  const [everOpened, setEverOpened] = useState(wantsFull);
+  if (wantsFull && !everOpened) setEverOpened(true);
+  const full = useDeferredModule(paneSideDockModule, { retry: true, load: everOpened });
+  const mobileSheet = useMobileRemoteSurface();
+  const placement = useSidePanelPlacement();
+  const bottom = placement === 'bottom' && !mobileSheet;
+  const sessionPanelShown = useSyncExternalStore(subscribeSessionPanelShown, getSessionPanelShown, () => true);
+  const railWanted = sessionPanelShown && Boolean(props.sessionId || props.draftId) && !mobileSheet;
+  const railPref = useSessionRailWidth();
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [cellWidth, setCellWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (full || !railWanted || props.groups.length === 0) return undefined;
+    const cell = hostRef.current?.parentElement;
+    if (!cell) return undefined;
+    const measure = () => setCellWidth((current) => (current === cell.clientWidth ? current : cell.clientWidth));
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(cell);
+    return () => observer.disconnect();
+  }, [full, railWanted, props.groups.length]);
+
+  if (full) {
+    const Component = full.PaneSideDock;
+    return <Component {...props} />;
+  }
+  if (props.groups.length === 0) return null;
+  const fit = !railWanted
+    ? { width: 0, reserve: 0 }
+    : cellWidth > 0
+      ? sessionRailFit({ cellWidth, railPref })
+      : isWideTouchRemoteSurface()
+        ? { width: 0, reserve: 0 }
+        : { width: clampSessionRailWidth(railPref), reserve: 0 };
+  const railFits = (width: number) => width <= 0 || sessionRailFit({ cellWidth: width, railPref }).width > 0;
+  const incomingRailSlot = props.incomingRail
+    ? {
+        sessionId: props.incomingRail.sessionId,
+        draftId: props.incomingRail.draftId,
+        covered: (props.incomingRail.dockOpen && !bottom) || !railFits(cellWidth),
+      }
+    : undefined;
+  return (
+    <>
+      <div
+        className="pane-side-dock"
+        ref={hostRef}
+        data-pane-id={props.leafId}
+        data-placement={placement}
+        data-open="false"
+        data-overlay="false"
+        data-expanded="false"
+        inert={props.handingOver || undefined}
+      />
+      {railWanted && (
+        <SessionRailCard
+          leafId={props.leafId}
+          sessionId={props.sessionId ?? ''}
+          draftId={props.draftId ?? ''}
+          width={fit.width}
+          reserve={fit.reserve}
+          covered={fit.width === 0}
+          incoming={incomingRailSlot}
+          onFocusPane={props.focused ? undefined : props.onFocusPane}
+        />
+      )}
+    </>
+  );
+}
 import type { EditorSaveHandle } from './use-pane-tab-close';
 import {
   isSessionSidePanelView,
@@ -33,12 +113,10 @@ import {
 } from './session-side-surface-policy';
 import { SessionBrowserSlot } from './session-browser-surfaces';
 import { SessionTerminalSlot } from './session-terminal-surfaces';
-import { prewarmSessionTerminal } from './SessionTerminalTabs';
 import { resolveTerminalCwd } from './session-terminal-tabs';
 import type { TerminalPathRequest } from './terminal-links';
 import { resolveAbsoluteLocalPath } from './local-link-resolver';
 import { showErrorToast } from './desktop-toasts';
-import { prefetchSessionChanges } from './session-changes-store';
 import { sessionDiffStripHasTabs } from './use-session-diff-tabs';
 import type { useSessionPaneSurfaces } from './use-session-pane-surfaces';
 import type { useAppSideDocks } from './use-app-side-docks';
@@ -179,7 +257,7 @@ export function renderPaneSideDockView(
       renderParked={context.sessionSurfaces.terminalSurfaces.prewarm}
     >
       {(descriptors) => (
-        <PaneSideDock
+        <LazyPaneSideDock
           leafId={leaf.id}
           entry={entry}
           sessionId={sessionId}
@@ -320,7 +398,7 @@ function renderSideFileSurface(
   context: PaneDockContext,
   file: PaneSideDockFile,
   surfaceActive: boolean,
-  side: Parameters<NonNullable<React.ComponentProps<typeof PaneSideDock>['renderFileSurface']>>[2]
+  side: Parameters<NonNullable<React.ComponentProps<typeof PaneSideDockComponent>['renderFileSurface']>>[2]
 ): React.ReactNode {
   const reveal = file.line ? { line: file.line, column: file.column, nonce: file.nonce } : null;
   const onOpenAt = file.accessToken
@@ -408,7 +486,9 @@ function sessionToggleDescriptors(
       ...terminal,
       onPrefetch: () => {
         terminal.onPrefetch?.();
-        prewarmSessionTerminal(sessionId, renderParked);
+        void import('./SessionTerminalTabs')
+          .then(({ prewarmSessionTerminal }) => prewarmSessionTerminal(sessionId, renderParked))
+          .catch(() => undefined);
       },
     });
   }
@@ -417,7 +497,9 @@ function sessionToggleDescriptors(
       ...changes,
       onPrefetch: () => {
         changes.onPrefetch?.();
-        prefetchSessionChanges(sessionId, { paneKey: leafId });
+        void import('./session-changes-store')
+          .then(({ prefetchSessionChanges }) => prefetchSessionChanges(sessionId, { paneKey: leafId }))
+          .catch(() => undefined);
       },
     });
   }

@@ -1,9 +1,9 @@
+import type { DesktopApi } from '../shared/contract';
 import {
   DESKTOP_READ_CAPABILITIES,
-  type DesktopApi,
   type DesktopCapability,
   type DesktopReadCapability,
-} from '../shared/contract';
+} from '../shared/contract-capabilities';
 import { readGlobalCapabilities } from './global-capability-reads';
 import { t } from './i18n';
 import { formatCompactElapsed } from './text-format';
@@ -245,6 +245,8 @@ export interface MediaJob {
   warning?: string;
   /** Resumed or recovered by the core after a restart. */
   recovered?: boolean;
+  /** Failed locally while the provider still holds the run for the next restart to collect. */
+  recoverable?: boolean;
   /** Epoch ms the run began, null while queued; drives the elapsed-time rail. */
   startedAt?: number | null;
 }

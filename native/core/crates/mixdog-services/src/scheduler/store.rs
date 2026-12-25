@@ -28,7 +28,6 @@ impl Clock for SystemClock {
 pub trait ScheduleStore: Send + Sync {
     async fn get(&self, name: &str) -> Result<Option<Schedule>, ScheduleError>;
     async fn list(&self) -> Result<Vec<Schedule>, ScheduleError>;
-    async fn mark_fired(&self, name: &str, at: Ts) -> Result<(), ScheduleError>;
     async fn set_next_fire(&self, name: &str, at: Option<Ts>) -> Result<(), ScheduleError>;
     /// Moves the cursor of a skipped slot; false when the slot is stale or the row off.
     async fn advance_cursor(&self, name: &str, scheduled_at: Ts, next: Option<Ts>) -> Result<bool, ScheduleError>;
@@ -38,7 +37,13 @@ pub trait ScheduleStore: Send + Sync {
     /// One more failure in a row; the one reaching the pause limit switches the row off.
     async fn mark_failure(&self, name: &str, at: Ts) -> Result<(), ScheduleError>;
     async fn mark_skipped(&self, name: &str, at: Ts) -> Result<(), ScheduleError>;
-    async fn mark_done(&self, name: &str) -> Result<(), ScheduleError>;
+    /// Claims the one run of the one-shot due at `when_at` and finishes its row (`rows::claim_one_shot`); the claimed row, or
+    /// None when it is gone, changed, off or already claimed. Without a `started_at` its time is recorded as missed with it.
+    async fn claim_one_shot(&self, name: &str, when_at: Ts, started_at: Option<Ts>) -> Result<Option<Schedule>, ScheduleError>;
+    /// Stamps the outcome of the one-shot run claimed at `started_at`.
+    async fn settle_one_shot(&self, name: &str, started_at: Ts, at: Ts, ok: bool) -> Result<(), ScheduleError>;
+    /// Records `count` slots that passed unrun, the latest at `at`, and the next fire (`rows::missed`).
+    async fn record_missed(&self, name: &str, at: Ts, count: u32, next: Option<Ts>) -> Result<(), ScheduleError>;
     async fn set_deferred(&self, name: &str, until: Option<Ts>) -> Result<(), ScheduleError>;
     async fn set_skipped_until(&self, name: &str, until: Option<Ts>) -> Result<(), ScheduleError>;
 }
@@ -121,10 +126,6 @@ impl ScheduleStore for MemoryScheduleStore {
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
     }
-    async fn mark_fired(&self, name: &str, at: Ts) -> Result<(), ScheduleError> {
-        self.edit(name, |s| s.last_fired_at = Some(at));
-        Ok(())
-    }
     async fn set_next_fire(&self, name: &str, at: Option<Ts>) -> Result<(), ScheduleError> {
         self.edit(name, |s| s.next_fire_at = at);
         Ok(())
@@ -151,8 +152,17 @@ impl ScheduleStore for MemoryScheduleStore {
         self.edit(name, |s| s.last_skipped_at = Some(at));
         Ok(())
     }
-    async fn mark_done(&self, name: &str) -> Result<(), ScheduleError> {
-        self.edit(name, rows::done);
+    async fn claim_one_shot(&self, name: &str, when_at: Ts, started_at: Option<Ts>) -> Result<Option<Schedule>, ScheduleError> {
+        let mut claimed = None;
+        self.edit(name, |s| claimed = rows::claim_one_shot(s, when_at, started_at).then(|| s.clone()));
+        Ok(claimed)
+    }
+    async fn settle_one_shot(&self, name: &str, started_at: Ts, at: Ts, ok: bool) -> Result<(), ScheduleError> {
+        self.edit(name, |s| rows::settle_one_shot(s, started_at, at, ok));
+        Ok(())
+    }
+    async fn record_missed(&self, name: &str, at: Ts, count: u32, next: Option<Ts>) -> Result<(), ScheduleError> {
+        self.edit(name, |s| rows::missed(s, at, count, next));
         Ok(())
     }
     async fn set_deferred(&self, name: &str, until: Option<Ts>) -> Result<(), ScheduleError> {

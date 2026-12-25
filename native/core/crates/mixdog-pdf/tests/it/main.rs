@@ -26,3 +26,4 @@ mod fontfile_cmap_truetype;
 mod syntax;
 #[path = "../write_features.rs"]
 mod write_features;
+mod write_pages;

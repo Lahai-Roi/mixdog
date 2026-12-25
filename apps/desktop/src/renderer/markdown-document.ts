@@ -13,9 +13,17 @@ import {
   createHealFenceScan,
   createStreamingMarkdownCache,
   healStreamingMarkdownTail,
+  markdownBlockStarts,
   resolveStreamingMarkdownChunks,
 } from './streaming-markdown';
 import { LOCAL_IMAGE_TAG } from './markdown-plugins';
+import {
+  type IncrementalBlockHelpers,
+  IncrementalFenceTail,
+  tryExtendListTail,
+  tryExtendParagraphTail,
+  tryExtendTableTail,
+} from './markdown-incremental-tail';
 import { maskWindowsPaths, windowsPathEnd } from './markdown-windows-path';
 import { noteStreamSyncParse, noteStreamWorkerParse } from './transcript-stream-metrics';
 
@@ -497,9 +505,15 @@ function grownCode(
   return code === inner ? path[0].node : replacedOnPath(path, level, code);
 }
 
+/** Tracks monotonically growing incremental fence code elements so `changed()` verifies them in O(1). */
+const incrementalCodeRevisions = new WeakMap<MarkdownAstChild, { owner: object; revision: number }>();
+
 /** Whether the code element `is` was made of a read of the code block `was` shows (its parse's code element, or one made
  *  of an earlier read): it shows all `was` shows. */
 function grownOn(reads: FenceReads, was: MarkdownAstChild, is: MarkdownAstChild): boolean {
+  const prevInc = incrementalCodeRevisions.get(was);
+  const nextInc = incrementalCodeRevisions.get(is);
+  if (prevInc && nextInc && prevInc.owner === nextInc.owner && prevInc.revision <= nextInc.revision) return true;
   const next = reads.get(is);
   if (next?.code !== is || next.base === is) return false;
   if (was === next.base) return true;
@@ -772,6 +786,7 @@ function shownFrom(rows: readonly MarkdownUnit[], extra: readonly Range[], from:
 
 /** How long `a` and `b` agree from their start, known to agree up to `from`. */
 function sharedLength(a: string, b: string, from = 0): number {
+  if (a === b) return a.length;
   let at = from;
   while (at < a.length && at < b.length && a[at] === b[at]) at += 1;
   return at;
@@ -911,6 +926,35 @@ const fromFirstBlock = (children: readonly MarkdownAstChild[]) => {
 /** Where the line holding `index` starts in `text`. */
 const lineStartIn = (text: string, index: number) => (index <= 0 ? 0 : text.lastIndexOf('\n', index - 1) + 1);
 
+const inStretches = (code: readonly MarkdownAstChild[]) => code.some((node) => node.type === 'root');
+
+/** `code`, a code block's lines, out of the stretches they are kept in (markdown-incremental-tail), the text between two
+ *  elements in one piece. Where its characters sit is left out: nothing in code is placed by it. */
+function codeRuns(code: readonly MarkdownAstChild[], out: MarkdownAstChild[] = []): MarkdownAstChild[] {
+  for (const node of code) {
+    const prev = out[out.length - 1];
+    if (node.type === 'root') codeRuns(node.children ?? [], out);
+    else if (node.type !== 'text') out.push(node);
+    else if (prev?.type === 'text') out[out.length - 1] = { type: 'text', value: `${prev.value}${node.value ?? ''}` };
+    else out.push({ type: 'text', value: node.value ?? '' });
+  }
+  return out;
+}
+
+/** Whether two readings of a code block's lines show the same letters in the same colours. */
+function sameCode(left: readonly MarkdownAstChild[], right: readonly MarkdownAstChild[]): boolean {
+  const xs = codeRuns(left);
+  const ys = codeRuns(right);
+  return (
+    xs.length === ys.length &&
+    xs.every((x, at) => {
+      const y = ys[at];
+      if (x.type === 'text' || y.type === 'text') return x.type === y.type && x.value === y.value;
+      return alike(x, y) && sameCode(x.children ?? [], y.children ?? []);
+    })
+  );
+}
+
 /** Whether `left` (offsets counting from `leftBase` in the reply) and `right` (from `rightBase`) show the same: the same
  *  tree, each node at the same place in the reply. A node run on with text its parse had not read (`jumps`) is no
  *  parse's. */
@@ -928,10 +972,20 @@ function sameNode(left: MarkdownAstChild, leftBase: number, right: MarkdownAstCh
     } else if (key === 'children') {
       const xs = (x ?? []) as MarkdownAstChild[];
       const ys = (y ?? []) as MarkdownAstChild[];
+      if (inStretches(xs) || inStretches(ys)) {
+        if (!sameCode(xs, ys)) return false;
+        continue;
+      }
       if (xs.length !== ys.length) return false;
       for (let at = 0; at < xs.length; at += 1) if (!sameNode(xs[at], leftBase, ys[at], rightBase)) return false;
     } else if (key === 'jumps') {
-      if (x !== undefined || y !== undefined) return false;
+      if (x === undefined && y === undefined) continue;
+      if (!Array.isArray(x) || !Array.isArray(y) || x.length !== y.length) return false;
+      for (let at = 0; at < x.length; at += 1) {
+        if (at % 2 === 0 ? x[at] !== y[at] : (x[at] as number) + leftBase !== (y[at] as number) + rightBase) {
+          return false;
+        }
+      }
     } else if (x !== y && JSON.stringify(x) !== JSON.stringify(y)) {
       return false;
     }
@@ -960,6 +1014,8 @@ function holding(shown: MarkdownAstChild | undefined, next: MarkdownAstChild): M
   if (!shown) return next;
   const before = shown.children ?? [];
   const after = next.children ?? [];
+  // Code highlighted in stretches stays in them when the whole shows the same.
+  if (inStretches(before) && alike(shown, next) && sameCode(before, after)) return shown;
   const children = after.map((child, at) => holding(before[at], child));
   if (before.length === after.length && children.every((child, at) => child === before[at]) && alike(shown, next))
     return shown;
@@ -977,17 +1033,12 @@ function holdingUnits(shown: readonly MarkdownUnit[], units: MarkdownUnit[]): Ma
   });
 }
 
-/** The pages of a finished reply, parsed whole as `root` from text of
- *  `length`. Each child the pages `shown` held (by key: role and place in the
- *  text) stays in its page under its key and takes its final node; the others
- *  join the page of the child before them. Pages left empty go. Without
- *  `shown`, the children fill pages in order. */
-export function finishDocument(shown: MarkdownPage | null, root: MarkdownAstRoot, length: number): MarkdownPage {
-  const units = unitsOf(root, 0, 0, length);
-  if (!shown || shown.items.length === 0) return markdownPagesOf(units);
+/** Places `finalUnits` into `shown`'s existing leaf pages by key/slotKey so
+ *  mounted units keep their leaf position and React identity on completion. */
+function placeFinishedUnits(shown: MarkdownPage | null, finalUnits: readonly MarkdownUnit[]): MarkdownPage {
+  if (!shown || shown.items.length === 0) return markdownPagesOf(finalUnits);
   const leafOf = new Map<string, number>();
   const leafOfSlot = new Map<string, number>();
-  const shownBySlot = new Map<string, MarkdownUnit>();
   let leaves = 0;
   const index = (page: MarkdownPage, level: number) => {
     if (level === 1) {
@@ -995,7 +1046,6 @@ export function finishDocument(shown: MarkdownPage | null, root: MarkdownAstRoot
         leafOf.set(item.key, leaves);
         if (isMarkdownPage(item)) continue;
         if (item.slotKey) leafOfSlot.set(item.slotKey, leaves);
-        shownBySlot.set(item.slotKey ?? item.key, item);
       }
       leaves += 1;
       return;
@@ -1005,13 +1055,7 @@ export function finishDocument(shown: MarkdownPage | null, root: MarkdownAstRoot
   index(shown, PAGE_LEVELS);
   const placed: MarkdownUnit[][] = Array.from({ length: leaves }, () => []);
   let leaf = 0;
-  for (const final of units) {
-    // A block whose final parse shows it as it showed keeps its node: its elements and fades stay as they are.
-    const before = shownBySlot.get(final.slotKey ?? final.key);
-    const unit =
-      before?.node && final.node && sameNode(before.node, before.base, final.node, final.base)
-        ? { ...final, node: before.node, base: before.base }
-        : final;
+  for (const unit of finalUnits) {
     const at = leafOf.get(unit.key) ?? (unit.slotKey ? leafOfSlot.get(unit.slotKey) : undefined);
     if (at !== undefined && at >= leaf) leaf = at;
     placed[leaf].push(unit);
@@ -1030,6 +1074,32 @@ export function finishDocument(shown: MarkdownPage | null, root: MarkdownAstRoot
     return items.length > 0 ? { key: page.key, items } : null;
   };
   return rebuild(shown, PAGE_LEVELS) ?? { key: shown.key, items: [] };
+}
+
+/** The pages of a finished reply, parsed whole as `root` from text of
+ *  `length`. Each child the pages `shown` held (by key: role and place in the
+ *  text) stays in its page under its key and takes its final node; the others
+ *  join the page of the child before them. Pages left empty go. Without
+ *  `shown`, the children fill pages in order. */
+export function finishDocument(shown: MarkdownPage | null, root: MarkdownAstRoot, length: number): MarkdownPage {
+  const units = unitsOf(root, 0, 0, length);
+  if (!shown || shown.items.length === 0) return markdownPagesOf(units);
+  const shownBySlot = new Map<string, MarkdownUnit>();
+  const indexShown = (page: MarkdownPage) => {
+    for (const item of page.items) {
+      if (isMarkdownPage(item)) indexShown(item);
+      else shownBySlot.set(item.slotKey ?? item.key, item);
+    }
+  };
+  indexShown(shown);
+  const resolved = units.map((final) => {
+    // A block whose final parse shows it as it showed keeps its node: its elements and fades stay as they are.
+    const before = shownBySlot.get(final.slotKey ?? final.key);
+    return before?.node && final.node && sameNode(before.node, before.base, final.node, final.base)
+      ? { ...final, node: before.node, base: before.base }
+      : final;
+  });
+  return placeFinishedUnits(shown, resolved);
 }
 
 /** A completed block of the live reply, waiting for its parse, or parsed and
@@ -1170,6 +1240,13 @@ export function publishedPages(key: string): MarkdownPage | null {
   return publishedDocuments.get(key)?.pages ?? null;
 }
 
+/** Whether the live document published under `key` can assemble the final settled
+ *  pages for `text` directly without an off-thread whole-document re-parse. */
+export function canFinishLiveDocument(key: string, text: string): boolean {
+  if (!key || !text) return false;
+  return publishedDocuments.get(key)?.document.canFinish(text) ?? false;
+}
+
 /** Calls `listener` when a live reply's row renders new pages or its document leaves. */
 export function subscribePublishedPages(listener: () => void): () => void {
   publishedListeners.add(listener);
@@ -1195,6 +1272,15 @@ export class LiveMarkdownDocument {
   private replaced = NO_REPLACEMENT;
   /** Counts the times the open block started over: a parse of it asked for before does not show. */
   private tailEpoch = 0;
+  /** Incremental parser for a growing fenced code block on the current open tail. */
+  private fenceTail: IncrementalFenceTail | null = null;
+  private fenceTailDisabled = false;
+  /** Where the frozen blocks but the reply's first start, and whether one of them shows something other than its own
+   *  text's parse (I2 kept what it had shown): only the whole reply's parse settles that. */
+  private frozenStarts: number[] = [];
+  private nonCanonical = false;
+  /** Where the blocks of the text canFinish was last asked about start, its first apart. */
+  private wholeStarts: { text: string; starts: readonly number[] } | null = null;
   /** How far healing read the open block's fence lines (it starts over with the block). */
   private healScan = createHealFenceScan();
   private frozen: MarkdownPage = EMPTY_ROOT;
@@ -1226,8 +1312,10 @@ export class LiveMarkdownDocument {
   /** Whether a nonempty tail AST was previously shown before the 64 KiB cap
    *  disabled live parsing for the current open block. */
   private tailCapped = false;
-  /** The healed text `tailUnits` were parsed from (null: an earlier open block). */
+  /** The healed text `tailUnits` were parsed from (null: an earlier open block), and whether they are its parse in one
+   *  piece, not one grown line by line. */
   private tailShownText: string | null = null;
+  private tailWhole = false;
   private tailShownLength = 0;
   private tailRequested: string | null = null;
   private readonly tailQueue: LatestMarkdownAstQueue;
@@ -1303,6 +1391,7 @@ export class LiveMarkdownDocument {
           const parsed = holdingUnits(block.units, unitsOf(root, block.start, block.start, end));
           // I2: the parse replaces what shows of the block only when it keeps all of that.
           if (keeps(block.units, parsed, [block.start, end], block.text, block.start, this.reads)) block.units = parsed;
+          else this.nonCanonical = true;
           block.parsed = true;
           this.admit();
           this.dirty = true;
@@ -1310,6 +1399,58 @@ export class LiveMarkdownDocument {
         },
         () => undefined
       );
+    }
+    const delta = this.fenceTail && !this.fenceTail.isFailed() && this.tailParse ? this.fenceTail.nextDelta() : null;
+    // Asking for the next lines can find that no cut takes them: the block then parses whole, below.
+    if (this.fenceTail && !this.fenceTail.isFailed() && this.tailParse) {
+      if (!delta) return;
+      const deltaKey = `fence:${epoch}:${delta.startIndex}:${delta.lineCount}:${delta.commit ? 1 : 0}:${delta.trailingNewline ? 1 : 0}`;
+      if (deltaKey === this.tailRequested) return;
+      this.tailRequested = deltaKey;
+      const fenceTail = this.fenceTail;
+      const requestedAt = performance.now();
+      this.tailQueue.request(delta.source, (root) => {
+        if (
+          this.retired ||
+          this.generation !== generation ||
+          this.tailEpoch !== epoch ||
+          !this.tailParse ||
+          this.fenceTail !== fenceTail
+        ) {
+          return;
+        }
+        noteStreamWorkerParse(requestedAt);
+        if (this.tailRequested === deltaKey) this.tailRequested = null;
+        // Another request took its lines in meanwhile: the lines after those are asked for as ever.
+        if (fenceTail.isStale(delta)) {
+          if (this.tailRequested === null && fenceTail.nextDelta()) this.changed();
+          return;
+        }
+        const applied = fenceTail.applyDelta(delta, root);
+        // Before the lines so far are shown: looking for the next ones can find that no cut takes them.
+        const complete = applied && fenceTail.nextDelta() === null;
+        if (applied && !fenceTail.isFailed()) {
+          const unit = fenceTail.buildUnit(this.tailStart, this.tailText);
+          if (unit) {
+            const emitted = fenceTail.emittedCode();
+            if (emitted) incrementalCodeRevisions.set(emitted.code, { owner: fenceTail, revision: emitted.revision });
+            this.tailUnits = [unit];
+            this.tailShown = true;
+            this.tailCapped = false;
+            if (complete) {
+              this.tailShownText = this.tailParseText;
+              this.tailWhole = false;
+              this.tailShownLength = this.tailText.length;
+            }
+          }
+        } else {
+          this.fenceTail = null;
+          this.fenceTailDisabled = true;
+        }
+        this.dirty = true;
+        this.changed();
+      });
+      return;
     }
     const parseText = this.tailParseText;
     if (!this.wantsTailParse() || parseText === this.tailRequested) return;
@@ -1321,10 +1462,142 @@ export class LiveMarkdownDocument {
       noteStreamWorkerParse(requestedAt);
       // An older parse than the one showing is dropped.
       if (sourceLength < this.tailShownLength) return;
-      this.showTail(root, parsedText, sourceLength);
+      const units = unitsOf(root, this.tailStart, this.tailStart, this.tailStart + sourceLength);
+      const matchesFloor =
+        sourceLength === this.tailText.length &&
+        this.floor.extra.length === 0 &&
+        this.floor.rows.length === units.length &&
+        units.length > 0 &&
+        units.every((unit, at) => {
+          const before = this.floor.rows[at];
+          if (!before?.node || !unit.node) return false;
+          return (
+            before.key === unit.key &&
+            before.slotKey === unit.slotKey &&
+            before.base === unit.base &&
+            before.from === unit.from &&
+            before.end === unit.end &&
+            holding(before.node, unit.node) === before.node
+          );
+        });
+      if (matchesFloor) {
+        this.tailUnits = [...this.floor.rows];
+        this.floor = { ...this.floor, rows: this.tailUnits };
+        this.tailShown = true;
+        this.tailCapped = false;
+        this.tailShownText = parsedText;
+        this.tailWhole = true;
+        this.tailShownLength = sourceLength;
+        return;
+      }
+      this.showTailUnits(units, parsedText, sourceLength, false);
       this.dirty = true;
       this.changed();
     });
+  }
+
+  /** Whether what shows of the open block is the parse of its text as it is, in one piece. */
+  private tailIsParse(): boolean {
+    return (
+      this.tailWhole &&
+      this.tailUnits.length > 0 &&
+      this.tailShownText === this.tailText &&
+      this.tailShownLength === this.tailText.length &&
+      this.floor.rows === this.tailUnits
+    );
+  }
+
+  /** Whether this live document can settle `text`, all of it or what it goes on to, from the parses of its blocks: each
+   *  frozen block shows its own, and the blocks are those the whole text has. One the text was cut at too early (a list
+   *  whose next number was still arriving) belongs to the one before it. */
+  canFinish(text: string): boolean {
+    if (this.retired || this.nonCanonical || this.waiting.length > 0 || !this.tailParse) return false;
+    if (text.includes(']:') || text.includes('[^')) return false;
+    if (this.text === null || !text.startsWith(this.text)) return false;
+    if (this.wholeStarts?.text !== text) this.wholeStarts = { text, starts: markdownBlockStarts(text).slice(1) };
+    const { starts } = this.wholeStarts;
+    const known = this.tailStart > 0 ? [...this.frozenStarts, this.tailStart] : this.frozenStarts;
+    if (known.some((start, at) => starts[at] !== start)) return false;
+    // A block whose first line is indented was read without that indentation.
+    if (starts.some((start) => text[start - 1] !== '\n')) return false;
+    if (this.text === text) {
+      if (starts.length !== known.length) return false;
+      if (this.tailText === '' || this.tailIsParse()) return true;
+    }
+    // The open block, and those that come after it, still parse in the render that settles.
+    if (!this.parsers.sync()) return false;
+    const ends = [...starts.slice(known.length), text.length];
+    return ends.every(
+      (end, at) => end - (at > 0 ? ends[at - 1] : this.tailStart) <= SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS
+    );
+  }
+
+  /** Assembles the final settled pages directly from already-parsed frozen blocks
+   *  and the final tail when `text` has already been fully streamed into this
+   *  document and no cross-block construct (link definitions, footnotes, or
+   *  mid-line block splits) can affect earlier blocks. Returns null to fall back
+   *  to a full whole-document parse. */
+  finish(text: string, advance = false): MarkdownPage | null {
+    if (!this.canFinish(text)) return null;
+    const shown = this.current();
+    if (this.text !== text) {
+      if (!advance) return null;
+      this.update(text, this.rewrites);
+      if (!this.canFinish(text)) return null;
+    }
+
+    let finalTail: readonly MarkdownUnit[] = [];
+    if (this.tailText !== '') {
+      if (this.tailIsParse()) finalTail = this.tailUnits;
+      else {
+        // A block still open shows less than its text (healing holds its end back) or a parse grown line by line.
+        const root = this.parseNow(this.tailText, false);
+        if (!root) return null;
+        const { rows } = this.floor;
+        finalTail = unitsOf(root, this.tailStart, this.tailStart, this.tailStart + this.tailText.length).map(
+          (unit, at) => {
+            const before = rows[at];
+            if (!unit.node || !before?.node || before.base !== unit.base) return unit;
+            return { ...unit, node: holding(before.node, unit.node) };
+          }
+        );
+      }
+    }
+
+    const collected: MarkdownUnit[] = [];
+    const walk = (page: MarkdownPage) => {
+      for (const item of page.items) {
+        if (isMarkdownPage(item)) walk(item);
+        else collected.push(item);
+      }
+    };
+    walk(this.frozen);
+    for (const unit of finalTail) collected.push(unit);
+
+    // The whole reply's parse has a line break between two blocks, and none within what one gives (raw HTML with a link
+    // in its text gives several units): a block's units count their offsets from where it starts.
+    const finalUnits: MarkdownUnit[] = [];
+    for (let i = 0; i < collected.length; i += 1) {
+      const unit = collected[i];
+      if (!unit.node) return null;
+      if (i > 0 && collected[i - 1].base !== unit.base) {
+        const prev = collected[i - 1];
+        const anchor = prev.key;
+        const slotAnchor = prev.slotKey ?? prev.key;
+        finalUnits.push({
+          key: `${anchor}+text#0`,
+          slotKey: `${slotAnchor}+#0`,
+          node: { type: 'text', value: '\n' },
+          base: 0,
+          from: unit.from,
+          end: unit.from,
+          held: false,
+        });
+      }
+      finalUnits.push(unit.held ? { ...unit, held: false } : unit);
+    }
+
+    return placeFinishedUnits(shown, finalUnits);
   }
 
   /** Nothing more is shown from this reply's live parses. */
@@ -1337,6 +1610,8 @@ export class LiveMarkdownDocument {
     this.tailQueue.dispose();
     this.waiting = [];
     this.tailUnits = [];
+    this.fenceTail = null;
+    this.fenceTailDisabled = false;
     this.floor = NO_FLOOR;
     this.frozen = EMPTY_ROOT;
     this.last = null;
@@ -1359,6 +1634,8 @@ export class LiveMarkdownDocument {
       this.agreed = null;
       this.tailStart = -1;
       this.tailUnits = [];
+      this.fenceTail = null;
+      this.fenceTailDisabled = false;
       this.floor = NO_FLOOR;
       changed = true;
     }
@@ -1371,11 +1648,15 @@ export class LiveMarkdownDocument {
       this.last = null;
       this.waiting = [];
       this.tailCapped = false;
+      this.frozenStarts = [];
+      this.nonCanonical = false;
     }
     if (parts.added.length > 0) changed = true;
     const floor = this.floor;
     let next = 0;
     for (const { start, text: blockText } of parts.added) {
+      if (start > 0) this.frozenStarts.push(start);
+      const grown = start === this.tailStart ? this.grownBlock(blockText) : null;
       const root = this.parseNow(blockText, false);
       const end = start + blockText.length;
       // Until its parse keeps it (I2), a block shows what showed of it as the open block, the rest of its text after.
@@ -1384,10 +1665,20 @@ export class LiveMarkdownDocument {
       while (next < floor.rows.length && floor.rows[next].from < end) next += 1;
       const rows = floor.rows.slice(first, next);
       const through = Math.min(accountedFor(floor, start, blockText).through, end);
+      const kept = (units: MarkdownUnit[]) => keeps(rows, units, [start, end], blockText, start, this.reads);
       let units = rows.length > 0 ? extended(rows, start, blockText, through, this.reads) : null;
+      let shown: readonly MarkdownUnit[] = rows;
+      if (grown) {
+        const held = holdingUnits(rows, grown);
+        if (kept(held)) {
+          units = held;
+          shown = held;
+        }
+      }
       if (root) {
-        const parsed = holdingUnits(rows, unitsOf(root, start, start, end));
-        if (keeps(rows, parsed, [start, end], blockText, start, this.reads)) units = parsed;
+        const parsed = holdingUnits(shown, unitsOf(root, start, start, end));
+        if (kept(parsed)) units = parsed;
+        else this.nonCanonical = true;
       }
       this.waiting.push({
         start,
@@ -1401,6 +1692,8 @@ export class LiveMarkdownDocument {
     if (parts.unstableStart !== this.tailStart) {
       this.tailStart = parts.unstableStart;
       this.tailEpoch += 1;
+      this.fenceTail = null;
+      this.fenceTailDisabled = false;
       this.healScan = createHealFenceScan();
       this.tailUnits = this.tailUnits.filter((unit) => unit.node && unit.from >= this.tailStart);
       this.tailShown = this.tailUnits.length > 0;
@@ -1428,14 +1721,33 @@ export class LiveMarkdownDocument {
     if (!this.tailParse) {
       if (this.tailShown && this.tailUnits.length > 0) this.tailCapped = true;
       this.tailUnits = [];
+      this.fenceTail = null;
+      this.fenceTailDisabled = false;
       this.tailShown = false;
       this.tailShownText = null;
       this.tailShownLength = 0;
       this.tailRequested = null;
     }
-    if (this.wantsTailParse() && !this.tailParseWaits()) {
-      const root = this.parseNow(this.tailParseText, true);
-      if (root) this.showTail(root, this.tailParseText, this.tailText.length);
+    if (this.wantsTailParse()) {
+      const incremental = this.tryExtendFenceTail();
+      if (incremental) {
+        this.tailUnits = incremental.units;
+        this.tailShown = true;
+        this.tailCapped = false;
+        if (incremental.complete) {
+          this.tailShownText = this.tailParseText;
+          this.tailWhole = false;
+          this.tailShownLength = this.tailText.length;
+        }
+      } else {
+        const structured = this.tryExtendStructuredBlock(this.tailText, this.tailParseText);
+        if (structured) {
+          this.showTailUnits(structured, this.tailParseText, this.tailText.length, true);
+        } else if (!this.tailParseWaits()) {
+          const root = this.parseNow(this.tailParseText, true);
+          if (root) this.showTail(root, this.tailParseText, this.tailText.length);
+        }
+      }
     }
     if (changed) return true;
     const nextTailFromUnits = this.tailText !== '' && this.usesTailUnits();
@@ -1450,7 +1762,11 @@ export class LiveMarkdownDocument {
   }
 
   private wantsTailParse(): boolean {
-    return this.tailParse && this.tailText !== '' && this.tailParseText !== this.tailShownText;
+    if (!this.tailParse || this.tailText === '') return false;
+    if (this.fenceTail && !this.fenceTail.isFailed()) {
+      return this.tailParseText !== this.tailShownText || this.fenceTail.nextDelta() !== null;
+    }
+    return this.tailParseText !== this.tailShownText;
   }
 
   /** A long open block parses whole in the render again only once a line of it ends or OPEN_BLOCK_REPARSE_AFTER
@@ -1486,11 +1802,158 @@ export class LiveMarkdownDocument {
 
   private showTail(root: MarkdownAstRoot, parsedText: string, sourceLength: number): void {
     const units = unitsOf(root, this.tailStart, this.tailStart, this.tailStart + sourceLength);
-    this.tailUnits = holdingUnits(this.tailUnits, units);
+    this.showTailUnits(units, parsedText, sourceLength, false);
+  }
+
+  private showTailUnits(units: MarkdownUnit[], parsedText: string, sourceLength: number, alreadyHeld: boolean): void {
+    const prior = this.floor.rows.length > 0 ? this.floor.rows : this.tailUnits;
+    this.tailUnits = alreadyHeld ? units : holdingUnits(prior, units);
     this.tailShown = true;
     this.tailCapped = false;
     this.tailShownText = parsedText;
+    this.tailWhole = !alreadyHeld;
     this.tailShownLength = sourceLength;
+  }
+
+  /** The open block, ended as `text`, as what grew it line by line shows it; null when nothing did. Its own parse, in
+   *  this render or off it, has the final word. */
+  private grownBlock(text: string): MarkdownUnit[] | null {
+    const { fenceTail } = this;
+    if (!fenceTail) return this.tryExtendStructuredBlock(text, text);
+    if (fenceTail.isFailed() || !fenceTail.scan(text) || !fenceTail.isClosed()) return null;
+    if (!fenceTail.isWorkerLagging() && fenceTail.pendingUnhighlightedChars() <= SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS) {
+      fenceTail.drainSync((source) => this.parseNow(source, false));
+    }
+    const unit = fenceTail.buildUnit(this.tailStart, text);
+    const emitted = fenceTail.emittedCode();
+    if (emitted) incrementalCodeRevisions.set(emitted.code, { owner: fenceTail, revision: emitted.revision });
+    return unit && [unit];
+  }
+
+  private tryExtendFenceTail(): { units: MarkdownUnit[]; complete: boolean } | null {
+    if (this.fenceTailDisabled || !this.tailParseText) return null;
+    if (this.tailText.length >= this.slowAt) {
+      this.fenceTail = null;
+      this.fenceTailDisabled = true;
+      return null;
+    }
+    if (!this.parsers.sync()) return null;
+    const parseDelta = (source: string) => {
+      const t0 = performance.now();
+      const root = this.parseNow(source, false);
+      if (performance.now() - t0 > SYNC_MARKDOWN_PARSE_BUDGET_MS) {
+        this.slowAt = Math.min(this.slowAt, this.tailText.length);
+      }
+      return root;
+    };
+    if (!this.fenceTail) {
+      if (!this.tailText.includes('\n')) return null;
+      this.fenceTail = IncrementalFenceTail.tryCreate(this.tailText, parseDelta);
+      if (!this.fenceTail) {
+        this.fenceTailDisabled = true;
+        return null;
+      }
+    }
+    if (!this.fenceTail.scan(this.tailText)) {
+      this.fenceTail = null;
+      this.fenceTailDisabled = true;
+      return null;
+    }
+    if (this.fenceTail.pendingUnhighlightedChars() > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS) {
+      this.fenceTail.markWorkerLagging();
+    }
+    if (!this.fenceTail.isWorkerLagging()) {
+      const startedAt = performance.now();
+      const ok = this.fenceTail.drainSync((source) => {
+        if (this.tailText.length >= this.slowAt || performance.now() - startedAt > SYNC_MARKDOWN_PARSE_BUDGET_MS) {
+          this.fenceTail?.markWorkerLagging();
+          return null;
+        }
+        return parseDelta(source);
+      });
+      if (!ok && this.fenceTail.isFailed()) {
+        this.fenceTail = null;
+        this.fenceTailDisabled = true;
+        return null;
+      }
+    }
+    // Looking for the next lines can find that no cut takes them: then there is no unit, and the block parses whole.
+    const complete = this.fenceTail.nextDelta() === null;
+    const unit = this.fenceTail.buildUnit(this.tailStart, this.tailText);
+    if (!unit) {
+      this.fenceTail = null;
+      this.fenceTailDisabled = true;
+      return null;
+    }
+    const emitted = this.fenceTail.emittedCode();
+    if (emitted) incrementalCodeRevisions.set(emitted.code, { owner: this.fenceTail, revision: emitted.revision });
+    return { units: [unit], complete };
+  }
+
+  private incrementalHelpers(): IncrementalBlockHelpers {
+    return {
+      parseDelta: (source) => {
+        const startedAt = performance.now();
+        const root = this.parseNow(source, false);
+        if (performance.now() - startedAt > SYNC_MARKDOWN_PARSE_BUDGET_MS) {
+          this.slowAt = Math.min(this.slowAt, this.tailText.length);
+        }
+        return root;
+      },
+      holding,
+      lastPathOf,
+      lineStep: LINE_STEP,
+      replacedOnPath,
+      shifted,
+      soleElement,
+      fromFirstBlock,
+      lineStartIn,
+    };
+  }
+
+  private tryExtendStructuredBlock(tailText: string, tailParseText: string): MarkdownUnit[] | null {
+    if (this.tailUnits.length !== 1 || !this.tailShownText || !tailParseText) return null;
+    if (
+      tailParseText.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS ||
+      tailText.length >= this.slowAt ||
+      !this.parsers.sync()
+    ) {
+      return null;
+    }
+    const tag = this.tailUnits[0].node?.tagName;
+    if (tag !== 'table' && tag !== 'ul' && tag !== 'ol' && tag !== 'blockquote' && tag !== 'p') return null;
+    const h = this.incrementalHelpers();
+    if (tag === 'table') {
+      return tryExtendTableTail(
+        this.tailUnits,
+        this.tailStart,
+        tailText,
+        tailParseText,
+        this.tailShownText,
+        this.tailShownLength,
+        h
+      );
+    }
+    if (tag === 'p') {
+      return tryExtendParagraphTail(
+        this.tailUnits,
+        this.tailStart,
+        tailText,
+        tailParseText,
+        this.tailShownText,
+        this.tailShownLength,
+        h
+      );
+    }
+    return tryExtendListTail(
+      this.tailUnits,
+      this.tailStart,
+      tailText,
+      tailParseText,
+      this.tailShownText,
+      this.tailShownLength,
+      h
+    );
   }
 
   /** Parsed blocks at the head of the waiting ones enter the frozen pages. */
@@ -1559,6 +2022,10 @@ export class LiveMarkdownDocument {
     }
     if (!this.usesTailUnits()) {
       return { rows: [waitingUnit(this.tailStart, this.tailText, true)], through: end, ahead: '', whole: null };
+    }
+    if (this.fenceTail && !this.fenceTail.isFailed() && this.tailUnits.length > 0) {
+      const complete = this.fenceTail.nextDelta() === null;
+      return { rows: this.tailUnits, through: end, ahead: '', whole: complete ? [this.tailStart, end] : null };
     }
     // Healing ends the parsed text unlike the reply's (a marker held back, a closer added): the parse shows the reply's
     // text as far as they agree, and a code span or link healing closed is still open there.
@@ -1686,7 +2153,9 @@ export class LiveMarkdownDocument {
         const wrapper = soleElement(parsedWithin(text.slice(lineStart), start + lineStart));
         if (!wrapper || wrapper.tagName !== container.tagName) continue;
         const by = start + lineStart - base;
-        const added = fromFirstBlock(wrapper.children ?? []).map((item) => shifted(item, by));
+        const added = fromFirstBlock(wrapper.children ?? []).map((item, idx) =>
+          holding(children[first + idx], shifted(item, by))
+        );
         return used(replacedOnPath(path, level, { ...container, children: [...children.slice(0, first), ...added] }));
       }
       if (tag !== 'table' || container.offset === undefined) continue;
@@ -1712,7 +2181,9 @@ export class LiveMarkdownDocument {
       const parsedBody =
         table?.tagName === 'table' ? table.children?.find((part) => part.tagName === 'tbody') : undefined;
       if (!parsedBody) continue;
-      const added = fromFirstBlock(parsedBody.children ?? []).map((item) => shifted(item, rowsAt - base));
+      const added = fromFirstBlock(parsedBody.children ?? []).map((item, idx) =>
+        holding(rows[row + idx], shifted(item, rowsAt - base))
+      );
       return used(replacedOnPath(path, level + 1, { ...body, children: [...rows.slice(0, row), ...added] }));
     }
     const level = path.length - 1;

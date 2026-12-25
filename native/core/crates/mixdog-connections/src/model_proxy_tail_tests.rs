@@ -107,7 +107,7 @@ impl ProviderLookup for One {
 struct Quota;
 #[async_trait]
 impl QuotaProbe for Quota {
-    async fn usable(&self, _: &str, _: &str) -> Result<bool, String> {
+    async fn usable(&self, _: &str, _: &str, _: Option<&str>) -> Result<bool, mixdog_ai::service::oauth_usage::Unread> {
         Ok(true)
     }
 }

@@ -209,6 +209,18 @@ pub struct Decoded {
     pub raster: Raster,
 }
 
+impl Decoded {
+    /// The picture as it is meant to be seen, turned by its orientation: what a model is shown, which reads no EXIF.
+    pub(crate) fn upright(self) -> Self {
+        let raster = crate::still::orient(self.raster, self.orientation);
+        Self { format: self.format, width: raster.width, height: raster.height, orientation: 1, raster }
+    }
+
+    pub(crate) fn upright_size(&self) -> (u32, u32) {
+        if (5..=8).contains(&self.orientation) { (self.height, self.width) } else { (self.width, self.height) }
+    }
+}
+
 /// Where a failure happened, which decides the libvips sentence.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -478,9 +490,9 @@ fn straight_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
         .collect()
 }
 
-/// The dimensions of the image after one full decode: sharp's `decodedImageMeta`.
+/// The upright dimensions of the image after one full decode.
 pub fn decoded_dimensions(bytes: &[u8]) -> Result<(u32, u32), ImagingError> {
-    decode(bytes, DECODE_PIXEL_LIMIT).map(|decoded| (decoded.width, decoded.height))
+    decode(bytes, DECODE_PIXEL_LIMIT).map(|decoded| decoded.upright_size())
 }
 
 /// The size a browser draws the picture at, from the headers in `head`, the start of its file, with nothing decoded: a JPEG's is

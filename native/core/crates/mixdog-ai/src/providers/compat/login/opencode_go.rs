@@ -97,8 +97,8 @@ fn device_code(reply: &Reply) -> Result<DeviceCode, LoginFailure> {
         device_code: device_code.to_owned(),
         user_code: user_code.to_owned(),
         verification_url: url.into(),
-        interval: Duration::from_secs_f64(positive("interval").unwrap_or(DEFAULT_INTERVAL_S)),
-        expires_in: positive("expires_in").map(Duration::from_secs_f64),
+        interval: device::seconds(positive("interval").unwrap_or(DEFAULT_INTERVAL_S)),
+        expires_in: positive("expires_in").map(device::seconds),
     })
 }
 
@@ -443,7 +443,7 @@ impl OpenCodeGoAuth {
         let (spent_account, spent_org) = (disk.account_id, disk.org_id);
         let published = self
             .file
-            .replace_if(
+            .replace_renewed(
                 move |doc| {
                     doc.get("access_token").and_then(JsonValue::as_str) == Some(&spent_access)
                         && doc.get("refresh_token").and_then(JsonValue::as_str) == Some(&spent_refresh)
@@ -452,6 +452,7 @@ impl OpenCodeGoAuth {
                                 && doc.get("org_id").and_then(JsonValue::as_str) == spent_org.as_deref()))
                 },
                 update,
+                &[],
             )
             .await
             .map_err(|e| RefreshError::unusable(Unusable::from(&e), format!("the refreshed credential could not be stored: {e}")))?;
@@ -799,14 +800,14 @@ impl LoginFlow for OpenCodeGoLogin {
         let first = LoginState::DeviceCode {
             user_code: device.user_code.clone(),
             verification_uri: device.verification_url.clone(),
-            expires_at: device.expires_in.map(|d| UNIX_EPOCH + Duration::from_millis(now_ms) + d),
+            expires_at: device.expires_in.and_then(|d| (UNIX_EPOCH + Duration::from_millis(now_ms)).checked_add(d)),
         };
         let (http, pace, file) = (self.http.clone(), self.pace.clone(), self.file.clone());
         Ok(start_session(guard, first, false, move |ctx, _| async move {
             ctx.set(LoginState::Waiting);
             let schedule = Schedule {
                 interval: device.interval,
-                deadline_ms: device.expires_in.map(|d| now_ms + d.as_millis() as u64),
+                deadline_ms: device.expires_in.map(|d| device::deadline_ms(now_ms, d)),
                 back_off_on_network: false,
                 ..Schedule::default()
             };

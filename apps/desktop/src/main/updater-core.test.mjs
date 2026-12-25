@@ -82,6 +82,10 @@ test('the control client sends the discovery token and reads the status', async 
   const control = createCoreControl({ discoveryPath: core.discoveryPath });
   const read = await control.status();
   assert.equal(read.status.running[0].title, 'a');
+  assert.equal(read.status.terminalPrograms, null, 'a core that predates the field does not say');
+  core.state.terminalPrograms = ['Code'];
+  assert.deepEqual((await control.status()).status.terminalPrograms, ['Code']);
+  core.requests.length = 1;
   assert.equal(read.discovery.pid, 4242);
   assert.deepEqual(
     core.requests.map((r) => [r.method, r.path, r.auth]),

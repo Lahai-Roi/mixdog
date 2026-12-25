@@ -39,6 +39,9 @@ async function mount(t) {
         async onDeleteSession(id) {
           calls.push(`delete:${id}`);
         },
+        async onDeleteArchivedSessions(ids) {
+          calls.push(`delete-archived:${ids}`);
+        },
       })
     )
   );
@@ -97,6 +100,82 @@ test('a busy session asks before delete by the context menu and the archived row
   assert.deepEqual(calls, ['delete:busy']);
   await act(async () => button(dialog(document), 'Cancel').click());
   assert.deepEqual(calls, ['delete:busy']);
+});
+
+test('Delete all asks nothing about work in progress: a conversation at work is kept', async (t) => {
+  const { document, calls } = await mount(t);
+  for (const target of [
+    '.sidebar-archived .row-overflow-trigger',
+    '[data-action-id="delete-all-archived"]',
+    '[data-action-id="confirm-delete-all-archived"]',
+  ])
+    await act(async () => document.querySelector(target).click());
+  await flush();
+  assert.equal(dialog(document), null);
+  assert.deepEqual(calls, ['delete-archived:archived-busy']);
+});
+
+test('a delete that ends leaves the confirmation another row is showing', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  const { SessionSidebar } = await import('./session-sidebar.tsx');
+  const gate = Promise.withResolvers();
+  await act(async () =>
+    root.render(
+      React.createElement(SessionSidebar, {
+        open: true,
+        sessions: [row('first'), row('second')],
+        sessionsReady: true,
+        selection: { kind: 'new' },
+        onNewTask() {},
+        onResumeSession() {},
+        async onRenameSession() {},
+        async onFavoriteSession() {},
+        async onArchiveSession() {},
+        onDeleteSession: () => gate.promise,
+      })
+    )
+  );
+  await contextMenuItem(document, 'first', 'Delete');
+  await act(async () => sessionRow(document, 'first').querySelector('.session-row-delete-confirm').click());
+  await contextMenuItem(document, 'second', 'Delete');
+  await act(async () => gate.resolve());
+  assert.ok(sessionRow(document, 'second').querySelector('.session-row-delete-confirm'), 'still asking');
+  assert.equal(sessionRow(document, 'first').querySelector('.session-row-delete-confirm'), null);
+});
+
+test('an untouched rename field renames nothing when the title changed under it', async (t) => {
+  const { root, document, window } = installTestDom(t, { rootId: 'root', expose: ['HTMLElement', 'CustomEvent'] });
+  const { SessionSidebar } = await import('./session-sidebar.tsx');
+  const renames = [];
+  const render = (title) =>
+    act(async () =>
+      root.render(
+        React.createElement(SessionSidebar, {
+          open: true,
+          sessions: [row('one', { title })],
+          sessionsReady: true,
+          selection: { kind: 'new' },
+          onNewTask() {},
+          onResumeSession() {},
+          onRenameSession: async (...args) => renames.push(args),
+          async onFavoriteSession() {},
+          async onArchiveSession() {},
+          async onDeleteSession() {},
+        })
+      )
+    );
+  const enter = () =>
+    act(async () =>
+      document
+        .querySelector('.session-row.editing .session-title-input')
+        .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    );
+  await render('Old title');
+  await contextMenuItem(document, 'one', 'Rename');
+  await render('Title the model chose');
+  await enter();
+  assert.equal(document.querySelector('.session-row.editing'), null);
+  assert.deepEqual(renames, []);
 });
 
 test('an idle session archives at once and keeps the inline delete confirm', async (t) => {

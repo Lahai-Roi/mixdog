@@ -27,6 +27,8 @@ pub const GIT_READ_LIMIT: Duration = Duration::from_secs(60);
 
 /// Output a status scan may produce (about a million untracked paths) before it fails.
 pub const STATUS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Output of a listing of every tracked file, whatever the size of the repository.
+pub(crate) const LISTING_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Output of ordinary reads and writes.
 const RUN_MAX_BYTES: u64 = 32_000_000;
 
@@ -63,6 +65,18 @@ pub struct Git {
 
 pub const CODE_AUTH_REQUIRED: &str = "GIT_AUTH_REQUIRED";
 pub const AUTH_REQUIRED_TEXT: &str = "Git authentication is required. Sign in with your Git credential helper and retry.";
+
+/// A pathspec that names `path` itself: brackets and stars in a file name are no pattern.
+pub(crate) fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+/// Reads the pathspecs from the input ([`literal_list`]): a command line holds only a few hundred names on Windows.
+pub(crate) const PATHSPECS_ON_STDIN: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+pub(crate) fn literal_list<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
+    paths.into_iter().flat_map(|path| format!("{}\0", literal(path)).into_bytes()).collect()
+}
 
 /// NUL-terminated records of `text`.
 pub fn nul_records(text: &str) -> impl Iterator<Item = &str> {
@@ -114,10 +128,40 @@ pub struct RunOptions {
     pub max_output: Option<u64>,
     /// A dependency probe (Node's `cli-run.ts` `run`): the scrubbed child environment and nothing git-specific on top of it.
     pub bare_env: bool,
+    /// Nobody sits at this machine to answer a sign-in: whatever would ask fails at once instead of opening a window.
+    pub unattended: bool,
 }
+
+/// `GCM_INTERACTIVE`: Git Credential Manager. `GIT_ASKPASS`: empty also turns off `core.askPass` and `SSH_ASKPASS`. The ssh
+/// pair sends ssh's questions (passphrase, password, host key) to a program that answers none, never to a hidden console.
+const UNATTENDED_ENV: [(&str, &str); 4] = [("GCM_INTERACTIVE", "never"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS", "false"), ("SSH_ASKPASS_REQUIRE", "force")];
+
+/// The user at this machine: Git Credential Manager and `core.askPass` keep their windows, but ssh would put its question to a
+/// console nobody sees. It asks through the user's own `SSH_ASKPASS` window, or fails at once.
+fn attended_env() -> git_launch::Env {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut env = vec![("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned())];
+    if !git_launch::process_env().iter().any(|(name, value)| name.eq_ignore_ascii_case("SSH_ASKPASS") && !value.is_empty()) {
+        env.push(("SSH_ASKPASS".to_owned(), "false".to_owned()));
+    }
+    env
+}
+
 impl RunOptions {
+    /// A command that talks to a remote and may have to sign in.
+    pub fn remote(attended: bool) -> Self {
+        Self { unattended: !attended, extra_env: if attended { attended_env() } else { Vec::new() }, ..Self::default() }
+    }
+
     pub fn read() -> Self {
         Self { read_limit: true, ..Self::default() }
+    }
+
+    /// A read that names files or commits without a bound of its own.
+    pub(crate) fn listing() -> Self {
+        Self { max_output: Some(LISTING_MAX_BYTES), ..Self::read() }
     }
 }
 /// Runs `spec` as git: with the program PATH's `git` resolves to and the environment its launcher
@@ -202,6 +246,9 @@ impl Git {
             if options.protect_hook {
                 spec.env_remove.extend(provider_secret_names());
             }
+            if options.unattended {
+                spec.env_set.extend(UNATTENDED_ENV.map(|(name, value)| (name.to_owned(), value.to_owned())));
+            }
             spec.env_set.extend(options.extra_env.iter().cloned());
         }
         spec.stdin = options.input.clone();
@@ -214,9 +261,14 @@ impl Git {
 
     /// stdout of a command that must exit 0; a failure carries the scrubbed stderr.
     pub async fn text(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], options: &RunOptions) -> Result<String, ScmFailure> {
+        Ok(String::from_utf8_lossy(&self.bytes(cancel, cwd, args, options).await?).into_owned())
+    }
+
+    /// [`Self::text`] before it is decoded, for content that need not be UTF-8.
+    pub async fn bytes(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], options: &RunOptions) -> Result<Vec<u8>, ScmFailure> {
         let output = self.outcome(cancel, cwd, args, options).await?;
         if output.success() {
-            return Ok(output.stdout_text());
+            return Ok(output.stdout);
         }
         Err(ScmFailure::git(failure_text(&output, args)))
     }
@@ -230,8 +282,8 @@ impl Git {
     }
 
     /// A command that talks to a remote, with a failure Node words for the person (`readableRemoteError`, git-mutations.ts:221).
-    pub async fn remote(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str]) -> Result<String, ScmFailure> {
-        self.text(cancel, cwd, args, &RunOptions::default()).await.map_err(readable_remote_error)
+    pub async fn remote(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], attended: bool) -> Result<String, ScmFailure> {
+        self.text(cancel, cwd, args, &RunOptions::remote(attended)).await.map_err(readable_remote_error)
     }
     /// `true` when the command exits 0.
     pub async fn succeeds(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str]) -> Result<bool, ScmFailure> {
@@ -253,7 +305,7 @@ pub fn readable_remote_error(failure: ScmFailure) -> ScmFailure {
         .any(|phrase| message.contains(phrase));
     if asks_for_credentials { ScmFailure::refused(CODE_AUTH_REQUIRED, AUTH_REQUIRED_TEXT) } else { failure }
 }
-fn failure_text(output: &ExecOutput, args: &[&str]) -> String {
+pub(crate) fn failure_text(output: &ExecOutput, args: &[&str]) -> String {
     let stderr = output.stderr_text();
     // runGit (git-runner.ts:149) tells the failure by the whole stderr, not a tail.
     let text = stderr.trim();

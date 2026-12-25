@@ -117,6 +117,8 @@ pub struct CoreWiring {
     /// Starts them again once the drain of the stop request that cut them is cancelled (`SessionDirectory::reopen_new_tasks`).
     pub reopen_new_tasks: Hook,
     pub final_barriers: Hook,
+    /// `TerminalTabs::programs` of the core's terminals.
+    pub terminal_programs: Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>,
     /// The user's `release{pid}` decision on an undecidable prior owner (the verdict gate).
     pub release_decision: Arc<dyn Fn(u32) + Send + Sync>,
     /// The core's stop steps (`ComposedCore::run_stop_steps`, wired in `serving.rs`). Product limit: the stopped core still holds `state/core.sqlite` and
@@ -187,6 +189,10 @@ impl CorePort for RuntimeCore {
 
     fn reopen_new_tasks(&self) {
         (self.wiring.reopen_new_tasks)();
+    }
+
+    fn terminal_programs(&self) -> Option<Vec<String>> {
+        (self.wiring.terminal_programs)()
     }
 
     fn release_decision(&self, pid: u32) {

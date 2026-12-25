@@ -1,6 +1,6 @@
 import { useCallback, useEffect } from 'react';
 import { OPEN_CONNECTION_SETTINGS_EVENT } from '../remote-claim-events';
-import { OPEN_CONNECTORS_EVENT } from '../connector-connect';
+import { OPEN_CONNECTORS_EVENT } from '../connector-events';
 import { OPEN_AUTH_SETTINGS_EVENT } from '../open-auth-settings-event';
 import { OPEN_PROVIDER_SETTINGS_EVENT } from '../open-provider-settings-event';
 import {
@@ -105,7 +105,14 @@ export function useAppSessionCommands(
       ),
     [paneLeavesRef, focusedLeafIdRef, tabs, setTabs, closePaneTab, paneNow]
   );
-  const { renameSession, archiveSession, favoriteSession, moveSessionToProject, deleteSession } = useAppSessionActions({
+  const {
+    renameSession,
+    archiveSession,
+    favoriteSession,
+    moveSessionToProject,
+    deleteSession,
+    deleteArchivedSessions,
+  } = useAppSessionActions({
     sessions,
     setSessions,
     tabs,
@@ -208,6 +215,7 @@ export function useAppSessionCommands(
     favoriteSession,
     moveSessionToProject,
     deleteSession,
+    deleteArchivedSessions,
     openSession,
     prefetchSession,
     openSettings,

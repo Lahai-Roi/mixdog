@@ -133,6 +133,8 @@ pub struct XlsxRunOptions<'a> {
     pub target: &'a Path,
     /// The call's own picture folder (see [`call_picture`]): the sheets' pictures go there.
     pub pictures: &'a Path,
+    /// Where the HTML is written before it is laid out: [`XlsxHtmlArtifacts::source`], or a file beside it that takes its name later.
+    pub source: PathBuf,
     pub timeout: Duration,
     pub cancel: CancellationToken,
 }
@@ -140,7 +142,7 @@ pub struct XlsxRunOptions<'a> {
 impl<'a> XlsxRunOptions<'a> {
     /// The options of a plain workbook: the layout deadline and no cancellation.
     pub fn new(target: &'a Path, pictures: &'a Path) -> Self {
-        Self { target, pictures, timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new() }
+        Self { target, pictures, source: xlsx_html_artifacts(target).source(), timeout: LAYOUT_TIMEOUT, cancel: CancellationToken::new() }
     }
 }
 
@@ -170,10 +172,11 @@ async fn lay_out(
     lanes: &AuthorLanes,
     note: &dyn WriteNote,
     artifacts: &XlsxHtmlArtifacts,
+    source: &Path,
     scratch: &Path,
     pictures: &Path,
 ) -> Result<Laid, String> {
-    let measured = measure_xlsx_page(page, lanes, note, &artifacts.source(), scratch).await?;
+    let measured = measure_xlsx_page(page, lanes, note, source, scratch).await?;
     page.evaluate(&page_function(FILL_RANGE_CHARTS, "fillRangeCharts"), &[]).await?;
     draw_data_charts(page).await?;
     let extents = page.evaluate(&page_function(SECTION_EXTENTS, "sectionExtents"), &[]).await?;
@@ -203,14 +206,14 @@ pub async fn run_xlsx_html_authoring(
     output: &Path,
     options: XlsxRunOptions<'_>,
 ) -> Result<Value, RunError> {
-    let XlsxRunOptions { target, pictures, timeout, cancel } = options;
+    let XlsxRunOptions { target, pictures, source, timeout, cancel } = options;
     let started_at = Instant::now();
     let artifacts = xlsx_html_artifacts(target);
     let lanes = AuthorLanes::new(tokens);
     lanes.clear_output(output).await?;
-    lanes.write_file(&artifacts.source(), html.as_bytes().to_vec()).await?;
+    lanes.write_file(&source, html.as_bytes().to_vec()).await?;
     let scratch = lanes.make_scratch_dir("mixdog-xlsx-captures-").await?;
-    let outcome = run(endpoint, tokens, &lanes, registry, &*note, output, &artifacts, &scratch, pictures, timeout, &cancel).await;
+    let outcome = run(endpoint, tokens, &lanes, registry, &*note, output, &artifacts, &source, &scratch, pictures, timeout, &cancel).await;
     lanes.remove_dir_all(&scratch).await;
     match outcome {
         Err(RunError::Cancelled) => Err(RunError::Cancelled),
@@ -233,6 +236,7 @@ async fn run(
     note: &dyn WriteNote,
     output: &Path,
     artifacts: &XlsxHtmlArtifacts,
+    source: &Path,
     scratch: &Path,
     pictures: &Path,
     timeout: Duration,
@@ -241,7 +245,7 @@ async fn run(
     let browser = HtmlBrowser::launch(endpoint).await?;
     let work = |browser: Arc<HtmlBrowser>| async move {
         let page = browser.new_page().await?;
-        lay_out(&page, lanes, note, artifacts, scratch, pictures).await
+        lay_out(&page, lanes, note, artifacts, source, scratch, pictures).await
     };
     let laid = run_in_browser(browser, cancel, timeout, work).await?;
     Ok(write_workbook(tokens, lanes, registry, note, output, artifacts, laid).await)

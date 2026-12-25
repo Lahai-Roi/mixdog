@@ -466,9 +466,45 @@ fn a_plugin_write_that_acks_after_esc_does_not_reopen_the_list() {
         let panel = host.live().expect("the plugin panel");
         let at = panel.items.iter().position(|item| item.value == value).expect("the row");
         ext.select(&mut host, &panel, at);
+        if method == "removePlugin" {
+            let confirm = host.live().expect("the uninstall confirmation panel");
+            let confirm_at = confirm.items.iter().position(|item| item.value == "uninstall").expect("confirm uninstall row");
+            ext.select(&mut host, &confirm, confirm_at);
+        }
         assert!(host.live().is_none(), "{method}");
     }
     assert_eq!(texts(&host.log["calls"]), ["updatePlugin", "removePlugin"]);
+}
+
+#[test]
+fn plugin_uninstall_asks_for_confirmation_with_cancel_as_default() {
+    let mut host = fake(json!({"pluginsStatus": {"plugins": []}, "removePlugin": {}}));
+    let mut ext = Extensions::new();
+    let plugin = json!({"name": "demo", "sourceType": "git", "root": "/p"});
+    ext.open_plugin_detail(&mut host, &plugin);
+    let panel = host.live().expect("the plugin panel");
+    let at = panel.items.iter().position(|item| item.value == "uninstall").expect("the uninstall row");
+    ext.select(&mut host, &panel, at);
+
+    let confirm = host.live().expect("confirmation panel must open");
+    assert_eq!(confirm.items[0].value, "cancel");
+    assert!(host.log["calls"].is_empty(), "must not remove plugin before confirmation");
+
+    ext.select(&mut host, &confirm, 0);
+    assert!(host.log["calls"].is_empty(), "cancel must not remove plugin");
+    let back = host.live().expect("cancel returns to plugin detail");
+    let at = back.items.iter().position(|item| item.value == "uninstall").expect("the uninstall row");
+    ext.select(&mut host, &back, at);
+    let confirm = host.live().expect("confirmation panel must open again");
+    ext.cancel(&mut host, &confirm);
+    assert!(host.log["calls"].is_empty(), "esc must not remove plugin");
+    let back = host.live().expect("esc returns to plugin detail");
+    let at = back.items.iter().position(|item| item.value == "uninstall").expect("the uninstall row");
+    ext.select(&mut host, &back, at);
+    let confirm = host.live().expect("confirmation panel must open");
+    let yes = confirm.items.iter().position(|item| item.value == "uninstall").expect("confirm row");
+    ext.select(&mut host, &confirm, yes);
+    assert_eq!(texts(&host.log["calls"]), ["removePlugin", "pluginsStatus"]);
 }
 
 #[test]

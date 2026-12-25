@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { Group } from './capability-controls';
 import type { PanelContext } from './capability-data';
 import { HarnessAccordionRow, HarnessMarkdownEditor, HarnessPageShell } from './harness-shared';
+import { PresetReachNotice, ReplacedByPresetBadge, usePresetReach } from './harness-preset-reach';
 import { type HarnessController, useHarnessController } from './harness-state';
 import type { InstructionFile } from './harness-types';
 import { InstructionBadges } from './instruction-editor';
@@ -30,7 +31,15 @@ function roleFileTitle(item: InstructionFile): string {
   }
 }
 
-function RoleInstructionRow({ item, controller }: { item: InstructionFile; controller: HarnessController }) {
+function RoleInstructionRow({
+  item,
+  controller,
+  replaced,
+}: {
+  item: InstructionFile;
+  controller: HarnessController;
+  replaced: boolean;
+}) {
   const title = roleFileTitle(item);
   const disabled = controller.isBlockDisabled('role', item.id);
   const [expanded, setExpanded] = useState(false);
@@ -114,7 +123,12 @@ function RoleInstructionRow({ item, controller }: { item: InstructionFile; contr
   return (
     <HarnessAccordionRow
       title={title}
-      badges={<InstructionBadges file={toBadgeFile(item)} />}
+      badges={
+        <>
+          <InstructionBadges file={toBadgeFile(item)} />
+          {replaced && <ReplacedByPresetBadge />}
+        </>
+      }
       disabled={disabled}
       expanded={expanded}
       onExpandedChange={handleExpandedChange}
@@ -151,6 +165,7 @@ function RoleInstructionRow({ item, controller }: { item: InstructionFile; contr
 
 export function HarnessRolesPanel(context: PanelContext) {
   const controller = useHarnessController(context);
+  const reach = usePresetReach(context);
   const [resetNonce, setResetNonce] = useState(0);
 
   const groups = useMemo(
@@ -183,8 +198,14 @@ export function HarnessRolesPanel(context: PanelContext) {
     >
       {groups.map(({ title, files }) => (
         <Group key={title} title={title}>
+          {files.some((file) => reach.replaces('role', file.id)) && <PresetReachNotice reach={reach} />}
           {files.map((item) => (
-            <RoleInstructionRow key={`role:${item.id}:${resetNonce}`} item={item} controller={controller} />
+            <RoleInstructionRow
+              key={`role:${item.id}:${resetNonce}`}
+              item={item}
+              controller={controller}
+              replaced={reach.replaces('role', item.id)}
+            />
           ))}
         </Group>
       ))}

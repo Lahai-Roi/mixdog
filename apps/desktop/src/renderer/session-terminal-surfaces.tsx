@@ -3,8 +3,18 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { disposeTerminalPane } from './lazy-widgets';
 import { reportRendererFailure } from './RendererRecovery';
-import { SessionTerminalTabs } from './SessionTerminalTabs';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import type { SessionTerminalTabs as SessionTerminalTabsComponent } from './SessionTerminalTabs';
 import { releaseSessionTerminalTabs, sessionTerminalId } from './session-terminal-tabs';
+
+const sessionTerminalTabsModule = deferredModule(() => import('./SessionTerminalTabs'));
+
+function LazySessionTerminalTabs(props: React.ComponentProps<typeof SessionTerminalTabsComponent>) {
+  const mod = useDeferredModule(sessionTerminalTabsModule);
+  if (!mod) return null;
+  const Component = mod.SessionTerminalTabs;
+  return <Component {...props} />;
+}
 import { useSlotRemeasure } from './surface-slot-remeasure';
 import {
   applySurfaceInteractivity,
@@ -95,7 +105,7 @@ const renderDefaultTerminalSurface: SessionTerminalSurfaceRenderer = ({
   expanded,
   onToggleExpanded,
 }) => (
-  <SessionTerminalTabs
+  <LazySessionTerminalTabs
     sessionId={sessionId}
     cwd={cwd}
     active={active}

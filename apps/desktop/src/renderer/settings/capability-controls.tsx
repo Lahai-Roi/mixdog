@@ -122,6 +122,16 @@ export function CheckRow({
   );
 }
 
+/** The saves the switch whose `onChange` runs now has started. */
+let startedSaves: Promise<unknown>[] | undefined;
+
+/** Ties a save to the switch whose `onChange` starts it: once the save settles, the switch shows the stored value again.
+ *  A save that settles before its stored value is read again resolves after that read. */
+export function trackSwitchSave<T>(save: Promise<T>): Promise<T> {
+  startedSaves?.push(save);
+  return save;
+}
+
 export function CompactSwitch({
   label,
   checked,
@@ -141,6 +151,25 @@ export function CompactSwitch({
   useEffect(() => {
     setOverride((current) => (!optimistic || current === null || current === checked ? null : current));
   }, [checked, optimistic]);
+  const latestChange = useRef(0);
+  const change = (next: boolean) => {
+    const saves: Promise<unknown>[] = [];
+    startedSaves = saves;
+    try {
+      onChange(next);
+    } finally {
+      startedSaves = undefined;
+    }
+    if (!saves.length) {
+      if (!disabled && optimistic) setOverride(null);
+      return;
+    }
+    const mine = ++latestChange.current;
+    if (optimistic) setOverride(next);
+    void Promise.allSettled(saves).then(() => {
+      if (mine === latestChange.current) setOverride(null);
+    });
+  };
   const value = optimistic ? (override ?? checked) : checked;
   const blocked = disabled === true && (!optimistic || override === null);
   return (
@@ -154,9 +183,7 @@ export function CompactSwitch({
         disabled={blocked}
         onChange={(event) => {
           if (blocked) return;
-          const next = event.currentTarget.checked;
-          if (optimistic) setOverride(next);
-          onChange(next);
+          change(event.currentTarget.checked);
         }}
       />
       <span aria-hidden="true" />

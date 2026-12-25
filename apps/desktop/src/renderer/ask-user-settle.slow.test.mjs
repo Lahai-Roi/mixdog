@@ -23,6 +23,7 @@ const HARNESS = `
   import { resetTurnPreviews, runningTurnKeyOf } from './turn-preview-model';
   import { trailingTurnRuns, useConversationLinkSurfaces } from './use-conversation-link-surfaces';
   import { useConversationRowRenderer } from './use-conversation-row-renderer';
+  import { preloadRequestCards } from './approval-state';
   import { useConversationApprovals } from './use-conversation-approvals';
   import { useTranscriptRows } from './use-conversation-rows';
   import { useTranscriptFollow } from './use-transcript-follow';
@@ -125,6 +126,8 @@ const HARNESS = `
     for (const listener of listeners) listener();
   };
 
+  // The running turn that asks already has its cards.
+  window.cardsLoaded = preloadRequestCards();
   window.fixture = {
     async mount(next) {
       setToolActivityExpansion('collapsed');
@@ -185,7 +188,8 @@ async function buildAssets() {
               loader: 'js',
             }));
             builder.onResolve({ filter: /.*/ }, (args) =>
-              args.kind === 'dynamic-import' && !/^\.\/(markdown-ast|MarkdownBody)$/.test(args.path)
+              args.kind === 'dynamic-import' &&
+              !/^\.\/(markdown-ast|MarkdownBody|QuestionCard|ApprovalCard)$/.test(args.path)
                 ? { path: args.path, external: true }
                 : null
             );
@@ -238,6 +242,7 @@ async function openPage(t) {
     content: `#root { position: fixed; left: 0; top: 0; width: ${VIEWPORT.width}px; height: ${VIEWPORT.height}px; display: flex; container-type: size; }`,
   });
   await page.addScriptTag({ content: assets.script });
+  await page.evaluate(() => window.cardsLoaded.then(() => undefined));
   return { page, errors };
 }
 test.after(async () => {
@@ -350,14 +355,15 @@ function settling(questions, { last, result, order = 'state first' }) {
   ];
 }
 
-/** Opens the transcript on the waiting card and answers every question before the last one (not watched). */
+/** Opens the transcript on the waiting card and answers every question before the last one (not watched), each once the
+ *  question before it has settled (SETTLE_MS, approval-prompt.tsx). */
 async function openAsking(t, questions, picks = []) {
   const { page, errors } = await openPage(t);
   const mounted = await page.evaluate((s) => window.fixture.mount(s), asking(questions));
   assert.equal(mounted.following, true, 'the view follows its end');
   await page.evaluate(
     (s) => window.fixture.run(s, []),
-    picks.map((pick) => ({ pick }))
+    picks.map((pick) => ({ pick, frames: 30 }))
   );
   return { page, errors };
 }

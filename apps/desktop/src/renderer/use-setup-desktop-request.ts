@@ -29,15 +29,6 @@ import {
   storedFontFamily,
   UI_SCALE_RANGE,
 } from './appearance/font-settings';
-import { getActiveUserThemeId, listColorThemes, setActiveUserTheme } from './appearance/user-theme';
-import { BUILTIN_THEME_ID } from './appearance/theme-presets';
-import {
-  getSkinMainTransparency,
-  getSkinOuterTransparency,
-  setSkinMainTransparency,
-  setSkinOuterTransparency,
-  setSkinTransparency,
-} from './desktop-skin';
 import {
   setToolActivityExpansion,
   storedToolActivityExpansion,
@@ -71,6 +62,11 @@ const APPLIES_TO: Readonly<Record<string, string>> = {
 };
 
 async function readDesktopAppearance(api: DesktopApi) {
+  const [skinMod, userThemeMod, presetsMod] = await Promise.all([
+    import('./desktop-skin'),
+    import('./appearance/user-theme'),
+    import('./appearance/theme-presets'),
+  ]);
   return {
     markdownDefaultView: (await api.readMarkdownDefaultView?.()) ?? null,
     linkPreview: getLinkPreview(),
@@ -90,12 +86,12 @@ async function readDesktopAppearance(api: DesktopApi) {
     uiScale: getFontSettings().uiScale,
     codeSize: getFontSettings().codeSize,
     codeLigatures: getFontSettings().ligatures,
-    skinOuterTransparency: getSkinOuterTransparency(),
-    skinMainTransparency: getSkinMainTransparency(),
-    colorTheme: getActiveUserThemeId() ?? BUILTIN_THEME_ID,
+    skinOuterTransparency: skinMod.getSkinOuterTransparency(),
+    skinMainTransparency: skinMod.getSkinMainTransparency(),
+    colorTheme: userThemeMod.getActiveUserThemeId() ?? presetsMod.BUILTIN_THEME_ID,
     colorThemes: [
-      { value: BUILTIN_THEME_ID, label: 'Built-in' },
-      ...listColorThemes().map((entry) => ({ value: entry.id, label: entry.name, preset: entry.preset })),
+      { value: presetsMod.BUILTIN_THEME_ID, label: 'Built-in' },
+      ...userThemeMod.listColorThemes().map((entry) => ({ value: entry.id, label: entry.name, preset: entry.preset })),
     ],
     nextMessageSuggestion: getNextMessageSuggestion(),
     startScreen: getStartupView(),
@@ -252,20 +248,33 @@ export function desktopSetupPreferences(
           throw new Error('Side-panel position was not persisted');
       }
       // skinTransparency sets both sliders; a per-slider field then overrides its own.
-      if (input.skinTransparency !== undefined) setSkinTransparency(input.skinTransparency as number);
-      if (input.skinOuterTransparency !== undefined) setSkinOuterTransparency(input.skinOuterTransparency as number);
-      if (input.skinMainTransparency !== undefined) setSkinMainTransparency(input.skinMainTransparency as number);
-      const outer = input.skinOuterTransparency ?? input.skinTransparency;
-      const main = input.skinMainTransparency ?? input.skinTransparency;
       if (
-        (outer !== undefined && getSkinOuterTransparency() !== outer) ||
-        (main !== undefined && getSkinMainTransparency() !== main)
-      )
-        throw new Error('Skin transparency was not persisted');
+        input.skinTransparency !== undefined ||
+        input.skinOuterTransparency !== undefined ||
+        input.skinMainTransparency !== undefined
+      ) {
+        const skinMod = await import('./desktop-skin');
+        if (input.skinTransparency !== undefined) skinMod.setSkinTransparency(input.skinTransparency as number);
+        if (input.skinOuterTransparency !== undefined)
+          skinMod.setSkinOuterTransparency(input.skinOuterTransparency as number);
+        if (input.skinMainTransparency !== undefined)
+          skinMod.setSkinMainTransparency(input.skinMainTransparency as number);
+        const outer = input.skinOuterTransparency ?? input.skinTransparency;
+        const main = input.skinMainTransparency ?? input.skinTransparency;
+        if (
+          (outer !== undefined && skinMod.getSkinOuterTransparency() !== outer) ||
+          (main !== undefined && skinMod.getSkinMainTransparency() !== main)
+        )
+          throw new Error('Skin transparency was not persisted');
+      }
       if (input.colorTheme !== undefined) {
-        const id = input.colorTheme === BUILTIN_THEME_ID ? null : String(input.colorTheme);
-        setActiveUserTheme(id);
-        if (getActiveUserThemeId() !== id) throw new Error('Color theme was not persisted');
+        const [userThemeMod, presetsMod] = await Promise.all([
+          import('./appearance/user-theme'),
+          import('./appearance/theme-presets'),
+        ]);
+        const id = input.colorTheme === presetsMod.BUILTIN_THEME_ID ? null : String(input.colorTheme);
+        userThemeMod.setActiveUserTheme(id);
+        if (userThemeMod.getActiveUserThemeId() !== id) throw new Error('Color theme was not persisted');
       }
       if (
         input.displayLanguage !== undefined &&
@@ -329,6 +338,49 @@ export function desktopSetupPreferences(
 
 type SetupUiRequest = { id: string; at: number } | null | undefined;
 
+export async function runSetupDesktopRequest(
+  requestId: string,
+  ownerId: string,
+  sessionId: string | undefined,
+  api: DesktopApi
+): Promise<void> {
+  if (!api.getRemoteAccessInfo) return;
+  const claimed = await api.invokeCapability<{ args: Record<string, unknown> } | null>({
+    capability: 'claimSetupRequest',
+    args: [requestId, ownerId],
+    sessionId,
+  });
+  if (!claimed.value) return;
+  const assertActive = async () => {
+    const active = await api.invokeCapability<boolean>({
+      capability: 'isSetupRequestActive',
+      args: [requestId, ownerId],
+      sessionId,
+    });
+    if (!active.value) throw new Error('Setup request was cancelled or expired; no further changes will be made.');
+  };
+  let receipt: { result?: unknown; error?: string };
+  try {
+    const result = await executeSetupDesktopAction(
+      claimed.value.args,
+      api,
+      desktopSetupPreferences(api, assertActive),
+      sessionId,
+      assertActive
+    );
+    window.dispatchEvent(new Event('mixdog:built-in-features-changed'));
+    window.dispatchEvent(new Event('mixdog:voice-runtime-changed'));
+    receipt = { result };
+  } catch (error) {
+    receipt = { error: error instanceof Error ? error.message : String(error) };
+  }
+  await api.invokeCapability({
+    capability: 'completeSetupRequest',
+    args: [requestId, ownerId, receipt],
+    sessionId,
+  });
+}
+
 export function useSetupDesktopRequest(
   request: SetupUiRequest,
   sessionId: string | null | undefined,
@@ -344,42 +396,9 @@ export function useSetupDesktopRequest(
     if (!api.getRemoteAccessInfo) return;
     owner.current ||= crypto.randomUUID();
     const ownerId = owner.current;
-    void (async () => {
-      const claimed = await api.invokeCapability<{ args: Record<string, unknown> } | null>({
-        capability: 'claimSetupRequest',
-        args: [requestId, ownerId],
-        sessionId,
-      });
-      if (!claimed.value) return;
-      const assertActive = async () => {
-        const active = await api.invokeCapability<boolean>({
-          capability: 'isSetupRequestActive',
-          args: [requestId, ownerId],
-          sessionId,
-        });
-        if (!active.value) throw new Error('Setup request was cancelled or expired; no further changes will be made.');
-      };
-      let receipt: { result?: unknown; error?: string };
-      try {
-        const result = await executeSetupDesktopAction(
-          claimed.value.args,
-          api,
-          desktopSetupPreferences(api, assertActive),
-          sessionId,
-          assertActive
-        );
-        window.dispatchEvent(new Event('mixdog:built-in-features-changed'));
-        window.dispatchEvent(new Event('mixdog:voice-runtime-changed'));
-        receipt = { result };
-      } catch (error) {
-        receipt = { error: error instanceof Error ? error.message : String(error) };
-      }
-      await api.invokeCapability({
-        capability: 'completeSetupRequest',
-        args: [requestId, ownerId, receipt],
-        sessionId,
-      });
-    })().catch((error) => console.error('Desktop setup receipt failed', error));
+    void runSetupDesktopRequest(requestId, ownerId, sessionId, api).catch((error) =>
+      console.error('Desktop setup receipt failed', error)
+    );
   };
   const handle = useRef<(request: SetupUiRequest, sessionId: string | null | undefined) => void>(() => {});
   handle.current = (request, sessionId) => {

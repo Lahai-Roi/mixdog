@@ -10,22 +10,15 @@ import {
   type RelayE2EEChallenge,
   type RelayE2EEPairingMaterial,
 } from '../../desktop/src/shared/remote-e2ee.ts';
-import {
-  createRemoteTransportPeer,
-  remoteTransportOptIn,
-  CarrierDeparture,
-  type RemoteTransportPeer,
-} from '../../desktop/src/renderer/remote-transport-peer.ts';
-import {
-  createRemoteTransportMediaClient,
-  type RemoteTransportMediaClient,
-} from '../../desktop/src/renderer/remote-transport-media-client.ts';
+import { CarrierDeparture, remoteTransportOptIn } from '../../desktop/src/renderer/remote-transport-carrier.ts';
+import type { RemoteTransportPeer } from '../../desktop/src/renderer/remote-transport-peer.ts';
+import type { RemoteTransportMediaClient } from '../../desktop/src/renderer/remote-transport-media-client.ts';
 import { SILENT_CALL_PROBE_MS } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
+import { FRAME_NOT_SENT_MESSAGE } from '../../desktop/src/shared/remote-frame-errors.ts';
 import {
-  FRAME_NOT_SENT_MESSAGE,
   REMOTE_TRANSPORT_CHUNK_BYTES,
   remoteTransportWithBase64,
-} from '../../desktop/src/shared/remote-transport.ts';
+} from '../../desktop/src/shared/remote-transport-base64.ts';
 import {
   CLOSE_DESKTOP_OFFLINE,
   DEVICE_KEY_REQUIRED_CLOSE,
@@ -59,7 +52,7 @@ export interface ConnectorState {
 /** Challenges a joining socket may answer again after its first one: each is one desktop leg replaced mid-handshake. */
 const MAX_HANDSHAKE_RESTARTS = 2;
 /** Socket opening and waiting for the E2EE handshake must finish within these; an offline-parked socket waits on the relay's hold. */
-const OPEN_DEADLINE_MS = 12_000;
+export const OPEN_DEADLINE_MS = 12_000;
 const HANDSHAKE_DEADLINE_MS = 10_000;
 const CLOSE_PROTOCOL_ERROR = 1002;
 const CLOSE_HANDSHAKE_TIMEOUT = 4408;
@@ -117,6 +110,13 @@ const WAKE_PROBE_MS = 2_500;
 export const WAKE_TRAFFIC_PROOF_MS = 1_000;
 const PING = '{"ping":1}';
 const textEncoder = new TextEncoder();
+const loadTransport = async () => {
+  const [{ createRemoteTransportPeer }, { createRemoteTransportMediaClient }] = await Promise.all([
+    import('../../desktop/src/renderer/remote-transport-peer.ts'),
+    import('../../desktop/src/renderer/remote-transport-media-client.ts'),
+  ]);
+  return { createRemoteTransportPeer, createRemoteTransportMediaClient };
+};
 const monotonicNow = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 const timers = {
@@ -893,7 +893,9 @@ export class RelaySession {
     this.offerSeen = challenge.transportWebrtc === 1 && challenge.binaryFrames === 1;
     this.arm(HANDSHAKE_DEADLINE_MS);
     const webrtc = this.deps.webrtc;
-    const optIn = webrtc !== undefined && remoteTransportOptIn(challenge, true);
+    // Loaded before the hello offers the transport: without its code the session is offered the relay alone.
+    const transport =
+      webrtc !== undefined && remoteTransportOptIn(challenge, true) ? await loadTransport().catch(() => null) : null;
     // Device keys are on only for a phone given them (`RelayConnectorDeps.deviceKey`); off, the hello is 1.5.5's.
     const keys = deviceKeysOn(this.deps);
     // Stored before it is presented: the PC binds the first key a hello of this pairing signs with, and takes no other after.
@@ -915,7 +917,7 @@ export class RelaySession {
       return;
     }
     const handshake = await createRelayE2EEClientHandshake(this.pairing, challenge, {
-      ...(optIn ? { transportWebrtc: true, resume: true } : {}),
+      ...(transport ? { transportWebrtc: true, resume: true } : {}),
       ...(deviceKey ? { deviceKey } : {}),
     });
     // A newer challenge arrived while this one was being answered.
@@ -925,14 +927,16 @@ export class RelaySession {
     const channel = handshake.channel;
     this.channel = channel;
     this.mediaSid = challenge.challenge;
-    if (channel.transportEnabled && webrtc) this.startPeer(channel, challenge.challenge, webrtc);
+    if (channel.transportEnabled && webrtc && transport)
+      this.startPeer(channel, challenge.challenge, webrtc, transport);
     this.ws.send(JSON.stringify(handshake.hello));
   }
 
   private startPeer(
     channel: RelayE2EEChannel,
     sessionId: string,
-    webrtc: NonNullable<RelayConnectorDeps['webrtc']>
+    webrtc: NonNullable<RelayConnectorDeps['webrtc']>,
+    { createRemoteTransportPeer, createRemoteTransportMediaClient }: Awaited<ReturnType<typeof loadTransport>>
   ): void {
     const hold = webrtc.holdSignals?.();
     const created = createRemoteTransportPeer({

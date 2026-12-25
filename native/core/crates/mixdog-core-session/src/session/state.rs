@@ -257,6 +257,10 @@ pub(crate) struct SessionState {
     pub queue: Vec<Queued>,
     pub window: VecDeque<WindowItem>,
     pub has_older: bool,
+    /// The log is damaged, or its state lost a body it needs: it takes no write, and what lies beside it stays for its repair.
+    pub damaged: bool,
+    /// The damage the user's next message has repaired; `None` when there is none, or none a repair helps.
+    pub damage: Option<mixdog_store::log::Damage>,
     /// The newest acked user row that shows no row (a kickoff): its iid and ordinal, so its turn's own rewind finds it.
     pub hidden_prompt: Option<(String, u64)>,
     pub live: Vec<LiveItem>,

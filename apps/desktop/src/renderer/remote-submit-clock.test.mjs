@@ -25,6 +25,7 @@ Object.assign(window, {
 const { connect, sessionReducer, sessionStateOf } = await import('../../../../packages/protocol-client/src/index.ts');
 const { MockNetwork } = await import('../../../../packages/protocol-client/src/mock.ts');
 const { phoneChatAdapter } = await import('./remote-protocol-chat.ts');
+const { adapter: scmAdapter } = await import('./remote-protocol-scm.ts');
 const { createProtocolRouter } = await import('./remote-shim-protocol.ts');
 const { liveClock } = await import('./remote-shim-call-watch.ts');
 const { createRemoteApi } = await import('./remote-shim-api.ts');
@@ -33,11 +34,13 @@ const { remoteConnectionInterruptedError } = await import('./remote-connection-s
 const { useComposerSubmission } = await import('./use-composer-submission.ts');
 const { forgetComposerScope, takeRejectedComposerSubmissionRecoveries } = await import('./composer-draft.ts');
 const { pastedTextFields } = await import('./composer-support.tsx');
+const { roomSessionId } = await import('../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs');
 
 const protocolOptions = JSON.parse(
   readFileSync(new URL('../../../../packages/protocol-client/conformance/options.json', import.meta.url), 'utf8')
 );
 const TIMED_OUT = 'New task acknowledgement timed out. Your message is retained for retry.';
+const REPOSITORY = protocolOptions.initializeResult.platformFamily === 'windows' ? 'C:\\repo' : '/repo';
 const INTERRUPTED = 'The connection was interrupted. Your message has been kept for retry.';
 
 const settle = async () => {
@@ -211,7 +214,7 @@ async function phoneRig(t, { synced } = {}) {
   const ctx = createRemoteShimContext();
   const ready = Promise.resolve();
   const viewSynced = synced ?? (() => ready);
-  const router = createProtocolRouter([phoneChatAdapter()], {
+  const router = createProtocolRouter([phoneChatAdapter(), scmAdapter], {
     host: { ctx, client: () => current().client, declareLane() {} },
     started: () => ready,
     synced: viewSynced,
@@ -568,7 +571,7 @@ test('a send queued behind a busy write lane whose budget runs out meanwhile is 
   await advance(t, 125_000);
   await finish(t, composer);
   assert.deepEqual(composer.errors, [TIMED_OUT]);
-  assert.ok(phone.attempts('submitToSession') > 1, 'its retries queued behind the rename too');
+  assert.equal(phone.attempts('submitToSession'), 1, 'it kept its one place behind the rename');
   lane.release();
   await advance(t, 5_000);
   assert.equal(phone.core.of('turn/start').length, 0, 'the PC never received it');
@@ -777,6 +780,110 @@ test('a Stop of a steer whose lost reply was settled on return puts the prompt b
   assert.equal(phone.core.of('turn/start').length, 1);
 });
 
+/** How a call the page made ended, once it has: `answered` with its value, or `failed` with its error. */
+const outcome = (call) => {
+  const seen = { ended: 'still out' };
+  call.then(
+    (value) => Object.assign(seen, { ended: 'answered', value }),
+    (error) => Object.assign(seen, { ended: 'failed', error })
+  );
+  return seen;
+};
+
+test('a push that takes minutes is answered when it ends, and conversations are stopped and sent to meanwhile', async (t) => {
+  const phone = await phoneRig(t);
+  let answerPush;
+  phone.core.script = (request, { answer }) => {
+    if (request.method !== 'git/push') return false;
+    answerPush = () => answer({});
+    return true;
+  };
+  const push = outcome(phone.api.gitPush(REPOSITORY));
+  await until('the push is out', () => answerPush !== undefined);
+  await advance(t, 300_000);
+  assert.equal(push.ended, 'still out', 'it is not reported as failed while it runs');
+  const stop = outcome(phone.api.abortSession('s1'));
+  const message = outcome(phone.api.submitToSession('s1', 'meanwhile', { id: 'meanwhile-1' }));
+  await settle();
+  assert.deepEqual([stop.ended, message.ended], ['answered', 'answered']);
+  answerPush();
+  await settle();
+  assert.equal(push.ended, 'answered');
+  assert.equal(phone.core.of('git/push').length, 1);
+});
+
+test('a change waiting for its turn is no failed one: it runs once, when its turn comes', async (t) => {
+  const phone = await phoneRig(t);
+  const lane = await holdWriteLane(phone);
+  const waiting = outcome(phone.api.renameSession('s2', 'in turn'));
+  await advance(t, 60_000);
+  assert.equal(waiting.ended, 'still out');
+  lane.release();
+  phone.core.script = () => false;
+  await settle();
+  assert.equal(waiting.ended, 'answered');
+  assert.deepEqual(
+    phone.core.of('thread/name/set').map((request) => request.params.threadId),
+    ['s0', 's2']
+  );
+});
+
+test('a call that timed out before it could leave the phone never leaves it', async (t) => {
+  const phone = await phoneRig(t);
+  phone.core.lose();
+  await until('the link is down', () => phone.pcs[0].client.status.state === 'reconnecting');
+  const calls = [outcome(phone.api.abortSession('s1')), outcome(phone.api.renameSession('s1', 'too late'))];
+  // The rename's time starts when the Stop before it has ended.
+  await advance(t, 60_000);
+  assert.deepEqual(
+    calls.map((call) => call.ended),
+    ['failed', 'failed']
+  );
+  phone.core.reconnect();
+  await advance(t, 5_000);
+  assert.deepEqual([...phone.core.of('turn/interrupt'), ...phone.core.of('thread/name/set')], []);
+});
+
+test('a room message whose attempt timed out while the link was down no longer holds the calls behind it', async (t) => {
+  const phone = await phoneRig(t);
+  phone.core.lose();
+  await until('the link is down', () => phone.pcs[0].client.status.state === 'reconnecting');
+  const message = outcome(phone.api.submitToSession(roomSessionId('abcdef12'), 'to the room', { id: 'room-1' }));
+  await settle();
+  const rename = outcome(phone.api.renameSession('s1', 'behind it'));
+  await advance(t, 60_000);
+  assert.equal(message.ended, 'still out', 'the send is tried again within its budget');
+  assert.equal(rename.ended, 'failed', 'the rename had its turn, and its own deadline');
+  await advance(t, 70_000);
+  assert.equal(message.ended, 'failed');
+  phone.core.reconnect();
+  await advance(t, 5_000);
+  assert.deepEqual([...phone.core.of('room/send'), ...phone.core.of('thread/name/set')], []);
+});
+
+test('a fork whose link drops while it runs is the same fork once the link is back, however long that takes', async (t) => {
+  const phone = await phoneRig(t);
+  let running = true;
+  phone.core.script = (request, { conn, answer }) => {
+    if (request.method === 'thread/fork') {
+      if (running) phone.core.lose(conn);
+      else answer({ thread: row('heir') });
+      return true;
+    }
+    if (request.method !== 'op/status') return false;
+    answer({ ops: request.params.opIds.map((opId) => ({ opId, state: 'inProgress' })) });
+    running = false;
+    return true;
+  };
+  const fork = outcome(phone.api.inheritSession('s1', null, { compact: true }));
+  await until('the fork is out', () => phone.core.of('thread/fork').length === 1);
+  await advance(t, 200_000);
+  assert.equal(fork.ended, 'still out');
+  phone.core.reconnect();
+  await until('the fork is answered', () => fork.ended !== 'still out');
+  assert.equal(fork.value?.sessionId, 'heir', String(fork.error));
+  assert.equal(new Set(phone.core.of('thread/fork').map((request) => request.params.opId)).size, 1);
+});
 /** Timers and a clock the test moves by hand. */
 function handClock() {
   const hand = { at: 0, queued: new Map(), handles: 0 };

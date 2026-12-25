@@ -135,13 +135,20 @@ impl Host {
         return match background.pointer(target, point.x, point.y, kind, modifiers) {
             Ok(message_target) => {
                 self.report_pointer(point.x, point.y, kind == "press", if kind == "press" { "press" } else { "release" });
+                let mut held = false;
                 if matches!(kind, "press" | "release") {
-                    if let Err(error) = self.record_held_pointer(background, target, (point.x, point.y), kind == "press", hold) {
-                        return self.background_failure(action, &error, id, false);
-                    }
+                    held = match self.record_held_pointer(background, target, (point.x, point.y), kind == "press", hold) {
+                        Ok(held) => held,
+                        Err(error) => return self.background_failure(action, &error, id, false),
+                    };
                 }
                 let message = format!("{action} delivered as a native pointer event");
-                Ok(self.complete_native_action(action, &message_target, id, before, element, &message))
+                let mut result = self.complete_native_action(action, &message_target, id, before, element, &message);
+                // An up that let go of nothing leaves a button held in another window down, which only this process can release.
+                if kind == "release" && held {
+                    result.insert("button_released".into(), json!(true));
+                }
+                Ok(result)
             }
             Err(error) => {
                 // Only a press that did not land still owns its hold; the
@@ -154,19 +161,18 @@ impl Host {
 
     /// Record-HeldPointer (input-pointer.ps1:149-165): a press records the
     /// button and the hold that keeps its window inactive; a release ends them.
-    /// The hold of an earlier press on the same window ends either way.
-    fn record_held_pointer(&self, background: &dyn Background, target: Wid, point: (i32, i32), pressed: bool, hold: Wid) -> Result<(), String> {
+    /// The hold of an earlier press on the same window ends either way. Whether the window had a button held.
+    fn record_held_pointer(&self, background: &dyn Background, target: Wid, point: (i32, i32), pressed: bool, hold: Wid) -> Result<bool, String> {
         let id = window_id(target);
-        let previous = self.session(|session| {
+        let (held, previous) = self.session(|session| {
             if pressed {
-                session.held_pointer.insert(id.clone(), point);
-                session.held_pointer_roots.insert(id, hold)
+                (session.held_pointer.insert(id.clone(), point), session.held_pointer_roots.insert(id, hold))
             } else {
-                session.held_pointer.remove(&id);
-                session.held_pointer_roots.remove(&id)
+                (session.held_pointer.remove(&id), session.held_pointer_roots.remove(&id))
             }
         });
-        previous.map_or(Ok(()), |root| background.release_hold(root))
+        previous.map_or(Ok(()), |root| background.release_hold(root))?;
+        Ok(held.is_some())
     }
 
     pub(in crate::host) fn do_drag(&self, req: &Req) -> Res<Obj> {

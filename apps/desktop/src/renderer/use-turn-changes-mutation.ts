@@ -51,7 +51,7 @@ export function useTurnChangesMutation({
         // The worktree moved: every Git surface (Source Control, the Changes chip) re-reads.
         window.dispatchEvent(new Event('mixdog:git-changed'));
         publishReviewInvalidation(sessionId);
-        const summary = turnUndoSummary(next, capability === REAPPLY_TURN_CHANGES_CAPABILITY, success);
+        const summary = turnUndoSummary(next, capability === REAPPLY_TURN_CHANGES_CAPABILITY, success, file === null);
         if (mounted.current) setResult(summary);
         else showTurnUndoToast(summary);
       })

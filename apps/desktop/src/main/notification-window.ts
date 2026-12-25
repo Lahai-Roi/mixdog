@@ -102,13 +102,21 @@ export function createPrimaryWindowActivation(
 /** A native notification only fires 'click' while its object is alive: the
  *  platform toast holds no strong reference to it, so one the caller drops is
  *  garbage collected and a later click does nothing. Keep it until it is
- *  clicked, closed or failed. */
-export function retainNotification(live: Set<unknown>, notification: Pick<Notification, 'on'>): void {
+ *  clicked, closed or failed; Windows also reports 'close' when only the
+ *  banner timed out, and that toast stays clickable in the notification center. */
+export function retainNotification(
+  live: Set<unknown>,
+  notification: Pick<Notification, 'on'>,
+  onRelease?: () => void
+): void {
   live.add(notification);
   const release = () => {
     live.delete(notification);
+    onRelease?.();
   };
   notification.on('click', release);
-  notification.on('close', release);
+  notification.on('close', (details) => {
+    if (details?.reason !== 'timedOut') release();
+  });
   notification.on('failed', release);
 }

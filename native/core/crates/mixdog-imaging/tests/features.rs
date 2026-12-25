@@ -2070,7 +2070,7 @@ fn a_png_exif_block_is_read_where_it_lies_whatever_its_size() {
     let bytes = png_with(&png(&solid(16, 8, [128, 128, 128])), &png_chunk(b"eXIf", &exif));
     drop(exif);
     let (verdict, grown) = peak_during(|| import(&bytes));
-    assert_eq!(verdict.map(|verdict| (verdict.width, verdict.height)).ok(), Some((16, 8)));
+    assert_eq!(verdict.map(|verdict| (verdict.width, verdict.height)).ok(), Some((8, 16)));
     assert!(grown < 1 << 20, "import: {grown} bytes allocated");
     let (thumbnail, grown) = peak_during(|| mixdog_imaging::encode_attachment_thumbnail(&bytes, 320, 82));
     let thumbnail = thumbnail.unwrap_or_else(|error| panic!("{}", error.sentence()));
@@ -2085,7 +2085,7 @@ fn an_import_with_almost_no_budget_left_is_refused_before_a_png_reader_opens() {
     use mixdog_imaging::validate::{Reject, validate_held};
     // A picture behind an EXIF block of 60 KiB, imported with every budget from 8 KiB to 1 MiB left: whatever is left, no more is
     // allocated, and the picture is imported once its reader, its rows and its pixels fit.
-    let mut exif = exif_orientation(6);
+    let mut exif = exif_orientation(1);
     exif.resize(60 << 10, 0);
     let bytes = png_with(&png(&solid(16, 8, [1, 2, 3])), &png_chunk(b"eXIf", &exif));
     let mut imported = None;
@@ -2303,4 +2303,41 @@ fn a_thumbnail_is_turned_upright_by_its_orientation_within_the_budget() {
     let (thumbnail, grown) = peak_during(|| mixdog_imaging::encode_attachment_thumbnail(&photograph, 320, 82));
     assert_eq!(thumbnail.map(|thumbnail| (thumbnail.width, thumbnail.height)).ok(), Some((240, 320)));
     assert!(grown as u64 <= WORKER_BYTES, "{grown} bytes held");
+}
+
+/// Stored on its side: the left half red, the right half blue, orientation 6 turning the red to the top.
+fn phone_photograph(width: u32, height: u32) -> Vec<u8> {
+    jpeg_with_orientation(&rgb(width, height, |x, _| if x < width / 2 { [220, 20, 20] } else { [20, 20, 220] }), 6)
+}
+
+fn assert_upright(name: &str, bytes: &[u8]) {
+    let decoded = decode(bytes, DECODE_PIXEL_LIMIT).unwrap();
+    assert_eq!(decoded.orientation, 1, "{name}: turned once, with nothing left that would turn it again");
+    assert!(decoded.height > decoded.width, "{name}: {}x{}", decoded.width, decoded.height);
+    let rgba = decoded.raster.to_rgba();
+    let (top, bottom) = (pixel(&rgba, decoded.width, decoded.width / 2, 4), pixel(&rgba, decoded.width, decoded.width / 2, decoded.height - 5));
+    assert!(top[0] > 150 && top[2] < 100 && bottom[2] > 150 && bottom[0] < 100, "{name}: top {top:?}, bottom {bottom:?}");
+}
+
+#[test]
+fn a_phone_photograph_is_shown_to_a_model_upright_on_every_path() {
+    // One inside every limit and one beyond the display box.
+    for (width, height) in [(640, 480), (3000, 2000)] {
+        let photograph = phone_photograph(width, height);
+        let resized = resize_image_buffer(&photograph, "jpg", ResizeOptions::default()).unwrap().unwrap();
+        assert_upright("resize", &resized.data);
+        assert_eq!((resized.dimensions.original_width, resized.dimensions.original_height), (height, width));
+        let small = resize_image_buffer(&photograph, "jpg", ResizeOptions { max_tokens: 1, ..ResizeOptions::default() }).unwrap().unwrap();
+        assert_upright("token fallback", &small.data);
+        assert_upright("tool image", &mixdog_imaging::tool_image::fit_tool_image(&photograph, "jpg", 1 << 20).unwrap().data);
+        assert_upright("tool jpeg", &mixdog_imaging::fit_tool_image_jpeg(&photograph, |_| true).unwrap().data);
+        assert_upright("one re-encode", &mixdog_imaging::encode_tool_image_jpeg(&photograph, 400, 400, false, 85).unwrap().data);
+        assert_eq!(probe(&photograph).unwrap(), (height, width));
+        let verdict = import(&photograph).unwrap();
+        assert_eq!((verdict.width, verdict.height, verdict.turned), (height, width, true));
+        let (_, rendition) = verdict.rendition.expect("an upright rendition");
+        assert_upright("import", &rendition);
+        let again = import(&rendition).unwrap();
+        assert!(again.rendition.is_none() && !again.turned, "an upright picture is sent as it is");
+    }
 }

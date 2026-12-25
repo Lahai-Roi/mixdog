@@ -210,8 +210,15 @@ async function mountCard(sessionId) {
   const buttons = () => [...host.querySelectorAll('.approval-prompt .approval-buttons .approval-button')];
   return { show, buttons, host, done: () => act(async () => root.unmount()) };
 }
+// A card takes no click for 400 ms after it appears or after any decision, timed by Date.now(): each click waits it out.
+let clockSkew = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockSkew;
 const click = (node) =>
-  act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail: 1 })));
+  act(async () => {
+    clockSkew += 450;
+    node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, detail: 1 }));
+  });
 
 test("after a refusal the core did not confirm, the card shows the client's current truth: gone when no longer held", async () => {
   answer = async () => false;

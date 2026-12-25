@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use mixdog_fsio::{ReadProof, WriteProof};
 use mixdog_js::{js_trim, value_to_string};
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_pdf::author::draw::{page_size, parse_color};
 use mixdog_pdf::embed::{EmbedError, Font, FontEnv, FontRequest, StandardFontName, SuffixRng, embed_bold_font, embed_document_font};
 use mixdog_pdf::write::{DocumentProperties, PdfDocument, SaveOptions, WriteError, flate_stream};
@@ -404,7 +405,7 @@ pub fn create_pdf<P: WriteProof>(proof: &P, env: &FontEnv, svg_fonts: &SvgFonts,
     let checked = fields::lint_form(&flow, &mut form)?;
     fields::draw_form_fields(&mut flow, &form)?;
     let bytes = save_document(&mut flow.document, &flow.pages, &[&*flow.font, &*flow.bold])?;
-    mixdog_fsio::write(proof, path, bytes).map_err(file_error)?;
+    replace_file(proof, Path::new(path), &bytes).map_err(file_error)?;
     let mut result = Map::new();
     result.insert("ok".into(), Value::Bool(true));
     result.insert("path".into(), Value::String(path.to_owned()));

@@ -2,6 +2,7 @@
 // chunk (MarkdownBody) and the worker AST renderer (MarkdownAstBody) build
 // their overrides here so links, tables, and code cards never diverge.
 import React, {
+  memo,
   useContext,
   useLayoutEffect,
   useRef,
@@ -14,8 +15,18 @@ import { subscribeUiLanguage, t } from './i18n';
 import { markTabStripFades } from './tab-strip-fades';
 import { childrenText, MarkdownLink, MarkdownSessionContext } from './MarkdownLink';
 import { MarkdownCodeLines } from './markdown-code-lines';
-import { LOCAL_IMAGE_TAG } from './markdown-plugins';
-import { MarkdownLocalImage } from './markdown-local-image';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import type * as MarkdownLocalImageModule from './markdown-local-image';
+
+const LOCAL_IMAGE_TAG = 'mx-local-image';
+const markdownLocalImageModule = deferredModule(() => import('./markdown-local-image'));
+
+function LazyMarkdownLocalImage(props: React.ComponentProps<typeof MarkdownLocalImageModule.MarkdownLocalImage>) {
+  const mod = useDeferredModule(markdownLocalImageModule, { retry: true });
+  if (!mod) return null;
+  const Component = mod.MarkdownLocalImage;
+  return <Component {...props} />;
+}
 import {
   onTerminalCommandAvailabilityChanged,
   requestTerminalCommand,
@@ -26,7 +37,7 @@ import {
 // the conversation's terminal.
 const SHELL_LANGUAGES = new Set(['bash', 'sh', 'shell', 'zsh', 'powershell', 'pwsh', 'ps1', 'cmd', 'bat']);
 
-function RunInTerminal({ code }: { code: CodeOnUse }) {
+const RunInTerminal = memo(function RunInTerminal({ code }: { code: CodeOnUse }) {
   const sessionId = useContext(MarkdownSessionContext);
   const available = useSyncExternalStore(
     onTerminalCommandAvailabilityChanged,
@@ -45,7 +56,7 @@ function RunInTerminal({ code }: { code: CodeOnUse }) {
       <Play size={14} aria-hidden="true" />
     </button>
   );
-}
+});
 
 /** A code block's text, read only when a control uses it: `revision` is new whenever the text is (the block's tree
  *  node), `empty` when it has none. */
@@ -98,9 +109,14 @@ function MarkdownTable({
     const table = box?.firstElementChild;
     if (!box || !table) return undefined;
     const sync = () => {
-      const overflowing = box.scrollWidth - box.clientWidth > 1;
-      box.toggleAttribute('data-overflowing', overflowing);
-      box.toggleAttribute('data-scrollable', overflowing);
+      const scrollWidth = box.scrollWidth;
+      const clientWidth = box.clientWidth;
+      const scrollLeft = box.scrollLeft;
+      const overflowing = scrollWidth - clientWidth > 1;
+      const fadeStart = scrollLeft > 1;
+      const fadeEnd = scrollWidth - clientWidth - scrollLeft > 1;
+      if (overflowing !== box.hasAttribute('data-overflowing')) box.toggleAttribute('data-overflowing', overflowing);
+      if (overflowing !== box.hasAttribute('data-scrollable')) box.toggleAttribute('data-scrollable', overflowing);
       // A table that fits again while focused keeps its focus stop until
       // focus leaves it, so focus never drops to the page.
       const region = overflowing || box === box.ownerDocument.activeElement;
@@ -113,7 +129,8 @@ function MarkdownTable({
           for (const name of ['tabindex', 'role', 'aria-label']) box.removeAttribute(name);
         }
       }
-      markTabStripFades(box);
+      if (fadeStart !== box.hasAttribute('data-fade-start')) box.toggleAttribute('data-fade-start', fadeStart);
+      if (fadeEnd !== box.hasAttribute('data-fade-end')) box.toggleAttribute('data-fade-end', fadeEnd);
     };
     // The observer's first delivery runs after the frame's layout and before
     // its paint, so the first frame already carries the flag.
@@ -146,7 +163,7 @@ function MarkdownTable({
 
 // A cell holding Han or Kana is marked `data-cjk` so it wraps between
 // characters (22-markdown.css); under `keep-all` such a run is one unbreakable word.
-const HAN_OR_KANA = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+export const HAN_OR_KANA = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 type MarkdownCellProps = React.ComponentPropsWithoutRef<'td'> & { node?: unknown };
 
@@ -160,8 +177,8 @@ function markdownCell(Tag: 'td' | 'th') {
   };
 }
 
-const MarkdownTd = markdownCell('td');
-const MarkdownTh = markdownCell('th');
+export const MarkdownTd = markdownCell('td');
+export const MarkdownTh = markdownCell('th');
 
 export type MarkdownCopyControl = ComponentType<{
   value: string | CodeOnUse;
@@ -188,11 +205,11 @@ export function markdownComponents(CopyControl: MarkdownCopyControl): MarkdownCo
 function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
   return {
     a: MarkdownLink,
-    [LOCAL_IMAGE_TAG]: MarkdownLocalImage,
+    [LOCAL_IMAGE_TAG]: LazyMarkdownLocalImage,
     table: MarkdownTable,
     td: MarkdownTd,
     th: MarkdownTh,
-    pre({
+    pre: function MarkdownCodeBlock({
       children,
       node,
       'data-md-unit': unit,
@@ -205,6 +222,8 @@ function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
       /** The code block's place in its reply (markdown-block-parking, PLACE_PROP). */
       'data-md-place'?: string;
     }) {
+      // Keep one stable CodeOnUse handle while copy has not been triggered so memoized controls skip streaming renders.
+      const stableCodeRef = useRef<{ latest: CodeOnUse; proxy: CodeOnUse; used: boolean } | null>(null);
       const child = React.Children.count(children) === 1 ? React.Children.only(children) : null;
       if (!React.isValidElement(child)) {
         return (
@@ -216,14 +235,33 @@ function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
       const props = child.props as { className?: string; children?: ReactNode };
       const language = props.className?.match(/language-([^\s]+)/)?.[1] || '';
       const code = codeOnUse(node, props.children);
+      let held = stableCodeRef.current;
+      if (!held || held.proxy.empty !== code.empty || (held.used && !Object.is(held.latest.revision, code.revision))) {
+        const next = {
+          latest: code,
+          used: false,
+          proxy: {
+            revision: code.revision,
+            empty: code.empty,
+            text: () => {
+              next.used = true;
+              return next.latest.text();
+            },
+          },
+        };
+        held = next;
+        stableCodeRef.current = next;
+      } else {
+        held.latest = code;
+      }
       return (
         <div className="markdown-code" data-md-unit={unit}>
           {/* No language, no label — a bare "code" caption named nothing. */}
           <header>
             <span>{language}</span>
             <span className="markdown-code-actions">
-              {SHELL_LANGUAGES.has(language.toLowerCase()) && <RunInTerminal code={code} />}
-              <CopyControl value={code} label="Copy code" className="markdown-code-copy" />
+              {SHELL_LANGUAGES.has(language.toLowerCase()) && <RunInTerminal code={held.proxy} />}
+              <CopyControl value={held.proxy} label="Copy code" className="markdown-code-copy" />
             </span>
           </header>
           <pre data-scrollable>

@@ -1282,6 +1282,38 @@ test('a missing worktree whose project menu also fails keeps the last good menu 
   assert.equal(chip().querySelector('.branch-chip-label').textContent, 'main');
 });
 
+test('changes an interrupted move left in the kept worktree are named while the session is in the project folder', async (t) => {
+  const line = () => document.querySelector('.branch-menu-notice')?.textContent;
+  const retainedWorktree = {
+    id: 'w1',
+    branch: 'mixdog/fix',
+    path: 'C:\\data\\worktrees\\p\\fix-login',
+    state: 'ready',
+  };
+  const kept = { retainedWorktree, warnings: ['submodules', 'carried-changes'] };
+  t.after(async () => {
+    setUiLanguagePreference('en');
+    await initUiLanguage();
+    menuReply = menuFor();
+  });
+  const shown = async (language, reply) => {
+    setUiLanguagePreference(language);
+    await initUiLanguage();
+    menuReply = menuFor(reply);
+    const { host, trigger } = await mount(t);
+    await openMenu(trigger);
+    const text = line();
+    await act(async () => trigger.click());
+    host.remove();
+    return text;
+  };
+  assert.equal(await shown('en', kept), 'Uncommitted changes from this folder are in the worktree "fix-login".');
+  assert.equal(await shown('ko', kept), '이 폴더의 커밋하지 않은 변경 사항이 "fix-login" 워크트리에 있습니다.');
+  assert.equal(await shown('en', { ...kept, warnings: ['submodules'] }), undefined);
+  const inside = workspace({ worktreeId: 'w1', branch: 'mixdog/fix', cwd: retainedWorktree.path });
+  assert.equal(await shown('en', { ...kept, workspace: inside }), undefined, 'the session is there itself');
+});
+
 test('Korean copy', async (t) => {
   setUiLanguagePreference('ko');
   await initUiLanguage();
@@ -1925,6 +1957,18 @@ test('a refused carry names its own reason and never reads as the worktree-remov
   );
   // The removal and project-folder readings are unchanged.
   assert.equal(model.worktreeFailureText(model.worktreeFailure(new Error('WORKTREE_DIRTY: x'))), removal);
+  const held = 'Only this worktree holds these files Git ignores: .env.local';
+  const ignored = ['.env.local'];
+  assert.equal(text({ reason: 'ignored', count: 0, ignored }), held);
+  assert.equal(text({ count: 2, ignored }), `${removal} ${held}`);
+  assert.equal(text({ count: 0, ignored }), `The worktree branch has commits that are not merged. ${held}`);
+  const lost = 'These submodules hold commits or stashes that exist only here. Removing the worktree loses them: lib';
+  assert.equal(text({ count: 0, submodules: ['lib'] }), lost);
+  assert.equal(text({ count: 2, submodules: ['lib'] }), `${removal} ${lost}`);
+  assert.match(
+    text({ reason: 'ignored', count: 0, unreadable: ['잠긴 폴더'] }),
+    /^These folders could not .*: 잠긴 폴더$/
+  );
   assert.match(text({ reason: 'project-dirty', count: 1 }), /^The project folder has uncommitted changes/);
   // Busy shells of other sessions in the folder have their own text.
   assert.match(

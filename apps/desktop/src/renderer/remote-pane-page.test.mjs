@@ -11,9 +11,12 @@ globalThis.DOMParser = window.DOMParser;
 const { createRemotePageCache, createRemotePreviewApi, readRemoteVisualizePane } = await import(
   './remote-file-preview.ts'
 );
-const { REMOTE_CONNECTION_READY_EVENT, remoteConnectionInterruptedError, setRemoteConnectionState } = await import(
-  './remote-connection-state.ts'
-);
+const {
+  REMOTE_CONNECTION_READY_EVENT,
+  clearRemoteConnectionState,
+  remoteConnectionInterruptedError,
+  setRemoteConnectionState,
+} = await import('./remote-connection-state.ts');
 const { REMOTE_PREVIEW_MAX_BYTES } = await import('./remote-file-range.ts');
 const { PAGE_START_CHARS } = await import('./sandboxed-page-preview.ts');
 
@@ -416,7 +419,9 @@ test('a long page saved while the rest of it is read says so instead of joining 
   assert.match(await next.rest(), /389 긴 글/);
 });
 
-test('the rest of a long page is asked for again once the connection is back', async () => {
+test('the rest of a long page is asked for again once the connection is back', async (t) => {
+  setRemoteConnectionState('reconnecting');
+  t.after(clearRemoteConnectionState);
   const host = paneHost({ 'site/index.html': longPage(400), 'site/a.css': text('p{color:red}', 'text/css') });
   let lost = 0;
   const call = async (method, params) => {
@@ -426,7 +431,7 @@ test('the rest of a long page is asked for again once the connection is back', a
   const source = await open({ call });
   const rest = source.rest();
   await later(5);
-  window.dispatchEvent(new window.Event(REMOTE_CONNECTION_READY_EVENT));
+  setRemoteConnectionState('connected');
   assert.match(await rest, /399 긴 글/);
   assert.equal(lost, 2);
 });

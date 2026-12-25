@@ -16,6 +16,7 @@ use super::Mode;
 use super::SessionState;
 use super::cleanup::close_state;
 use super::create::create_owned_document;
+use super::create::target_exists;
 use super::isolation::session_response;
 use super::isolation::window_process_id;
 use super::ownership_text;
@@ -26,6 +27,7 @@ use crate::host::Emitter;
 use crate::identity::Ownership;
 use crate::office::Env;
 use crate::office::active_application;
+use crate::office::assert_no_password;
 use crate::office::file_name;
 use crate::office::find_open_document;
 use crate::office::get_full_path;
@@ -39,6 +41,7 @@ use crate::office::text_of;
 use crate::ps::ObjectKind;
 use crate::ps::Value;
 use crate::ps::convert;
+use crate::ps::fingerprint::file_sha256;
 use crate::ps::payload;
 
 /// How many times the running object table is asked for the document, and the pause after each.
@@ -196,6 +199,8 @@ struct Request {
     mode: Mode,
     create: bool,
     overwrite: bool,
+    /// The fingerprint of the file an overwriting create may replace; empty when the caller named none.
+    replaces: String,
 }
 
 fn parse_request(payload: &Value) -> Result<Request, String> {
@@ -220,7 +225,8 @@ fn parse_request(payload: &Value) -> Result<Request, String> {
         return Err("create does not support attach mode".to_owned());
     }
     let overwrite = convert::to_bool(&payload::property(payload, "overwrite"));
-    Ok(Request { id, format, path, mode, create, overwrite })
+    let replaces = convert::to_ps_string(&payload::property(payload, "replaces"));
+    Ok(Request { id, format, path, mode, create, overwrite, replaces })
 }
 
 fn identity_line(id: &str, owns_application: bool, process_id: i32) -> Value {
@@ -338,15 +344,20 @@ impl<P: WriteProof> Opening<'_, P> {
         let env = &env_copy;
         let request = self.request;
         let (format, path) = (request.format.as_str(), request.path.as_str());
+        let replaceable = || request.overwrite && (request.replaces.is_empty() || file_sha256(self.proof, path).as_ref() == Some(&request.replaces));
+        let may_write = || !mixdog_fsio::exists(self.proof, path).unwrap_or(false) || replaceable();
         if request.create {
-            if mixdog_fsio::exists(self.proof, path).unwrap_or(false) && !request.overwrite {
-                return Err(format!("Office create target already exists: {path}"));
+            if !may_write() {
+                return Err(target_exists(path));
             }
             make_parent(self.proof, path)?;
         } else if !mixdog_fsio::exists(self.proof, path).unwrap_or(false) {
             return Err(format!("Office document not found: {path}"));
         }
         let visible = request.mode == Mode::Visible;
+        if !request.create && !visible {
+            assert_no_password(self.proof, format, path)?;
+        }
         let prog_id = prog_id_for_format(format).ok_or_else(|| format!("Unsupported Office session format: {format}"))?;
         let app = env.applications.create(prog_id).map_err(text)?;
         let application_hwnd = application_hwnd(env, Some(&app), None, format);
@@ -371,8 +382,13 @@ impl<P: WriteProof> Opening<'_, P> {
         // Ownership is published before a document open can block: a cancellation still lets this host finish its
         // operation and run the end cleanup.
         self.out.line(&identity_line(&request.id, owns, process_id));
-        work.document =
-            Some(if request.create { create_owned_document(&app, format, path, visible)? } else { open_owned_document(&app, format, path, visible)? });
+        work.document = Some(if request.create {
+            let document = create_owned_document(&app, format, path, visible, &may_write)?;
+            self.out.note_created(file_sha256(self.proof, path));
+            document
+        } else {
+            open_owned_document(&app, format, path, visible)?
+        });
         Ok(())
     }
 }

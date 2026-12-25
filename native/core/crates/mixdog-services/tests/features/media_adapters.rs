@@ -507,7 +507,7 @@ async fn a_gateway_video_request_that_gets_no_answer_keeps_the_kind_of_failure()
     let error = gateway_video::generate_video(
         &or_poll,
         &Public::default(),
-        &Wait::new(1),
+        &Wait::new(1_000_000),
         &gateway(),
         "openrouter",
         ("m", &controls),
@@ -541,7 +541,7 @@ async fn a_gateway_video_request_that_gets_no_answer_keeps_the_kind_of_failure()
     let error = gateway_video::generate_video(
         &ng_poll,
         &Public::default(),
-        &Wait::new(1),
+        &Wait::new(1_000_000),
         &gateway(),
         "nano-gpt",
         ("m", &controls),
@@ -554,6 +554,45 @@ async fn a_gateway_video_request_that_gets_no_answer_keeps_the_kind_of_failure()
     .await
     .unwrap_err();
     assert_eq!(failure_of(&error), ("poll timed out", Some("MEDIA_TIMEOUT"), None));
+}
+
+/// A status check that gets no answer, a busy one or a proxy's page says nothing of the run: the next one collects it.
+#[tokio::test]
+async fn a_video_already_paid_for_survives_status_checks_that_fail() {
+    let failed = || vec![no_answer("poll timed out", true), answer(503, "busy"), answer(429, "slow down"), answer(200, "<html>proxy</html>")];
+    let scripted = |start: Value, done: Result<PostReply, HttpFailure>| {
+        let mut replies = vec![answer(200, start)];
+        replies.extend(failed());
+        replies.push(done);
+        Http::with(replies)
+    };
+    let public = Public::default();
+    let clip = "https://cdn.example/clip.mp4";
+    public.serve(clip, 200, &[], vec![b"clip".to_vec()]);
+    public.serve("https://gw.example/v1/videos/j1/content?index=0", 200, &[], vec![b"clip".to_vec()]);
+    public.serve(&gemini_media_download_url(&json!(VEO_URI)).unwrap(), 200, &[], vec![b"clip".to_vec()]);
+    let controls = json!({});
+    for (lane, start, done) in [
+        ("openrouter", json!({"id": "j1"}), answer(200, json!({"status": "completed"}))),
+        ("nano-gpt", json!({"runId": "r1"}), answer(200, json!({"data": {"status": "COMPLETED", "output": {"video": {"url": clip}}}}))),
+    ] {
+        let http = scripted(start, done);
+        let made =
+            gateway_video::generate_video(&http, &public, &Wait::new(1), &gateway(), lane, ("m", &controls), "a wave", &json!({}), &none(), &cancel(), NOP)
+                .await
+                .unwrap();
+        assert_eq!(made.bytes, b"clip", "{lane}");
+        assert_eq!(http.sent().iter().filter(|sent| sent.method == "POST").count(), 1, "{lane}: started once");
+    }
+    let http = scripted(json!({"request_id": "x1"}), answer(200, json!({"status": "done", "video": {"url": clip}})));
+    let made =
+        xai::generate_video(&http, &public, &Wait::new(1), &xai_auth(), ("grok-imagine-video", &controls), "a wave", &json!({}), &none(), &cancel(), NOP)
+            .await
+            .unwrap();
+    assert_eq!(made.bytes, b"clip");
+    let http = scripted(json!({"name": "op"}), veo_done(VEO_URI));
+    let made = gemini_video::generate_video(&http, &public, &Wait::new(1), "gk", "veo-3", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap();
+    assert_eq!(made.bytes, b"clip");
 }
 
 // ---- xAI Imagine ----
@@ -936,7 +975,7 @@ async fn an_xai_video_that_cannot_start_or_finish_fails_with_the_reason() {
     assert_eq!(failure_of(&error), ("xAI video finished without a URL", Some("MEDIA_EMPTY_RESULT"), Some(502)));
     assert_eq!(error.usage, Some(Box::new(json!({"seconds": 5, "resolution": "480p"}))), "the seconds are billed even without a file");
     let poll_failed = Http::with(vec![answer(200, json!({"request_id": "r"})), answer(500, "boom")]);
-    let error = video(&poll_failed, &public, &Wait::new(1), json!({}), &none(), &cancel(), NOP).await.unwrap_err();
+    let error = video(&poll_failed, &public, &Wait::new(1_000_000), json!({}), &none(), &cancel(), NOP).await.unwrap_err();
     assert_eq!(error.message, upstream_error("xAI video poll", 500, "boom").message);
 }
 

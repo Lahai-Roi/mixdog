@@ -10,6 +10,8 @@
 //! plaintext tells them apart by its first byte. On such a session a one-record message may arrive between the
 //! parts of a large one; parts of two large messages never interleave.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine;
@@ -26,7 +28,17 @@ use super::consts::{
     ASSEMBLY_FLOOR_BYTES_PER_SEC, ASSEMBLY_IDLE_MS, ASSEMBLY_POOL_BYTES, FRAGMENT_BYTES, MAX_APPLICATION_MESSAGE_BYTES, MAX_FRAGMENTS, MAX_PARTS,
     MAX_RECORD_PLAINTEXT_BYTES, PART_BYTES,
 };
-use crate::e2ee::{deflates, pack_plaintext, pack_plaintext_fast};
+use crate::e2ee::{deflates, pack_plaintext_fast};
+
+#[cfg(test)]
+thread_local! {
+    static FULL_HEAD_PARSES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn full_head_parses() -> usize {
+    FULL_HEAD_PARSES.with(Cell::get)
+}
 
 pub const FRAGMENT_TYPE: &str = "transport-fragment";
 /// First byte of a binary part of a large message.
@@ -98,12 +110,15 @@ fn call_id(id: Option<&Value>) -> Option<u64> {
 /// one record, otherwise its fragments under `id` (unique per session and direction), or its binary parts. Refuses
 /// BEFORE anything is sealed when the message exceeds the relay's frame ceiling, so a refusal never consumes a sequence.
 pub fn prepare(text: &str, format: RecordFormat, id: u64) -> Result<Prepared, TransportError> {
-    let (call_id, _) = read_head(text);
+    let call_id = read_call_id(text);
     let bytes = text.as_bytes();
     let packing = |_| TransportError::invalid("payload");
     if !format.binary || bytes.len() <= MAX_RECORD_PLAINTEXT_BYTES {
-        let records =
-            split_payload(text, id)?.iter().map(|piece| pack_plaintext(piece.as_bytes(), format.deflate)).collect::<Result<Vec<_>, _>>().map_err(packing)?;
+        let records = split_payload(text, id)?
+            .iter()
+            .map(|piece| pack_plaintext_fast(piece.as_bytes(), format.deflate))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(packing)?;
         return Ok(Prepared { records, call_id, overtakable: false });
     }
     if bytes.len() > MAX_APPLICATION_MESSAGE_BYTES {
@@ -150,8 +165,128 @@ pub fn prepare_attached(message: Vec<u8>, deflate: bool) -> Result<Prepared, Tra
     Ok(Prepared { records, call_id, overtakable })
 }
 
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+/// Scans only top-level keys of a JSON object for `"id"`: `Some(id)` when resolved without a full parse,
+/// `None` if an escaped key or unexpected syntax needs the full `serde_json` fallback.
+fn scan_top_level_id(text: &str) -> Option<Option<u64>> {
+    let bytes = text.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(&b'}') => return Some(None),
+            Some(&b'"') => i += 1,
+            _ => return None,
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let key = &text[key_start..i];
+        i = skip_ws(bytes, i + 1);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        if key == "id" {
+            let rest = &text[i..];
+            let mut de = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            let val = de.next()?.ok()?;
+            let after = rest[de.byte_offset()..].trim_start();
+            if (after.starts_with(',') || after.starts_with('}')) && text.trim_end().ends_with('}') {
+                return Some(call_id(Some(&val)));
+            }
+            return None;
+        }
+        match bytes.get(i) {
+            Some(&b'"') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            Some(&b'{' | &b'[') => {
+                let mut depth = 1usize;
+                let mut in_str = false;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    if in_str {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match bytes[i] {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            Some(_) => {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+            }
+            None => return None,
+        }
+        i = skip_ws(bytes, i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => return Some(None),
+            _ => return None,
+        }
+    }
+}
+
+/// A message's numeric call id without parsing the whole JSON body.
+fn read_call_id(text: &str) -> Option<u64> {
+    if !text.contains(r#""id""#) {
+        return None;
+    }
+    if let Some(id) = scan_top_level_id(text) {
+        return id;
+    }
+    read_head(text).0
+}
+
 /// A message's call id, and whether it is a reply.
 fn read_head(text: &str) -> (Option<u64>, bool) {
+    #[cfg(test)]
+    FULL_HEAD_PARSES.with(|count| count.set(count.get() + 1));
     let head = serde_json::from_str::<Head>(text).ok();
     let answer = head.as_ref().and_then(|head| head.id.as_ref()).filter(|id| !id.is_null());
     (call_id(answer), head.as_ref().is_some_and(|head| answer.is_some() && head.method.is_none()))
@@ -471,5 +606,41 @@ impl MessageAssembler {
 
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::e2ee::unpack_plaintext;
+
+    /// L4a & L4c: `prepare` reads top-level `id` on responses, notifications (including nested `"id"`), and error replies without full JSON parsing,
+    /// and compresses one-record payloads with level-2 deflate (`pack_plaintext_fast`).
+    #[test]
+    fn prepare_avoids_full_json_parse_and_uses_level_2_deflate() {
+        let format = RecordFormat { deflate: true, binary: true };
+        let big_body = "hello-terminal-output-".repeat(2_000);
+        let response = format!(r#"{{"id":42,"result":{{"text":"{big_body}"}}}}"#);
+        let notification = format!(r#"{{"method":"process/outputDelta","params":{{"data":"{big_body}"}}}}"#);
+        let nested_id_note = format!(r#"{{"method":"thread/event","params":{{"item":{{"id":"msg_1","text":"{big_body}"}}}}}}"#);
+        let error_reply = format!(r#"{{"error":{{"code":-32000,"message":"{big_body}"}},"id":43}}"#);
+
+        let before = full_head_parses();
+        let prep_resp = prepare(&response, format, 1).expect("response prepared");
+        let prep_note = prepare(&notification, format, 2).expect("notification prepared");
+        let prep_nested = prepare(&nested_id_note, format, 3).expect("nested-id notification prepared");
+        let prep_err = prepare(&error_reply, format, 4).expect("error reply prepared");
+        let full_parses = full_head_parses() - before;
+
+        assert_eq!(prep_resp.call_id, Some(42));
+        assert_eq!(prep_note.call_id, None);
+        assert_eq!(prep_nested.call_id, None);
+        assert_eq!(prep_err.call_id, Some(43));
+        assert_eq!(full_parses, 0, "none of response, notifications, or error reply triggered a full serde_json parse");
+
+        // Verify level-2 deflate output matches pack_plaintext_fast and round-trips through unpack_plaintext.
+        assert_eq!(prep_resp.records.len(), 1);
+        assert_eq!(prep_resp.records[0], pack_plaintext_fast(response.as_bytes(), true).unwrap());
+        assert_eq!(unpack_plaintext(&prep_resp.records[0], MAX_RECORD_PLAINTEXT_BYTES).unwrap(), response.as_bytes());
     }
 }

@@ -1,4 +1,3 @@
-import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
 import {
   type DesktopVisualizeEvent,
   type VisualizeHostEvent,
@@ -8,11 +7,10 @@ import {
   remoteVisualizeState,
   withDeferredInline,
 } from '../shared/visualize';
-import { rpc } from './remote-protocol-files';
+import { rpc } from './remote-rpc-helpers';
 import { record } from './record-utils';
 import type { NodeCall, PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
-
-type Client = ProtocolClient<SessionFold>;
+import { installVisualizeLane } from './remote-visualize-lane';
 
 const read = (host: PhoneProtocolHost, action: string, input: Record<string, unknown> = {}): Promise<unknown> =>
   rpc(host, 'visualize/command', { action, input });
@@ -66,12 +64,16 @@ function exportRequest(
   return { tabId: tabId.trim(), format, ...(typeof pane === 'number' ? { pane } : {}) };
 }
 
+/** The host's snapshot as the client-safe one. */
+export function remoteVisualizeStates(snapshot: readonly VisualizeHostState[], options: unknown) {
+  const states = snapshot.map(remoteVisualizeState);
+  // A client that reads inline sources on open asks for the snapshot without them.
+  return record(options).deferInline === true ? states.map(withDeferredInline) : states;
+}
+
 const calls: Record<string, NodeCall> = {
-  visualizeState: async ([options], host) => {
-    const states = ((await read(host, 'state')) as VisualizeHostState[]).map(remoteVisualizeState);
-    // A client that reads inline sources on open asks for the snapshot without them.
-    return record(options).deferInline === true ? states.map(withDeferredInline) : states;
-  },
+  visualizeState: async ([options], host) =>
+    remoteVisualizeStates((await read(host, 'state')) as VisualizeHostState[], options),
   visualizePaneInline: ([sessionId, tabId, index], host) => read(host, 'paneInline', { sessionId, tabId, pane: index }),
   visualizeCommand: async ([command], host) => {
     const { action, ...input } = record(command);
@@ -138,70 +140,16 @@ function createEventAssembler(resync: () => void) {
   };
 }
 
-function install(host: PhoneProtocolHost): (() => void) | undefined {
-  const { ctx } = host;
-  let unwire: (() => void) | undefined;
-  const wire = (client: Client): void => {
-    unwire?.();
-    const emit = (event: DesktopVisualizeEvent): void => ctx.fanOut(ctx.visualizeListeners, event);
-    const resync = (): void => ctx.requestResync();
-    const assemble = createEventAssembler(resync);
-    // Notifications flow only while the current connection holds the lane registration; otherwise the section drives a read.
-    let notifications = false;
-    let registering = 0;
-    const register = (): void => {
-      const attempt = ++registering;
-      notifications = false;
-      void read({ ...host, client: () => client }, 'lane', { on: true }).then(
-        () => {
-          if (attempt !== registering) return;
-          notifications = true;
-          // Changes between the connection's read and its registration went to nobody.
-          resync();
-        },
-        () => undefined
-      );
-    };
-    if (client.status.state === 'ready') register();
-    const offStatus = client.on((incoming) => {
-      if (incoming.type !== 'status') return;
-      registering++;
-      notifications = false;
-      if (incoming.status.state === 'ready') register();
-    });
-    const offStore = client.store.subscribe((change) => {
-      if (
-        change.type !== 'section' ||
-        change.section !== ('hostState' as never) ||
-        change.key !== 'visualize' ||
-        !client.store.appLive()
-      )
-        return;
-      if (!notifications) resync();
-    });
-    const offEvents = client.on((incoming) => {
-      if (incoming.type !== 'notification') return;
-      const { method, params } = incoming.notification as { method: string; params?: unknown };
-      if (method !== 'visualize/changed') return;
-      const event = remoteVisualizeEvent(assemble(params));
-      if (event) emit(event);
-    });
-    unwire = () => {
-      offStatus();
-      offStore();
-      offEvents();
-    };
-  };
-  const off = host.onClient?.(wire);
-  if (!off)
-    void ctx.phone.start().then(
-      () => wire(host.client()),
-      () => undefined
-    );
-  return () => {
-    off?.();
-    unwire?.();
-  };
+/** Reads the notifications of one connection, in order: the event each completes, or null. */
+export function createVisualizeEventReader(resync: () => void): (params: unknown) => DesktopVisualizeEvent | null {
+  const assemble = createEventAssembler(resync);
+  return (params) => remoteVisualizeEvent(assemble(params));
 }
 
-export const adapter: PhoneProtocolAdapter = { group: 'visualize', calls, install };
+const reader = { peek: () => createVisualizeEventReader, load: async () => createVisualizeEventReader };
+
+export const adapter: PhoneProtocolAdapter = {
+  group: 'visualize',
+  calls,
+  install: (host) => installVisualizeLane(host, reader),
+};

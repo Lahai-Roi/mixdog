@@ -1,27 +1,31 @@
 import { ArrowUpRight, FileDiff } from 'lucide-react';
 import {
-  createContext,
   memo,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
+import type { TurnPreviewContext } from './trailing-turn-key';
+import { subscribeTurnPreviews, turnPreviewFiles, turnPreviewTargets } from './turn-preview-model';
+import { useVisualizeCardBridgeVersion, visualizeCardCalls } from './visualize-card-bridge';
 import { t } from './i18n';
-import { useMessageUndo } from './message-undo';
+import { useMessageUndo } from './message-undo-context';
 import { showErrorToast, showNoticeToast } from './desktop-toasts';
 import { resolveAbsoluteLocalPath } from './local-link-resolver';
 import { requestSessionDiffTurn } from './session-diff-focus';
 import { isAbsolutePath } from './session-diff-model';
-import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
+import { defaultSessionLaneStore, useSessionLaneSelector } from './session-lane-store';
+import type { Snapshot } from './desktop-types';
 import { MarkdownProjectContext } from './MarkdownLink';
 import { transcriptDockInset } from './transcript-list-dock-inset';
 import { HeightMotionHostContext, HeightSeat } from './transcript-height-motion';
-import type { TranscriptRowModel } from './transcript-rows';
 import {
   FileActionControl,
   hasUnshownActionableFiles,
@@ -44,7 +48,6 @@ import {
   turnChangeOpenPath,
   turnChangesTitle,
   allChangesVisualized,
-  type DrawnTurnChanges,
   listedTurnChanges,
   recordedTurnChanges,
   useDrawnTurnChanges,
@@ -56,51 +59,31 @@ import {
   type TurnChangesReply,
   type TurnRecord,
 } from './turn-changes-model';
+
+const selectLaneItems = (snapshot: Snapshot | null) => snapshot?.items;
 import { useTurnChangesMutation } from './use-turn-changes-mutation';
 
-/** What the transcript hands every card: its session, whether that session is
- *  busy, whether its latest turn is still running, and the pane's routes. */
-export type TurnChangesSurface = {
-  sessionId: string;
-  busy: boolean;
-  /** The turn the transcript's last end closed still runs (the session has
-   *  not been idle since, and nothing is past that end): the trailing card
-   *  is its own and stays hidden. */
-  turnRunning: boolean;
-  /** Whether the trailing card's checkpoint has already stood while the session was idle. */
-  trailingCheckpointShown?: boolean;
-  /** Opens the pane's session diff (the composer files segment's route). */
-  onOpenSessionDiff?: () => void;
-  onOpenFile?: (project: string, rel: string, line?: number, accessToken?: string) => void;
+import {
+  ToolTurnProvider,
+  TurnCardsDrawnContext,
+  TurnCardsWithheldContext,
+  TurnChangesContext,
+  TurnRowsContext,
+  useToolTurn,
+  type ToolTurn,
+  type TurnChangesSurface,
+} from './turn-changes-context';
+
+export {
+  ToolTurnProvider,
+  TurnCardsDrawnContext,
+  TurnCardsWithheldContext,
+  TurnChangesContext,
+  TurnRowsContext,
+  useToolTurn,
+  type ToolTurn,
+  type TurnChangesSurface,
 };
-
-export const TurnChangesContext = createContext<TurnChangesSurface | null>(null);
-
-/** The cards (by checkpoint) of one session view whose read gave another height than the row was presented with,
- *  while the row was in view: the row keeps what it shows, also when it is mounted again, until it is out of view.
- *  The set is the view's own, and goes with it. */
-export const TurnCardsWithheldContext = createContext<Set<string> | null>(null);
-
-/** The reply each changes card of one session view draws, which the preview card beside it draws from too
- *  (`createDrawnTurnChanges`). The view's own, and goes with it. */
-export const TurnCardsDrawnContext = createContext<DrawnTurnChanges | null>(null);
-
-/** The rows of the transcript a card stands in: what its turn's own records say it changed (`recordedTurnChanges`). */
-export const TurnRowsContext = createContext<(() => readonly TranscriptRowModel[]) | null>(null);
-
-/** The recorded turn a tool round belongs to: its file links open that turn's
- *  changes, listed as its card lists them. `checkpointId` is '' while the turn
- *  runs, or without one. */
-export type ToolTurn = TurnRecord & { visualized?: readonly string[] };
-
-const ToolTurnContext = createContext<ToolTurn>({ checkpointId: '', boundary: '' });
-
-export const useToolTurn = () => useContext(ToolTurnContext);
-
-export function ToolTurnProvider({ checkpointId, boundary, visualized, children }: ToolTurn & { children: ReactNode }) {
-  const turn = useMemo(() => ({ checkpointId, boundary, visualized }), [checkpointId, boundary, visualized]);
-  return <ToolTurnContext.Provider value={turn}>{children}</ToolTurnContext.Provider>;
-}
 
 const NO_FILES: readonly TurnChangesFile[] = [];
 
@@ -349,7 +332,7 @@ function TurnChangesCardBody({
   const needsCounts = Boolean(
     reply?.files.some((file) => file.unmeasured) || read?.files.some((file) => file.unmeasured)
   );
-  const lane = useSessionLane(sessionId, defaultSessionLaneStore, undefined, needsCounts);
+  const laneItems = useSessionLaneSelector(sessionId, selectLaneItems, defaultSessionLaneStore, Object.is, needsCounts);
   const unread = fromRecords && !superseded && Boolean(error || stalled);
   // Drawn classification never flips on a failed or stalled read: visible previews stay previews.
   useLayoutEffect(() => {
@@ -366,7 +349,7 @@ function TurnChangesCardBody({
     () => (reply && reply.status === 'ready' && visualizedFor ? visualizedFor(reply) : visualized),
     [reply, visualizedFor, visualized]
   );
-  const countItems = needsCounts ? lane?.items : undefined;
+  const countItems = needsCounts ? laneItems : undefined;
   const listed = useMemo(
     () =>
       reply && reply.status === 'ready' ? listedTurnChanges(reply.files, countItems, excluded, reply.root) : NO_FILES,
@@ -417,6 +400,7 @@ function TurnChangesCardBody({
         state: live.state,
         revertable: live.revertable,
         ...(live.outsideTools ? { outsideTools: true as const } : {}),
+        ...(live.mixedWithToolEdit ? { mixedWithToolEdit: true as const } : {}),
         ...(live.reason ? { reason: live.reason } : { reason: undefined }),
       };
     });
@@ -764,4 +748,85 @@ export function TurnChangesUndo({
       visualized={visualized}
     />
   );
+}
+
+function SynchronousPreviewedTurnChangesCard({
+  turnChanges,
+  frame,
+  visualized,
+  previewContext,
+}: {
+  turnChanges: TurnChangesRef;
+  frame?: (card: ReactNode) => ReactNode;
+  visualized?: readonly string[];
+  previewContext: TurnPreviewContext;
+}) {
+  const { toolItems, replyText } = previewContext;
+  const visualizeCardVersion = useVisualizeCardBridgeVersion();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the calls are read again once their model has loaded
+  const opened = useMemo(
+    () => visualizeCardCalls(toolItems).flatMap((call) => (call.pending ? [] : call.targets)),
+    [toolItems, visualizeCardVersion]
+  );
+  const visualizedFor = useCallback(
+    (reply: TurnChangesReply): readonly string[] | undefined => {
+      const found = turnPreviewFiles(reply.files, reply.root, opened, replyText);
+      if (!found.length) return visualized;
+      const targets = found.map((file) => file.target);
+      return visualized?.length ? [...visualized, ...targets] : targets;
+    },
+    [opened, replyText, visualized]
+  );
+  return (
+    <TurnChangesCard turnChanges={turnChanges} frame={frame} visualized={visualized} visualizedFor={visualizedFor} />
+  );
+}
+
+function SubscribedPreviewedTurnChangesCard({
+  turnChanges,
+  frame,
+  visualized,
+}: {
+  turnChanges: TurnChangesRef;
+  frame?: (card: ReactNode) => ReactNode;
+  visualized?: readonly string[];
+}) {
+  const surface = useContext(TurnChangesContext);
+  const sessionId = surface?.sessionId ?? '';
+  const previews = useSyncExternalStore(
+    subscribeTurnPreviews,
+    () => turnPreviewTargets(sessionId, turnChanges.checkpointId),
+    () => turnPreviewTargets(sessionId, turnChanges.checkpointId)
+  );
+  const shown = useMemo(
+    () => (previews.length ? [...(visualized ?? []), ...previews] : visualized),
+    [visualized, previews]
+  );
+  return <TurnChangesCard turnChanges={turnChanges} frame={frame} visualized={shown} />;
+}
+
+/** The turn's changed-files card, listing none of the files its preview card
+ *  shows (the agent's opens, `visualized`, and the turn's previews). */
+export function PreviewedTurnChangesCard({
+  turnChanges,
+  frame,
+  visualized,
+  previewContext,
+}: {
+  turnChanges: TurnChangesRef;
+  frame?: (card: ReactNode) => ReactNode;
+  visualized?: readonly string[];
+  previewContext?: TurnPreviewContext;
+}) {
+  if (previewContext) {
+    return (
+      <SynchronousPreviewedTurnChangesCard
+        turnChanges={turnChanges}
+        frame={frame}
+        visualized={visualized}
+        previewContext={previewContext}
+      />
+    );
+  }
+  return <SubscribedPreviewedTurnChangesCard turnChanges={turnChanges} frame={frame} visualized={visualized} />;
 }

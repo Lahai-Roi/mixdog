@@ -17,7 +17,7 @@ import {
   type WorkbenchSide,
   type WorkbenchSideViewId,
 } from './workbench-side-view-layout';
-import { paneDockOwnerOf, type PaneSideDockDiff } from './pane-side-dock';
+import { paneDockOwnerOf, type PaneSideDockDiff } from './pane-side-dock-model';
 import { usePaneSideDocks } from './pane-side-dock-state';
 import {
   isSessionSidePanelView,
@@ -28,7 +28,7 @@ import {
 } from './session-side-surface-policy';
 import { paneDockGroupsFor, paneRightGroupsFor } from './routines-tile';
 import { useStableEvent } from './use-stable-event';
-import { allowVisualizeReveal, suppressVisualizeReveal } from './visualize-store';
+import { allowVisualizeReveal, suppressVisualizeReveal } from './visualize-store-bridge';
 import { clearTerminalFocusRequest, requestTerminalFocus } from './terminal-command-request';
 import type { usePaneWorkspace } from './pane-workspace-state';
 import type { useSessionPaneSurfaces } from './use-session-pane-surfaces';

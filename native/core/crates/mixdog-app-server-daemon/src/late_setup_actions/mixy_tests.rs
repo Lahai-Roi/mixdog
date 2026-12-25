@@ -12,6 +12,7 @@ use mixdog_core_agents::agents::AgentEvidence;
 use mixdog_core_agents::setup::DefinitionSetup;
 use mixdog_core_config::config::AgentRoutes;
 use mixdog_core_config::config::Config;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_config::tool_modules::ToolModulesError;
 use mixdog_core_domains::domains::instructions::HarnessPreview;
 use mixdog_core_domains::domains::instructions::HarnessPreviewRequest;
@@ -112,7 +113,7 @@ struct Unreadable;
 
 #[async_trait]
 impl PresetPins for Unreadable {
-    async fn pinned_preset(&self, _: &ThreadId) -> Result<Option<String>, String> {
+    async fn pinned_preset(&self, _: &ThreadId) -> Result<Option<PresetPin>, String> {
         Err("no record".to_owned())
     }
 }

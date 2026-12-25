@@ -255,6 +255,7 @@ export function createDesktopHost(options: DesktopHostOptions) {
         serves: connection.servedMethods(),
       } satisfies HostClaimParams);
       claimed = true;
+      windowHost?.reconnected();
       commands.start();
       tabs.start();
       startDisplayReports();

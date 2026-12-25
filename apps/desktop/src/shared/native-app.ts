@@ -64,6 +64,8 @@ export interface NativeNotificationAction {
   id?: string;
   /** Host (relay device id) the push came from; absent = any host may act. */
   hostId?: string;
+  /** When it was tapped, in the shell's own epoch unit. */
+  createdAt?: string;
 }
 
 /** Fired on `window` by the shell on every app-update state change. */
@@ -91,6 +93,8 @@ export interface NativeAppUpdateState {
   error?: 'network' | 'verify' | 'storage' | 'install';
   /** The shell downloads updates on its own (no user Update tap). */
   auto?: boolean;
+  /** `available`, and it downloads by itself once on Wi-Fi; `startAppUpdate` runs it over mobile data. */
+  waiting?: boolean;
   /** The last release lookup failed; absent from older shells. */
   lastCheckError?: 'network';
   /** When the last release lookup ran (ms since epoch); absent from older shells. */

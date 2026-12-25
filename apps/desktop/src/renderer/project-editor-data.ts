@@ -158,7 +158,16 @@ export function memoryStartingText({ phase, seconds }: { phase: MemoryOpeningPha
   }
 }
 
-type ProjectMemoryScope = { projectId: string | null; entries: CoreMemoryEntry[] };
+/** `leftOut`: the ids of the scope's entries a new conversation does not carry in full (the core's limit), when there are any. */
+type ProjectMemoryScope = { projectId: string | null; entries: CoreMemoryEntry[]; leftOut?: number[] };
+
+type LeftOutRow = { id: number; project_id: string | null };
+
+/** The ids `rows` name in the pool of `projectId`: an editor lists its own pool's entries only. */
+function leftOutOf(rows: LeftOutRow[] | undefined, projectId: string | null): { leftOut?: number[] } {
+  const ids = (rows ?? []).filter((row) => row.project_id === projectId).map((row) => row.id);
+  return ids.length ? { leftOut: ids } : {};
+}
 
 /** A null path is Common. A project with no independent scope has no entry. */
 export type ProjectMemoryCatalog = Map<string | null, ProjectMemoryScope>;
@@ -168,7 +177,8 @@ export async function readProjectMemories(
   control: (input: Record<string, unknown>) => Promise<unknown>
 ): Promise<ProjectMemoryCatalog> {
   const byScope = new Map<string | null, CoreMemoryEntry[]>();
-  let projectScopes: Array<{ path: string; projectId: string | null }> = [];
+  let projectScopes: Array<{ path: string; projectId: string | null; leftOut?: LeftOutRow[] }> = [];
+  let commonLeftOut: LeftOutRow[] | undefined;
   let offset: number | null = 0;
   while (offset !== null) {
     const value = await control({
@@ -189,6 +199,7 @@ export async function readProjectMemories(
       throw new Error(t('Memory is temporarily unavailable.'));
     }
     projectScopes = page.projectScopes;
+    commonLeftOut = page.leftOut;
     for (const entry of parseCoreMemoryEntries(page)) {
       const scope = entry.projectId ?? null;
       const entries = byScope.get(scope) ?? [];
@@ -201,11 +212,14 @@ export async function readProjectMemories(
     offset = page.nextOffset ?? null;
   }
   for (const entries of byScope.values()) entries.sort((a, b) => a.id - b.id);
-  const catalog: ProjectMemoryCatalog = new Map([[null, { projectId: null, entries: byScope.get(null) ?? [] }]]);
-  for (const { path, projectId } of projectScopes) {
+  const catalog: ProjectMemoryCatalog = new Map([
+    [null, { projectId: null, entries: byScope.get(null) ?? [], ...leftOutOf(commonLeftOut, null) }],
+  ]);
+  for (const { path, projectId, leftOut } of projectScopes) {
     // A missing marker (or an explicit Common marker) resolves to null on the host.
     // That must not expose Common's entries or write address through a project editor.
-    if (projectId !== null) catalog.set(path, { projectId, entries: byScope.get(projectId) ?? [] });
+    if (projectId !== null)
+      catalog.set(path, { projectId, entries: byScope.get(projectId) ?? [], ...leftOutOf(leftOut, projectId) });
   }
   return catalog;
 }

@@ -468,6 +468,40 @@ test('with no own skills the own category says so, and built-in skills stay unli
   }
 });
 
+test('a skill file that is no skill is told with its place and reason, and only then', async () => {
+  const pane = (skills) =>
+    renderPanel('user-skills', {
+      data: { skills, disabledSkills: { disabled: [] }, __loadedSections: ['skills'] },
+    });
+  const broken = await pane({
+    skills: [],
+    invalid: [
+      {
+        name: 'broken',
+        sourceKey: 'global',
+        filePath: 'C:/skills/broken/SKILL.md',
+        reason: 'Skill description is required.',
+      },
+    ],
+  });
+  try {
+    assert.match(document.body.textContent, /Some skills could not be loaded\./);
+    await act(async () => document.querySelector('.error-notice button[aria-expanded]').click());
+    assert.equal(
+      document.querySelector('.error-notice-details').textContent,
+      'C:/skills/broken/SKILL.md: Skill description is required.'
+    );
+  } finally {
+    await broken.cleanup();
+  }
+  const right = await pane({ skills: [], invalid: [] });
+  try {
+    assert.doesNotMatch(document.body.textContent, /could not be loaded/);
+  } finally {
+    await right.cleanup();
+  }
+});
+
 test('an empty MCP category keeps its visible empty state', async () => {
   const mcp = await renderPanel('skills', {
     data: {

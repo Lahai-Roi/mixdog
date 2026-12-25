@@ -344,10 +344,19 @@ impl SlashHost for AppState {
 
     fn store_submit(&mut self, _method: &str, content: &PromptContent, options: Option<&SubmitOptions>) -> Result<Value, String> {
         let prompt = content_value(content);
-        let wire = options.map_or_else(|| Value::Object(Map::new()), options_value);
+        let mut wire = options.map_or_else(|| Value::Object(Map::new()), options_value);
+        let submission_id = wire.get("id").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+            self.next_submit_seq += 1;
+            let id = format!("tui-{}-{}", mixdog_rt::time::now_ms_f64() as u64, self.next_submit_seq);
+            if let Some(map) = wire.as_object_mut() {
+                map.insert("id".to_owned(), json!(id));
+            }
+            id
+        });
         let accepted = self.store.submit(&prompt, &wire)?;
         // The session service holds the prompt durably: the pasted snapshots it referenced are cleared (`onCommitted`).
         if accepted {
+            self.own_submits.insert(submission_id, (prompt, wire));
             if let Some(committed) = options.and_then(|options| options.on_committed.as_ref()) {
                 self.prompt.buffers.images.clear_ids(Some(&committed.images));
                 self.prompt.buffers.texts.clear_ids(Some(&committed.texts));

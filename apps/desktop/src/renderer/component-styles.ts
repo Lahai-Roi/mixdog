@@ -1,0 +1,25 @@
+// Component sheets load ahead of desktop.css even when their component is lazy: at equal specificity the later sheet wins.
+import './initial-surface.css';
+import './agent-avatar.css';
+import './agent-rooms.css';
+import './server-transfers.css';
+import './file-download-panel.css';
+import './agent-chat.css';
+import './desktop/message-undo.css';
+import './transcript-visualize-card.css';
+import './desktop/prompt-nav.css';
+import './desktop/composer-queue.css';
+import './desktop/composer-add-menu.css';
+import './visualize-feedback.css';
+import './session-rail-outputs.css';
+import './notification-controls.css';
+import './connectors.css';
+import './desktop/github-device-code.css';
+import './starter-guide.css';
+import './desktop/extension-dialog.css';
+import './tab-strip.css';
+import './session-browser-surfaces.css';
+import './session-rail.css';
+import './mixy-first.css';
+import './agent-session-panel.css';
+import './remote-screen.css';

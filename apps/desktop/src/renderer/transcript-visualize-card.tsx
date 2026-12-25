@@ -18,7 +18,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import {
-  createContext,
+  type ComponentProps,
   type CSSProperties,
   type ReactNode,
   useCallback,
@@ -32,9 +32,10 @@ import {
 
 import { agentPoolStore } from './agent-activity-model';
 import type { TranscriptItem } from './desktop-types';
+import { showErrorToast } from './desktop-toast-emit';
 import { t } from './i18n';
 import { usePersistedThumbnail, useThumbnailPicture } from './persisted-thumbnail';
-import { reportVisualizeFailure } from './visualize-failure';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import {
   monogramHue,
   noteVisualizeCards,
@@ -62,20 +63,28 @@ import {
   visualizeTurnEndAt,
 } from './visualize-card-model';
 import {
+  PreviewedTurnChangesCard,
   TurnCardsDrawnContext,
-  TurnChangesCard,
   TurnChangesContext,
   TurnChangesUndo,
   TurnRowsContext,
 } from './TurnChangesCard';
-import type { TranscriptRowModel } from './transcript-rows';
+export { PreviewedTurnChangesCard };
 import { HeightSeat } from './transcript-height-motion';
-import { ChatInlinePreviews, chatInlineScripted, useChatInlineExpanded } from './transcript-visualize-inline';
-import { chatInlineMode, toggleChatInline } from './visualize-chat-inline';
+import type { ChatInlinePreviews as ChatInlinePreviewsComponent } from './transcript-visualize-inline';
+import { chatInlineMode, chatInlineScripted, toggleChatInline, useChatInlineExpanded } from './visualize-chat-inline';
+
+const chatInlinePreviewsModule = deferredModule(() => import('./transcript-visualize-inline'));
+
+function LazyChatInlinePreviews(props: ComponentProps<typeof ChatInlinePreviewsComponent>) {
+  const mod = useDeferredModule(chatInlinePreviewsModule, { retry: true });
+  if (!mod) return null;
+  const Component = mod.ChatInlinePreviews;
+  return <Component {...props} />;
+}
 import {
   type TurnChangesFile,
   type TurnChangesRef,
-  type TurnChangesReply,
   decodeTurnEndChanges,
   fileIdentity,
   recordedTurnChanges,
@@ -87,14 +96,12 @@ import { MarkdownProjectContext } from './MarkdownLink';
 import {
   claimTurnPreviewEnd,
   noteTurnPreviewTargets,
-  subscribeTurnPreviews,
   takeTurnPreviewOpen,
   turnPreviewBadgeFor,
   turnPreviewFiles,
   turnPreviewOpenOrder,
   turnPreviewOpenPending,
   turnPreviewPage,
-  turnPreviewTargets,
 } from './turn-preview-model';
 import type { VisualizeSessionState, VisualizeTabView } from '../shared/visualize';
 import {
@@ -354,7 +361,11 @@ function VisualizeTurnCard({
           await openCall(sessionId, call);
         } catch (reason) {
           const name = callTitle(call, visualizeCardTab(visualizeStateFor(sessionId), call));
-          reportVisualizeFailure(sessionId, reason, t("Couldn't open {{name}}.", { name }));
+          const headline = t("Couldn't open {{name}}.", { name });
+          void import('./visualize-failure').then(
+            ({ reportVisualizeFailure }) => reportVisualizeFailure(sessionId, reason, headline),
+            () => showErrorToast(headline, reason)
+          );
           return;
         }
       }
@@ -438,7 +449,7 @@ function VisualizeTurnCard({
         ) : null}
       </HeightSeat>
       {calls.some((call) => call.content) ? (
-        <ChatInlinePreviews
+        <LazyChatInlinePreviews
           calls={calls}
           sessionId={sessionId}
           titleOf={(call) => callTitle(call, visualizeCardTab(state, call))}
@@ -457,43 +468,14 @@ function useVisualizeOwnerSession(sessionId: string, calls: readonly VisualizeCa
   return useMemo(() => visualizeOwnerSessionId(sessionId, rows ?? [], calls), [sessionId, rows, calls]);
 }
 
-function isCompletedTurnBoundary(row: TranscriptRowModel): boolean {
-  if (row._tag === 'Error') return true;
-  if (row._tag === 'AssistantPart') {
-    return Boolean(row.completion) || row.item.kind === 'turndone' || Boolean(row.turnChanges);
-  }
-  return false;
-}
-
-export function trailingOpenTurnKey(rows: readonly TranscriptRowModel[]): string {
-  let openTurnKey = '';
-  let lastOpenIndex = -1;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index];
-    if (row._tag === 'Thinking' || row._tag === 'BandRest' || row._tag === 'TurnGap') continue;
-    if (row._tag === 'UserMessage' && (row.item.steered || row.item.steer)) continue;
-    if (isCompletedTurnBoundary(row)) break;
-    if (!openTurnKey) openTurnKey = row.turnKey;
-    lastOpenIndex = index;
-    if (row._tag === 'UserMessage') break;
-  }
-  return openTurnKey ? `${openTurnKey}#${lastOpenIndex}` : '';
-}
-
-export const TrailingTurnKeyContext = createContext<string | null>(null);
-
-export function isTrailingTurnTools(rows: readonly TranscriptRowModel[], items: readonly TranscriptItem[]): boolean {
-  const probe = items[items.length - 1];
-  if (!probe) return false;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index];
-    if (row._tag === 'UserMessage' && !row.item.steered && !row.item.steer) return false;
-    if (isCompletedTurnBoundary(row)) return false;
-    if (row._tag === 'ToolActivity' && row.items.includes(probe)) return true;
-    if ('item' in row && row.item === probe) return true;
-  }
-  return false;
-}
+import {
+  isTrailingTurnTools,
+  registerToolVisualizeCards,
+  TrailingTurnKeyContext,
+  trailingOpenTurnKey,
+  type TurnPreviewContext,
+} from './trailing-turn-key';
+export { isTrailingTurnTools, TrailingTurnKeyContext, trailingOpenTurnKey, type TurnPreviewContext };
 
 /** Under a tool group: one card per panel tab its `visualize` opens showed. */
 export function ToolVisualizeCards({
@@ -768,85 +750,4 @@ function useTurnPreviews({
   return { calls, marked, visualized };
 }
 
-/** Turn context needed to exclude automatic visualize previews from `TurnChangesCard` synchronously on render. */
-export type TurnPreviewContext = {
-  readonly sessionId: string;
-  readonly toolItems: readonly TranscriptItem[];
-  readonly replyText: string;
-};
-
-function SynchronousPreviewedTurnChangesCard({
-  turnChanges,
-  frame,
-  visualized,
-  previewContext,
-}: {
-  turnChanges: TurnChangesRef;
-  frame?: (card: ReactNode) => ReactNode;
-  visualized?: readonly string[];
-  previewContext: TurnPreviewContext;
-}) {
-  const { toolItems, replyText } = previewContext;
-  const opened = useMemo(() => finishedTargets(visualizeCardCalls(toolItems)), [toolItems]);
-  const visualizedFor = useCallback(
-    (reply: TurnChangesReply): readonly string[] | undefined => {
-      const found = turnPreviewFiles(reply.files, reply.root, opened, replyText);
-      if (!found.length) return visualized;
-      const targets = found.map((file) => file.target);
-      return visualized?.length ? [...visualized, ...targets] : targets;
-    },
-    [opened, replyText, visualized]
-  );
-  return (
-    <TurnChangesCard turnChanges={turnChanges} frame={frame} visualized={visualized} visualizedFor={visualizedFor} />
-  );
-}
-
-function SubscribedPreviewedTurnChangesCard({
-  turnChanges,
-  frame,
-  visualized,
-}: {
-  turnChanges: TurnChangesRef;
-  frame?: (card: ReactNode) => ReactNode;
-  visualized?: readonly string[];
-}) {
-  const surface = useContext(TurnChangesContext);
-  const sessionId = surface?.sessionId ?? '';
-  const previews = useSyncExternalStore(
-    subscribeTurnPreviews,
-    () => turnPreviewTargets(sessionId, turnChanges.checkpointId),
-    () => turnPreviewTargets(sessionId, turnChanges.checkpointId)
-  );
-  const shown = useMemo(
-    () => (previews.length ? [...(visualized ?? []), ...previews] : visualized),
-    [visualized, previews]
-  );
-  return <TurnChangesCard turnChanges={turnChanges} frame={frame} visualized={shown} />;
-}
-
-/** The turn's changed-files card, listing none of the files its preview card
- *  shows (the agent's opens, `visualized`, and the turn's previews). */
-export function PreviewedTurnChangesCard({
-  turnChanges,
-  frame,
-  visualized,
-  previewContext,
-}: {
-  turnChanges: TurnChangesRef;
-  frame?: (card: ReactNode) => ReactNode;
-  visualized?: readonly string[];
-  previewContext?: TurnPreviewContext;
-}) {
-  if (previewContext) {
-    return (
-      <SynchronousPreviewedTurnChangesCard
-        turnChanges={turnChanges}
-        frame={frame}
-        visualized={visualized}
-        previewContext={previewContext}
-      />
-    );
-  }
-  return <SubscribedPreviewedTurnChangesCard turnChanges={turnChanges} frame={frame} visualized={visualized} />;
-}
+registerToolVisualizeCards(ToolVisualizeCards);

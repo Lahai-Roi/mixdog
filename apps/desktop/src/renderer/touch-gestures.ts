@@ -9,7 +9,7 @@
 // - Long-press is the right-click. Android may fire `contextmenu` itself, iOS
 //   never does; whichever comes first opens the menu and the other is dropped.
 import { DRAWER_COMMITTED_EVENT, DRAWER_LIVE_ATTRIBUTE } from './drawer-intent';
-import { TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX } from './remote-browser-touch';
+import { TOUCH_LONG_PRESS_MS, TOUCH_SLOP_PX } from './touch-constants';
 
 /** The release after a menu opened lands its emulated mouse events on that
  *  menu; they still belong to the press. */

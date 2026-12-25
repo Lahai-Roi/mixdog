@@ -282,13 +282,14 @@ fn text_key(message: &AgentMessage) -> Option<(&str, Option<&str>)> {
     Some((text.as_str(), id))
 }
 
+#[cfg(test)]
 pub(super) struct MeasuredHistory<'a> {
-    pub messages: &'a [AgentMessage],
     pub tokens: u64,
     meter: &'a MessageMeter<'a>,
     costs: HashMap<(&'a str, Option<&'a str>), u64>,
 }
 
+#[cfg(test)]
 impl<'a> MeasuredHistory<'a> {
     pub fn new(meter: &'a MessageMeter<'a>, messages: &'a [AgentMessage]) -> Self {
         let mut costs = HashMap::new();
@@ -299,12 +300,123 @@ impl<'a> MeasuredHistory<'a> {
                 None => meter.compact_message(m),
             })
             .sum();
-        Self { messages, tokens, meter, costs }
+        Self { tokens, meter, costs }
     }
 
     pub fn cost(&self, messages: &[AgentMessage]) -> u64 {
         messages.iter().map(|m| text_key(m).and_then(|key| self.costs.get(&key)).copied().unwrap_or_else(|| self.meter.compact_message(m))).sum()
     }
+}
+
+/// Demand-driven per-pass token cost memo: never measures all of `messages` up front.
+/// Lower-bounds unmeasured entries by `PER_MESSAGE_TOKENS` and expands from the end only
+/// as far as threshold or cap queries require. Media-bearing (`Content::Parts`) entries are
+/// refreshed before base-sum queries so a mutating [`MediaMeter`] can never produce stale totals.
+pub(super) struct LazyCostMemo<'a> {
+    pub messages: &'a [AgentMessage],
+    meter: &'a MessageMeter<'a>,
+    costs: HashMap<(&'a str, Option<&'a str>), u64>,
+    base_measured: HashMap<usize, u64>,
+    media_measured: Vec<usize>,
+    cursor_rev: usize,
+    measured_sum: u64,
+}
+
+impl<'a> LazyCostMemo<'a> {
+    pub fn new(meter: &'a MessageMeter<'a>, messages: &'a [AgentMessage]) -> Self {
+        Self { messages, meter, costs: HashMap::new(), base_measured: HashMap::new(), media_measured: Vec::new(), cursor_rev: messages.len(), measured_sum: 0 }
+    }
+
+    pub fn refresh_media(&mut self) {
+        for &idx in &self.media_measured {
+            let fresh = self.meter.compact_message(&self.messages[idx]);
+            if let Some(slot) = self.base_measured.get_mut(&idx) {
+                self.measured_sum = self.measured_sum.saturating_sub(*slot).saturating_add(fresh);
+                *slot = fresh;
+            }
+        }
+    }
+
+    pub fn base_cost(&mut self, index: usize) -> u64 {
+        let m = &self.messages[index];
+        let is_media = matches!(m.message.content, Content::Parts(_));
+        if let Some(&prev) = self.base_measured.get(&index) {
+            if !is_media {
+                return prev;
+            }
+            let fresh = self.meter.compact_message(m);
+            self.measured_sum = self.measured_sum.saturating_sub(prev).saturating_add(fresh);
+            self.base_measured.insert(index, fresh);
+            return fresh;
+        }
+        let cost = match text_key(m) {
+            Some(key) => *self.costs.entry(key).or_insert_with(|| self.meter.compact_message(m)),
+            None => self.meter.compact_message(m),
+        };
+        if is_media {
+            self.media_measured.push(index);
+        }
+        self.base_measured.insert(index, cost);
+        self.measured_sum = self.measured_sum.saturating_add(cost);
+        cost
+    }
+
+    pub fn message_cost(&self, m: &AgentMessage) -> u64 {
+        text_key(m).and_then(|key| self.costs.get(&key)).copied().unwrap_or_else(|| self.meter.compact_message(m))
+    }
+
+    pub fn cost(&self, messages: &[AgentMessage]) -> u64 {
+        messages.iter().map(|m| self.message_cost(m)).sum()
+    }
+
+    fn lower_bound(&self) -> u64 {
+        let unmeasured = self.messages.len().saturating_sub(self.base_measured.len());
+        self.measured_sum.saturating_add((unmeasured as u64).saturating_mul(PER_MESSAGE_TOKENS))
+    }
+
+    /// Exact answer to `meter.compact_messages(self.messages) > threshold`.
+    pub fn base_tokens_exceed(&mut self, threshold: u64) -> bool {
+        self.refresh_media();
+        while self.lower_bound() <= threshold && self.cursor_rev > 0 {
+            self.cursor_rev -= 1;
+            let idx = self.cursor_rev;
+            if !self.base_measured.contains_key(&idx) {
+                self.base_cost(idx);
+            }
+        }
+        self.lower_bound() > threshold
+    }
+
+    /// Exact answer to `meter.compact_messages(self.messages).min(cap)`.
+    pub fn base_tokens_capped(&mut self, cap: u64) -> u64 {
+        self.refresh_media();
+        while self.lower_bound() < cap && self.cursor_rev > 0 {
+            self.cursor_rev -= 1;
+            let idx = self.cursor_rev;
+            if !self.base_measured.contains_key(&idx) {
+                self.base_cost(idx);
+            }
+        }
+        self.lower_bound().min(cap)
+    }
+}
+
+/// Exact answer to `meter.compact_messages(messages) > threshold` without measuring messages
+/// once the partial sum plus the `PER_MESSAGE_TOKENS` floor of remaining messages exceeds `threshold`.
+pub(super) fn tokens_exceed(meter: &MessageMeter<'_>, messages: &[AgentMessage], threshold: u64) -> bool {
+    let mut sum = 0u64;
+    let mut remaining = messages.len();
+    if (remaining as u64).saturating_mul(PER_MESSAGE_TOKENS) > threshold {
+        return true;
+    }
+    for m in messages.iter().rev() {
+        remaining -= 1;
+        sum = sum.saturating_add(meter.compact_message(m));
+        if sum.saturating_add((remaining as u64).saturating_mul(PER_MESSAGE_TOKENS)) > threshold {
+            return true;
+        }
+    }
+    sum > threshold
 }
 
 struct Projection<'a> {
@@ -568,5 +680,88 @@ mod tests {
         next[500].message.tool_call_id = Some("changed_identifier".into());
         assert_eq!(history.cost(&next), meter.compact_messages(&next));
         assert!(history.cost(&next) > history.tokens);
+    }
+
+    #[test]
+    fn lazy_cost_memo_matches_exact_boundaries_and_stops_early() {
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &TextOnly, replay_owner: &owner };
+        let rows: Vec<AgentMessage> = (0..120).map(|i| AgentMessage::user(format!("message {i}: {}", "payload ".repeat(20)))).collect();
+        let exact = MeasuredHistory::new(&meter, &rows).tokens;
+
+        let mut fast = LazyCostMemo::new(&meter, &rows);
+        assert!(fast.base_tokens_exceed(1_000));
+        assert!(fast.base_measured.len() < rows.len(), "threshold met from suffix without measuring entire history");
+
+        for threshold in [exact - 1, exact, exact + 1] {
+            let mut memo = LazyCostMemo::new(&meter, &rows);
+            assert_eq!(memo.base_tokens_exceed(threshold), exact > threshold);
+            assert_eq!(tokens_exceed(&meter, &rows, threshold), exact > threshold);
+        }
+        for cap in [1_000, exact - 1, exact, exact + 500] {
+            let mut memo = LazyCostMemo::new(&meter, &rows);
+            assert_eq!(memo.base_tokens_capped(cap), exact.min(cap));
+        }
+    }
+
+    #[test]
+    fn measured_history_reuses_replay_cost_on_redacted_calls_and_refreshes_mutating_media() {
+        use mixdog_core_api::domain::provider::{ImageSource, ToolCall};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct MutableMedia {
+            tokens: AtomicU64,
+        }
+        impl MediaMeter for MutableMedia {
+            fn part(&self, _: &ContentPart) -> PartMeter {
+                PartMeter { text: String::new(), tokens: self.tokens.load(Ordering::Relaxed) }
+            }
+        }
+
+        let owner = ProviderId::from("openai");
+        let media = MutableMedia { tokens: AtomicU64::new(100) };
+        let meter = MessageMeter { media: &media, replay_owner: &owner };
+        let mut assistant = AgentMessage::assistant(
+            "checking",
+            vec![ToolCall { id: "c1".into(), name: "shell".into(), arguments: json!({"api_token": "secret1234567890"}), native_type: None }],
+        );
+        assistant.message_id = Some("m-asst".into());
+        assistant.message.assistant_blocks = Some(json!([{"type": "thinking", "thinking": "step", "signature": "A".repeat(80)}]));
+        assistant
+            .message
+            .push_replay(ProviderReplay { owner: owner.clone(), items: json!([{"type": "thinking", "thinking": "step", "signature": "A".repeat(80)}]) });
+        let mut img_user = AgentMessage::user_content(Content::Parts(vec![
+            ContentPart::Text("see".into(), None),
+            ContentPart::Image(ImageSource::Url("https://example.com/a.png".into())),
+        ]));
+        img_user.message_id = Some("m-img".into());
+
+        let base = vec![assistant.clone(), img_user.clone()];
+        let mut memo = LazyCostMemo::new(&meter, &base);
+        let initial_exact = meter.compact_messages(&base);
+        assert_eq!(memo.base_tokens_capped(u64::MAX), initial_exact);
+        assert_eq!(memo.cost(&base), initial_exact);
+
+        let mut redacted = assistant.clone();
+        redacted.message.tool_calls[0].arguments = json!({"api_token": "[redacted]"});
+        assert_eq!(memo.message_cost(&redacted), meter.compact_message(&redacted));
+
+        // Mutating MediaMeter upward must be observed immediately by LazyCostMemo without stale base sums.
+        media.tokens.store(900, Ordering::Relaxed);
+        let raised_exact = meter.compact_messages(&base);
+        assert!(raised_exact > initial_exact);
+        assert_eq!(memo.base_tokens_capped(u64::MAX), raised_exact);
+        assert!(memo.base_tokens_exceed(raised_exact - 1));
+        assert!(!memo.base_tokens_exceed(raised_exact));
+        assert_eq!(memo.message_cost(&img_user), meter.compact_message(&img_user));
+        assert_eq!(memo.base_cost(1), meter.compact_message(&img_user));
+
+        // Mutating MediaMeter downward must also refresh accurately.
+        media.tokens.store(50, Ordering::Relaxed);
+        let lowered_exact = meter.compact_messages(&base);
+        assert!(lowered_exact < initial_exact);
+        assert_eq!(memo.base_tokens_capped(u64::MAX), lowered_exact);
+        assert!(memo.base_tokens_exceed(lowered_exact - 1));
+        assert!(!memo.base_tokens_exceed(lowered_exact));
     }
 }

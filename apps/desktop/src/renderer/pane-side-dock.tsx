@@ -1,5 +1,4 @@
 import {
-  startTransition,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -7,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { useRetainedDiff } from './use-retained-diff';
 import { FolderTree } from 'lucide-react';
 import type { SideFileChrome } from './side-surface-strip';
 import { useConversationCover } from './conversation-cover';
@@ -16,7 +16,7 @@ import { useDockPanelActions } from './dock-panel-actions';
 import { PaneDockDiffColumn } from './pane-dock-diff-column';
 import { PaneDockFileSurface } from './PaneDockFileSurface';
 import { SESSION_BOUND_VIEWS } from './pane-dock-toggles';
-import { useVisualizeAvailable } from './visualize-store';
+import { useVisualizeAvailable } from './visualize-store-bridge';
 import { publishPhoneDockSwitch, type PhoneDockSwitchItem } from './phone-dock-switch';
 import {
   clampPaneDockHeight,
@@ -128,47 +128,7 @@ export {
 } from './pane-side-dock-model';
 export type { PaneSideDockDiff, PaneSideDockFolder, PaneSideDockEntry } from './pane-side-dock-model';
 export type { PaneSideDockFile };
-export { paneDockRailLayout };
-
-const PANE_DOCK_DIFF_RETAIN_MS = 1_500;
-export function useRetainedDiff(diff: PaneSideDockDiff | null): PaneSideDockDiff | null {
-  const [retained, setRetained] = useState<PaneSideDockDiff | null>(diff);
-  useEffect(() => {
-    if (diff) {
-      setRetained(diff);
-      return undefined;
-    }
-    let lastInputAt = performance.now();
-    const noteInput = () => {
-      lastInputAt = performance.now();
-    };
-    document.addEventListener('keydown', noteInput, true);
-    document.addEventListener('input', noteInput, true);
-    let timer = 0;
-    const stopListening = () => {
-      document.removeEventListener('keydown', noteInput, true);
-      document.removeEventListener('input', noteInput, true);
-    };
-    const attempt = () => {
-      const quietFor = performance.now() - lastInputAt;
-      if (quietFor < PANE_DOCK_DIFF_RETAIN_MS) {
-        timer = window.setTimeout(attempt, PANE_DOCK_DIFF_RETAIN_MS - quietFor);
-        return;
-      }
-      timer = 0;
-      // The tree is dropped: nothing is left to protect from a keystroke, so
-      // the document-level capture listeners must not outlive this decision.
-      stopListening();
-      startTransition(() => setRetained(null));
-    };
-    timer = window.setTimeout(attempt, PANE_DOCK_DIFF_RETAIN_MS);
-    return () => {
-      stopListening();
-      window.clearTimeout(timer);
-    };
-  }, [diff]);
-  return retained;
-}
+export { paneDockRailLayout, useRetainedDiff };
 
 function useDockWidthPrefs() {
   const [dockPref, setDockPref] = useState(readSharedDockWidth);

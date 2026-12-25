@@ -97,6 +97,8 @@ struct Auth {
     held_listing: Option<Arc<RefreshPause>>,
     /// The token endpoint answers a refresh with this OAuth error.
     refresh_error: Option<&'static str>,
+    /// The token endpoint answers a refresh with this status line, and with no OAuth error unless `refresh_error` names one.
+    refresh_status: Option<&'static str>,
     /// The next `tools/call` that passed the token check is answered only once released.
     held_call: Option<Arc<RefreshPause>>,
 }
@@ -255,7 +257,7 @@ async fn serve(listener: TcpListener, shared: Shared) {
                 }
                 ("POST", "/token") => {
                     let fields = form(&body);
-                    let (reply, pause) = {
+                    let (reply, pause, refused) = {
                         let mut auth = shared.lock().unwrap();
                         auth.grants.push(fields["grant_type"].clone());
                         let reply = match fields["grant_type"].as_str() {
@@ -270,7 +272,7 @@ async fn serve(listener: TcpListener, shared: Shared) {
                                        "team": {"name": "Acme"}})
                                 }
                             }
-                            _ if auth.refresh_error.is_some() => json!({"error": auth.refresh_error}),
+                            _ if auth.refresh_error.is_some() || auth.refresh_status.is_some() => json!({"error": auth.refresh_error}),
                             _ if fields["refresh_token"] == "r1" => {
                                 auth.valid = "t2".into();
                                 json!({"access_token": "t2", "refresh_token": "r2", "token_type": "Bearer"})
@@ -282,14 +284,15 @@ async fn serve(listener: TcpListener, shared: Shared) {
                             }
                             _ => json!({"error": "invalid_grant"}),
                         };
-                        let pause = (reply["access_token"] == "t3").then(|| auth.refresh_pause.take()).flatten();
-                        (reply, pause)
+                        let held = reply["access_token"] == "t3" || auth.refresh_status.is_some();
+                        let pause = held.then(|| auth.refresh_pause.take()).flatten();
+                        (reply, pause, auth.refresh_status.unwrap_or("400 Bad Request"))
                     };
                     if let Some(pause) = pause {
                         pause.received.notify_one();
                         pause.release.notified().await;
                     }
-                    let status = if reply.get("error").is_some() { "400 Bad Request" } else { "200 OK" };
+                    let status = if reply.get("error").is_some() { refused } else { "200 OK" };
                     respond(&mut stream, status, &json_header, &reply.to_string()).await;
                 }
                 _ => respond(&mut stream, "404 Not Found", &[], "").await,
@@ -307,6 +310,14 @@ async fn browser_get(url: &Url) -> String {
     out
 }
 
+/// The user agrees on the page `authorize`: the browser follows the redirect to the sign-in, whose page is the answer.
+fn agree(authorize: &Url, shared: &Shared) -> tokio::task::JoinHandle<String> {
+    let query: HashMap<String, String> = authorize.query_pairs().into_owned().collect();
+    shared.lock().unwrap().challenge = Some(query["code_challenge"].clone());
+    let callback = Url::parse(&format!("{}?code=the-code&state={}", query["redirect_uri"], query["state"])).unwrap();
+    tokio::spawn(async move { browser_get(&callback).await })
+}
+
 async fn finish_authorization(session: &dyn LoginSession, shared: &Shared, port: u16) -> (LoginState, String) {
     let authorize = loop {
         match session.next().await.expect("an authorize state") {
@@ -320,9 +331,7 @@ async fn finish_authorization(session: &dyn LoginSession, shared: &Shared, port:
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["client_id"], "cid");
     assert_eq!(query["resource"], format!("http://127.0.0.1:{port}/mcp"));
-    shared.lock().unwrap().challenge = Some(query["code_challenge"].clone());
-    let callback = Url::parse(&format!("{}?code=the-code&state={}", query["redirect_uri"], query["state"])).unwrap();
-    let page = tokio::spawn(async move { browser_get(&callback).await });
+    let page = agree(&authorize, shared);
     let done = loop {
         match session.next().await.expect("a terminal state") {
             state if state.is_terminal() => break state,
@@ -737,6 +746,11 @@ async fn a_renewed_token_refused_with_another_challenge_keeps_the_last_challenge
     hub.close_all().await;
 }
 
+/// The process environment that switches the startup budget off.
+fn no_startup_budget() -> mixdog_mcp::config::Env {
+    [("MIXDOG_MCP_STARTUP_TIMEOUT_MS".to_owned(), "0".to_owned())].into_iter().collect()
+}
+
 struct Agent(Mutex<serde_json::Map<String, Value>>);
 
 #[async_trait::async_trait]
@@ -850,30 +864,33 @@ async fn a_sign_in_whose_marker_outlived_its_tokens_dials_and_starts_from_the_re
     let _seams = crate::oauth_seams().await;
     const ADDRESS: &str = "https://calendar.mixdog.invalid/mcp";
     const NAME: &str = "google-calendar";
-    let runtime = Runtime::new(|_| json!({NAME: {"url": ADDRESS, "connector": "google-calendar", "oauthClientId": "mine"}})).await;
-    let base = format!("http://127.0.0.1:{}", runtime.port);
-    let account = account_of(ADDRESS);
-    let entry = json!({"url": ADDRESS, "revision": "r1", "discovery": {"authorizationServerUrl": base, "authorizationServerMetadata": {
-        "issuer": base,
-        "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
-        "code_challenge_methods_supported": ["S256"],
-    }}});
-    runtime.env.store.set(&account, &entry.to_string()).await.unwrap();
-    let markers = runtime.dir.path().join("mcp-oauth");
-    std::fs::create_dir_all(&markers).unwrap();
-    std::fs::write(markers.join(format!("{account}.rev")), "r1+tokens").unwrap();
+    for env in [Default::default(), no_startup_budget()] {
+        let runtime = Runtime::with_env(|_| json!({NAME: {"url": ADDRESS, "connector": "google-calendar", "oauthClientId": "mine"}}), env).await;
+        let base = format!("http://127.0.0.1:{}", runtime.port);
+        let account = account_of(ADDRESS);
+        let entry = json!({"url": ADDRESS, "revision": "r1", "discovery": {"authorizationServerUrl": base, "authorizationServerMetadata": {
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "code_challenge_methods_supported": ["S256"],
+        }}});
+        runtime.env.store.set(&account, &entry.to_string()).await.unwrap();
+        let markers = runtime.dir.path().join("mcp-oauth");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::write(markers.join(format!("{account}.rev")), "r1+tokens").unwrap();
 
-    let server = runtime.open("a", NAME).await;
-    assert_eq!(server.state().describe(), NEEDS_SIGN_IN);
-    let hub = runtime.glue.hub();
-    assert_eq!(hub.oauth_in("a", NAME).unwrap().refusal_challenge(), None, "the scope's own connect asked nothing");
+        let server = runtime.open("a", NAME).await;
+        until_failed(&server).await;
+        assert_eq!(server.state().describe(), NEEDS_SIGN_IN);
+        let hub = runtime.glue.hub();
+        assert_eq!(hub.oauth_in("a", NAME).unwrap().refusal_challenge(), None, "the scope's own connect asked nothing");
 
-    let authorize = runtime.begin("a", NAME).await;
-    let challenge = hub.oauth_in("a", NAME).unwrap().refusal_challenge().expect("the sign-in's reconnect asked, and was refused");
-    assert!(challenge.contains("calendar.mixdog.invalid"), "{challenge}");
-    assert_eq!(authorize.path(), "/authorize", "{authorize}");
-    hub.close_all().await;
+        let authorize = runtime.begin("a", NAME).await;
+        let challenge = hub.oauth_in("a", NAME).unwrap().refusal_challenge().expect("the sign-in's reconnect asked, and was refused");
+        assert!(challenge.contains("calendar.mixdog.invalid"), "{challenge}");
+        assert_eq!(authorize.path(), "/authorize", "{authorize}");
+        hub.close_all().await;
+    }
 }
 
 fn two_accounts(port: u16) -> Value {
@@ -980,14 +997,119 @@ async fn work_signed_in(runtime: &Runtime, servers: fn(u16) -> Value) -> Arc<Mcp
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_beside_a_ready_account_waits_for_its_servers_refusal_with_no_startup_budget() {
     let _seams = crate::oauth_seams().await;
-    let no_budget = [("MIXDOG_MCP_STARTUP_TIMEOUT_MS".to_owned(), "0".to_owned())].into_iter().collect();
-    let runtime = Runtime::with_env(two_accounts, no_budget).await;
+    let runtime = Runtime::with_env(two_accounts, no_startup_budget()).await;
     let linear = work_signed_in(&runtime, two_accounts).await;
     assert_eq!(linear.account_server("home").unwrap().config().startup_timeout, None);
 
     let authorize = begin_once_the_sign_in_waits(&runtime).await;
     assert_eq!(authorize.path(), "/as/authorize", "the issuer only the held-back refusal names: {authorize}");
     runtime.glue.hub().close_all().await;
+}
+
+/// The operation that reconnects a server leaves a connect no limit ends to itself. A sign-in still answers from how it
+/// ended: this one finds the stored sign-in good, and opens no browser.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_in_server_connected_again_with_no_startup_budget_needs_no_new_sign_in() {
+    let _seams = crate::oauth_seams().await;
+    let runtime = Runtime::with_env(two_accounts, no_startup_budget()).await;
+    work_signed_in(&runtime, two_accounts).await;
+
+    let options = json!({"openBrowser": false});
+    let begun = with_request_scope(Some("a".to_owned()), runtime.glue.begin_login("work", &options));
+    let begun = mixdog_rt::time::timeout(std::time::Duration::from_secs(20), begun).await.expect("the sign-in answers in 20 s").unwrap();
+    assert_eq!(begun["state"], "complete", "{begun}");
+    runtime.glue.hub().close_all().await;
+}
+
+/// A sign-in of `name` in scope `a`, made beside the stored one when `beside`, up to its last step: the user agreed, and the
+/// server has not answered the first request of the connect made with the new sign-in. The flow, and what answers that request.
+async fn sign_in_until_its_connect(runtime: &Runtime, name: &str, beside: bool) -> (String, Arc<RefreshPause>) {
+    let options = json!({"openBrowser": false, "beside": beside});
+    let begun = with_request_scope(Some("a".to_owned()), runtime.glue.begin_login(name, &options));
+    let begun = mixdog_rt::time::timeout(std::time::Duration::from_secs(20), begun).await.expect("the sign-in begins in 20 s").unwrap();
+    assert_eq!(begun["state"], "pending", "{begun}");
+    let pause = Arc::new(RefreshPause::default());
+    runtime.shared.lock().unwrap().held_request = Some(Arc::clone(&pause));
+    agree(&Url::parse(begun["url"].as_str().unwrap()).unwrap(), &runtime.shared);
+    let received = mixdog_rt::time::timeout(std::time::Duration::from_secs(10), pause.received.notified());
+    received.await.expect("the server is asked with the new sign-in");
+    (begun["flowId"].as_str().unwrap().to_owned(), pause)
+}
+
+/// The state of flow `id` once it left its last step, or after `wait_ms` in it.
+async fn after_the_last_step(runtime: &Runtime, id: &str, wait_ms: u64) -> Value {
+    let mut view = runtime.glue.login_status(id, &json!({})).await.unwrap();
+    if view["state"] == "pending" {
+        view = runtime.glue.login_status(id, &json!({"since": "pending:tools", "waitMs": wait_ms})).await.unwrap();
+    }
+    view["state"].clone()
+}
+
+async fn holds_a_sign_in(runtime: &Runtime, name: &str) -> bool {
+    runtime.glue.hub().oauth_in("a", name).unwrap().has_stored_tokens().await.unwrap()
+}
+
+/// A connector answers for every account of it, so beside a ready one its own reconnect says nothing of the account that signs
+/// in, whose server no startup budget ends: the new sign-in stays only once that server connected with it, and goes when it refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_beside_a_ready_account_is_kept_only_once_its_own_server_connected() {
+    let _seams = crate::oauth_seams().await;
+    for connects in [true, false] {
+        let runtime = Runtime::with_env(two_accounts, no_startup_budget()).await;
+        let linear = work_signed_in(&runtime, two_accounts).await;
+        let (flow, pause) = sign_in_until_its_connect(&runtime, "home", true).await;
+        assert_eq!(after_the_last_step(&runtime, &flow, 500).await, "pending", "the account's server has not answered");
+        assert!(matches!(*linear.account_server("work").unwrap().state(), ServerState::Ready(_)));
+
+        // The held request passed the check of `down`; the ones after it do not.
+        runtime.shared.lock().unwrap().down = !connects;
+        pause.release.notify_one();
+        assert_eq!(after_the_last_step(&runtime, &flow, 10_000).await, if connects { "complete" } else { "failed" });
+        assert_eq!(holds_a_sign_in(&runtime, "home").await, connects);
+        runtime.glue.hub().close_all().await;
+    }
+}
+
+fn one_server(port: u16) -> Value {
+    json!({"acme": {"url": format!("http://127.0.0.1:{port}/mcp")}})
+}
+
+/// The server never connected, as it needed the sign-in, so it has no connection a reconnect would replace. With no startup
+/// budget the operation leaves its first connect to itself; the sign-in ends as that connect does, not as it begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_of_a_server_that_never_connected_waits_for_its_first_connect_with_no_startup_budget() {
+    let _seams = crate::oauth_seams().await;
+    let runtime = Runtime::with_env(one_server, no_startup_budget()).await;
+    let server = runtime.open("a", "acme").await;
+    until_failed(&server).await;
+
+    let (flow, pause) = sign_in_until_its_connect(&runtime, "acme", false).await;
+    assert_eq!(after_the_last_step(&runtime, &flow, 500).await, "pending", "the server has not answered");
+    pause.release.notify_one();
+    assert_eq!(after_the_last_step(&runtime, &flow, 10_000).await, "complete");
+    let server = runtime.glue.hub().server_in("a", "acme").unwrap();
+    assert!(matches!(*server.state(), ServerState::Ready(_)), "{}", server.state().describe());
+    runtime.glue.hub().close_all().await;
+}
+
+/// Nothing ends a connect with no startup budget to a server that does not answer. Cancelling the sign-in that waits for it does
+/// not wait with it, so a sign-out and the next sign-in of the name go on. One made beside the stored sign-in is taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_whose_server_never_answers_can_be_cancelled_with_no_startup_budget() {
+    let _seams = crate::oauth_seams().await;
+    let ten = std::time::Duration::from_secs(10);
+    for beside in [true, false] {
+        let runtime = Runtime::with_env(two_accounts, no_startup_budget()).await;
+        work_signed_in(&runtime, two_accounts).await;
+        let (flow, pause) = sign_in_until_its_connect(&runtime, "home", beside).await;
+        let cancelled = mixdog_rt::time::timeout(ten, runtime.glue.cancel_login(&flow)).await.expect("the cancel waits for the server").unwrap();
+        assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+        assert_eq!(holds_a_sign_in(&runtime, "home").await, !beside);
+        let guard = mixdog_rt::time::timeout(ten, runtime.glue.guard_sign_out("home")).await.expect("the sign-out waits for the server");
+        drop(guard);
+        pause.release.notify_one();
+        runtime.glue.hub().close_all().await;
+    }
 }
 
 /// The account's server has not answered, and the sign-in that waits for it is cancelled (as a sign-out, or a second
@@ -1460,6 +1582,123 @@ async fn a_renewal_that_ends_the_grant_leaves_the_connection_the_token_it_had() 
             authorize(again.as_ref(), &shared, port).await;
         }
     }
+    hub.close_all().await;
+}
+
+/// The call a renewal was asked for is stopped while the authorization server answers. The refresh token is spent by then,
+/// so the one given for it is stored all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_is_stored_although_the_call_that_asked_for_it_is_stopped() {
+    let _seams = crate::oauth_seams().await;
+    let (_dir, hub, oauth, shared, _port) = signed_in(Arc::new(MemoryStore::default())).await;
+    oauth.renew(Some("t1".to_owned()), None).await.unwrap();
+    let pause = Arc::new(RefreshPause::default());
+    shared.lock().unwrap().refresh_pause = Some(Arc::clone(&pause));
+    let asking = tokio::spawn({
+        let oauth = Arc::clone(&oauth);
+        async move { oauth.renew(Some("t2".to_owned()), None).await }
+    });
+    let ten = std::time::Duration::from_secs(10);
+    mixdog_rt::time::timeout(ten, pause.received.notified()).await.expect("the refresh reached the server");
+    asking.abort();
+    assert!(asking.await.unwrap_err().is_cancelled());
+    pause.release.notify_one();
+    let stored = mixdog_rt::time::timeout(ten, oauth.token()).await.expect("the renewal ends");
+    assert_eq!(stored.unwrap().as_deref(), Some("t3"));
+    hub.close_all().await;
+}
+
+/// A renewal whose caller is stopped while another one is at the server is not made: with a server that does not answer, each
+/// would keep the sign-in from everyone for as long as a request may take.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_stopped_before_its_turn_is_not_made() {
+    let _seams = crate::oauth_seams().await;
+    let (_dir, hub, oauth, shared, _port) = signed_in(Arc::new(MemoryStore::default())).await;
+    let pause = Arc::new(RefreshPause::default());
+    {
+        let mut auth = shared.lock().unwrap();
+        (auth.refresh_status, auth.refresh_pause) = (Some("503 Service Unavailable"), Some(Arc::clone(&pause)));
+    }
+    let renewing = || {
+        let oauth = Arc::clone(&oauth);
+        tokio::spawn(async move { oauth.renew(Some("t1".to_owned()), None).await })
+    };
+    let (ten, a_moment) = (std::time::Duration::from_secs(10), std::time::Duration::from_millis(200));
+    let first = renewing();
+    mixdog_rt::time::timeout(ten, pause.received.notified()).await.expect("the refresh reached the server");
+    let second = renewing();
+    mixdog_rt::time::sleep(a_moment).await;
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    pause.release.notify_one();
+    first.await.unwrap().expect_err("the server did not renew");
+    mixdog_rt::time::timeout(ten, oauth.token()).await.expect("the sign-in is free").unwrap();
+    let refreshes = shared.lock().unwrap().grants.iter().filter(|grant| *grant == "refresh_token").count();
+    assert_eq!(refreshes, 1);
+    hub.close_all().await;
+}
+
+/// Only a refusal of the grant asks for a sign-in. An authorization server that cannot answer now leaves the stored one to
+/// be renewed by a later request.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_refused_grant_asks_for_a_sign_in() {
+    use mixdog_mcp::transport::TransportError;
+    let _seams = crate::oauth_seams().await;
+    let (_dir, hub, oauth, shared, _port) = signed_in(Arc::new(MemoryStore::default())).await;
+    let answer = |status, error| {
+        let mut auth = shared.lock().unwrap();
+        (auth.refresh_status, auth.refresh_error) = (status, error);
+    };
+    for (status, error) in [
+        (Some("503 Service Unavailable"), None),
+        (Some("500 Internal Server Error"), Some("internal_error")),
+        (Some("429 Too Many Requests"), Some("rate_limited")),
+        (None, Some("temporarily_unavailable")),
+    ] {
+        answer(status, error);
+        let renewed = oauth.renew(Some("t1".to_owned()), None).await;
+        assert!(matches!(&renewed, Err(TransportError::Other(_))), "{status:?} {error:?}: {renewed:?}");
+        assert!(!oauth.sign_in_required(), "{status:?} {error:?}");
+        assert_eq!(oauth.token().await.unwrap().as_deref(), Some("t1"), "{status:?} {error:?}: the sign-in stands");
+    }
+    // The last one ends the grant, so it says so whatever status it comes with, a fault of the server among them.
+    for (status, error) in [
+        (Some("403 Forbidden"), None),
+        (Some("200 OK"), Some("bad_refresh_token")),
+        (None, Some("invalid_request")),
+        (Some("500 Internal Server Error"), Some("invalid_grant")),
+    ] {
+        answer(status, error);
+        let renewed = oauth.renew(Some("t1".to_owned()), None).await;
+        assert!(matches!(&renewed, Err(TransportError::AuthRequired)), "{status:?} {error:?}: {renewed:?}");
+        assert!(oauth.sign_in_required(), "{status:?} {error:?}");
+    }
+    hub.close_all().await;
+}
+
+/// A connector's account whose authorization server is away for a moment is not one that needs a sign-in: it stays offered,
+/// and its next call renews.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_fault_of_the_authorization_server_does_not_take_a_connector_account_away() {
+    let _seams = crate::oauth_seams().await;
+    let runtime = Runtime::new(two_identified_accounts).await;
+    let linear = work_signed_in(&runtime, two_identified_accounts).await;
+    let hub = runtime.glue.hub();
+    let args = json!({"text": "x", "account": "work"});
+    let call = || async {
+        let chosen = hub.resolve_tool_account_in("a", "mcp__linear__echo", &args, "conversation").await.expect("the account can be used");
+        let chosen = chosen.expect("the connector holds accounts");
+        let binding = mixdog_core_api::domain::tool::ConnectorAccountBinding { name: chosen.name, id: chosen.id };
+        linear.call_tool_bound_in(Some("a"), "conversation", "echo", args.clone(), &CancellationToken::new(), None, Some(&binding)).await
+    };
+    {
+        let mut auth = runtime.shared.lock().unwrap();
+        auth.valid = "expired".into();
+        auth.refresh_status = Some("503 Service Unavailable");
+    }
+    call().await.expect_err("the token could not be renewed");
+    runtime.shared.lock().unwrap().refresh_status = None;
+    call().await.expect("the next call renews the sign-in");
     hub.close_all().await;
 }
 

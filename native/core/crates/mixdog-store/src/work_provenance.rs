@@ -69,6 +69,9 @@ impl<'de> Deserialize<'de> for RestoredRecords {
                     loader.push(&mut state, &record).map_err(serde::de::Error::custom)?;
                 }
                 loader.finish(&mut state);
+                state.records.shrink_to_fit();
+                state.names.shrink_to_fit();
+                state.turn_ids.shrink_to_fit();
                 Ok(RestoredRecords(state))
             }
         }
@@ -139,26 +142,77 @@ impl PersistedSnapshot {
     }
 }
 
+const NONE_MS: u64 = u64::MAX;
+const FLAG_UNSAVED: u32 = 1 << 31;
+const FLAG_IN_JOURNAL: u32 = 1 << 30;
+const OP_MASK: u32 = (1 << 30) - 1;
+
 enum Payload {
     Active(Arc<LaunchProvenance>),
     Archived(history::Row),
     Pending,
 }
 
+/// Compact 48-byte provenance entry (down from 152 B): strings interned as `u32`, sparse fields
+/// (`parent_task_id`, `released_at`) kept in side maps on `StoreState`.
 struct Kept {
-    settled_at_ms: Option<u64>,
-    released_at: Option<u64>,
-    origin_thread: Arc<str>,
-    runtime_id: Arc<str>,
-    operation: Option<Arc<str>>,
-    turn_id: Option<Box<str>>,
-    parent_task_id: Option<Box<str>>,
     payload: Payload,
-    /// Changed since the last write: the next journal entry carries it.
-    unsaved: bool,
+    settled_at_ms: u64,
+    origin_thread: u32,
+    runtime_id: u32,
+    /// Low 30 bits: interned `operation` id (0 = None); bit 30: `in_journal`; bit 31: `unsaved`.
+    op_and_flags: u32,
+    /// Interned `turn_id` in `TurnPool` (0 = None).
+    turn_id: u32,
 }
 
 impl Kept {
+    fn new(settled_at_ms: Option<u64>, origin_thread: u32, runtime_id: u32, operation: u32, turn_id: u32, payload: Payload, dirty: bool) -> Self {
+        let mut op_and_flags = operation & OP_MASK;
+        if dirty {
+            op_and_flags |= FLAG_UNSAVED | FLAG_IN_JOURNAL;
+        }
+        Self { payload, settled_at_ms: settled_at_ms.unwrap_or(NONE_MS), origin_thread, runtime_id, op_and_flags, turn_id }
+    }
+
+    #[inline]
+    fn settled_at_ms(&self) -> Option<u64> {
+        (self.settled_at_ms != NONE_MS).then_some(self.settled_at_ms)
+    }
+
+    #[inline]
+    fn operation_id(&self) -> u32 {
+        self.op_and_flags & OP_MASK
+    }
+
+    #[inline]
+    fn set_operation_id(&mut self, id: u32) {
+        self.op_and_flags = (self.op_and_flags & !OP_MASK) | (id & OP_MASK);
+    }
+
+    #[inline]
+    fn unsaved(&self) -> bool {
+        (self.op_and_flags & FLAG_UNSAVED) != 0
+    }
+
+    #[inline]
+    fn set_unsaved(&mut self, v: bool) {
+        if v {
+            self.op_and_flags |= FLAG_UNSAVED;
+        } else {
+            self.op_and_flags &= !FLAG_UNSAVED;
+        }
+    }
+
+    #[inline]
+    fn set_in_journal(&mut self, v: bool) {
+        if v {
+            self.op_and_flags |= FLAG_IN_JOURNAL;
+        } else {
+            self.op_and_flags &= !FLAG_IN_JOURNAL;
+        }
+    }
+
     fn full(&self) -> LaunchProvenance {
         self.read(&mut history::Reader::default())
     }
@@ -172,14 +226,15 @@ impl Kept {
     }
 
     fn change(&mut self, change: impl FnOnce(&mut LaunchProvenance)) {
-        self.unsaved = true;
+        self.set_unsaved(true);
+        self.set_in_journal(true);
         if matches!(self.payload, Payload::Archived(_)) {
             self.payload = Payload::Active(Arc::new(self.full()));
         }
         let Payload::Active(record) = &mut self.payload else { unreachable!("unsealed history page") };
         let record = Arc::make_mut(record);
         change(record);
-        self.settled_at_ms = record.settled_at_ms;
+        self.settled_at_ms = record.settled_at_ms.unwrap_or(NONE_MS);
         if record.state.is_terminal() {
             let row = history::Row::settled(record);
             self.payload = Payload::Archived(row);
@@ -193,6 +248,231 @@ impl From<LaunchProvenance> for Payload {
     }
 }
 
+/// 1-based interned name pool (`0` = None) supporting O(1) lookup, `len`, `contains`, and garbage collection on `tidy`.
+#[derive(Default)]
+struct NameTable {
+    entries: Vec<Option<Box<str>>>,
+    by_str: HashMap<Box<str>, u32>,
+    free: Vec<u32>,
+}
+
+impl NameTable {
+    fn intern(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.by_str.get(text) {
+            return id;
+        }
+        let boxed: Box<str> = text.into();
+        let id = if let Some(slot) = self.free.pop() {
+            self.entries[slot as usize] = Some(boxed.clone());
+            slot + 1
+        } else {
+            let idx = u32::try_from(self.entries.len()).expect("name table fits u32");
+            self.entries.push(Some(boxed.clone()));
+            idx + 1
+        };
+        self.by_str.insert(boxed, id);
+        id
+    }
+
+    fn get(&self, id: u32) -> &str {
+        if id == 0 {
+            return "";
+        }
+        self.entries[(id - 1) as usize].as_deref().unwrap_or("")
+    }
+
+    fn get_opt(&self, id: u32) -> Option<&str> {
+        (id != 0).then(|| self.get(id))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_str.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, text: &str) -> bool {
+        self.by_str.contains_key(text)
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.by_str.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+
+    fn retain_used(&mut self, used: &[bool]) {
+        for (idx, slot) in self.entries.iter_mut().enumerate() {
+            let id = idx + 1;
+            if !used.get(id).copied().unwrap_or(false)
+                && let Some(old) = slot.take()
+            {
+                self.by_str.remove(old.as_ref());
+                self.free.push(idx as u32);
+            }
+        }
+    }
+}
+
+/// Flat byte-arena interner for `turn_id` values (`0` = None), avoiding per-turn heap allocations.
+#[derive(Default)]
+struct TurnPool {
+    bytes: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    buckets: Vec<u32>,
+}
+
+impl TurnPool {
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    }
+
+    fn slice(&self, id: u32) -> &str {
+        if id == 0 {
+            return "";
+        }
+        let (off, len) = self.spans[(id - 1) as usize];
+        std::str::from_utf8(&self.bytes[off as usize..(off + len) as usize]).unwrap_or("")
+    }
+
+    fn get_opt(&self, id: u32) -> Option<&str> {
+        (id != 0).then(|| self.slice(id))
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let cap = new_cap.max(16).next_power_of_two();
+        let mask = cap - 1;
+        let mut buckets = vec![0u32; cap];
+        for (idx, &(off, len)) in self.spans.iter().enumerate() {
+            let id = (idx + 1) as u32;
+            let mut pos = (Self::hash_bytes(&self.bytes[off as usize..(off + len) as usize]) as usize) & mask;
+            while buckets[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            buckets[pos] = id;
+        }
+        self.buckets = buckets;
+    }
+
+    fn intern(&mut self, text: &str) -> u32 {
+        let raw = text.as_bytes();
+        if self.buckets.is_empty() || (self.spans.len() + 1) * 10 >= self.buckets.len() * 7 {
+            self.rehash((self.spans.len() + 1) * 2);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut pos = (Self::hash_bytes(raw) as usize) & mask;
+        loop {
+            let id = self.buckets[pos];
+            if id == 0 {
+                let off = u32::try_from(self.bytes.len()).expect("turn pool fits u32");
+                let len = u32::try_from(raw.len()).expect("turn id fits u32");
+                self.bytes.extend_from_slice(raw);
+                self.spans.push((off, len));
+                let new_id = u32::try_from(self.spans.len()).expect("turn ids fit u32");
+                self.buckets[pos] = new_id;
+                return new_id;
+            }
+            if self.slice(id).as_bytes() == raw {
+                return id;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.buckets.shrink_to_fit();
+    }
+}
+
+/// Two-tier admission-ordered record map: `base` is frozen at exact capacity after snapshot load so
+/// new admissions in `overlay` never double the 20k+ historical table.
+#[derive(Default)]
+struct RecordMap {
+    base: IndexMap<Box<str>, Kept>,
+    overlay: IndexMap<Box<str>, Kept>,
+}
+
+impl RecordMap {
+    fn insert_base(&mut self, key: Box<str>, val: Kept) {
+        self.base.insert(key, val);
+    }
+
+    fn insert(&mut self, key: String, val: Kept) -> Option<Kept> {
+        if let Some(slot) = self.base.get_mut(key.as_str()) {
+            return Some(std::mem::replace(slot, val));
+        }
+        self.overlay.insert(key.into_boxed_str(), val)
+    }
+
+    fn get(&self, key: &str) -> Option<&Kept> {
+        self.base.get(key).or_else(|| self.overlay.get(key))
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Kept> {
+        if let Some(v) = self.base.get_mut(key) {
+            return Some(v);
+        }
+        self.overlay.get_mut(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.base.contains_key(key) || self.overlay.contains_key(key)
+    }
+
+    fn get_index_of(&self, key: &str) -> Option<usize> {
+        if let Some(i) = self.base.get_index_of(key) {
+            return Some(i);
+        }
+        self.overlay.get_index_of(key).map(|i| self.base.len() + i)
+    }
+
+    fn shift_remove(&mut self, key: &str) -> Option<Kept> {
+        if let Some(v) = self.overlay.shift_remove(key) {
+            return Some(v);
+        }
+        self.base.shift_remove(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.base.len() + self.overlay.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Box<str>, &Kept)> {
+        self.base.iter().chain(self.overlay.iter())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&Box<str>, &mut Kept)> {
+        self.base.iter_mut().chain(self.overlay.iter_mut())
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Kept> {
+        self.base.values().chain(self.overlay.values())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Kept> {
+        self.base.values_mut().chain(self.overlay.values_mut())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.base.shrink_to_fit();
+        self.overlay.shrink_to_fit();
+    }
+}
+
+impl std::ops::Index<&str> for RecordMap {
+    type Output = Kept;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
 struct ActiveFence {
     origin_thread: String,
     turns: HashSet<String>,
@@ -202,9 +482,15 @@ struct ActiveFence {
 #[derive(Default)]
 struct StoreState {
     /// `task_id -> ` its record, in admission order.
-    records: IndexMap<String, Kept>,
-    /// The texts many records share ([`Kept`]), each held once.
-    names: HashSet<Arc<str>>,
+    records: RecordMap,
+    /// Shared short texts (`origin_thread`, `runtime_id`, `operation`), each held once.
+    names: NameTable,
+    /// Interned `turn_id` values shared across sibling records of the same turn.
+    turn_ids: TurnPool,
+    /// Sparse `task_id -> parent_task_id` for records that have a parent (absent for most historical rows).
+    parents: HashMap<Box<str>, Box<str>>,
+    /// Sparse `task_id -> released_at` for records whose lease ended in this run (separate from recordless `released`).
+    record_released: HashMap<Box<str>, u64>,
     /// `task_id -> SuppressedCompletion`
     suppressed_by_task: HashMap<String, Arc<SuppressedCompletion>>,
     /// `(owner_thread, completion_qid) -> task_id`
@@ -220,50 +506,102 @@ struct StoreState {
     released: HashMap<String, u64>,
     /// An earlier runtime's unsettled work whose lease waits for what adopts it ([`WorkProvenance::adopt`]).
     adoptable: HashSet<String>,
-    /// The last moment each earlier runtime is known to have been alive: its work that ends with no moment of its own ended
-    /// by then, as far as this runtime can know.
-    alive: HashMap<Arc<str>, u64>,
+    /// The last moment each earlier runtime is known to have been alive (keyed by interned `runtime_id`).
+    alive: HashMap<u32, u64>,
+    /// The task ids modified since the last write.
+    unsaved_records: HashSet<String>,
+    /// The task ids whose latest state lives in the journal relative to the base snapshot.
+    in_journal_records: HashSet<String>,
     /// The suppressions added since the last write, by task id.
     unsaved_suppressions: HashSet<String>,
+    /// The suppressions whose latest state lives in the journal relative to the base snapshot.
+    in_journal_suppressions: HashSet<String>,
     /// Something changed that a journal entry cannot say (a record taken back): the next write is the whole file.
     rewrite: bool,
 }
 
 impl StoreState {
-    fn name(&mut self, text: &str) -> Arc<str> {
-        if let Some(name) = self.names.get(text) {
-            return name.clone();
-        }
-        let name: Arc<str> = Arc::from(text);
-        self.names.insert(name.clone());
-        name
+    fn name(&mut self, text: &str) -> u32 {
+        self.names.intern(text)
+    }
+
+    fn turn_id(&mut self, text: &str) -> u32 {
+        self.turn_ids.intern(text)
     }
 
     /// Lets go of the shared texts no record names any more, after a record was replaced, changed or taken back.
     fn tidy(&mut self) {
-        self.names.retain(|name| Arc::strong_count(name) > 1);
+        let mut used = vec![false; self.names.entries.len() + 1];
+        for rec in self.records.values() {
+            if let Some(slot) = used.get_mut(rec.origin_thread as usize) {
+                *slot = true;
+            }
+            if let Some(slot) = used.get_mut(rec.runtime_id as usize) {
+                *slot = true;
+            }
+            let op = rec.operation_id() as usize;
+            if op != 0
+                && let Some(slot) = used.get_mut(op)
+            {
+                *slot = true;
+            }
+        }
+        for &rt in self.alive.keys() {
+            if let Some(slot) = used.get_mut(rt as usize) {
+                *slot = true;
+            }
+        }
+        self.names.retain_used(&used);
+    }
+
+    /// Keeps `record` in `base` during initial snapshot deserialization.
+    fn put_base(&mut self, record: LaunchProvenance) {
+        let task_id = record.task_id.clone();
+        let origin_thread = self.name(&record.origin_thread);
+        let runtime_id = self.name(&record.runtime_id);
+        let operation = record.operation.as_deref().map_or(0, |text| self.name(text));
+        let turn_id = record.turn_id.as_deref().map_or(0, |text| self.turn_id(text));
+        if let Some(parent) = record.parent_task_id.as_deref() {
+            self.parents.insert(task_id.clone().into_boxed_str(), parent.into());
+        } else {
+            self.parents.remove(task_id.as_str());
+        }
+        let kept = Kept::new(record.settled_at_ms, origin_thread, runtime_id, operation, turn_id, record.into(), false);
+        self.records.insert_base(task_id.into_boxed_str(), kept);
     }
 
     /// Keeps `record`, in the place of the record of its id when there is one (answered). When the last lease of that id
     /// ended stays known.
-    fn put(&mut self, record: LaunchProvenance) -> Option<Kept> {
+    fn put(&mut self, record: LaunchProvenance) -> (Option<Kept>, Option<Box<str>>, Option<u64>) {
         let task_id = record.task_id.clone();
-        let released_at = match self.records.get(&task_id) {
-            Some(previous) => previous.released_at,
-            None => self.released.remove(&task_id),
+        let prev_record_released = self.record_released.get(task_id.as_str()).copied();
+        if !self.records.contains_key(&task_id)
+            && let Some(at) = self.released.remove(&task_id)
+        {
+            self.record_released.insert(task_id.clone().into_boxed_str(), at);
+        }
+        let origin_thread = self.name(&record.origin_thread);
+        let runtime_id = self.name(&record.runtime_id);
+        let operation = record.operation.as_deref().map_or(0, |text| self.name(text));
+        let turn_id = record.turn_id.as_deref().map_or(0, |text| self.turn_id(text));
+        let prev_parent = match record.parent_task_id.as_deref() {
+            Some(parent) => self.parents.insert(task_id.clone().into_boxed_str(), parent.into()),
+            None => self.parents.remove(task_id.as_str()),
         };
-        let kept = Kept {
-            settled_at_ms: record.settled_at_ms,
-            released_at,
-            origin_thread: self.name(&record.origin_thread),
-            runtime_id: self.name(&record.runtime_id),
-            operation: record.operation.as_deref().map(|text| self.name(text)),
-            turn_id: record.turn_id.as_deref().map(Into::into),
-            parent_task_id: record.parent_task_id.as_deref().map(Into::into),
-            payload: record.into(),
-            unsaved: true,
+        let kept = Kept::new(record.settled_at_ms, origin_thread, runtime_id, operation, turn_id, record.into(), true);
+        self.unsaved_records.insert(task_id.clone());
+        self.in_journal_records.insert(task_id.clone());
+        (self.records.insert(task_id, kept), prev_parent, prev_record_released)
+    }
+
+    fn change_kept(&mut self, task_id: &str, change: impl FnOnce(&mut LaunchProvenance)) -> bool {
+        let Some(kept) = self.records.get_mut(task_id) else {
+            return false;
         };
-        self.records.insert(task_id, kept)
+        kept.change(change);
+        self.unsaved_records.insert(task_id.to_owned());
+        self.in_journal_records.insert(task_id.to_owned());
+        true
     }
 
     /// The state an earlier runtime's file leaves this one; `true` when agent tasks of it were failed here.
@@ -271,27 +609,37 @@ impl StoreState {
         let mut state = persisted.records.0;
         let mut reconciled_agents = false;
         if let (Some(saved_at), Some(saved_by)) = (persisted.saved_at_ms, persisted.saved_by) {
-            let at = state.alive.entry(saved_by.into()).or_default();
+            let saved_id = state.name(&saved_by);
+            let at = state.alive.entry(saved_id).or_default();
             *at = (*at).max(saved_at);
         }
-        for (id, record) in &mut state.records {
-            record.unsaved = false;
+        state.unsaved_records.clear();
+        let mut reconciled_ids = Vec::new();
+        let alive = &state.alive;
+        let names = &state.names;
+        for (id, record) in state.records.iter_mut() {
+            record.set_unsaved(false);
             let Payload::Active(live) = &record.payload else { continue };
             // In-process agent tasks from an earlier runtime cannot survive a process restart: each ended no later than
             // its runtime was last seen alive. Queued follow-up sends remain durable in the worker thread's queue and are
             // stopped against that queue rather than assumed gone.
-            let queued_send = record.operation.as_deref() == Some("queued-send");
+            let queued_send = names.get_opt(record.operation_id()) == Some("queued-send");
             if live.kind == WorkKind::AgentTask && !queued_send {
-                let at = state.alive[&record.runtime_id];
+                let at = alive[&record.runtime_id];
                 record.change(|live| {
                     live.state = WorkState::Failed;
                     live.settled_at_ms = Some(at);
                 });
+                reconciled_ids.push(id.as_ref().to_owned());
                 reconciled_agents = true;
             } else {
-                state.leases.insert(id.clone(), Leased { running: 1, ..Leased::default() });
-                state.adoptable.insert(id.clone());
+                state.leases.insert(id.as_ref().to_owned(), Leased { running: 1, ..Leased::default() });
+                state.adoptable.insert(id.as_ref().to_owned());
             }
+        }
+        for id in reconciled_ids {
+            state.unsaved_records.insert(id.clone());
+            state.in_journal_records.insert(id);
         }
         for sup in persisted.suppressions {
             state.suppressed_by_qid.insert((sup.owner_thread.clone(), sup.completion_qid.clone()), sup.task_id.clone());
@@ -369,13 +717,12 @@ impl LeaseBook {
             let ended_at = leased.ended_at;
             state.leases.remove(task_id);
             let record = state.records.get(task_id);
-            let at = ended_at.or_else(|| record?.settled_at_ms).or_else(|| state.alive.get(&*record?.runtime_id).copied()).unwrap_or_else(current_time_ms);
+            let at = ended_at.or_else(|| record?.settled_at_ms()).or_else(|| state.alive.get(&record?.runtime_id).copied()).unwrap_or_else(current_time_ms);
             if !refused || ended_at.is_some() {
-                match state.records.get_mut(task_id) {
-                    Some(record) => record.released_at = Some(at),
-                    None => {
-                        state.released.insert(task_id.to_owned(), at);
-                    }
+                if state.records.contains_key(task_id) {
+                    state.record_released.insert(task_id.into(), at);
+                } else {
+                    state.released.insert(task_id.to_owned(), at);
                 }
             }
             (WorkProvenanceStore::loop_threads_locked(&state, task_id), at)
@@ -399,12 +746,17 @@ struct DiskBacking {
 struct Journal {
     /// The place of the last entry given one.
     seq: u64,
+    /// The `journalSeq` stored in the base file (`None` until a base file with `journalSeq` exists).
+    base_seq: Option<u64>,
     /// Its bytes on disk.
     len: u64,
     /// The file's bytes on disk.
     base_len: u64,
-    /// The next write is the whole file: the journal may not end where its last entry did.
+    /// The next write is the whole file: no base file, legacy base file, or torn journal.
     compact: bool,
+    /// The journal holds already-folded entries or a previous journal write was interrupted:
+    /// rewrite `.journal` atomically with only unfolded delta entries instead of rewriting the base file.
+    compact_journal: bool,
     /// Every byte the store wrote.
     #[cfg(test)]
     written: u64,
@@ -420,6 +772,7 @@ impl Journal {
 
 enum Save {
     Whole(PersistedSnapshot),
+    CompactJournal(Vec<u8>),
     Entry(Vec<u8>),
 }
 
@@ -479,6 +832,14 @@ fn load_persisted<P: mixdog_fsio::ReadProof + mixdog_fsio::WriteProof>(proof: &P
     }
 }
 
+/// Zero-allocation JSON validator and `journalSeq` extractor for skipping already-folded journal lines.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalSeqProbe {
+    #[serde(default)]
+    journal_seq: Option<u64>,
+}
+
 /// The file with the journal entries it does not hold yet applied, and the journal as found.
 fn load<P: mixdog_fsio::ReadProof + mixdog_fsio::WriteProof>(proof: &P, path: &Path) -> Result<(Option<PersistedState<RestoredRecords>>, Journal), String> {
     let mut persisted = load_persisted(proof, path)?;
@@ -488,32 +849,71 @@ fn load<P: mixdog_fsio::ReadProof + mixdog_fsio::WriteProof>(proof: &P, path: &P
         Some(file) => file.journal_seq,
         None => Some(0),
     };
-    let bytes = match mixdog_fsio::read(proof, Journal::path(path)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(format!("could not read work provenance journal: {error}")),
-    };
-    // A write cut short leaves its entry unended: no entry may follow it.
-    let ended = bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
     let mut journal = Journal {
         seq: folded.unwrap_or(0),
-        len: bytes.len() as u64,
+        base_seq: if persisted.is_some() { folded } else { None },
+        len: 0,
         base_len: mixdog_fsio::metadata(proof, path).map_or(0, |meta| meta.len()),
-        compact: persisted.is_none() || folded.is_none() || ended < bytes.len(),
+        compact: persisted.is_none() || folded.is_none(),
+        compact_journal: false,
         #[cfg(test)]
         written: 0,
     };
     let mut entries = Vec::new();
-    for line in bytes[..ended].split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-        let Ok(entry) = serde_json::from_slice::<PersistedState>(line) else {
-            journal.compact = true;
-            continue;
-        };
-        let seq = entry.journal_seq.unwrap_or(0);
-        journal.seq = journal.seq.max(seq);
-        if folded.is_some_and(|folded| seq > folded) {
-            entries.push(entry);
+    match mixdog_fsio::File::open(proof, Journal::path(path)) {
+        Ok(file) => {
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line).map_err(|error| format!("could not read work provenance journal: {error}"))?;
+                if n == 0 {
+                    break;
+                }
+                journal.len += n as u64;
+                if line.last() != Some(&b'\n') {
+                    // A write cut short leaves its entry unended: no entry may follow it.
+                    journal.compact = true;
+                    break;
+                }
+                let trimmed = &line[..line.len() - 1];
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(folded_seq) = folded {
+                    match serde_json::from_slice::<JournalSeqProbe>(trimmed) {
+                        Ok(probe) => {
+                            let seq = probe.journal_seq.unwrap_or(0);
+                            journal.seq = journal.seq.max(seq);
+                            if seq <= folded_seq {
+                                if !journal.compact {
+                                    // Entries already folded into the base file can be pruned by replacing `.journal` alone.
+                                    journal.compact_journal = true;
+                                }
+                                continue;
+                            }
+                        }
+                        Err(_) => {
+                            journal.compact = true;
+                            continue;
+                        }
+                    }
+                }
+                let Ok(entry) = serde_json::from_slice::<PersistedState>(trimmed) else {
+                    journal.compact = true;
+                    continue;
+                };
+                let seq = entry.journal_seq.unwrap_or(0);
+                journal.seq = journal.seq.max(seq);
+                if folded.is_some_and(|folded_seq| seq > folded_seq) {
+                    entries.push(entry);
+                } else if !journal.compact {
+                    journal.compact_journal = true;
+                }
+            }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not read work provenance journal: {error}")),
     }
     if !entries.is_empty() {
         entries.sort_by_key(|entry| entry.journal_seq);
@@ -534,8 +934,11 @@ fn replay(persisted: &mut PersistedState<RestoredRecords>, entries: Vec<Persiste
         suppressions.extend(entry.suppressions.into_iter().map(|sup| (sup.task_id.clone(), sup)));
     }
     persisted.suppressions.retain(|sup| !suppressions.contains_key(&sup.task_id));
-    persisted.suppressions.extend(suppressions.into_values());
     let state = &mut persisted.records.0;
+    for task_id in suppressions.keys() {
+        state.in_journal_suppressions.insert(task_id.clone());
+    }
+    persisted.suppressions.extend(suppressions.into_values());
     for record in records.into_values() {
         let runtime_id = state.name(&record.runtime_id);
         let at = state.alive.entry(runtime_id).or_default();
@@ -620,25 +1023,86 @@ impl WorkProvenanceStore {
             return Ok(());
         };
         let mut journal = disk.journal.clone().lock_owned().await;
-        let whole = journal.compact || journal.len >= journal.base_len.max(JOURNAL_FLOOR);
-        // Until this write is known to have ended where it should, the next one is the whole file.
-        journal.compact = true;
+        let threshold = journal.base_len.max(JOURNAL_FLOOR);
+        let force_whole = journal.compact || journal.base_seq.is_none();
+        let want_journal_compact = !force_whole && (journal.compact_journal || journal.len >= threshold);
+        // Until this write is known to have ended where it should, mark the narrowest recovery needed.
+        if force_whole {
+            journal.compact = true;
+        } else {
+            journal.compact_journal = true;
+        }
         journal.seq += 1;
         let seq = journal.seq;
         let save = {
             let mut state = lock(&self.state);
             let state = &mut *state;
             let saved = (current_time_ms(), self.runtime_id.as_str());
-            if std::mem::take(&mut state.rewrite) || whole {
+            let make_whole = |state: &mut StoreState| {
+                state.unsaved_records.clear();
+                state.in_journal_records.clear();
                 state.unsaved_suppressions.clear();
+                state.in_journal_suppressions.clear();
                 for kept in state.records.values_mut() {
-                    kept.unsaved = false;
+                    kept.set_unsaved(false);
+                    kept.set_in_journal(false);
                 }
                 let mut snapshot = PersistedSnapshot::capture(state, Some(saved));
                 snapshot.journal_seq = Some(seq);
                 Save::Whole(snapshot)
+            };
+            if std::mem::take(&mut state.rewrite) || force_whole {
+                journal.compact = true;
+                make_whole(state)
+            } else if want_journal_compact {
+                let mut ids: Vec<(usize, String)> =
+                    state.in_journal_records.iter().filter_map(|id| state.records.get_index_of(id).map(|idx| (idx, id.clone()))).collect();
+                ids.sort_unstable_by_key(|(idx, _)| *idx);
+                let records: Vec<_> = ids
+                    .into_iter()
+                    .filter_map(|(_, id)| {
+                        let kept = state.records.get_mut(&id)?;
+                        kept.set_unsaved(false);
+                        Some(kept.full())
+                    })
+                    .collect();
+                let mut suppressions: Vec<_> =
+                    state.in_journal_suppressions.iter().filter_map(|id| state.suppressed_by_task.get(id).map(|sup| (**sup).clone())).collect();
+                suppressions.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+                let entry = PersistedState {
+                    version: FORMAT_VERSION,
+                    saved_at_ms: Some(saved.0),
+                    saved_by: Some(saved.1.to_owned()),
+                    journal_seq: Some(seq),
+                    records,
+                    suppressions,
+                };
+                let mut line = serde_json::to_vec(&entry).map_err(|error| AdmitError::PersistenceFailed { reason: error.to_string() })?;
+                line.push(b'\n');
+                if line.len() as u64 >= threshold {
+                    journal.compact = true;
+                    make_whole(state)
+                } else {
+                    state.unsaved_records.clear();
+                    state.unsaved_suppressions.clear();
+                    Save::CompactJournal(line)
+                }
             } else {
-                let records: Vec<_> = state.records.values_mut().filter_map(|kept| std::mem::take(&mut kept.unsaved).then(|| kept.full())).collect();
+                let mut ids: Vec<(usize, String)> =
+                    state.unsaved_records.drain().filter_map(|id| state.records.get_index_of(&id).map(|idx| (idx, id))).collect();
+                ids.sort_unstable_by_key(|(idx, _)| *idx);
+                let records: Vec<_> = ids
+                    .into_iter()
+                    .filter_map(|(_, id)| {
+                        let kept = state.records.get_mut(&id)?;
+                        if kept.unsaved() {
+                            kept.set_unsaved(false);
+                            Some(kept.full())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 let suppressions = state.unsaved_suppressions.drain().filter_map(|id| state.suppressed_by_task.get(&id).map(|sup| (**sup).clone())).collect();
                 let entry = PersistedState {
                     version: FORMAT_VERSION,
@@ -667,6 +1131,7 @@ impl WorkProvenanceStore {
                         mixdog_statefile::write_file_with(proof, &path, &state_opts(), |writer| snapshot.write_to(writer))
                             .map_err(|error| error.to_string())?;
                         journal.base_len = mixdog_fsio::metadata(proof, &path).map_or(0, |meta| meta.len());
+                        journal.base_seq = Some(seq);
                         #[cfg(test)]
                         {
                             journal.written += journal.base_len;
@@ -678,6 +1143,18 @@ impl WorkProvenanceStore {
                         };
                         journal.len = 0;
                         journal.compact = !emptied;
+                        journal.compact_journal = false;
+                    }
+                    Save::CompactJournal(line) => {
+                        let opts = mixdog_statefile::Opts { fsync_dir: true, ..mixdog_statefile::Opts::default() };
+                        mixdog_statefile::write_file(proof, &journal_path, &line, &opts).map_err(|error| error.to_string())?;
+                        journal.len = line.len() as u64;
+                        #[cfg(test)]
+                        {
+                            journal.written += line.len() as u64;
+                        }
+                        journal.compact = false;
+                        journal.compact_journal = false;
                     }
                     Save::Entry(line) => {
                         let mut file =
@@ -689,6 +1166,7 @@ impl WorkProvenanceStore {
                             journal.written += line.len() as u64;
                         }
                         journal.compact = false;
+                        journal.compact_journal = false;
                     }
                 }
                 Ok(())
@@ -735,10 +1213,12 @@ impl WorkProvenanceStore {
                 let Some(record) = state.records.get(&parent) else {
                     break;
                 };
-                if *record.origin_thread == *fence.origin_thread && record.turn_id.as_deref().is_some_and(|turn| fence.turns.contains(turn)) {
+                if state.names.get(record.origin_thread) == fence.origin_thread.as_str()
+                    && state.turn_ids.get_opt(record.turn_id).is_some_and(|turn| fence.turns.contains(turn))
+                {
                     return Some(format!("ancestor task {parent} belongs to fenced turn on {}", fence.origin_thread));
                 }
-                cursor = record.parent_task_id.as_deref().map(str::to_owned);
+                cursor = state.parents.get(parent.as_str()).map(|p| p.as_ref().to_owned());
             }
         }
         None
@@ -753,12 +1233,15 @@ impl WorkProvenanceStore {
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        for (id, record) in &state.records {
-            if let Some(parent) = record.parent_task_id.as_deref() {
-                children_by_parent.entry(parent).or_default().push(id.as_str());
+        for (id, record) in state.records.iter() {
+            if let Some(parent) = state.parents.get(id.as_ref()) {
+                children_by_parent.entry(parent.as_ref()).or_default().push(id.as_ref());
             }
-            if *record.origin_thread == *origin_thread && record.turn_id.as_deref().is_some_and(|turn| turn_set.contains(turn)) && seen.insert(id.clone()) {
-                queue.push_back(id.clone());
+            if state.names.get(record.origin_thread) == origin_thread
+                && state.turn_ids.get_opt(record.turn_id).is_some_and(|turn| turn_set.contains(turn))
+                && seen.insert(id.as_ref().to_owned())
+            {
+                queue.push_back(id.as_ref().to_owned());
             }
         }
 
@@ -809,17 +1292,18 @@ impl WorkProvenanceStore {
             let Some(record) = state.records.get(&id) else {
                 break;
             };
-            if !threads.iter().any(|thread| **thread == *record.origin_thread) {
-                threads.push(record.origin_thread.to_string());
+            let origin = state.names.get(record.origin_thread);
+            if !threads.iter().any(|thread| thread == origin) {
+                threads.push(origin.to_owned());
             }
-            cursor = record.parent_task_id.as_deref().map(str::to_owned);
+            cursor = state.parents.get(id.as_str()).map(|p| p.as_ref().to_owned());
         }
         threads
     }
 
     /// Applies `change` to the record of `task_id` and persists it; nothing when the store keeps no such record.
     async fn change_record(&self, task_id: &str, change: impl FnOnce(&mut LaunchProvenance)) -> Result<(), AdmitError> {
-        let changed = lock(&self.state).records.get_mut(task_id).map(|kept| kept.change(change)).is_some();
+        let changed = lock(&self.state).change_kept(task_id, change);
         if changed { self.flush().await } else { Ok(()) }
     }
 }
@@ -864,7 +1348,7 @@ impl WorkProvenance for WorkProvenanceStore {
     }
 
     async fn admit(&self, record: LaunchProvenance) -> Result<WorkLease, AdmitError> {
-        let (task_id, previous, recordless) = {
+        let (task_id, previous, prev_parent, prev_record_released, recordless) = {
             let mut state = lock(&self.state);
             let record = self.normalize_record(record, &state);
             if let Some(reason) =
@@ -874,9 +1358,9 @@ impl WorkProvenance for WorkProvenanceStore {
             }
             let task_id = record.task_id.clone();
             let recordless = state.released.get(&task_id).copied();
-            let previous = state.put(record);
+            let (previous, prev_parent, prev_record_released) = state.put(record);
             LeaseBook::count(&mut state, &task_id, true);
-            (task_id, previous, recordless)
+            (task_id, previous, prev_parent, prev_record_released, recordless)
         };
         let mut counted = Counted { book: &self.book, task_id: &task_id, carried: false };
 
@@ -887,12 +1371,35 @@ impl WorkProvenance for WorkProvenanceStore {
             {
                 let mut state = lock(&self.state);
                 match previous {
-                    Some(previous) => drop(state.records.insert(task_id.clone(), previous)),
+                    Some(mut previous) => {
+                        // While it was out of the records another admission's tidy may have let its texts go, their ids reused.
+                        let held = previous.full();
+                        previous.origin_thread = state.name(&held.origin_thread);
+                        previous.runtime_id = state.name(&held.runtime_id);
+                        previous.set_operation_id(held.operation.as_deref().map_or(0, |text| state.name(text)));
+                        drop(state.records.insert(task_id.clone(), previous));
+                    }
                     None => {
                         state.records.shift_remove(&task_id);
                         if let Some(at) = recordless {
                             state.released.insert(task_id.clone(), at);
                         }
+                    }
+                }
+                match prev_parent {
+                    Some(p) => {
+                        state.parents.insert(task_id.clone().into_boxed_str(), p);
+                    }
+                    None => {
+                        state.parents.remove(task_id.as_str());
+                    }
+                }
+                match prev_record_released {
+                    Some(at) => {
+                        state.record_released.insert(task_id.clone().into_boxed_str(), at);
+                    }
+                    None => {
+                        state.record_released.remove(task_id.as_str());
                     }
                 }
                 state.rewrite = true;
@@ -913,14 +1420,14 @@ impl WorkProvenance for WorkProvenanceStore {
         // execution of this newly admitted child without leaving a race window.
         let fenced_reason = {
             let mut state = lock(&self.state);
-            let reason = state
-                .records
-                .get(&task_id)
-                .and_then(|rec| Self::is_fenced_locked(&state, &rec.origin_thread, rec.turn_id.as_deref(), rec.parent_task_id.as_deref(), Some(&task_id)));
-            if reason.is_some()
-                && let Some(rec) = state.records.get_mut(&task_id)
-            {
-                rec.change(|work| work.state = WorkState::Cancelled);
+            let reason = state.records.get(&task_id).and_then(|rec| {
+                let origin = state.names.get(rec.origin_thread);
+                let turn = state.turn_ids.get_opt(rec.turn_id);
+                let parent = state.parents.get(task_id.as_str()).map(Box::as_ref);
+                Self::is_fenced_locked(&state, origin, turn, parent, Some(&task_id))
+            });
+            if reason.is_some() {
+                state.change_kept(&task_id, |work| work.state = WorkState::Cancelled);
             }
             reason
         };
@@ -945,14 +1452,14 @@ impl WorkProvenance for WorkProvenanceStore {
             }
             let survivors = state.name("shell-survivors");
             if let Some(rec) = state.records.get_mut(task_id) {
-                rec.operation = Some(survivors);
-                rec.change(|work| {
-                    work.has_survivors = true;
-                    work.state = WorkState::Running;
-                    work.settled_at_ms = None;
-                    work.operation = Some("shell-survivors".to_owned());
-                });
+                rec.set_operation_id(survivors);
             }
+            state.change_kept(task_id, |work| {
+                work.has_survivors = true;
+                work.state = WorkState::Running;
+                work.settled_at_ms = None;
+                work.operation = Some("shell-survivors".to_owned());
+            });
             state.tidy();
         }
         self.flush().await
@@ -974,18 +1481,13 @@ impl WorkProvenance for WorkProvenanceStore {
         let changed = {
             let mut state = lock(&self.state);
             state.live_turns.insert((worker_session_id.to_owned(), worker_turn_id.to_owned()), task_id.to_owned());
-            if let Some(rec) = state.records.get_mut(task_id) {
-                rec.change(|work| {
-                    work.worker_session_id = Some(worker_session_id.into());
-                    work.worker_turn_id = Some(worker_turn_id.into());
-                    if work.state == WorkState::Admitted {
-                        work.state = WorkState::Running;
-                    }
-                });
-                true
-            } else {
-                false
-            }
+            state.change_kept(task_id, |work| {
+                work.worker_session_id = Some(worker_session_id.into());
+                work.worker_turn_id = Some(worker_turn_id.into());
+                if work.state == WorkState::Admitted {
+                    work.state = WorkState::Running;
+                }
+            })
         };
         if changed {
             let _ = self.flush().await;
@@ -1031,9 +1533,7 @@ impl WorkProvenance for WorkProvenanceStore {
                     fence.tasks.insert(board_task_id.to_owned());
                 }
             }
-            if let Some(queued) = state.records.get_mut(queued_task_id) {
-                queued.change(|work| work.state = WorkState::Completed);
-            }
+            state.change_kept(queued_task_id, |work| work.state = WorkState::Completed);
         }
         let _ = self.flush().await;
     }
@@ -1064,15 +1564,16 @@ impl WorkProvenance for WorkProvenanceStore {
     fn hold_sends(&self, which: &dyn Fn(&LaunchProvenance) -> bool) -> Vec<WorkLease> {
         let picked: Vec<String> = {
             let state = lock(&self.state);
-            let sends = state.records.iter().filter(|(_, record)| record.operation.as_deref() == Some("queued-send"));
-            sends.filter(|(_, record)| matches!(&record.payload, Payload::Active(send) if which(send))).map(|(id, _)| id.clone()).collect()
+            let sends = state.records.iter().filter(|(_, record)| state.names.get_opt(record.operation_id()) == Some("queued-send"));
+            sends.filter(|(_, record)| matches!(&record.payload, Payload::Active(send) if which(send))).map(|(id, _)| id.as_ref().to_owned()).collect()
         };
         picked.iter().map(|id| self.book.lease(id, true)).collect()
     }
 
     fn send_awaited(&self, worker: &str) -> bool {
         let state = lock(&self.state);
-        let sends = state.leases.keys().filter_map(|id| state.records.get(id)).filter(|record| record.operation.as_deref() == Some("queued-send"));
+        let sends =
+            state.leases.keys().filter_map(|id| state.records.get(id)).filter(|record| state.names.get_opt(record.operation_id()) == Some("queued-send"));
         sends.map(Kept::full).any(|send| send.worker_session_id.as_deref() == Some(worker))
     }
 
@@ -1095,7 +1596,7 @@ impl WorkProvenance for WorkProvenanceStore {
         state
             .records
             .iter()
-            .filter_map(|(id, rec)| Some((id, rec, state.leases.get(id)?)))
+            .filter_map(|(id, rec)| Some((id, rec, state.leases.get(id.as_ref())?)))
             .filter(|(id, ..)| Self::loop_threads_locked(&state, id).iter().any(|held| held == thread))
             .map(|(_, rec, leased)| Holding { work: rec.full(), running: leased.running > 0, reporting: leased.reports > 0 })
             .collect()
@@ -1104,7 +1605,7 @@ impl WorkProvenance for WorkProvenanceStore {
     fn released_at(&self, task_id: &str) -> Option<u64> {
         let state = lock(&self.state);
         match state.records.get(task_id) {
-            Some(record) => record.released_at.or(record.settled_at_ms),
+            Some(record) => state.record_released.get(task_id).copied().or_else(|| record.settled_at_ms()),
             None => state.released.get(task_id).copied(),
         }
     }
@@ -1120,7 +1621,10 @@ impl WorkProvenance for WorkProvenanceStore {
     fn list_for_thread(&self, origin_thread: &str) -> Vec<LaunchProvenance> {
         let state = lock(&self.state);
         let mut reader = history::Reader::default();
-        state.records.values().filter(|rec| *rec.origin_thread == *origin_thread).map(|rec| rec.read(&mut reader)).collect()
+        let Some(&target_id) = state.names.by_str.get(origin_thread) else {
+            return Vec::new();
+        };
+        state.records.values().filter(|rec| rec.origin_thread == target_id).map(|rec| rec.read(&mut reader)).collect()
     }
 
     fn query_affected(&self, origin_thread: &str, turns: &[String]) -> Vec<LaunchProvenance> {
@@ -1158,6 +1662,7 @@ impl WorkProvenance for WorkProvenanceStore {
                 state.suppressed_by_qid.insert((target.owner_thread.clone(), qid), task_id.clone());
                 if self.disk.is_some() {
                     state.unsaved_suppressions.insert(task_id.clone());
+                    state.in_journal_suppressions.insert(task_id.clone());
                 }
                 state.suppressed_by_task.insert(task_id, Arc::new(entry.clone()));
                 out.push(entry);
@@ -1200,6 +1705,7 @@ impl WorkProvenance for WorkProvenanceStore {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "the tests lay out and read their files with blocking calls on the test thread")]
 mod tests {
     use mixdog_core_api::work_provenance::WorkKind;
 
@@ -1861,6 +2367,33 @@ mod tests {
         assert!(!state.names.contains("stranger"), "nor a text only the refused record named");
     }
 
+    /// The texts only the replaced record names are let go, and their ids given to others, while the admission that
+    /// replaces it is being written: the record is put back under its own texts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_admission_names_its_texts_again_after_a_tidy_reused_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = unwritable(dir.path(), vec![record("task", "origin-a", Some("turn-1"), None)]).await;
+        let kept = store.get("task");
+        let writing = store.disk.as_ref().unwrap().journal.clone().lock_owned().await;
+        let admission = tokio::spawn({
+            let store = store.clone();
+            async move { store.admit(record("task", "origin-b", Some("turn-2"), None)).await.map(drop) }
+        });
+        while store.list_for_thread("origin-b").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        {
+            let mut state = lock(&store.state);
+            state.tidy();
+            assert!(!state.names.contains("origin-a"), "nothing names it meanwhile");
+            state.name("reused");
+        }
+        drop(writing);
+        assert!(matches!(admission.await.unwrap(), Err(AdmitError::PersistenceFailed { .. })));
+        assert_eq!(store.list_for_thread("origin-a"), kept.into_iter().collect::<Vec<_>>());
+        assert!(store.list_for_thread("reused").is_empty() && store.list_for_thread("origin-b").is_empty());
+    }
+
     #[tokio::test]
     async fn streaming_flush_writes_exact_bytes_across_multi_page_archived_and_active_records() {
         let tokens = mixdog_rt::testing::tokens();
@@ -2023,5 +2556,67 @@ mod tests {
         assert_eq!(updated.state, WorkState::Completed);
         assert_eq!(updated.worker_session_id.as_deref(), Some("worker-9"));
         assert_eq!(updated.settled_at_ms, Some(1200));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn journal_only_compaction_prunes_folded_entries_without_rewriting_base_and_reloads_identically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("work-provenance.json");
+        let jpath = Journal::path(&path);
+        let tokens = mixdog_rt::testing::tokens();
+
+        // Seed a base file at journalSeq=1 and a bloated journal containing already-folded seq=1 entries.
+        let mut base_records = Vec::new();
+        for i in 0..80 {
+            let mut r = record(&format!("hist-{i:03}"), "lead", Some("turn-0"), None);
+            r.state = WorkState::Completed;
+            r.settled_at_ms = Some(100 + i);
+            r.label = Some("p".repeat(1200));
+            base_records.push(r);
+        }
+        let base_state = PersistedState {
+            version: FORMAT_VERSION,
+            saved_at_ms: Some(1000),
+            saved_by: Some("rt-v158".into()),
+            journal_seq: Some(1),
+            records: base_records.clone(),
+            suppressions: Vec::new(),
+        };
+        let base_bytes = serde_json::to_vec_pretty(&base_state).unwrap();
+        std::fs::write(&path, &base_bytes).unwrap();
+        let mut stale_journal = Vec::new();
+        for rec in &base_records {
+            let entry = PersistedState {
+                version: FORMAT_VERSION,
+                saved_at_ms: Some(1000),
+                saved_by: Some("rt-v158".into()),
+                journal_seq: Some(1),
+                records: vec![rec.clone()],
+                suppressions: Vec::new(),
+            };
+            stale_journal.extend_from_slice(&serde_json::to_vec(&entry).unwrap());
+            stale_journal.push(b'\n');
+        }
+        std::fs::write(&jpath, &stale_journal).unwrap();
+        let base_len_before = std::fs::metadata(&path).unwrap().len();
+        let journal_len_before = std::fs::metadata(&jpath).unwrap().len();
+
+        let store = WorkProvenanceStore::open(path.clone(), tokens.durability_io).await.unwrap();
+        let new_rec = record("new-task-1", "lead", Some("turn-1"), None);
+        admitted(&store, new_rec.clone()).await;
+        store.settle("new-task-1", WorkState::Completed, 2000).await.unwrap();
+
+        // Base file stays untouched; stale folded journal shrank to only the unfolded delta.
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), base_len_before);
+        let journal_len_after = std::fs::metadata(&jpath).unwrap().len();
+        assert!(journal_len_after * 10 < journal_len_before, "expected pruned journal, got {journal_len_after} vs {journal_len_before}");
+
+        // Reopen cleanly (same format v1.5.8 reads: base + journal lines with journalSeq > base.journalSeq).
+        drop(store);
+        let reopened = WorkProvenanceStore::open(path, tokens.durability_io).await.unwrap();
+        assert_eq!(reopened.list_for_thread("lead").len(), 81);
+        let got = reopened.get("new-task-1").expect("reloaded new task");
+        assert_eq!(got.state, WorkState::Completed);
+        assert_eq!(got.settled_at_ms, Some(2000));
     }
 }

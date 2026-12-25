@@ -26,6 +26,8 @@ export interface HarnessPreset {
   contentRevision: string;
   problem?: string;
   diagnostics: string[];
+  /** Switched-off rules the app no longer has; they take no effect. */
+  unknownDisabled: string[];
   /** Roles a role override gives this preset; absent on a core without role overrides. */
   activeRoles?: string[];
   /** Present on a `getInstructionFile('harness', id)` answer only. */
@@ -62,6 +64,8 @@ export interface HarnessRule {
 export interface HarnessListing {
   active?: HarnessActive;
   presets: HarnessPreset[];
+  /** Ids of archived presets, never given to a new one: conversations still run on them. */
+  archivedIds: string[];
 }
 
 type Raw = Record<string, unknown>;
@@ -112,6 +116,7 @@ export function parseHarnessPreset(value: unknown): HarnessPreset | undefined {
     contentRevision: str(raw.contentRevision),
     problem: optionalStr(raw.problem),
     diagnostics: strings(raw.diagnostics),
+    unknownDisabled: strings(raw.unknownDisabled),
   };
   if (Array.isArray(raw.activeRoles)) preset.activeRoles = strings(raw.activeRoles);
   if (Array.isArray(raw.blocks)) {
@@ -164,6 +169,13 @@ export function presetAppliesToRole(preset: HarnessPreset, role: string, explici
   if (preset.id === MIXDOG_PRESET) return true;
   const roles = presetRoles(preset);
   return roles.has(role) || (explicit && role !== LEAD_ROLE && roles.has(ASSIGNED_ROLE));
+}
+
+/** The model patterns `preset` is limited to; none when it serves every model or names none. */
+export function presetModels(preset: Pick<HarnessPreset, 'appliesTo'>): string[] {
+  const models = preset.appliesTo.models;
+  const listed = Array.isArray(models) ? strings(models) : [];
+  return listed.includes('*') ? [] : listed;
 }
 
 /** The overrides to save: roles left to inherit are dropped, not stored. */
@@ -272,7 +284,7 @@ export function parseHarnessListing(value: unknown): HarnessListing {
   if (active) {
     for (const preset of presets) preset.active = preset.id === active.presetId;
   }
-  return { active, presets };
+  return { active, presets, archivedIds: strings(items.map(object).find((item) => item?.archivedIds)?.archivedIds) };
 }
 
 export function parseHarnessRule(value: unknown): HarnessRule | undefined {
@@ -302,8 +314,11 @@ export const ruleIdFor = (presetId: string, blockId: string): string => `${prese
 
 const PRESET_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const RESERVED_PRESET_IDS = new Set(['active', 'mixdog', 'freedog', 'archive', 'lkg']);
+/** Names Windows reads as devices (harness.rs `is_device_name`): such a preset could not be exported. */
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 
-export const isNewPresetId = (id: string): boolean => PRESET_ID.test(id) && !RESERVED_PRESET_IDS.has(id);
+export const isNewPresetId = (id: string): boolean =>
+  PRESET_ID.test(id) && !RESERVED_PRESET_IDS.has(id) && !DEVICE_NAME.test(id);
 
 /** A free preset id for a clone named `name`: its Latin letters and digits,
  *  else `preset`, numbered when taken. */
@@ -367,6 +382,30 @@ export const LEAD_IDENTITY_BLOCK = 'lead/identity';
  *  (harness.rs `composes_lead_identity`). */
 export const presetCarriesLeadIdentity = (blocks: readonly HarnessBlock[]): boolean =>
   blocks.some((block) => block.id === LEAD_IDENTITY_BLOCK && !block.disabled && block.bytes > 0);
+
+/** The preset new Lead conversations run on. */
+export const leadPresetId = (active: HarnessActive | undefined): string =>
+  active?.roleOverrides?.[LEAD_ROLE] ?? active?.presetId ?? MIXDOG_PRESET;
+
+const GLOBAL_ROLE_BLOCKS: Record<string, string> = {
+  lead: LEAD_BLOCK,
+  'lead-identity': LEAD_IDENTITY_BLOCK,
+  'lead-persona': 'lead/PERSONA',
+};
+
+/** Whether a conversation on a preset with these blocks does not read the global text `group`/`id`
+ *  (setup_actions.rs `Pin::replaces`). */
+export function presetReplacesText(
+  blocks: readonly HarnessBlock[],
+  group: 'shared' | 'role',
+  id: string,
+  custom = false
+): boolean {
+  const blockId = group === 'shared' ? `shared/${id}` : GLOBAL_ROLE_BLOCKS[id];
+  if (!blockId || !blocks.length) return false;
+  const own = blocks.find((block) => block.id === blockId && !block.disabled);
+  return own ? own.source === 'preset' : !(custom || id === 'lead-persona');
+}
 
 export interface RuleCheckOptions {
   /** The preset's own `lead/identity` block carries the identity line. */

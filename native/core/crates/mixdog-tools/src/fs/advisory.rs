@@ -10,13 +10,14 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::SystemTime;
 use tokio::time::Instant;
 
 use mixdog_core_api::domain::tool::ToolContext;
 use mixdog_core_api::domain::tool::ToolError;
 use mixdog_core_api::domain::tool::ToolErrorCode;
 use mixdog_js::js_trim;
-use mixdog_scm::worktree::ownership::pid_alive_or_unknown;
+use mixdog_scm::worktree::ownership::writer_alive_or_unknown;
 use mixdog_workspace::pathguard::canonical;
 use mixdog_workspace::pathguard::lexical;
 use sha2::Digest;
@@ -91,10 +92,11 @@ struct LockInfo {
     token: String,
 }
 
-/// `isPidAlive`: a non-positive pid is dead; three probes, any success is alive.
-fn pid_alive(pid: i64) -> bool {
+/// `isPidAlive`: a non-positive pid is dead; three probes, any success is alive. A process that started after the lock was
+/// written has its pid now but never took it.
+fn holder_alive(pid: i64, written: Option<SystemTime>) -> bool {
     match u32::try_from(pid) {
-        Ok(pid) if pid > 0 => (0..3).any(|_| pid_alive_or_unknown(Some(pid))),
+        Ok(pid) if pid > 0 => (0..3).any(|_| writer_alive_or_unknown(Some(pid), written)),
         _ => false,
     }
 }
@@ -167,7 +169,9 @@ async fn read_info(ctx: &ToolContext, lock_file: &Path) -> Result<(LockInfo, boo
     let file = lock_file.to_path_buf();
     on_lane(ctx, move || {
         let info = read_lock_info(&file);
-        let alive = pid_alive(info.pid);
+        // Read after the token: a lock published in between only reads as younger.
+        let written = fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+        let alive = holder_alive(info.pid, written);
         (info, alive)
     })
     .await

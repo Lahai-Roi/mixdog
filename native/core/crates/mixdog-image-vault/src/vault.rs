@@ -437,7 +437,7 @@ impl ImageVault {
                 let rendition_ref = hex(&digest).to_owned();
                 self.byte_cache().remove_reference(&rendition_ref);
                 let (width, height) = rendition_size(&png);
-                Some(Rendition { kind, digest: rendition_ref, width, height, encoded_len: png.len() as u64 })
+                Some(Rendition { kind, digest: rendition_ref, width, height, encoded_len: png.len() as u64, turned: validated.turned })
             }
             None => None,
         };

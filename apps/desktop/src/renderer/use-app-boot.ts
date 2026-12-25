@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { preloadAgentPool } from './agent-activity-model';
+import { preloadRequestCards } from './approval-state';
 import { loadOnboardingWizardModule } from './app-shell-components';
 import { prewarmUtilityDockGitState } from './utility-dock-git-state';
 import { armBootWarmup, BOOT_WARMUP, BOOT_WARMUP_ARM_DELAY_MS, scheduleBootWarmup } from './boot-warmup';
@@ -11,7 +12,7 @@ import { type ChunkPrefetchName, downloadChunkGraph, fetchChunkGraph } from './c
 import { FIRST_SCREEN_DEFERRED_MODULES } from './first-screen-deferred';
 import { desktopFeatureEnabled, desktopSidebarDestinationEnabled } from './desktop-feature-config';
 import { applyDesktopThemePreference, getDesktopThemePreference } from './desktop-theme';
-import { applyStoredSkin } from './desktop-skin';
+import { safeLocalStorage } from './local-storage';
 import { installHostDisplaySync } from './host-display-sync';
 import type { RecordValue } from './desktop-types';
 import { prefetchSurfaceForSelection, setEditorChunkFetch } from './lazy-widgets';
@@ -121,19 +122,26 @@ export function useAppModuleWarmup(startupSettled: boolean) {
   useEffect(() => {
     if (!startupSettled) return undefined;
     const nativeWindow = isNativeDesktopWindow();
+    const phone = hiddenPanelsStayCold();
     const cancels = [
-      ...(hiddenPanelsStayCold() ? phoneSheetPaneWarmups() : []),
+      // Evaluated on phones too: an agent may ask once the connection or this page's release is gone.
+      scheduleBootWarmup({ id: 'module:request-cards', priority: BOOT_WARMUP.requestCards, run: preloadRequestCards }),
+      ...(phone ? phoneSheetPaneWarmups() : []),
       // Downloaded only: a shown conversation with a goal evaluates it (PaneGoalIsland).
-      scheduleBootWarmup({
-        id: 'module:session-goal',
-        priority: BOOT_WARMUP.sessionGoalModule,
-        run: () => fetchChunkGraph('session-goal'),
-      }),
+      ...(!phone
+        ? [
+            scheduleBootWarmup({
+              id: 'module:session-goal',
+              priority: BOOT_WARMUP.sessionGoalModule,
+              run: () => fetchChunkGraph('session-goal'),
+            }),
+          ]
+        : []),
     ];
     // In Electron these surfaces already load on restore, mount or open.
-    // Keep the browser's idle warmup: its first open otherwise pays the relay
-    // round trip for code as well as data.
-    if (!isElectronRenderer()) {
+    // On phones, unseen surfaces stay cold until opened so cold start does not
+    // immediately download and evaluate hundreds of KB in the background.
+    if (!isElectronRenderer() && !phone) {
       cancels.push(
         scheduleBootWarmup({
           id: 'module:studio',
@@ -245,6 +253,18 @@ export function useAppAgentRailPreload() {
   }, []);
 }
 
+/** Whether a skin is stored (desktop-skin.ts writes `{ id: 'none', … }` when it is turned off). */
+function skinStored(): boolean {
+  try {
+    const stored = JSON.parse(safeLocalStorage()?.getItem('mixdog.desktop.skin.v1') || 'null') as {
+      id?: unknown;
+    } | null;
+    return typeof stored?.id === 'string' && stored.id !== 'none';
+  } catch {
+    return false;
+  }
+}
+
 export function useAppThemePreference() {
   // Before the first paint: a theme boot.js could not paint (no boot snapshot)
   // never shows the default one first.
@@ -264,7 +284,9 @@ export function useAppThemePreference() {
     };
     systemTheme?.addEventListener('change', handleSystemThemeChange);
     if (!applyStoredPreference()) applyDesktopThemePreference('dark');
-    applyStoredSkin();
+    if (skinStored() || document.documentElement.hasAttribute('data-mixdog-skin')) {
+      void import('./desktop-skin').then((module) => module.applyStoredSkin()).catch(() => {});
+    }
     // A paired browser with no theme/language of its own follows the host PC.
     const stopHostDisplaySync = installHostDisplaySync();
     return () => {
@@ -441,7 +463,7 @@ function useBootWarmupArm(ready: boolean) {
  *  native Electron loads local assets on hover, focus or open intent instead of warming unseen surfaces at boot. */
 function useSidebarChunkWarmup(ready: boolean) {
   useEffect(() => {
-    if (!ready || isLocalNativeDesktopWindow()) return undefined;
+    if (!ready || isLocalNativeDesktopWindow() || hiddenPanelsStayCold()) return undefined;
     const download = (id: string, priority: number, chunk: ChunkPrefetchName) =>
       scheduleBootWarmup({ id, priority, run: () => fetchChunkGraph(chunk) });
     // The Bots page draws the dock chunk's Agents pane.
@@ -449,7 +471,7 @@ function useSidebarChunkWarmup(ready: boolean) {
     if (desktopFeatureEnabled('usage')) {
       cancels.push(download('module:usage-flyout', BOOT_WARMUP.usageFlyoutModule, 'usage-flyout'));
     }
-    if (!hiddenPanelsStayCold() || connectionQuality() === 'normal') {
+    if (connectionQuality() === 'normal') {
       DEFAULT_SIDEBAR_VIEW_ORDER.forEach((panel, index) => {
         if (!desktopSidebarDestinationEnabled(panel)) return;
         cancels.push(download(`module:sidebar:${panel}`, BOOT_WARMUP.sidebarPanel + index, `sidebar:${panel}`));
@@ -464,7 +486,7 @@ function useSidebarChunkWarmup(ready: boolean) {
 export function useAppDockWarmup(ready: boolean, projectPath: string) {
   useEffect(() => {
     if (!ready || !projectPath) return undefined;
-    if (backgroundWarmupThrottled() || !window.mixdogDesktop?.gitStatus) return undefined;
+    if (backgroundWarmupThrottled() || hiddenPanelsStayCold() || !window.mixdogDesktop?.gitStatus) return undefined;
     return scheduleBootWarmup({
       id: 'dock:git-state',
       priority: BOOT_WARMUP.dockGitState,
@@ -472,7 +494,8 @@ export function useAppDockWarmup(ready: boolean, projectPath: string) {
     });
   }, [ready, projectPath]);
   useEffect(() => {
-    if (!ready || !projectPath || backgroundWarmupThrottled() || isLocalNativeDesktopWindow()) return undefined;
+    if (!ready || !projectPath || backgroundWarmupThrottled() || isLocalNativeDesktopWindow() || hiddenPanelsStayCold())
+      return undefined;
     return scheduleBootWarmup({
       id: 'dock:explorer-root',
       priority: BOOT_WARMUP.dockExplorerRoot,
@@ -481,7 +504,8 @@ export function useAppDockWarmup(ready: boolean, projectPath: string) {
   }, [ready, projectPath]);
   const [dockBodyWarm, setDockBodyWarm] = useState(false);
   useEffect(() => {
-    if (!ready || dockBodyWarm || backgroundWarmupThrottled() || isLocalNativeDesktopWindow()) return undefined;
+    if (!ready || dockBodyWarm || backgroundWarmupThrottled() || isLocalNativeDesktopWindow() || hiddenPanelsStayCold())
+      return undefined;
     return scheduleBootWarmup({
       id: 'dock:body',
       priority: BOOT_WARMUP.dockBody,

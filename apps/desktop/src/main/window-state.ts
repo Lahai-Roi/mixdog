@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 
-import type { BrowserWindow, Display, Rectangle } from 'electron';
+import type { BrowserWindow, Display, Rectangle, Screen } from 'electron';
 import { writeJsonAtomicAsync } from '../../../../src/runtime/shared/atomic-file.mjs';
 import { DESKTOP_WINDOW_MIN_WIDTH } from '../shared/window-layout';
+import { DESKTOP_TITLEBAR_HEIGHT } from './window-options';
 
 interface PersistedWindowState {
   bounds: Rectangle;
@@ -14,6 +15,23 @@ const SAVE_DELAY_MS = 250;
 
 function finiteInteger(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
+}
+
+function boundsVisible(
+  { x, y, width, height }: Rectangle,
+  displays: readonly Pick<Display, 'workArea'>[],
+  minHeight = MIN_VISIBLE_PIXELS
+): boolean {
+  return displays.some(({ workArea }) => {
+    const intersectionWidth = Math.min(x + width, workArea.x + workArea.width) - Math.max(x, workArea.x);
+    const intersectionHeight = Math.min(y + height, workArea.y + workArea.height) - Math.max(y, workArea.y);
+    return intersectionWidth >= MIN_VISIBLE_PIXELS && intersectionHeight >= minHeight;
+  });
+}
+
+/** Most of the title bar is on a monitor: the window can be moved from there. */
+function titleBarReachable(bounds: Rectangle, displays: readonly Pick<Display, 'workArea'>[]): boolean {
+  return boundsVisible({ ...bounds, height: DESKTOP_TITLEBAR_HEIGHT }, displays, DESKTOP_TITLEBAR_HEIGHT / 2);
 }
 
 function validateWindowState(
@@ -40,12 +58,7 @@ function validateWindowState(
     return null;
   }
 
-  const visible = displays.some(({ workArea }) => {
-    const intersectionWidth = Math.min(x + width, workArea.x + workArea.width) - Math.max(x, workArea.x);
-    const intersectionHeight = Math.min(y + height, workArea.y + workArea.height) - Math.max(y, workArea.y);
-    return intersectionWidth >= MIN_VISIBLE_PIXELS && intersectionHeight >= MIN_VISIBLE_PIXELS;
-  });
-  if (!visible) return null;
+  if (!boundsVisible({ x, y, width, height }, displays)) return null;
   return { bounds: { x, y, width, height }, maximized: record.maximized === true };
 }
 
@@ -65,6 +78,26 @@ export function clampBoundsToWorkArea(
     clamped.y = Math.min(Math.max(bounds.y, workArea.y), Math.max(workArea.y, workArea.y + workArea.height - height));
   }
   return clamped;
+}
+
+/** The OS moves a window on screen when its monitor goes; a hidden or minimized one keeps its place, and is brought to a
+ *  monitor that is there when it is shown or restored. */
+export function keepWindowOnDisplays(
+  window: BrowserWindow,
+  screen: Pick<Screen, 'getAllDisplays' | 'getDisplayMatching'>
+): void {
+  const bringBack = (): void => {
+    if (window.isDestroyed() || window.isMinimized()) return;
+    const [current, displays] = [window.getBounds(), screen.getAllDisplays()];
+    if (boundsVisible(current, displays) && titleBarReachable(current, displays)) return;
+    const bounds = window.getNormalBounds();
+    const maximized = window.isMaximized();
+    if (maximized) window.unmaximize();
+    window.setBounds(clampBoundsToWorkArea(bounds, screen.getDisplayMatching(bounds).workArea));
+    if (maximized) window.maximize();
+  };
+  window.on('show', bringBack);
+  window.on('restore', bringBack);
 }
 
 export async function readWindowState(

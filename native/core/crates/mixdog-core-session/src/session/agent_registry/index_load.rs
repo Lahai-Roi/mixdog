@@ -128,13 +128,13 @@ impl AgentRegistry {
             }
             match entry {
                 Some((place, map)) => {
-                    if st.maps.entry(&id) != Some((&place, &map)) {
+                    if !st.maps.matches_entry(&id, &place, &map) {
                         st.maps.place(&id, place, map);
                         st.views.get_mut().touched(&id);
                     }
                 }
                 None => {
-                    if let Some(map) = st.maps.get(&id).cloned() {
+                    if let Some(map) = st.maps.get(&id).map(std::borrow::Cow::into_owned) {
                         self.keep_gone(st, &id, map);
                     }
                 }
@@ -148,14 +148,14 @@ impl AgentRegistry {
         let mut next = Maps::from_entries(maps, st.maps.front());
         // A map the store does not list stays where it is held, when that place is free.
         let held_place = |next: &mut Maps, id: &str, map: Option<Row>| match (st.maps.key(id).filter(|place| !next.holds(place)), map) {
-            (Some(place), Some(map)) if next.get(id).is_none() => next.place(id, place.clone(), map),
+            (Some(place), Some(map)) if next.key(id).is_none() => next.place(id, place.clone(), map),
             (_, map) => next.set(id, map),
         };
         let pending: Vec<(String, Option<Row>)> = st.pending.drain().collect();
         let mut still = Vec::new();
         let mut refused = HashSet::new();
         for (session, map) in pending {
-            if next.get(&session) == map.as_ref() {
+            if next.get(&session).as_deref() == map.as_ref() {
                 continue;
             }
             if self.write_refused(st, &session) {
@@ -166,7 +166,7 @@ impl AgentRegistry {
             still.push((session, map));
         }
         let gone: Vec<(String, Row)> =
-            st.maps.iter().filter(|(id, _)| next.get(id).is_none() && !refused.contains(*id)).map(|(id, map)| (id.clone(), map.clone())).collect();
+            st.maps.iter().filter(|(id, _)| next.key(id).is_none() && !refused.contains(*id)).map(|(id, map)| (id.clone(), map)).collect();
         for (id, map) in gone {
             self.store.keep(&id, Some(map.clone()));
             held_place(&mut next, &id, Some(map.clone()));
@@ -180,8 +180,8 @@ impl AgentRegistry {
             // The same sessions at the same places: only the maps that differ are read again.
             let differ: Vec<(String, Place, Row)> = next
                 .iter()
-                .filter(|(id, map)| st.maps.get(id) != Some(*map))
-                .map(|(id, map)| (id.clone(), next.key(id).cloned().expect("listed"), map.clone()))
+                .filter(|(id, map)| st.maps.get(id).as_deref() != Some(map))
+                .map(|(id, map)| (id.clone(), next.key(id).cloned().expect("listed"), map))
                 .collect();
             for (id, place, map) in differ {
                 st.maps.place(&id, place, map);
@@ -197,20 +197,31 @@ impl AgentRegistry {
     /// `listed` is every agent-only session, so one of those sessions it does not name is listed no longer.
     pub(super) fn hold_listed(st: &mut State, listed: Vec<(String, Option<ListRow>)>, whole: bool) {
         let wanted = st.wanted();
-        let mut rows: HashMap<String, Option<Arc<Row>>> = HashMap::new();
+        let mut packer: mixdog_store::compact_json::SlabPacker<String> = mixdog_store::compact_json::SlabPacker::with_capacity(listed.len());
+        let mut rows: HashMap<String, Option<mixdog_store::compact_json::CompactRow>> = HashMap::new();
         for (id, row) in listed {
             if wanted.contains(&id) {
                 #[cfg(any(test, feature = "test-support"))]
                 work::note(|c| c.sessions_compared += 1);
-                rows.insert(id, row.and_then(|row| row.row()).map(Arc::new));
+                match row.and_then(|row| row.row()) {
+                    Some(map) => {
+                        packer.push(id, &map);
+                    }
+                    None => {
+                        rows.insert(id, None);
+                    }
+                }
             }
+        }
+        for (id, slab) in packer.finish() {
+            rows.insert(id, Some(mixdog_store::compact_json::CompactRow::cold(slab)));
         }
         if whole {
             for id in wanted {
                 rows.entry(id).or_insert(None);
             }
         }
-        st.hold(rows);
+        st.hold_compact(rows);
     }
 
     pub(super) fn persist(&self, st: &mut State, session: &str, map: Option<Row>) {

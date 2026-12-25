@@ -272,6 +272,8 @@ fn numbers_stored_as_text_are_reported_but_a_year_written_as_text_is_not() {
             ("C2", json!({ "value": "2024", "dataType": "text" })),
             ("D2", json!({ "value": "Q1 2024", "dataType": "text" })),
             ("E2", json!({ "value": "42" })),
+            // A card number: a number would lose its last digit.
+            ("F2", json!({ "value": "1234567890123456", "dataType": "text" })),
         ],
     );
     assert_eq!(codes_at(&audit(&[textual], "", &[], &[]), "number_stored_as_text"), ["/sheet[Text]/cell[A2]", "/sheet[Text]/cell[B2]"]);

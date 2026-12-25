@@ -42,6 +42,8 @@ pub(crate) struct State {
     pub(crate) entries: BTreeMap<i64, Entry>,
     pub(crate) cache: HashMap<i64, Obj>,
     pending: HashSet<Ref>,
+    /// How many fetches are under way, each started by the one before it.
+    depth: usize,
     xref_section_offsets: HashSet<i64>,
     pub(crate) xref_stms: HashSet<i64>,
     xref_sections_complete: bool,
@@ -62,6 +64,10 @@ pub struct Xref {
     linearization: Option<Linearization>,
     start_xref: i64,
 }
+
+/// How deep one fetch may lead to another (a stream whose `Length` is in an object stream whose own `Length` is a
+/// reference is four deep): a file that chains more would overflow the stack.
+const MAX_FETCH_DEPTH: usize = 32;
 
 const PDF_HEADER_SIGNATURE: &[u8] = b"%PDF-";
 const STARTXREF_SIGNATURE: &[u8] = b"startxref";
@@ -251,6 +257,7 @@ impl Xref {
             entries: BTreeMap::new(),
             cache: HashMap::new(),
             pending: HashSet::new(),
+            depth: 0,
             xref_section_offsets: HashSet::new(),
             xref_stms: HashSet::new(),
             xref_sections_complete: true,
@@ -420,10 +427,18 @@ impl Xref {
                 tracing::warn!("Ignoring circular reference: {r}.");
                 return Ok(Obj::CircularRef);
             }
+            if state.depth >= MAX_FETCH_DEPTH {
+                return Err(PdfError::format(format!("The objects refer to each other too deeply: {r}")));
+            }
             state.pending.insert(r);
+            state.depth += 1;
         }
         let result = if entry.uncompressed { self.fetch_uncompressed(r, entry, suppress_encryption) } else { self.fetch_compressed(r, entry) };
-        self.state.borrow_mut().pending.remove(&r);
+        {
+            let mut state = self.state.borrow_mut();
+            state.pending.remove(&r);
+            state.depth -= 1;
+        }
         Ok(tag_obj_id(result?, r))
     }
 

@@ -557,6 +557,17 @@ test('a row a shell command changed is reverted from its row when the core can u
   assert.ok(view.q('[aria-label="Reapply build/old.js"]'), 'the undone shell row offers its reapply');
 });
 
+test('a row says when something else than the agent’s edits changed the file', async (t) => {
+  const files = [
+    file('src/a.ts'),
+    file('src/b.ts', { mixedWithToolEdit: true }),
+    file('src/c.ts', { outsideTools: true }),
+  ];
+  const view = await mountCard(t, { reply: () => ready(files) });
+  const origins = view.qa('.turn-changes-file').map((row) => row.querySelector('.turn-changes-origin')?.textContent);
+  assert.deepEqual(origins, [undefined, 'May include other changes', 'Command, app or by hand']);
+});
+
 test('a partial undo names the files it left alone behind a toggle, and what undo never covers', async (t) => {
   const view = await mountCard(t, {
     reply: (request) =>

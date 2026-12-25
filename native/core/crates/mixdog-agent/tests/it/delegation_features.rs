@@ -67,6 +67,7 @@ use mixdog_tools::orch::agent::render;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::flow_scenarios::RecordedCloses;
 use crate::flow_scenarios::Rig;
 use crate::flow_scenarios::asked;
 use crate::flow_scenarios::backend;
@@ -352,7 +353,7 @@ async fn a_worker_that_ends_leaves_no_owner_and_is_observed_again_when_it_return
 }
 
 fn ended(done: bool, stalled: bool, result: Option<TurnResult>) -> TurnOutcome {
-    TurnOutcome { turn_id: String::new(), done, result, stalled, compact_failed: false, queued: false, submissions: Vec::new() }
+    TurnOutcome { turn_id: String::new(), done, result, stalled, compact_failed: false, error: None, queued: false, submissions: Vec::new() }
 }
 
 /// A worker's row says `running` from the real start of a turn (carrying the job that runs it) and settles on how the
@@ -1543,6 +1544,7 @@ async fn a_queued_brief_reports_the_route_its_turn_was_admitted_with() {
             result: Some(TurnResult { content: content.into(), iterations: 1, ..TurnResult::default() }),
             stalled: false,
             compact_failed: false,
+            error: None,
             queued: turn == "turn-1",
             submissions: Vec::new(),
         };
@@ -1578,6 +1580,7 @@ async fn a_queued_brief_reports_the_route_its_turn_was_admitted_with() {
                 queued_task_id: None,
                 lease: None,
                 submission: None,
+                sessions: None,
             },
         )
         .commit();
@@ -1814,6 +1817,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
             queued_task_id: None,
             lease: None,
             submission: None,
+            sessions: None,
         },
     );
     watch.commit();
@@ -1825,6 +1829,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
         result: Some(TurnResult { content: "first answer".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        error: None,
         queued: true,
         submissions: Vec::new(),
     });
@@ -1843,6 +1848,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
         result: Some(TurnResult { content: "queued follow-up answer".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        error: None,
         queued: false,
         submissions: Vec::new(),
     });
@@ -1871,6 +1877,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
             queued_task_id: None,
             lease: None,
             submission: None,
+            sessions: None,
         },
     );
     watch2.commit();
@@ -1888,6 +1895,7 @@ async fn queued_followup_running_as_its_own_later_turn_notifies_owner() {
         result: Some(TurnResult { content: "claimed turn".into(), iterations: 1, ..TurnResult::default() }),
         stalled: false,
         compact_failed: false,
+        error: None,
         queued: false,
         submissions: Vec::new(),
     });
@@ -1932,6 +1940,7 @@ async fn a_follow_up_reports_the_turn_that_ran_it_to_its_owner_once() {
         queued_task_id: None,
         lease: None,
         submission: Some(submission.into()),
+        sessions: None,
     };
     assert!(turns.observe("sess_w1"));
     let listener = lock(&probe.listener).clone().expect("observed");
@@ -2022,6 +2031,267 @@ async fn a_follow_up_reports_the_turn_that_ran_it_to_its_owner_once() {
     assert_eq!(told("lead").len(), before + 2, "the claimed turn's own notice only: {:?}", told("lead"));
 }
 
+/// A worker's observed turns, with the turns the cancellations of its follow-ups closed and what each session was told.
+struct FollowUps {
+    listener: Arc<dyn TurnListener>,
+    heard: Arc<Heard>,
+    board: JobBoard,
+    turns: WorkerTurns,
+    closes: Arc<RecordedCloses>,
+}
+
+fn follow_ups() -> FollowUps {
+    let probe = Arc::new(Probe::default());
+    let clock: Arc<dyn Clock> = Arc::new(TestClock(AtomicI64::new(START)));
+    let heard = Arc::new(Heard::default());
+    let board = JobBoard::new(clock.clone(), Some(heard.clone()), None);
+    let turns = WorkerTurns::new(Arc::new(Source(probe.clone())), Arc::new(Rows(probe.clone())), Arc::new(Names), clock, Arc::new(|| {}));
+    assert!(turns.observe("sess_w1"));
+    let listener = lock(&probe.listener).clone().expect("observed");
+    FollowUps { listener, heard, board, turns, closes: Arc::default() }
+}
+
+impl FollowUps {
+    /// A follow-up `caller` sends, queued under `submission`.
+    fn queue(&self, caller: &str, submission: &str) -> mixdog_agent::agent_tool::flow::worker_turns::QueuedGuard {
+        let sessions: Arc<dyn mixdog_agent::agent_tool::host::Sessions> = self.closes.clone();
+        let follow_up = mixdog_agent::agent_tool::flow::worker_turns::QueuedFollowup {
+            board: self.board.clone(),
+            owner: JobOwner { caller_session_id: Some(caller.into()), owner_session_id: Some(caller.into()), host_pid: None },
+            hop: 0,
+            meta: JobMeta { tag: Some("scout".into()), session_id: Some("sess_w1".into()), agent: Some("worker".into()), ..JobMeta::default() },
+            identity: serde_json::Map::new(),
+            canonical: true,
+            agent: "worker".into(),
+            queued_task_id: None,
+            lease: None,
+            submission: Some(submission.into()),
+            sessions: Some(Arc::downgrade(&sessions)),
+        };
+        self.turns.watch_queued("sess_w1", follow_up)
+    }
+
+    fn started(&self, turn: &str, submission: &str) {
+        self.listener.turn_started(TurnStart { turn_id: turn.into(), started_at_ms: START, submission_ids: vec![submission.into()], ..TurnStart::default() });
+    }
+
+    fn ended(&self, outcome: TurnOutcome) {
+        self.listener.turn_ending(&outcome);
+        self.listener.turn_settled(outcome);
+    }
+
+    fn told(&self, session: &str) -> Vec<String> {
+        lock(&self.heard.0).iter().filter(|(to, _)| to == session).map(|(_, text)| text.clone()).collect()
+    }
+
+    fn status(&self, task: &str) -> String {
+        self.board.get(task, &Scope::default()).expect("on the board").status
+    }
+}
+
+/// A queued follow-up whose turn failed tells its sender why, as a direct send does.
+#[tokio::test(start_paused = true)]
+async fn a_failed_follow_up_reports_what_its_turn_failed_of() {
+    backend();
+    let worker = follow_ups();
+    worker.queue("lead", "sub-1").commit();
+    worker.started("turn-1", "sub-1");
+    worker.ended(TurnOutcome { turn_id: "turn-1".into(), error: Some("Usage limit reached".into()), ..TurnOutcome::default() });
+    settle().await;
+    let told = worker.told("lead");
+    assert!(matches!(&told[..], [text] if text.contains("<status>failed</status>") && text.contains("<error>Usage limit reached</error>")), "{told:?}");
+}
+
+/// The cancellation of a queued follow-up's task stops the turn that runs it and the agents that turn started, at every depth;
+/// their ends reach nobody, and a stranger's job runs on.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_follow_up_stops_its_turn_and_the_agents_below_it() {
+    backend();
+    let worker = follow_ups();
+    worker.queue("lead", "sub-1").commit();
+    worker.started("turn-1", "sub-1");
+    let lead = Scope { caller_session_id: Some("lead".into()), host_pid: None };
+    let task = worker.board.list_jobs(&lead).first().map(|job| job.task_id.clone()).expect("the follow-up's row");
+    register(&worker.board, "kid", Some("sess_w1"), None, Some("sess_kid"));
+    register(&worker.board, "grandkid", Some("sess_kid"), None, Some("sess_grandkid"));
+    register(&worker.board, "stranger", Some("lead"), None, Some("sess_other"));
+    worker.board.cancel(&task, "user cancelled", CancelNotice::Default);
+    assert_eq!(["kid", "grandkid"].map(|task| worker.status(task)), ["cancelled", "cancelled"], "silenced before the turn is closed");
+    settle().await;
+    assert_eq!(*lock(&worker.closes.turns), [("sess_w1".to_owned(), "turn-1".to_owned(), "agent-task-cancel".to_owned())]);
+    worker.ended(TurnOutcome { turn_id: "turn-1".into(), ..TurnOutcome::default() });
+    settle().await;
+    assert_eq!(["kid", "grandkid", "stranger"].map(|task| worker.status(task)), ["cancelled", "cancelled", "running"]);
+    let told = worker.told("lead");
+    assert!(matches!(&told[..], [text] if text.contains("<status>cancelled</status>")), "{told:?}");
+    assert!(worker.told("sess_w1").is_empty() && worker.told("sess_kid").is_empty(), "nothing wakes the cancelled agents: {:?}", lock(&worker.heard.0));
+}
+
+/// The follow-ups a cancelled task takes off its worker's queue are reported to their senders as not run, one whose send had not
+/// returned yet once it does; a cancellation told to nobody drops them as silently.
+#[tokio::test(start_paused = true)]
+async fn follow_ups_dropped_with_a_cancelled_task_are_told_to_their_senders() {
+    backend();
+    let worker = follow_ups();
+    let run = |id: &str| {
+        worker
+            .board
+            .register(NewJob {
+                task_id: Some(id.into()),
+                operation: "spawn".into(),
+                owner: JobOwner { caller_session_id: Some("root".into()), ..JobOwner::default() },
+                meta: JobMeta { session_id: Some("sess_w1".into()), ..JobMeta::default() },
+                notify_on_cancel: true,
+                ..NewJob::default()
+            })
+            .unwrap();
+        let claim = worker.turns.claim("sess_w1", Some(Arc::new(JobHandle::new(worker.board.clone(), id.into(), "spawn".into(), None))));
+        worker.started(id, &claim.submission_id);
+        claim
+    };
+
+    let claim = run("told");
+    worker.queue("lead", "sub-a").commit();
+    let flying = worker.queue("other", "sub-b");
+    worker.board.cancel("told", "user cancelled", CancelNotice::Default);
+    worker.listener.follow_ups_dropped(&["sub-a".to_owned(), "sub-b".to_owned()]);
+    settle().await;
+    let not_run =
+        |text: &String| text.contains("<status>cancelled</status>") && text.contains("not run: the task this message was queued behind was cancelled");
+    let lead = worker.told("lead");
+    assert!(matches!(&lead[..], [text] if not_run(text)), "{lead:?}");
+    assert!(worker.told("other").is_empty(), "its send has not returned yet");
+    flying.commit();
+    settle().await;
+    let other = worker.told("other");
+    assert!(matches!(&other[..], [text] if not_run(text)), "{other:?}");
+    worker.ended(TurnOutcome { turn_id: "told".into(), ..TurnOutcome::default() });
+    claim.release(FinalStatus::Cancelled);
+
+    let claim = run("quiet");
+    worker.queue("lead", "sub-c").commit();
+    worker.board.cancel("quiet", "closed", CancelNotice::Never);
+    worker.listener.follow_ups_dropped(&["sub-c".to_owned()]);
+    worker.ended(TurnOutcome { turn_id: "quiet".into(), ..TurnOutcome::default() });
+    claim.release(FinalStatus::Cancelled);
+    settle().await;
+    assert_eq!(worker.told("lead").len(), 1, "a cancellation told to nobody: {:?}", worker.told("lead"));
+
+    // The running turn is a follow-up's own: the cancellation of its task drops what waits behind it in the same way.
+    for (turn, notice, reports) in [("reported", CancelNotice::Default, 1), ("silent", CancelNotice::Never, 0)] {
+        worker.queue("root", turn).commit();
+        worker.started(turn, turn);
+        let sender = format!("behind-{turn}");
+        worker.queue(&sender, &sender).commit();
+        let root = Scope { caller_session_id: Some("root".into()), host_pid: None };
+        let task = worker.board.list_jobs(&root).into_iter().find(|job| job.status == "running").expect("the follow-up's row").task_id;
+        worker.board.cancel(&task, "user cancelled", notice);
+        worker.listener.follow_ups_dropped(std::slice::from_ref(&sender));
+        worker.ended(TurnOutcome { turn_id: turn.into(), ..TurnOutcome::default() });
+        settle().await;
+        let told = worker.told(&sender);
+        assert!(told.len() == reports && told.iter().all(not_run), "{turn}: {told:?}");
+    }
+}
+
+/// A cancellation reaches what the cancelled job's turns led to, also below an agent that has finished; what such an agent
+/// started later, for work of its own, runs on, with launch records and by the board's times alone.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_spares_what_a_finished_agent_started_for_later_work() {
+    backend();
+    for recorded in [true, false] {
+        let clock = Arc::new(TestClock(AtomicI64::new(START)));
+        let board = JobBoard::new(clock.clone(), None, None);
+        let provenance = WorkProvenanceStore::in_memory();
+        if recorded {
+            board.set_provenance(provenance.clone());
+        }
+        let mut leases = Vec::new();
+        for (task, caller, session, parent) in [
+            ("parent", "lead", "sess_parent", None),
+            ("child", "sess_parent", "sess_child", Some("parent")),
+            ("own", "sess_child", "sess_own", Some("child")),
+            ("follow-up", "lead", "sess_child", None),
+            ("later", "sess_child", "sess_later", Some("follow-up")),
+        ] {
+            clock.0.fetch_add(1, Ordering::SeqCst);
+            if task == "follow-up" {
+                done(&board, "child");
+                clock.0.fetch_add(1, Ordering::SeqCst);
+            }
+            register(&board, task, Some(caller), None, Some(session));
+            let launch =
+                LaunchProvenance { turn_id: Some(format!("turn-of-{caller}")), parent_task_id: parent.map(str::to_owned), ..launched(task, caller, "spawn") };
+            leases.push(provenance.admit(launch).await.unwrap());
+        }
+        board.cancel_below("parent", "user cancelled");
+        let status = |task: &str| board.get(task, &Scope::default()).expect("on the board").status;
+        assert_eq!(
+            ["parent", "child", "own", "follow-up", "later"].map(status),
+            ["running", "completed", "cancelled", "running", "running"],
+            "recorded: {recorded}"
+        );
+    }
+}
+
+/// Finished jobs trimmed off the board still link what they started to the job that started them, by their launch records: a
+/// grandchild, one started for a finished child's completion wake included, is cancelled silently, and other work runs on.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_reaches_below_finished_agents_that_left_the_board() {
+    backend();
+    let clock = Arc::new(TestClock(AtomicI64::new(START)));
+    let heard = Arc::new(Heard::default());
+    let board = JobBoard::new(clock.clone(), Some(heard.clone()), None);
+    let provenance = WorkProvenanceStore::in_memory();
+    board.set_provenance(provenance.clone());
+    let mut leases = Vec::new();
+    // A completion wake is started by no turn: only its session and its time tell whose it is.
+    for (task, caller, session, turn, parent) in [
+        ("parent", "lead", "sess_parent", Some("turn"), None),
+        ("child", "sess_parent", "sess_child", Some("turn"), Some("parent")),
+        ("middle", "sess_child", "sess_middle", Some("turn"), Some("child")),
+        ("grandchild", "sess_middle", "sess_grandchild", Some("turn"), Some("middle")),
+        ("wake", "sess_parent", "sess_child", None, None),
+        ("woken", "sess_child", "sess_woken", Some("turn"), Some("wake")),
+        ("follow-up", "lead", "sess_child", Some("turn"), None),
+        ("later", "sess_child", "sess_later", Some("turn"), Some("follow-up")),
+    ] {
+        clock.0.fetch_add(1, Ordering::SeqCst);
+        board
+            .register(NewJob {
+                task_id: Some(task.into()),
+                operation: "spawn".into(),
+                owner: JobOwner { caller_session_id: Some(caller.into()), ..JobOwner::default() },
+                meta: JobMeta { session_id: Some(session.into()), ..JobMeta::default() },
+                notify_on_cancel: true,
+                ..NewJob::default()
+            })
+            .unwrap();
+        let launch = LaunchProvenance {
+            turn_id: turn.map(str::to_owned),
+            parent_task_id: parent.map(str::to_owned),
+            worker_session_id: Some(session.into()),
+            admitted_at_ms: clock.now_ms() as u64,
+            ..launched(task, caller, "spawn")
+        };
+        leases.push(provenance.admit(launch).await.unwrap());
+    }
+    for task in ["child", "middle", "wake", "follow-up"] {
+        done(&board, task);
+    }
+    settle().await;
+    clock.0.fetch_add(30 * 60_000 + 1, Ordering::SeqCst);
+    let rows = || board.list_jobs(&Scope::default()).into_iter().map(|job| (job.task_id, job.status)).collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(rows().into_keys().collect::<Vec<_>>(), ["grandchild", "later", "parent", "woken"], "the finished rows are trimmed");
+    assert!(provenance.get("child").is_some() && provenance.get("middle").is_some(), "their records stay");
+
+    board.cancel_below("parent", "user cancelled");
+    settle().await;
+    let expected = [("grandchild", "cancelled"), ("later", "running"), ("parent", "running"), ("woken", "cancelled")];
+    assert_eq!(rows(), expected.map(|(task, status)| (task.to_owned(), status.to_owned())).into());
+    assert!(lock(&heard.0).is_empty(), "nobody is told: {:?}", lock(&heard.0));
+}
+
 // ---- the work that holds its launcher's turn loop -------------------------------------------------------------
 
 fn launched(task: &str, origin: &str, operation: &str) -> LaunchProvenance {
@@ -2102,6 +2372,7 @@ async fn a_queued_follow_up_holds_its_callers_loop_until_the_turn_that_ran_it_en
         queued_task_id: Some(queued.into()),
         lease: Some(Arc::new(lease)),
         submission: None,
+        sessions: None,
     };
     let claim = turns.claim("sess_w1", Some(watched(&board, "task_1")));
     let listener = lock(&probe.listener).clone().expect("observed");
@@ -2161,6 +2432,7 @@ async fn a_follow_up_taken_by_a_turn_under_way_before_it_was_observed_lets_go_as
             queued_task_id: Some(task.into()),
             lease: Some(Arc::new(provenance.admit(launched(task, "lead", "queued-send")).await.unwrap())),
             submission: Some(format!("sub-{task}")),
+            sessions: None,
         };
         turns.watch_queued("sess_w1", follow_up).commit();
     }

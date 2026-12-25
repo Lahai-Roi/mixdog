@@ -157,10 +157,24 @@ struct Answering {
     lines: Mutex<Vec<Value>>,
     /// The cleanup runs exit 1 instead of 0.
     failing_cleanup: AtomicBool,
+    /// The cleanup runs do not end by themselves.
+    slow_cleanup: AtomicBool,
     /// The helper takes every request and answers none of them.
     silent: AtomicBool,
     /// The pixels of window `w1` are answered with an error instead of a frame.
     capture_refused: AtomicBool,
+    /// How the helpers were ended, in order: `revoke`, `kill`.
+    ends: Mutex<Vec<&'static str>>,
+    /// The helper does not end at a revocation.
+    deaf: AtomicBool,
+    /// A deaf helper still says that every release it owed went out.
+    settles: AtomicBool,
+    /// The exit code of a revoked helper.
+    revoked_exit: std::sync::atomic::AtomicI32,
+    /// The windows a button is held in.
+    held: Mutex<Vec<Value>>,
+    /// Runs as a helper starts.
+    on_start: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 struct Feed(tokio::sync::mpsc::UnboundedReceiver<ProcessEvent>);
@@ -184,6 +198,18 @@ impl Answering {
         self.emit(handle, |seq| ProcessEvent::Output { seq, stream: OutputStream::Stdout, bytes: format!("{line}\n").into_bytes() });
     }
 
+    /// What a press or a release in a background window comes to: an up says so where it lets go of a button.
+    fn button(&self, step: &Value) -> Value {
+        let mut held = locked(&self.held);
+        if step["action"] == "mouse_down" {
+            held.push(step["window_id"].clone());
+        } else if let Some(at) = held.iter().position(|window| *window == step["window_id"]) {
+            held.remove(at);
+            return json!({"text": "ok", "button_released": true});
+        }
+        json!({"text": "ok"})
+    }
+
     fn exit(seq: u64, killed: Option<mixdog_core_api::domain::process::KillReason>) -> ProcessEvent {
         Self::exit_with(seq, 0, killed)
     }
@@ -202,7 +228,11 @@ impl ProcessManager for Answering {
         locked(&self.senders).insert(request.handle.0.clone(), send);
         locked(&self.receivers).insert(request.handle.0.clone(), receive);
         locked(&self.spawned).push(request.clone());
-        if !request.stdin_piped {
+        if request.stdin_piped {
+            if let Some(start) = &*locked(&self.on_start) {
+                start();
+            }
+        } else if !self.slow_cleanup.load(Ordering::SeqCst) {
             let code = i32::from(self.failing_cleanup.load(Ordering::SeqCst));
             self.emit(&request.handle, |seq| Self::exit_with(seq, code, None));
         }
@@ -218,12 +248,33 @@ impl ProcessManager for Answering {
     }
 
     async fn write_stdin(&self, handle: &ProcessHandle, bytes: Vec<u8>) -> Result<(), ProcessError> {
+        if bytes == b"@@MIXDOG_REVOKE@@\n" {
+            locked(&self.ends).push("revoke");
+            if self.settles.load(Ordering::SeqCst) {
+                self.say(handle, format!("@@MIXDOG_REVOKED@@{}", json!({"admission": "closed", "cleanup": "complete"})));
+            }
+            if !self.deaf.load(Ordering::SeqCst) {
+                self.emit(handle, |seq| Self::exit_with(seq, self.revoked_exit.load(Ordering::SeqCst), None));
+            }
+            return Ok(());
+        }
         let request: Value = serde_json::from_slice(&bytes).expect("a request line");
         locked(&self.lines).push(request.clone());
         let id = &request["id"];
+        let say = |result: Value| self.say(handle, format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": true, "result": result})));
+        let refuse = |error: &str| self.say(handle, format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": false, "error": error})));
         match request["action"].as_str() {
             _ if self.silent.load(Ordering::SeqCst) => {}
             Some("hang") => {}
+            Some("mouse_down" | "mouse_up") => say(self.button(&request)),
+            Some("sequence_step") if matches!(request["step"]["action"].as_str(), Some("mouse_down" | "mouse_up")) => {
+                say(json!({"step_result": self.button(&request["step"])}))
+            }
+            Some("window_predicates") if request["secret"] == true && request["ref"] == "gone" => refuse("ref gone is stale; take a fresh snapshot/find"),
+            Some("window_predicates") if request["secret"] == true => say(json!({"exists": true, "secret_field": "hwnd:0x2|7.1"})),
+            Some("type") if request["text"] == "unanswered" => {}
+            Some("type") if request["text"] == "refused" => refuse("background_unavailable: x"),
+            Some("type") if request["text"] == "fatal" => self.emit(handle, |seq| Self::exit(seq, None)),
             Some("window_capture") if request["window_id"] == "w1" && self.capture_refused.load(Ordering::SeqCst) => {
                 self.say(handle, format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": false, "error": "window_target_not_found: w1 is closed"})))
             }
@@ -235,6 +286,11 @@ impl ProcessManager for Answering {
             }
             Some("move_window") => self.say(handle, format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": false, "error": "window_not_movable: w1"}))),
             Some("die") => self.emit(handle, |seq| Self::exit(seq, None)),
+            // A foreground action that names where the desktop was before it.
+            Some("moved") => {
+                let point = json!({"target_window_id": "hwnd:0x10", "restore_window_id": "hwnd:0x20", "cursor_x": 5, "cursor_y": 7});
+                self.say(handle, format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": true, "result": {"text": "ok", "restore_point": point}})));
+            }
             Some("stuck") => self.say(
                 handle,
                 format!("{RESPONSE_MARKER}{}", json!({"id": id, "ok": true, "result": {"observer_ready": false, "observer_reason": "monitor_unresponsive"}})),
@@ -258,7 +314,7 @@ impl ProcessManager for Answering {
     }
 
     fn close_stdin(&self, _: &ProcessHandle) -> Result<(), ProcessError> {
-        Err(ProcessError::StdinClosed)
+        Ok(())
     }
 
     fn resize_pty(&self, _: &ProcessHandle, _: mixdog_core_api::domain::process::PtySize) -> Result<(), ProcessError> {
@@ -266,6 +322,7 @@ impl ProcessManager for Answering {
     }
 
     fn kill(&self, handle: &ProcessHandle) -> Result<(), ProcessError> {
+        locked(&self.ends).push("kill");
         self.emit(handle, |seq| Self::exit(seq, Some(mixdog_core_api::domain::process::KillReason::Requested)));
         Ok(())
     }
@@ -422,7 +479,9 @@ done
         backend.run(read(), CancellationToken::new()).await.unwrap();
         assert!(backend.release_session().await);
         let sent = log(dir.path());
-        assert!(sent.lines().last().unwrap().contains("\"release_session\""), "{sent}");
+        // The request is followed by the revocation that stops the helper, which is no request.
+        let last = sent.lines().rfind(|line| !line.starts_with("@@")).unwrap();
+        assert!(last.contains("\"release_session\""), "{sent}");
         assert_eq!(written(dir.path().join("cleanup")).unwrap().lines().count(), 2);
         assert!(!backend.status().active && !backend.is_bound());
     }
@@ -599,6 +658,7 @@ fn readers(pending: &Pending) -> Readers {
         relay: computer_lease::Relay::new(Arc::new(Answering::default()), ProcessHandle("h".into()), pending.clone(), None),
         pointer: computer_feedback::Pointer::new(None, "s1"),
         gone: Arc::default(),
+        presses: Arc::default(),
         live: None,
     }
 }
@@ -625,10 +685,10 @@ async fn replies_are_delivered_before_the_waiters_of_an_exited_host_are_failed()
         .into(),
     );
     let alive = Arc::new(AtomicBool::new(true));
-    let (done, exited) = watch::channel(false);
+    let (done, end) = watch::channel(End::Running);
     pump(Box::new(events), readers(&pending), alive.clone(), done).await;
     assert!(!alive.load(Ordering::SeqCst));
-    assert!(*exited.borrow());
+    assert_eq!(*end.borrow(), End::Gone { released: true });
     let outcomes = locked(&outcomes);
     assert_eq!(outcomes[0].0, 1);
     assert_eq!(outcomes[0].1.as_ref().unwrap().get("text"), Some(&json!("a")));
@@ -656,7 +716,7 @@ async fn side_lines_never_answer_or_fail_a_request() {
         ]
         .into(),
     );
-    let (done, _exited) = watch::channel(false);
+    let (done, _end) = watch::channel(End::Running);
     pump(Box::new(events), readers(&pending), Arc::new(AtomicBool::new(true)), done).await;
     // Had a side line answered or failed request 1, its waiter would hold that outcome and the reply would find none.
     let want: Vec<Reply> = vec![Ok(input(json!({"text":"a"})))];
@@ -841,6 +901,376 @@ async fn the_resident_helper_and_its_cleanup_carry_one_input_marker() {
     assert!(spawned.iter().all(|request| matches!(request.owner, ProcessOwner::ComputerHelper { scope: Some(_) })));
     let limits: Vec<Option<Duration>> = spawned.iter().map(|request| request.time_limit).collect();
     assert_eq!(limits, [None, Some(ABORT_CLEANUP_TIME_LIMIT), None]);
+}
+
+/// A turn that is over leaves the pointer and the focus where they are: whatever a foreground action said of the desktop before
+/// it, no cleanup run that follows a release, an abort, a helper that died or a dropped backend is told of a place to go back to.
+#[tokio::test]
+async fn no_cleanup_run_is_told_to_move_the_pointer_or_the_focus() {
+    for ending in ["release", "abort", "die", "drop"] {
+        let manager = Arc::new(Answering::default());
+        let backend = ProcessComputerBackend::new(ComputerConfig::new("helper", "s1"), manager.clone());
+        backend.call(input(json!({"action":"moved"})), &CancellationToken::new()).await.unwrap();
+        match ending {
+            "release" => assert!(backend.release_session().await),
+            "abort" => assert!(backend.abort_session().await),
+            "die" => drop(backend.call(input(json!({"action":"die"})), &CancellationToken::new()).await.unwrap_err()),
+            _ => drop(backend),
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while locked(&manager.spawned).len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cleanup ran");
+        let spawned = locked(&manager.spawned).clone();
+        assert_eq!(cleanup_args(&spawned), ["resident", "cleanup"], "{ending}");
+        let told: Vec<&String> = spawned[1].env.set.iter().map(|(name, _)| name).filter(|name| name.starts_with("MIXDOG_ABORT_")).collect();
+        assert_eq!(told, Vec::<&String>::new(), "{ending}");
+    }
+}
+
+/// A backend of session `s1` whose helper runs, in the person's control.
+async fn started(prepare: impl FnOnce(&Answering)) -> (Arc<ProcessComputerBackend>, Arc<Answering>, Arc<UserControlState>) {
+    let manager = Arc::new(Answering::default());
+    prepare(&manager);
+    let control = Arc::new(UserControlState::new(Duration::ZERO));
+    let shared = ComputerShared { user_control: control.clone(), ..ComputerShared::default() };
+    let backend = Arc::new(ProcessComputerBackend::new(ComputerConfig::new("helper", "s1"), manager.clone()).with_shared(shared));
+    control.register("s1", Arc::downgrade(&backend));
+    backend.call(input(json!({"action":"clipboard_read"})), &CancellationToken::new()).await.unwrap();
+    (backend, manager, control)
+}
+
+/// Sends a drag into a background window that the helper never answers.
+async fn drag_under_way(backend: &ProcessComputerBackend, manager: &Answering) {
+    manager.silent.store(true, Ordering::SeqCst);
+    let step = json!({"action": "sequence_step", "delivery": "background", "step": {"action": "drag", "window_id": "w1"}});
+    drop(backend.send(input(step), &CancellationToken::new()).await.unwrap());
+}
+
+/// A stopped helper is told first, since a button it pressed in a background window has its release with that process alone. One that
+/// owes nothing more, or takes too long, is killed; one that ended saying input stays held leaves the desktop with the person, until
+/// a cleanup confirms.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_helper_lets_go_of_its_input_before_it_ends() {
+    let ends = |manager: &Answering| locked(&manager.ends).clone();
+
+    let (backend, manager, control) = started(|_| {}).await;
+    // A command cancelled while the helper runs it (Stop during a drag).
+    let cancel = CancellationToken::new();
+    let receive = backend.send(input(json!({"action":"hang"})), &cancel).await.unwrap();
+    cancel.cancel();
+    assert_eq!(backend.wait_reply(receive, COMMAND_TIMEOUT, &cancel).await, Err(ComputerError::Cancelled));
+    assert_eq!(ends(&manager), ["revoke"]);
+    assert_eq!(cleanup_args(&locked(&manager.spawned)), ["resident", "cleanup"], "the cleanup run follows the helper's end");
+    assert!(!control.is_latched());
+
+    for settles in [true, false] {
+        let (backend, manager, control) = started(|manager| {
+            manager.deaf.store(true, Ordering::SeqCst);
+            manager.settles.store(settles, Ordering::SeqCst);
+        })
+        .await;
+        let began = tokio::time::Instant::now();
+        assert!(backend.abort_session().await, "it had pressed nothing in a background window");
+        assert_eq!(ends(&manager), ["revoke", "kill"]);
+        assert_eq!(began.elapsed() < Duration::from_secs(1), settles, "a helper that owes nothing is not waited for");
+        assert!(!control.is_latched());
+    }
+
+    let (backend, _manager, control) = started(|manager| manager.revoked_exit.store(3, Ordering::SeqCst)).await;
+    assert!(!backend.abort_session().await, "the helper could not let go of everything");
+    assert!(control.is_latched());
+    assert!(control.resume_verified(None).await && !control.is_latched(), "the next cleanup confirmed");
+}
+
+/// A helper killed or crashed with a press of its own under way in a background window may have left it down, which no cleanup run
+/// can tell or undo: the desktop goes to the person, and nothing more is sent. A press whose release was answered leaves no doubt,
+/// and an up sent into another window is no release of it.
+#[tokio::test(start_paused = true)]
+async fn a_helper_lost_with_a_background_press_under_way_leaves_the_desktop_to_the_person() {
+    for settles in [true, false] {
+        let (backend, manager, control) = started(|manager| {
+            manager.deaf.store(true, Ordering::SeqCst);
+            manager.settles.store(settles, Ordering::SeqCst);
+        })
+        .await;
+        drag_under_way(&backend, &manager).await;
+        assert!(!backend.abort_session().await, "{settles}");
+        assert!(control.is_latched() && !backend.has_live_host());
+    }
+
+    let crash = |manager: &Answering| {
+        let handle = locked(&manager.spawned).last().expect("a helper").handle.clone();
+        manager.emit(&handle, |seq| Answering::exit_with(seq, 101, None));
+    };
+    let (backend, manager, control) = started(|_| {}).await;
+    drag_under_way(&backend, &manager).await;
+    crash(&manager);
+    wait_dead(&backend).await;
+    manager.silent.store(false, Ordering::SeqCst);
+    let refused = backend.call(input(json!({"action":"clipboard_read"})), &CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(&refused, ComputerError::Failed { code, .. } if code == "computer_abort_cleanup_unconfirmed"), "{refused:?}");
+    assert!(control.is_latched());
+    assert_eq!(cleanup_args(&locked(&manager.spawned)), ["resident", "cleanup"], "no helper took its place");
+
+    let step = |one: Value| json!({"action": "sequence_step", "delivery": "background", "step": one});
+    let (down, up) = (("mouse_down", "w1"), ("mouse_up", "w1"));
+    let cases: [(&[(&str, &str)], bool); 6] = [
+        (&[down], false),
+        (&[down, up], true),
+        (&[down, ("mouse_up", "w2")], false),
+        (&[down, ("mouse_up", "w2"), up], true),
+        (&[down, ("release_held_input", "w1")], true),
+        (&[("click", "w1")], true),
+    ];
+    for (sent, known) in cases {
+        for in_sequence in [false, true] {
+            let (backend, manager, control) = started(|_| {}).await;
+            for (action, window) in sent {
+                let one = json!({"action": action, "window_id": window, "x": 1, "y": 1});
+                let command = if in_sequence && *action != "release_held_input" { step(one) } else { one };
+                let reply = backend.call(input(command), &CancellationToken::new()).await.unwrap();
+                assert!(!json!(reply).to_string().contains("button_released"), "{reply:?}");
+            }
+            crash(&manager);
+            wait_dead(&backend).await;
+            assert_eq!(backend.recover_dead_host().await, known, "{sent:?} {in_sequence}");
+            assert!(!control.is_latched(), "the caller takes the answer");
+        }
+    }
+}
+
+/// A helper that crashed or was given up with a button down in a background window left the desktop to the person. Neither the end of
+/// the turn, an abort, a release, a Stop nor another session's command hands it back, though each cleanup run ends well: Resume does.
+#[tokio::test(start_paused = true)]
+async fn a_press_a_lost_helper_left_is_the_persons_until_they_resume() {
+    for lost in ["crash", "timeout"] {
+        for stopped in [false, true] {
+            let (backend, manager, control) = started(|_| {}).await;
+            control.session_began("s1");
+            backend.executing.store(true, Ordering::SeqCst);
+            let press = input(json!({"action": "mouse_down", "window_id": "w1", "x": 1, "y": 1}));
+            if lost == "crash" {
+                backend.call(press, &CancellationToken::new()).await.unwrap();
+                let handle = locked(&manager.spawned).last().expect("a helper").handle.clone();
+                manager.emit(&handle, |seq| Answering::exit_with(seq, 101, None));
+                wait_dead(&backend).await;
+            } else {
+                manager.silent.store(true, Ordering::SeqCst);
+                manager.deaf.store(true, Ordering::SeqCst);
+                backend.call_with(press, Duration::from_millis(50), &CancellationToken::new()).await.unwrap_err();
+                manager.silent.store(false, Ordering::SeqCst);
+            }
+            let still_held = |after: &str| assert!(control.is_latched() && control.section().is_some(), "{lost}, stopped {stopped}: {after}");
+            assert!(!backend.end_execution().await, "{lost}");
+            still_held("the end of the turn");
+            if stopped {
+                control.stop_verified().await;
+                still_held("a stop");
+            }
+            assert!(!backend.abort_session().await, "{lost}");
+            still_held("an abort");
+            if stopped {
+                assert!(control.stop());
+            }
+            control.session_ended("s1");
+            still_held("the end of the session");
+            assert!(!backend.release_session().await, "{lost}");
+            still_held("a release");
+            let shared = backend.shared.clone();
+            drop(backend);
+
+            let other = ProcessComputerBackend::new(ComputerConfig::new("helper", "s2"), manager.clone()).with_shared(shared);
+            let read = || ComputerRequest { action: ComputerAction::Clipboard, input: json!({"operation": "read"}) };
+            let refused = other.run(read(), CancellationToken::new()).await.unwrap_err();
+            assert!(matches!(&refused, ComputerError::Failed { code, .. } if code == "computer_user_takeover"), "{refused:?}");
+            still_held("another session's command");
+            assert!(control.resume_verified(None).await, "{lost}");
+            assert!(!control.is_latched() && control.section().is_none(), "{lost}");
+            other.run(read(), CancellationToken::new()).await.unwrap();
+        }
+    }
+}
+
+/// From when a helper is known to have left a press, nothing acts, in no session: the cleanup run after it need not have ended.
+#[tokio::test(start_paused = true)]
+async fn nothing_acts_while_the_cleanup_after_a_lost_press_still_runs() {
+    let (backend, manager, control) = started(|manager| manager.slow_cleanup.store(true, Ordering::SeqCst)).await;
+    backend.call(input(json!({"action": "mouse_down", "window_id": "w1", "x": 1, "y": 1})), &CancellationToken::new()).await.unwrap();
+    let other = ProcessComputerBackend::new(ComputerConfig::new("helper", "s2"), manager.clone()).with_shared(backend.shared.clone());
+    other.call(input(json!({"action": "clipboard_read"})), &CancellationToken::new()).await.unwrap();
+    let handle = locked(&manager.spawned)[0].handle.clone();
+    manager.emit(&handle, |seq| Answering::exit_with(seq, 101, None));
+    wait_dead(&backend).await;
+    let cleaning = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.recover_dead_host().await }
+    });
+    let cleanup = loop {
+        if let Some(run) = locked(&manager.spawned).iter().find(|request| !request.stdin_piped) {
+            break run.handle.clone();
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(!control.is_latched(), "the cleanup has not answered yet");
+    assert_eq!(control.section().map(|section| section.reason).as_deref(), Some("input_cleanup_unconfirmed"));
+    let key = || input(json!({"action": "key", "delivery": "foreground"}));
+    let refused = other.call(key(), &CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(&refused, ComputerError::Failed { code, .. } if code == "computer_user_takeover"), "{refused:?}");
+    let read = ComputerRequest { action: ComputerAction::Clipboard, input: json!({"operation": "read"}) };
+    other.run(read, CancellationToken::new()).await.unwrap_err();
+    assert!(locked(&manager.lines).iter().all(|line| line["action"] != "key"), "nothing was sent");
+
+    manager.emit(&cleanup, |seq| Answering::exit_with(seq, 0, None));
+    assert!(!cleaning.await.unwrap());
+    backend.pause_unless(false);
+    manager.slow_cleanup.store(false, Ordering::SeqCst);
+    assert!(control.resume_verified(None).await);
+    other.call(key(), &CancellationToken::new()).await.unwrap();
+}
+
+/// A hold that begins while an action waits for its turn, or while the helper starts for it, refuses it before it is sent. What hands
+/// input back goes all the same, and so do the reads the hold itself is judged by.
+#[tokio::test]
+async fn a_hold_taken_while_an_action_waits_to_be_sent_refuses_it() {
+    let foreground = json!({"action": "key", "delivery": "foreground"});
+    let background = json!({"action": "sequence_step", "delivery": "background", "step": {"action": "key", "window_id": "w1"}});
+    for action in [foreground, background] {
+        let refused = |outcome: Result<Map<String, Value>, ComputerError>, manager: &Answering| {
+            assert!(matches!(&outcome, Err(ComputerError::Failed { code, .. }) if code == "computer_user_takeover"), "{outcome:?}");
+            assert!(locked(&manager.lines).iter().all(|line| line["action"] != action["action"]), "{action} was sent");
+        };
+        let (backend, manager, control) = started(|_| {}).await;
+        control.session_began("s1");
+        let turn = backend.turn.enter(&CancellationToken::new()).await;
+        let (waiting, command) = (backend.clone(), input(action.clone()));
+        let waiting = tokio::spawn(async move { waiting.call(command, &CancellationToken::new()).await });
+        tokio::task::yield_now().await;
+        assert!(control.pause());
+        drop(turn);
+        refused(waiting.await.unwrap(), &manager);
+        for passing in ["release_held_input", "release_sequence_holds", "input_idle_state"] {
+            backend.call(input(json!({"action": passing})), &CancellationToken::new()).await.expect(passing);
+        }
+
+        let (backend, manager, control) = started(|_| {}).await;
+        assert!(backend.abort_session().await);
+        control.session_began("s1");
+        let taking = control.clone();
+        *locked(&manager.on_start) = Some(Box::new(move || assert!(taking.pause())));
+        refused(backend.call(input(action.clone()), &CancellationToken::new()).await, &manager);
+        assert!(backend.has_live_host(), "it was refused once the helper was there");
+    }
+}
+
+/// A call given up while it stops its helper (the bridge drops one whose caller left) leaves neither the stop nor the cleanup undone,
+/// and what did not confirm is still told to the person.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_stop_still_ends_in_a_cleanup() {
+    let (backend, manager, control) = started(|manager| {
+        manager.deaf.store(true, Ordering::SeqCst);
+        manager.failing_cleanup.store(true, Ordering::SeqCst);
+    })
+    .await;
+    tokio::select! {
+        biased;
+        _ = backend.abort_session() => panic!("the helper does not end by itself"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(cleanup_args(&locked(&manager.spawned)), ["resident"]);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(*locked(&manager.ends), ["revoke", "kill"]);
+    assert_eq!(cleanup_args(&locked(&manager.spawned)), ["resident", "cleanup"]);
+    assert!(control.is_latched());
+}
+
+/// A field a secret was typed into is named from then on to every helper of the pool, whatever session it serves: the window is every
+/// session's to look at, and the secret was handed to one. The fill's own read of the field is not told, a caller's raw read is,
+/// whatever mark it carries, and the key stays out of the reply.
+#[tokio::test]
+async fn a_field_a_secret_went_into_is_named_to_the_helper_from_then_on() {
+    use crate::desktop::computer_targets::testing::Scripted;
+    use crate::state::secrets::ComputerSecretHost;
+    let manager = Scripted::new(|request| Ok(if request["secret"] == true { json!({"secret_field": "hwnd:0x2|7.1"}) } else { json!({"text": "ok"}) }));
+    let shared = ComputerShared::default();
+    let of = |session: &str| ProcessComputerBackend::new(ComputerConfig::new("helper", session), manager.clone()).with_shared(shared.clone());
+    let told = |action: &str| manager.lines().into_iter().rev().find(|line| line["action"] == action).expect("the request")["secret_fields"].clone();
+    let snapshot = || input(json!({"action": "snapshot", "window_id": "hwnd:0x2"}));
+    let backend = of("s1");
+    backend.call(snapshot(), &CancellationToken::new()).await.unwrap();
+    assert_eq!(told("snapshot"), Value::Null);
+
+    let write = json!({"action": "type", "text": "made-up 48", "ref": "s1:e0", "window_id": "hwnd:0x2"});
+    let typed = backend.execute_fill(input(write)).await.unwrap();
+    assert_eq!(typed, input(json!({"text": "ok"})));
+    let lines = manager.lines();
+    let [.., named, written] = lines.as_slice() else { panic!("{lines:?}") };
+    assert_eq!(json!([named["read_only"], named["ref"], named["window_id"]]), json!([true, "s1:e0", "hwnd:0x2"]));
+    assert_eq!(json!([written["action"], written["secret_field"]]), json!(["type", "hwnd:0x2|7.1"]));
+    let find = json!({"action": "find", "ref": "s1:e0", "window_id": "hwnd:0x2"});
+    backend.execute_fill(input(find.clone())).await.unwrap();
+    assert_eq!(told("find"), Value::Null, "the fill sees whether the field took one character alone");
+    for mark in [Value::Null, json!(false), json!(true)] {
+        let mut raw = find.clone();
+        (raw["secret"], raw["secret_field"]) = (mark.clone(), mark.clone());
+        backend.execute(input(raw)).await.unwrap();
+        assert_eq!(told("find"), json!(["hwnd:0x2|7.1"]), "a caller's read marked {mark}");
+        let sent = manager.lines().pop().unwrap();
+        assert_eq!((sent.get("secret"), sent.get("secret_field")), (None, None));
+    }
+
+    backend.call(snapshot(), &CancellationToken::new()).await.unwrap();
+    assert_eq!(told("snapshot"), json!(["hwnd:0x2|7.1"]));
+    drop(backend);
+    of("s1").call(snapshot(), &CancellationToken::new()).await.unwrap();
+    assert_eq!(told("snapshot"), json!(["hwnd:0x2|7.1"]), "a new backend of the session");
+    of("s2").call(snapshot(), &CancellationToken::new()).await.unwrap();
+    assert_eq!(told("snapshot"), json!(["hwnd:0x2|7.1"]), "another session");
+}
+
+/// The field a secret goes into is known before the first character does, and is named to every session from then on whatever came of
+/// the write: an answer, a refusal, a helper that died, a call given up. A field that cannot be named gets nothing.
+#[tokio::test]
+async fn a_field_is_known_before_a_secret_goes_into_it() {
+    use crate::state::secrets::ComputerSecretHost;
+    for (text, reference) in [("taken", "s1:e0"), ("refused", "s1:e0"), ("fatal", "s1:e0"), ("unanswered", "s1:e0"), ("taken", "gone")] {
+        let manager = Arc::new(Answering::default());
+        let shared = ComputerShared::default();
+        let of = |session: &str| ProcessComputerBackend::new(ComputerConfig::new("helper", session), manager.clone()).with_shared(shared.clone());
+        let sent = |action: &str| locked(&manager.lines).iter().filter(|line| line["action"] == action).cloned().collect::<Vec<_>>();
+        let backend = of("s1");
+        let fill = backend.execute_fill(input(json!({"action": "type", "text": text, "ref": reference, "window_id": "hwnd:0x2"})));
+        let written = async {
+            while text != "unanswered" || sent("type").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = fill => Some(outcome.is_ok()),
+            () = written => None,
+        };
+        assert_eq!(outcome, (text != "unanswered").then_some(text == "taken" && reference != "gone"), "{text} {reference}");
+        of("s2").call(input(json!({"action": "snapshot", "window_id": "hwnd:0x2"})), &CancellationToken::new()).await.unwrap();
+        let known = sent("snapshot")[0].get("secret_fields").cloned();
+        if reference == "gone" {
+            assert_eq!((known, sent("type")), (None, vec![]), "nothing was typed");
+        } else {
+            assert_eq!(known, Some(json!(["hwnd:0x2|7.1"])), "{text}");
+            assert_eq!(sent("type")[0]["secret_field"], "hwnd:0x2|7.1", "the write goes into that field alone");
+        }
+    }
+}
+
+/// What waits for a reply of a helper that is stopped hears that the helper is gone.
+#[tokio::test]
+async fn a_stop_fails_the_requests_still_waiting_as_an_exit_does() {
+    let backend = ProcessComputerBackend::new(ComputerConfig::new("helper", "s1"), Arc::new(Answering::default()));
+    let waiting = backend.send(input(json!({"action":"hang"})), &CancellationToken::new()).await.unwrap();
+    assert!(backend.abort_session().await);
+    assert_eq!(waiting.await.unwrap().unwrap_err().text, HOST_EXITED_TEXT);
 }
 
 /// The request a helper run is made from names the computer helper as its owner.

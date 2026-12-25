@@ -48,7 +48,7 @@ pub fn reopen_background_excel_session<P: WriteProof>(actions: &Actions<'_, P>, 
     }
     close_state_document_without_saving(state)?;
     if !restore_path.trim().is_empty() {
-        actions.copy_over(restore_path, &state.path)?;
+        actions.copy_over(restore_path, &state.path, "")?;
     }
     state.excel_dpi_repairs = i32::try_from(repair_excel_page_setup_dpi(actions, &state.path)?).unwrap_or(i32::MAX);
     let app = application_of(state)?;
@@ -86,7 +86,7 @@ pub fn reopen_background_powerpoint_session<P: WriteProof>(
         return Err(format!("PowerPoint reopen cleanup incomplete: {}", cleanup.errors.join("; ")));
     }
     if !restore_path.trim().is_empty() {
-        actions.copy_over(restore_path, &state.path)?;
+        actions.copy_over(restore_path, &state.path, "")?;
     }
     let request = Value::object(
         ObjectKind::Custom,
@@ -110,8 +110,15 @@ pub fn reopen_background_powerpoint_session<P: WriteProof>(
 
 /// `Reload-SessionDocument`: re-authoring rewrites the whole deck, and starting PowerPoint again costs seconds, so the
 /// application stays and only the document is swapped: the freshly written file at `source_path` is moved onto the session's
-/// path while nothing holds it open, then opened in place. A dead application falls back to a full reopen.
-pub fn reload_session_document<P: WriteProof>(actions: &Actions<'_, P>, out: &mut Emitter, state: &mut SessionState, source_path: &str) -> Result<Obj, String> {
+/// path while nothing holds it open, then opened in place. A dead application falls back to a full reopen. `replaces` is the fingerprint
+/// of the file it may take the place of; empty when the caller named none.
+pub fn reload_session_document<P: WriteProof>(
+    actions: &Actions<'_, P>,
+    out: &mut Emitter,
+    state: &mut SessionState,
+    source_path: &str,
+    replaces: &str,
+) -> Result<Obj, String> {
     if !owned_background(state, "pptx") {
         return Err("Document reload is available only for owned background PowerPoint sessions".to_owned());
     }
@@ -126,7 +133,7 @@ pub fn reload_session_document<P: WriteProof>(actions: &Actions<'_, P>, out: &mu
             return Err(format!("Document reload source not found: {source}"));
         }
         if source.to_lowercase() != target.to_lowercase() {
-            actions.copy_over(&source, &target)?;
+            actions.copy_over(&source, &target, replaces)?;
             actions.remove_quietly(&source);
         }
     }

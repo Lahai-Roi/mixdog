@@ -69,6 +69,36 @@ pub struct ImageOverlay {
     /// "Continue in a new branch without prior context": messages before this one leave every projection (system and
     /// developer messages stay). The transcript keeps them.
     cut_before: Option<String>,
+    /// The same cut by the last message it leaves out, once the message it began at was taken back to be sent again.
+    cut_after: Option<String>,
+    /// A cut of the conversation's end these choices were saved ahead of.
+    taking_back: Option<TakingBack>,
+    /// By copy, the choices made for rows about to be brought here ([`Self::arriving`]).
+    arriving: BTreeMap<String, Option<ImageOverlay>>,
+}
+
+/// A cut of the conversation's end, saved with the choices before it is made: they can follow it afterwards even when the save
+/// that would have followed it was never made. Rows are the ids the conversation's records have, which no place in it changes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TakingBack {
+    /// A message the cut takes: it was made once the conversation holds it no more.
+    pub item: String,
+    /// The last message before the cut.
+    pub previous: Option<String>,
+    /// The row of each message the choices name.
+    pub rows: BTreeMap<String, String>,
+}
+
+impl TakingBack {
+    fn from_json(value: &Value) -> Option<Self> {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let rows = value.get("rows")?.as_object()?.iter();
+        Some(Self {
+            item: text(value.get("item")?)?,
+            previous: value.get("previous").and_then(text),
+            rows: rows.filter_map(|(id, row)| Some((id.clone(), text(row)?))).collect(),
+        })
+    }
 }
 
 /// The projected history cannot be sent: a required structure would be left without content the wire can represent.
@@ -79,7 +109,7 @@ pub struct Unrepresentable {
 
 impl ImageOverlay {
     pub fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.cut_before.is_none()
+        self.edits.is_empty() && self.new_context_at().is_none()
     }
 
     pub fn omit(&mut self, key: PartKey) {
@@ -99,9 +129,9 @@ impl ImageOverlay {
         self.edits.iter()
     }
 
-    /// The message a new context starts at, when one was chosen.
+    /// The message a new context starts at, or the last one before it, when one was chosen.
     pub fn new_context_at(&self) -> Option<&str> {
-        self.cut_before.as_deref()
+        self.cut_before.as_deref().or(self.cut_after.as_deref())
     }
 
     /// Undo one edit; the original part is back in every later projection.
@@ -111,16 +141,114 @@ impl ImageOverlay {
 
     pub fn start_new_context_at(&mut self, message_id: String) {
         self.cut_before = Some(message_id);
+        self.cut_after = None;
+    }
+
+    /// `gone`, the last messages of the conversation, leave it: the choices made for them go with them, as what is sent next takes
+    /// their place, and a new context that starts among them starts right after `previous`, the last message left, instead
+    /// (nowhere when none is left).
+    pub fn take_back(&mut self, gone: &[String], previous: Option<String>) {
+        self.edits.retain(|key, _| !gone.contains(&key.message_id));
+        if self.new_context_at().is_some_and(|at| gone.iter().any(|id| id == at)) {
+            self.cut_before = None;
+            self.cut_after = previous;
+        }
+    }
+
+    /// Whether a choice names the message.
+    pub fn names(&self, message_id: &str) -> bool {
+        self.new_context_at() == Some(message_id) || self.edits.keys().any(|key| key.message_id == message_id)
+    }
+
+    /// Every message a choice names.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        let cuts = self.cut_before.iter().chain(&self.cut_after);
+        self.edits.keys().map(|key| &key.message_id).chain(cuts).map(String::as_str)
+    }
+
+    /// The rows of `carry`, a copy of another conversation, are about to be brought to this one, which may refuse them: `choices`
+    /// are those made for them, `None` when they cannot be read.
+    pub fn arriving(&mut self, carry: String, choices: Option<Self>) {
+        self.arriving.insert(carry, choices);
+    }
+
+    /// The rows of `carry` were refused.
+    pub fn not_arriving(&mut self, carry: &str) {
+        self.arriving.remove(carry);
+    }
+
+    pub fn none_arriving(&self) -> bool {
+        self.arriving.is_empty()
+    }
+
+    /// The rows of `carry` came: the choices made for them, which stand in place of these. The outer `None` when that is settled
+    /// already, the inner one when they cannot be read.
+    pub fn arrived(&self, carry: &str) -> Option<Option<Self>> {
+        let choices = self.arriving.get(carry)?.clone();
+        Some(choices.map(|mut choices| {
+            choices.arriving = self.arriving.clone();
+            choices.arriving.remove(carry);
+            choices
+        }))
+    }
+
+    /// A cut of the conversation's end is about to be made: what [`Self::taken_back`] needs once it was.
+    pub fn taking_back(&mut self, cut: TakingBack) {
+        self.taking_back = Some(cut);
+    }
+
+    /// The cut these choices were saved ahead of.
+    pub fn cut_announced(&self) -> Option<&TakingBack> {
+        self.taking_back.as_ref()
+    }
+
+    /// The announced cut was made, and `now` is the conversation it left: each message's row, with the id choices name it by.
+    /// The choices of a message that stays follow it to its place there, those of one that left go with it, and a new context
+    /// that started at one that left starts right after the last message before the cut instead (as [`Self::take_back`]).
+    pub fn taken_back(&mut self, now: &[(String, String)]) {
+        let Some(TakingBack { previous, rows, .. }) = self.taking_back.take() else { return };
+        let id_of = |row: &str| now.iter().find(|(at, _)| at == row).map(|(_, id)| id.clone());
+        let is_place = |id: &str| id.starts_with('#');
+        let started = self.new_context_at().is_some_and(|at| rows.contains_key(at));
+        let mut left = self.copied(|id| match rows.get(id) {
+            Some(_) if !is_place(id) && now.iter().any(|(_, held)| held == id) => Some(id.to_owned()),
+            Some(row) => id_of(row),
+            // A message a compaction archived, which an earlier cut brings back; a place without a message names nothing.
+            None => (!is_place(id)).then(|| id.to_owned()),
+        });
+        if started && left.new_context_at().is_none() {
+            left.cut_after = previous.as_deref().and_then(id_of);
+        }
+        left.arriving = std::mem::take(&mut self.arriving);
+        *self = left;
+    }
+
+    /// The choices of a copy of the conversation: `id_of` names each message as the copy does, `None` for one it does not hold.
+    pub fn copied(&self, id_of: impl Fn(&str) -> Option<String>) -> Self {
+        let key = |key: &PartKey| Some(PartKey { message_id: id_of(&key.message_id)?, part: key.part });
+        Self {
+            edits: self.edits.iter().filter_map(|(at, edit)| Some((key(at)?, edit.clone()))).collect(),
+            cut_before: self.cut_before.as_deref().and_then(&id_of),
+            cut_after: self.cut_after.as_deref().and_then(&id_of),
+            taking_back: None,
+            arriving: BTreeMap::new(),
+        }
+    }
+
+    /// How many of the conversation's messages come before the new context, system ones included.
+    fn cut(&self, ids: &[String]) -> Option<usize> {
+        let place = |id: &String| ids.iter().position(|m| m == id);
+        self.cut_before.as_ref().and_then(place).or_else(|| self.cut_after.as_ref().and_then(place).map(|last| last + 1))
     }
 
     /// Whether the conversation's `index`-th message is left out by a new context: it sits before the message the new context
     /// starts at. `ids` are the conversation's ids in order, as [`stable_message_id`] gives them.
     pub fn cuts(&self, ids: &[String], index: usize) -> bool {
-        self.cut_before.as_ref().and_then(|id| ids.iter().position(|m| m == id)).is_some_and(|cut| index < cut)
+        self.cut(ids).is_some_and(|cut| index < cut)
     }
 
     pub fn undo_new_context(&mut self) -> bool {
-        self.cut_before.take().is_some()
+        self.cut_before.take().or(self.cut_after.take()).is_some()
     }
 
     pub fn edit(&self, key: &PartKey) -> Option<&Edit> {
@@ -137,7 +265,7 @@ impl ImageOverlay {
         assert_eq!(ids.len(), messages.len(), "one stable id per message");
         let mut out_ids = Vec::with_capacity(ids.len());
         let mut out = Vec::with_capacity(messages.len());
-        let cut = self.cut_before.as_ref().and_then(|id| ids.iter().position(|m| m == id));
+        let cut = self.cut(ids);
         // Cloned so a failed projection leaves the caller's history as it was.
         for (index, (id, mut message)) in ids.iter().cloned().zip(messages.iter().cloned()).enumerate() {
             if let Some(cut) = cut
@@ -218,7 +346,18 @@ impl ImageOverlay {
                 Edit::Replace(_) => json!({ "part": key.id(), "op": "omit" }),
             })
             .collect();
-        json!({ "version": 1, "edits": edits, "cutBefore": self.cut_before })
+        let mut out = json!({ "version": 1, "edits": edits, "cutBefore": self.cut_before });
+        if let Some(last) = &self.cut_after {
+            out["cutAfter"] = json!(last);
+        }
+        if let Some(TakingBack { item, previous, rows }) = &self.taking_back {
+            out["takingBack"] = json!({ "item": item, "previous": previous, "rows": rows });
+        }
+        if !self.arriving.is_empty() {
+            let arriving = self.arriving.iter().map(|(carry, choices)| (carry.clone(), choices.as_ref().map_or(Value::Null, Self::to_json)));
+            out["arriving"] = Value::Object(arriving.collect());
+        }
+        out
     }
 
     /// `None` when the document is not a version-1 overlay; the caller reports it instead of guessing.
@@ -249,7 +388,13 @@ impl ImageOverlay {
                 _ => return None,
             }
         }
-        overlay.cut_before = value.get("cutBefore").and_then(Value::as_str).map(str::to_owned);
+        let id = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        (overlay.cut_before, overlay.cut_after) = (id("cutBefore"), id("cutAfter"));
+        overlay.taking_back = value.get("takingBack").and_then(TakingBack::from_json);
+        for (carry, choices) in value.get("arriving").and_then(Value::as_object).into_iter().flatten() {
+            let choices = if choices.is_null() { None } else { Some(Self::from_json(choices)?) };
+            overlay.arriving(carry.clone(), choices);
+        }
         Some(overlay)
     }
 }
@@ -329,6 +474,74 @@ mod tests {
         assert_eq!(overlay.apply(&mut ids, &mut msgs), Err(Unrepresentable { message_id: "m2".into() }));
         assert!(overlay.undo_new_context());
         assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn a_new_context_whose_first_message_is_sent_again_starts_at_the_message_sent_in_its_place() {
+        let mut overlay = ImageOverlay::default();
+        overlay.start_new_context_at("m3".into());
+        overlay.omit(key("m0", 1));
+        overlay.omit(key("m3", 0));
+        let before = overlay.clone();
+        overlay.take_back(&["m4".into()], Some("m3".into()));
+        assert_eq!(overlay, before, "a message no choice names takes none with it");
+        overlay.take_back(&["m3".into()], Some("m2".into()));
+        let overlay = ImageOverlay::from_json(&overlay.to_json()).expect("saved and read again");
+        assert_eq!(overlay.new_context_at(), Some("m2"));
+        assert!(overlay.edit(&key("m0", 1)).is_some() && overlay.edit(&key("m3", 0)).is_none(), "the choices of the message taken back go with it");
+        let (mut ids, mut msgs) = history();
+        assert!(overlay.cuts(&ids, 2) && !overlay.cuts(&ids, 3));
+        overlay.apply(&mut ids, &mut msgs).unwrap();
+        assert_eq!(ids, ["m3"], "the message now in its place is sent whole, and nothing before it");
+        // Taken back further, what was left out stays left out; the first message of the conversation has nothing before it.
+        let mut overlay = overlay;
+        overlay.take_back(&["m1".into(), "m2".into()], Some("m0".into()));
+        assert_eq!(overlay.new_context_at(), Some("m0"));
+        overlay.take_back(&["m0".into()], None);
+        assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn choices_saved_ahead_of_a_cut_follow_their_messages_through_it() {
+        let pairs = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
+        let mut overlay = ImageOverlay::default();
+        for id in ["#1", "#3", "m2", "archived"] {
+            overlay.omit(key(id, 0));
+        }
+        overlay.start_new_context_at("#3".into());
+        let rows = pairs(&[("#1", "kept"), ("#3", "gone"), ("m2", "copy of m2")]).into_iter().collect();
+        overlay.taking_back(TakingBack { item: "gone".into(), previous: Some("kept".into()), rows });
+        let mut overlay = ImageOverlay::from_json(&overlay.to_json()).expect("saved and read again");
+        assert_eq!(overlay.cut_announced().map(|cut| cut.item.as_str()), Some("gone"));
+        assert_eq!(overlay.new_context_at(), Some("#3"), "nothing follows a cut that is not made");
+        let now = pairs(&[("first", "#0"), ("m2", "m2"), ("third", "#2"), ("kept", "#3")]);
+        overlay.taken_back(&now);
+        let named: Vec<&str> = overlay.edits().map(|(key, _)| key.message_id.as_str()).collect();
+        assert_eq!(named, ["#3", "archived", "m2"], "the message at the third place is another one now");
+        assert_eq!(overlay.new_context_at(), Some("#3"), "after the last message before the cut");
+        assert_eq!(overlay.cut_after.as_deref(), Some("#3"));
+        let before = overlay.clone();
+        overlay.taken_back(&now);
+        assert_eq!(overlay, before, "a cut is followed once");
+    }
+
+    #[test]
+    fn choices_saved_ahead_of_copied_rows_stand_once_those_rows_came() {
+        let mut own = ImageOverlay::default();
+        own.omit(key("mine", 0));
+        let mut theirs = ImageOverlay::default();
+        theirs.omit(key("theirs", 0));
+        let mut overlay = own.clone();
+        overlay.arriving("readable".into(), Some(theirs.clone()));
+        overlay.arriving("unreadable".into(), None);
+        let mut overlay = ImageOverlay::from_json(&overlay.to_json()).expect("saved and read again");
+        assert_eq!(overlay.named().collect::<Vec<_>>(), ["mine"], "they are none of its own yet");
+        assert_eq!(overlay.arrived("another"), None);
+        assert_eq!(overlay.arrived("unreadable"), Some(None));
+        overlay.not_arriving("unreadable");
+        assert_eq!(overlay.arrived("readable"), Some(Some(theirs)));
+        overlay.not_arriving("readable");
+        assert_eq!(overlay, own, "refused, they leave nothing behind");
     }
 
     #[test]

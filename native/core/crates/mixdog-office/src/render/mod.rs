@@ -5,20 +5,22 @@
 //!   (`core/office-render-preview.mjs`).
 //! - [`page_cache`]: the per-slide signatures that say which pages of a deck can be taken from the render before
 //!   (`core/pptx-page-cache.mjs`).
+//! - [`output`]: the name the PDF takes when a file is there already.
 //! - [`toc_pages`]: the page numbers of a Word contents field, read from the rendered layout (`core/docx-toc-pages.mjs`).
 //!
 //! What touches the machine (the files, LibreOffice, Microsoft Office, the page rasteriser) is a [`RenderEngine`]; [`SystemRender`]
 //! is the one a process uses, and a test supplies its own. The functions are async only for those calls and, like the snapshot,
 //! their futures are driven by the caller.
 
+mod output;
 pub mod page_cache;
 pub mod preview;
 pub mod toc_pages;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mixdog_fonts::registry::Registry;
@@ -26,6 +28,7 @@ use mixdog_fsio::WriteProof;
 use mixdog_js::{json_number, to_number, value_to_string};
 use mixdog_office_author::review_artifacts::{Receipts, ReviewSession, pptx_review_artifacts};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::{build_name, fingerprint, written_during};
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_office_com::{CallOptions, OfficeCom};
 use mixdog_office_pdf::render::{RenderPagesOptions, render_pdf_pages};
@@ -38,10 +41,12 @@ use mixdog_rt::{CancellationToken, InLane, LaneToken, LaneTokens};
 use serde_json::{Map, Value, json};
 
 use self::page_cache::{PageSignature, pptx_page_signatures};
-use self::preview::{PreviewOptions, View, render_office_preview};
+use self::preview::{PreviewOptions, Rewritten, View, render_office_preview};
 use self::toc_pages::number_docx_table_of_contents;
 use crate::session::registry::lock;
+use crate::session::working_copy::{holds_own_file, note_own_write};
 use crate::session::{Backend, RecalculationCache, SessionHandle};
+use crate::transactions::unique_token;
 
 pub use self::preview::{cached_office_preview, default_render_output_in};
 
@@ -59,10 +64,14 @@ pub trait RenderEngine {
     fn make_directory(&self, directory: &Path) -> impl Future<Output = Result<(), String>>;
     /// `pptxPageSignatures(path)`.
     fn page_signatures(&self, target: &Path) -> impl Future<Output = Result<Vec<PageSignature>, String>>;
-    /// `exportDocument(session, output)`: the whole document as a PDF at `output` (a PDF is copied, Microsoft Office renders its
-    /// own documents, LibreOffice the portable ones; a portable Word document is drawn twice so its contents field learns its
-    /// page numbers from the PDF layout).
-    fn export_document(&self, session: &View, output: &Path) -> impl Future<Output = Result<(), String>>;
+    /// The file the PDF of `session` is written to when `asked` is wanted: a file there that is not this render's own is not written
+    /// over, and the PDF takes the next free name.
+    fn render_target(&self, session: &View, asked: &Path) -> impl Future<Output = Result<PathBuf, String>>;
+    /// `exportDocument(session, output)`: the whole document as a PDF where `asked` is wanted ([`RenderEngine::render_target`]; a PDF
+    /// is copied, Microsoft Office renders its own documents, LibreOffice the portable ones; a portable Word document is drawn twice
+    /// so its contents field learns its page numbers from the PDF layout). Answers the file written: another program may have taken
+    /// the name since.
+    fn export_document(&self, session: &View, asked: &Path) -> impl Future<Output = Result<PathBuf, String>>;
     /// `renderPdfPages(output, { pages, maxWidth, signal })`: `{ pageCount, images, visualCoverage }` as Node returns it.
     fn rasterize(&self, output: &Path, pages: Option<&[f64]>, max_width: f64, cancel: Option<CancellationToken>)
     -> impl Future<Output = Result<Value, String>>;
@@ -75,11 +84,12 @@ pub trait RenderEngine {
 /// `recalculateForReview(session, signal)`: a portable workbook is calculated before it is read or drawn, so the pixels show the
 /// values the file holds and finalize's own recalculation finds nothing to change, so the review token the caller brings back is
 /// still the current one. A recalculation can change the file without a batch: the pre-recalculation pixels are never
-/// acknowledged, and a successfully calculated version is never recalculated again.
+/// acknowledged, and a successfully calculated version is never recalculated again. A session that reads the user's own file
+/// writes nothing into it: its pages are drawn from a calculated copy ([`RenderEngine::export_document`]).
 pub async fn recalculate_for_review<E: RenderEngine>(engine: &E, handle: &SessionHandle) -> Result<Option<Value>, String> {
     let (target, version, cancel) = {
         let session = lock(handle);
-        if session.backend != Backend::MixdogOoxml || session.format != "xlsx" {
+        if session.backend != Backend::MixdogOoxml || session.format != "xlsx" || session.reads_source {
             return Ok(None);
         }
         if let Some(cache) = session.caches.recalculation.as_ref().filter(|cache| cache.version == session.snapshot_version) {
@@ -145,7 +155,11 @@ pub async fn render<E: RenderEngine, P: WriteProof>(
     cwd: &Path,
     receipts: &dyn Receipts,
 ) -> Result<Value, String> {
-    recalculate_for_review(engine, handle).await?;
+    let own_file = holds_own_file(proof, handle);
+    let recalculated = recalculate_for_review(engine, handle).await?;
+    if own_file && recalculated.is_some_and(|result| result.get("recalculated").is_some_and(truthy)) {
+        note_own_write(proof, handle);
+    }
     let preview = render_office_preview(engine, handle, args, cwd, PreviewOptions::default()).await?;
     let (reviewed, session) = {
         let session = lock(handle);
@@ -211,7 +225,65 @@ impl SystemRender {
         Self { lanes, office, soffice: Soffice::process(), fonts, note }
     }
 
-    async fn draw_portable(&self, target: &Path, output: &Path, docx: bool) -> Result<(), String> {
+    /// Draws a document its session only reads: what a drawing writes into the file (the values of a workbook, the page numbers of a
+    /// contents field) goes into a private copy.
+    async fn draw_unedited(&self, session: &View, output: &Path) -> Result<(), String> {
+        let target = PathBuf::from(&session.target);
+        let scratch = std::env::temp_dir().join(format!("mixdog-office-read-{}", unique_token()));
+        // The copy keeps the name: a page header may print it.
+        let copy = scratch.join(target.file_name().unwrap_or_default());
+        let (folder, from, to) = (scratch.clone(), target, copy.clone());
+        let copied: Result<(), String> = lane_job(self.lanes.durability_io, move |lane| {
+            mixdog_fsio::create_dir(lane, &folder).and_then(|()| mixdog_fsio::copy(lane, &from, &to)).map(drop).map_err(|error| error.to_string())
+        })
+        .await?;
+        let drawn = async {
+            copied?;
+            if session.format == "xlsx" {
+                self.recalculate_workbook(&copy, false, session.cancel.clone()).await?;
+            }
+            self.draw_portable(&copy, output, session.format == "docx", &Mutex::default()).await
+        }
+        .await;
+        let _ = lane_job(self.lanes.durability_io, move |lane| mixdog_fsio::remove_dir_all(lane, &scratch)).await;
+        drawn
+    }
+
+    /// Draws the document of a session, any but a PDF, as the PDF `output`.
+    async fn draw(&self, session: &View, target: &Path, output: &Path) -> Result<(), String> {
+        if session.backend == Backend::MicrosoftOfficeCom {
+            let request = json!({
+                "action": "render",
+                "session": session.id,
+                "format": session.format,
+                "mode": session.mode.as_str(),
+                "path": session.target,
+                "output": output.to_string_lossy(),
+            });
+            let options = CallOptions { timeout: OFFICE_RENDER_TIMEOUT, cancel: session.cancel.clone().unwrap_or_default() };
+            let answer = self.office.call(&request, options).await.value;
+            if !answer.get("ok").is_some_and(truthy) {
+                return Err(answer.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office render failed".to_owned(), value_to_string));
+            }
+            return Ok(());
+        }
+        if session.reads_source {
+            return self.draw_unedited(session, output).await;
+        }
+        self.draw_portable(target, output, session.format == "docx", &session.rewritten).await
+    }
+
+    /// The PDF `drawn` of the document at its place for `asked` ([`output::land_render`]).
+    async fn land_render(&self, document: &Path, drawn: &Path, asked: &Path) -> Result<PathBuf, String> {
+        let (note, document, drawn, asked) = (Arc::clone(&self.note), document.to_path_buf(), drawn.to_path_buf(), asked.to_path_buf());
+        lane_job(self.lanes.durability_io, move |lane| {
+            let bytes = mixdog_fsio::read(lane, &drawn).map_err(|error| error.to_string())?;
+            output::land_render(lane, note.as_ref(), &document, &bytes, &asked)
+        })
+        .await?
+    }
+
+    async fn draw_portable(&self, target: &Path, output: &Path, docx: bool, rewritten: &Mutex<Option<Rewritten>>) -> Result<(), String> {
         let soffice = self.soffice;
         let (source, destination) = (target.to_path_buf(), output.to_path_buf());
         lane_job(self.lanes.maintenance_io, move |lane| soffice.render(lane, &source, &destination, RenderFormat::Pdf, None).map(|_| ())).await??;
@@ -221,8 +293,14 @@ impl SystemRender {
         // The contents field learns its page numbers from this layout; a changed cache is drawn once more.
         let note = Arc::clone(&self.note);
         let (source, layout) = (target.to_path_buf(), output.to_path_buf());
-        let numbered = lane_job(self.lanes.maintenance_io, move |lane| number_docx_table_of_contents(lane, note.as_ref(), &source, &layout)).await??;
-        if numbered {
+        let (numbered, wrote) = lane_job(self.lanes.maintenance_io, move |lane| {
+            let before = fingerprint(lane, &source);
+            let (numbered, after) = written_during(&source, || number_docx_table_of_contents(lane, note.as_ref(), &source, &layout));
+            (numbered, after.map(|after| Rewritten { before, after }))
+        })
+        .await?;
+        *rewritten.lock().unwrap_or_else(PoisonError::into_inner) = wrote;
+        if numbered? {
             let (source, destination) = (target.to_path_buf(), output.to_path_buf());
             lane_job(self.lanes.maintenance_io, move |lane| soffice.render(lane, &source, &destination, RenderFormat::Pdf, None).map(|_| ())).await??;
         }
@@ -254,32 +332,24 @@ impl RenderEngine for SystemRender {
         lane_job(self.lanes.maintenance_io, move |lane| pptx_page_signatures(lane, &target)).await?
     }
 
-    async fn export_document(&self, session: &View, output: &Path) -> Result<(), String> {
+    async fn render_target(&self, session: &View, asked: &Path) -> Result<PathBuf, String> {
+        let (document, asked) = (PathBuf::from(&session.target), asked.to_path_buf());
+        lane_job(self.lanes.maintenance_io, move |lane| output::render_target(lane, &document, &asked)).await?
+    }
+
+    async fn export_document(&self, session: &View, asked: &Path) -> Result<PathBuf, String> {
         let target = PathBuf::from(&session.target);
         if session.format == "pdf" {
-            if output != target {
-                let (from, to) = (target.clone(), output.to_path_buf());
-                lane_job(self.lanes.durability_io, move |lane| mixdog_fsio::copy(lane, &from, &to).map(|_| ()).map_err(|error| error.to_string())).await??;
-            }
-            return Ok(());
+            return self.land_render(&target, &target, asked).await;
         }
-        if session.backend == Backend::MicrosoftOfficeCom {
-            let request = json!({
-                "action": "render",
-                "session": session.id,
-                "format": session.format,
-                "mode": session.mode.as_str(),
-                "path": session.target,
-                "output": output.to_string_lossy(),
-            });
-            let options = CallOptions { timeout: OFFICE_RENDER_TIMEOUT, cancel: session.cancel.clone().unwrap_or_default() };
-            let answer = self.office.call(&request, options).await.value;
-            if !answer.get("ok").is_some_and(truthy) {
-                return Err(answer.get("error").filter(|error| truthy(error)).map_or_else(|| "Microsoft Office render failed".to_owned(), value_to_string));
-            }
-            return Ok(());
-        }
-        self.draw_portable(&target, output, session.format == "docx").await
+        // Drawn beside its place first: a drawing that fails or is cut off leaves no half a PDF under the name.
+        let drawn = build_name(asked);
+        let landed = match self.draw(session, &target, &drawn).await {
+            Ok(()) => self.land_render(&target, &drawn, asked).await,
+            Err(error) => Err(error),
+        };
+        let _ = lane_job(self.lanes.durability_io, move |lane| mixdog_fsio::remove_file(lane, &drawn)).await;
+        landed
     }
 
     async fn rasterize(&self, output: &Path, pages: Option<&[f64]>, max_width: f64, cancel: Option<CancellationToken>) -> Result<Value, String> {

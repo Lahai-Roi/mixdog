@@ -47,6 +47,7 @@ use crate::office::Env;
 use crate::platform::Platform;
 use crate::ps::ObjectKind;
 use crate::ps::Value;
+use crate::ps::fingerprint::file_sha256;
 use crate::ps::fingerprint::snapshot_fingerprint;
 
 /// What the actions run against: the host's world, the proof that file work runs on a lane, and the formats' readers and
@@ -152,12 +153,48 @@ pub(crate) fn file_error(call: &str, arguments: u32, path: &str, error: &io::Err
     format!("Exception calling \"{call}\" with \"{arguments}\" argument(s): \"{reason}\"")
 }
 
+/// The failure of a batch whose document could not be put back either.
+pub(crate) fn not_put_back(failure: &str, reason: &str) -> String {
+    format!("{failure}; the document could not be put back to what it was before this batch: {reason}")
+}
+
 impl<P: WriteProof> Actions<'_, P> {
-    /// `[System.IO.File]::Copy($from, $to, $true)` of two paths made absolute first.
-    pub(crate) fn copy_over(&self, from: &str, to: &str) -> std::result::Result<(), String> {
+    /// The failure of a batch once its document was put back from `checkpoint`, or was not. The checkpoint is removed unless putting it
+    /// back failed: then it is the whole document from before the batch, and the answer says where it is.
+    pub(crate) fn settle_failed_batch(&self, failure: String, put_back: std::result::Result<(), String>, checkpoint: &str) -> String {
+        let Err(reason) = put_back else {
+            self.remove_quietly(checkpoint);
+            return failure;
+        };
+        let mut message = not_put_back(&failure, &reason);
+        if self.exists(checkpoint) {
+            message.push_str(&format!("; a copy from before it is kept at {checkpoint}"));
+        }
+        message
+    }
+
+    /// `[System.IO.File]::Copy($from, $to, $true)` of two paths made absolute first, as [`replace_file`](Self::replace_file) does it.
+    pub(crate) fn copy_over(&self, from: &str, to: &str, replaces: &str) -> std::result::Result<(), String> {
         let from = crate::office::get_full_path(from)?;
         let to = crate::office::get_full_path(to)?;
-        mixdog_fsio::copy(self.proof, &from, &to).map(|_| ()).map_err(|error| file_error("Copy", 3, &from, &error))
+        self.replace_file(&to, replaces, |beside| mixdog_fsio::copy(self.proof, &from, beside).map(|_| ()))
+            .map_err(|error| file_error("Copy", 3, &from, &error))
+    }
+
+    /// The document at `path` replaced by the file `fill` makes beside it, in one rename: whatever ends this host on the way, the document
+    /// is whole. `replaces` is the fingerprint of the file it may take the place of, asked right before the rename; empty when any may go.
+    pub(crate) fn replace_file(&self, path: &str, replaces: &str, fill: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
+        let beside = format!("{path}.{}.tmp", self.env.platform.new_guid_n());
+        let replaced = fill(&beside).and_then(|()| {
+            if !replaces.is_empty() && file_sha256(self.proof, path).as_deref() != Some(replaces) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{path} was saved by another program meanwhile, so it stays as it is")));
+            }
+            mixdog_fsio::rename(self.proof, &beside, path)
+        });
+        if replaced.is_err() {
+            self.remove_quietly(&beside);
+        }
+        replaced
     }
 
     /// `Test-Path -LiteralPath $path`.

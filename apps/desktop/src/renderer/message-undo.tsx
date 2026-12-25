@@ -2,25 +2,11 @@
 // What an operation leaves behind for this device (a request that failed, a prompt handed back) is kept per session
 // outside any pane, so a pane that switched sessions meanwhile still finds it when it comes back. Its outcome (needing
 // attention, abandoned, where it cut) is read from the thread's durable receipt, on every device and after a reload.
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
 import { uuidv7 } from '../../../../packages/protocol-client/src/client.ts';
-import { historyPositionOf } from '../../../../packages/protocol-client/src/rows.ts';
 import type {
   DesktopPendingUndoState,
   DesktopUndoAbandonReason,
-  DesktopUndoAttentionJob,
   DesktopUndoAttentionReason,
-  DesktopUndoCutPosition,
   DesktopUndoErrorCode,
   DesktopUndoErrorDetail,
   DesktopUndoForce,
@@ -33,112 +19,42 @@ import type {
   DesktopUndoRequest,
   DesktopUndoResult,
 } from '../shared/contract';
-import type { RecordValue, Snapshot, TranscriptItem } from './desktop-types';
+import type { RecordValue } from './desktop-types';
 import { t } from './i18n';
-import { fileReasonText, MessageUndoDialog, notCoveredLines } from './MessageUndoDialog';
+import { fileReasonText, notCoveredLines } from './message-undo-text';
 import { publishReviewInvalidation, subscribeReviewInvalidation } from './review-invalidation';
 import { invokeTurnChanges, normalizeChangePath, REAPPLY_TURN_CHANGES_CAPABILITY } from './turn-changes-model';
 import { turnChangesRefusal } from './turn-changes-refusal';
-import { defaultSessionLaneStore, useSessionLane } from './session-lane-store';
-import { SteerContext, type SteerContextValue } from './steer-actions';
 import { isOutcomeUnknown } from '../shared/outcome-unknown';
 import { announceStatus } from './status-announcer';
+import {
+  registerReleaseSessionUndoHook,
+  registerUndoOps,
+  updateSessionUndo,
+  type SessionUndoState,
+  type UndoAttention,
+  type UndoFailure,
+  type UndoHandlers,
+} from './message-undo-context';
 
-type UndoTarget = { position: string; text: string };
-
-export type UndoAttention = {
-  reason?: DesktopUndoAttentionReason;
-  paths: string[];
-  refusals?: DesktopUndoRefusal[];
-  jobs: DesktopUndoAttentionJob[];
-  detail?: string;
-};
-
-/** A prompt handed back that the composer could not take without touching its draft. */
-type UndoOffer = { opId: string; record: RecordValue };
-
-/** Why the last undo did not happen: one line in the reader's language, and what it names behind details. `info`:
- *  the reader asked for it (cancelled), not a failure. */
-export type UndoFailure = {
-  line: string;
-  details?: string[];
-  tone?: 'info';
-  /** A second plain line: what the undo never recorded. */
-  note?: string;
-  /** The operation whose forced files Reapply puts back. */
-  reapplyOpId?: string;
-  /** False when only the forced-file recovery way back remains after the receipt line was dismissed. */
-  dismissible?: boolean;
-};
-
-type SessionUndoState = {
-  /** The operation this device confirmed or retried: a retry or a cancel names it again. */
-  opId?: string;
-  running?: boolean;
-  /** A `thread/undo/abandon` is out. */
-  abandoning?: boolean;
-  /** Why the last cancel was refused, in the reader's language. */
-  abandonError?: string;
-  /** A request that failed here (it left no receipt), or a scope that changed with no dialog to reopen. */
-  failure?: UndoFailure;
-  offer?: UndoOffer;
-  /** Reapply of a forced undo's hand edits is out, or why it did not put them all back. */
-  reapplying?: boolean;
-  reapplyError?: string;
-};
-
-const sessionStates = new Map<string, SessionUndoState>();
-const sessionListeners = new Set<() => void>();
-const NO_UNDO: SessionUndoState = {};
-
-function sessionUndoState(sessionId: string): SessionUndoState {
-  return sessionStates.get(sessionId) ?? NO_UNDO;
-}
-
-export function updateSessionUndo(sessionId: string, patch: SessionUndoState): void {
-  sessionStates.set(sessionId, { ...sessionUndoState(sessionId), ...patch });
-  for (const listener of [...sessionListeners]) listener();
-}
-
-function subscribeSessionUndo(listener: () => void): () => void {
-  sessionListeners.add(listener);
-  return () => {
-    sessionListeners.delete(listener);
-  };
-}
-
-export function useSessionUndo(sessionId: string): SessionUndoState {
-  const read = useCallback(() => sessionUndoState(sessionId), [sessionId]);
-  return useSyncExternalStore(subscribeSessionUndo, read, read);
-}
-
-/** An undo runs or waits on the reader: the conversation is read-only and nothing changes its draft or files. */
-export function useUndoLocked(sessionId: string, pendingUndo: DesktopPendingUndoState | null | undefined): boolean {
-  const local = useSessionUndo(sessionId);
-  const pending = pendingUndo ?? null;
-  return Boolean(pending && (!pending.receipt || pending.phase === 'needsAttention')) || local.running === true;
-}
-
-/** A human, turn-starting prompt: not a steer into a running turn, a message still queued, a room or bot message, or a
- *  routine's wake. */
-export function isTurnPromptItem(item: TranscriptItem): boolean {
-  return (
-    item.kind === 'user' &&
-    item.pending !== true &&
-    !item.steer &&
-    item.steered !== true &&
-    !item.room &&
-    !item.fromAgent &&
-    !item.sender &&
-    !item.routineTrigger
-  );
-}
-
-/** A committed such prompt. One that compaction archived is offered too: its preview says whether it can go. */
-export function isUndoTarget(item: TranscriptItem): boolean {
-  return isTurnPromptItem(item) && Boolean(historyPositionOf(item));
-}
-
+export {
+  isTurnPromptItem,
+  isUndoTarget,
+  MessageUndoProvider,
+  releaseSessionUndo,
+  undoCutOf,
+  updateSessionUndo,
+  useMessageUndo,
+  useSessionUndo,
+  useUndoLocked,
+  type MessageUndo,
+  type SessionUndoState,
+  type UndoAttention,
+  type UndoFailure,
+  type UndoHandlers,
+  type UndoOffer,
+  type UndoTarget,
+} from './message-undo-context';
 const UNAVAILABLE_CODES = new Set(['notImplemented', 'methodNotFound', 'capabilityUnavailable']);
 
 /** Why the core refused an undo request, after "Couldn’t undo ·"; a cancelled request has no line, the abandon's own
@@ -301,13 +217,6 @@ function abandonErrorText(error: unknown): string {
   return t('Couldn’t cancel the undo');
 }
 
-/** Where a committed undo cut the conversation, from the thread's durable receipt: every device sees it, after a
- *  reload too, until the next turn starts and the core clears it. */
-export function undoCutOf(pending: DesktopPendingUndoState | null | undefined): DesktopUndoCutPosition | undefined {
-  const receipt = pending?.receipt;
-  return receipt?.outcome.kind === 'committed' ? receipt.cutPosition : undefined;
-}
-
 /** What a committed undo removed, as the line at its cut says it. */
 export function undoCutText(receipt: DesktopUndoResult): string {
   const turns = t('{{count}} conversation turns', { count: receipt.removedTurns });
@@ -329,12 +238,6 @@ function offerRecord(offer: DesktopUndoPromptOffer): RecordValue {
     ...(offer.notice ? { notice: offer.notice } : {}),
   };
 }
-
-type UndoHandlers = {
-  /** A prompt handed back; true when the composer took it as it was. */
-  offer(record: RecordValue): boolean;
-  scopeChanged(): void;
-};
 
 /** What this device knows of an operation across reloads: it confirmed it, its terminal outcome was acted on (prompt
  *  offered, a changed scope reopened, the commit announced), its prompt was taken, the reader closed its outcome line.
@@ -454,10 +357,7 @@ function markUndoOp(opId: string, patch: UndoOpRecord): void {
   window.localStorage.setItem(UNDO_OPS_KEY, JSON.stringify(next.slice(-UNDO_OPS_KEPT)));
 }
 
-/** A session was deleted for good: what this device kept of its undo goes (a handed-back prompt with its images, the
- *  forced files of its last operation, the operations it knows). */
-export function releaseSessionUndo(sessionId: string): void {
-  const state = sessionStates.get(sessionId);
+registerReleaseSessionUndoHook((sessionId: string, state: SessionUndoState | undefined) => {
   const forcedOp = forcedOpOf.get(sessionId);
   if (forcedOp) retireForcedOp(forcedOp);
   forcedOpOf.delete(sessionId);
@@ -467,9 +367,7 @@ export function releaseSessionUndo(sessionId: string): void {
     window.localStorage.setItem(UNDO_OPS_KEY, JSON.stringify(stored.filter(([id]) => !ops.has(id))));
   }
   sessionHolds.delete(sessionId);
-  if (!sessionStates.delete(sessionId)) return;
-  for (const listener of [...sessionListeners]) listener();
-}
+});
 
 /** One mark per session with a request out; its release drops the mark. */
 const sessionHolds = new Map<string, object>();
@@ -762,247 +660,76 @@ async function abandonUndo(sessionId: string, opId: string, handlers: UndoHandle
   updateSessionUndo(sessionId, { abandoning: false });
 }
 
-type MessageUndo = {
-  sessionId: string;
-  /** Undo can be asked for now: a session whose host offers it, none in flight. */
-  available: boolean;
-  /** An undo runs or waits on the reader: the conversation is read-only. */
-  locked: boolean;
-  pending: DesktopPendingUndoState | null;
-  open(target: UndoTarget, anchor: HTMLElement | null): void;
-  retry(): void;
-  /** Give up the pending undo before the conversation is cut (`thread/undo/abandon`). */
-  abandon(): void;
-};
-
-const MessageUndoContext = createContext<MessageUndo | null>(null);
-
-export function useMessageUndo(): MessageUndo | null {
-  return useContext(MessageUndoContext);
+export function confirmUndo(
+  sessionId: string,
+  preview: DesktopUndoPreview,
+  mode: DesktopUndoMode,
+  force: DesktopUndoForce | undefined,
+  handlers: UndoHandlers
+): Promise<void> {
+  const opId = uuidv7(Date.now());
+  return runUndo(
+    sessionId,
+    opId,
+    { position: preview.position, previewToken: preview.previewToken, mode, opId, ...force },
+    handlers
+  );
 }
 
-/** Where a dialog was asked from: the control, and the pane it stands in. */
-type UndoPlace = { anchor: HTMLElement | null; pane: HTMLElement | null };
-
-/** The control a dialog was asked from, or, when the row hid it while the undo ran, that prompt's control now. */
-function liveAnchor(place: UndoPlace, position: string): HTMLElement | null {
-  if (place.anchor?.isConnected) return place.anchor;
-  const scope = place.pane?.isConnected ? place.pane : document;
-  const control = [...scope.querySelectorAll<HTMLElement>('[data-undo-position]')].find(
-    (entry) => entry.dataset.undoPosition === position
-  );
-  const button = control?.matches('button') ? control : control?.querySelector<HTMLElement>('.row-overflow-trigger');
-  return button ?? (place.pane?.isConnected ? place.pane : null);
+export function retryUndoOp(sessionId: string, opId: string, handlers: UndoHandlers): Promise<void> {
+  return runUndo(sessionId, opId, { opId }, handlers);
 }
 
-type DialogState = {
-  sessionId: string;
-  target: UndoTarget;
-  place: UndoPlace;
-  preview?: DesktopUndoPreview;
-  error?: UndoFailure;
-  /** Opened again because the conversation changed after the last preview. */
-  changed?: boolean;
-};
+export function abandonUndoOp(sessionId: string, opId: string, handlers: UndoHandlers): Promise<void> {
+  return abandonUndo(sessionId, opId, handlers);
+}
 
-const sameUndoScope = (left: Snapshot, right: Snapshot): boolean => left.undoScope === right.undoScope;
+export function reconcileUndoReceipt(
+  sessionId: string,
+  pending: DesktopPendingUndoState,
+  receipt: DesktopUndoResult,
+  offeredOpId: string | undefined,
+  handlers: UndoHandlers
+): void {
+  const op = undoOp(pending.opId);
+  const prompt = receipt.restoredPrompt;
+  if (!op.mine && !prompt) return;
+  if (!op.settled) settleUndo(sessionId, pending.opId, receipt, handlers);
+  else if (prompt && offeredOpId !== prompt.opId) offerPrompt(sessionId, prompt, handlers);
+}
 
-/** A conversation pane's session actions: its steering context (null on a read-only view) and its undo. */
-export function MessageUndoProvider({
-  steer,
-  sessionId,
-  pendingUndo,
-  enabled,
-  children,
-}: {
-  steer: SteerContextValue | null;
-  sessionId: string;
-  pendingUndo?: DesktopPendingUndoState | null;
-  /** A pane that may change its session (not a read-only view or a new task's draft). */
-  enabled: boolean;
-  children: ReactNode;
-}) {
-  const steerRef = useRef(steer);
-  steerRef.current = steer;
-  const shownSession = useRef(sessionId);
-  shownSession.current = sessionId;
-  const [dialog, setDialog] = useState<DialogState | null>(null);
-  const asked = useRef(0);
-  const local = useSessionUndo(sessionId);
-  const pending = pendingUndo ?? null;
-  const locked = useUndoLocked(sessionId, pending);
-  const host = window.mixdogDesktop;
-  const available = enabled && Boolean(sessionId && host?.previewUndo && host.undoToPoint) && !locked;
-
-  /** A fresh preview for the open dialog; it replaces what the dialog shows only when no later one was asked. */
-  const askPreview = useCallback((session: string, target: UndoTarget) => {
-    const ask = ++asked.current;
-    const preview = window.mixdogDesktop?.previewUndo;
-    void (preview ? preview(session, target.position) : Promise.reject(new Error('previewUndo')))
-      .then(
-        (result) => ({ preview: result, error: undefined }),
-        (error: unknown) => ({ preview: undefined, error: undoFailureOf(error) })
-      )
-      .then((loaded) => {
-        if (ask !== asked.current) return;
-        setDialog((current) => (current && current.target === target ? { ...current, ...loaded } : current));
-      });
-  }, []);
-
-  const open = useCallback(
-    (target: UndoTarget, place: UndoPlace, changed = false) => {
-      if (!sessionId) return;
-      setDialog({ sessionId, target, place, changed });
-      askPreview(sessionId, target);
-    },
-    [sessionId, askPreview]
-  );
-
-  // An open dialog's preview follows the thread's undo scope: a confirm sends the token of the conversation as it is now.
-  const shownTarget = dialog && dialog.sessionId === sessionId ? dialog.target : null;
-  const scope = useSessionLane(sessionId, defaultSessionLaneStore, sameUndoScope, shownTarget !== null)?.undoScope;
-  const previewedScope = useRef<{ target: UndoTarget; scope: string | undefined } | null>(null);
-  useEffect(() => {
-    const previewed = previewedScope.current;
-    previewedScope.current = shownTarget ? { target: shownTarget, scope } : null;
-    if (shownTarget && previewed?.target === shownTarget && previewed.scope !== scope)
-      askPreview(sessionId, shownTarget);
-  }, [shownTarget, scope, sessionId, askPreview]);
-  const openRef = useRef(open);
-  openRef.current = open;
-
-  /** Where an operation's outcome goes: a reopened dialog needs the prompt and the control it was asked from. */
-  const handlersFor = useCallback(
-    (session: string, target: UndoTarget | null, place: UndoPlace | null): UndoHandlers => ({
-      offer: (record) =>
-        shownSession.current === session &&
-        steerRef.current?.draft.current?.restore(record, {
-          ifEmpty: true,
-          notice: typeof record.notice === 'string' ? record.notice : undefined,
-        }) === true,
-      scopeChanged: () => {
-        if (target && place && shownSession.current === session) openRef.current(target, place, true);
-        else updateSessionUndo(session, { failure: { line: t('The conversation changed, so nothing was undone.') } });
-      },
-    }),
-    []
-  );
-
-  const cancel = () => {
-    asked.current += 1;
-    setDialog(null);
-    if (dialog) liveAnchor(dialog.place, dialog.target.position)?.focus();
+export function watchForcedUndoFiles(
+  sessionId: string,
+  forcedOpId: string,
+  forcedFiles: readonly ForcedFile[]
+): () => void {
+  const superseded = forcedOpOf.get(sessionId);
+  if (superseded && superseded !== forcedOpId) retireForcedOp(superseded);
+  forcedOpOf.set(sessionId, forcedOpId);
+  forcedRecords.set(forcedOpId, forcedFiles);
+  let cancelled = false;
+  const probe = () => {
+    void probeForcedStatus(sessionId, forcedFiles).then((status) => {
+      // A retired operation (superseded, or its session released) keeps no status.
+      if (cancelled || !status || !forcedRecords.has(forcedOpId) || forcedStatuses.get(forcedOpId) === status) return;
+      forcedStatuses.set(forcedOpId, status);
+      if (status !== 'reapplied') reappliedHere.delete(forcedOpId);
+      updateSessionUndo(sessionId, {});
+    });
   };
-
-  const confirm = (mode: DesktopUndoMode, force?: DesktopUndoForce) => {
-    if (!dialog?.preview) return;
-    const { preview } = dialog;
-    const opId = uuidv7(Date.now());
-    asked.current += 1;
-    setDialog(null);
-    steerRef.current?.draft.current?.focus?.();
-    void runUndo(
-      dialog.sessionId,
-      opId,
-      { position: preview.position, previewToken: preview.previewToken, mode, opId, ...force },
-      handlersFor(dialog.sessionId, dialog.target, dialog.place)
-    );
+  probe();
+  const unsub = subscribeReviewInvalidation(sessionId, probe);
+  return () => {
+    cancelled = true;
+    unsub();
   };
-
-  /** The pending operation, or the one this device confirmed: a retry or a cancel names it. */
-  const pendingOpId = useCallback(
-    (): string | undefined => pending?.opId ?? sessionUndoState(sessionId).opId,
-    [sessionId, pending]
-  );
-
-  const retry = useCallback(() => {
-    const opId = pendingOpId();
-    if (opId) void runUndo(sessionId, opId, { opId }, handlersFor(sessionId, null, null));
-  }, [sessionId, pendingOpId, handlersFor]);
-
-  const abandon = useCallback(() => {
-    const opId = pendingOpId();
-    if (opId) void abandonUndo(sessionId, opId, handlersFor(sessionId, null, null));
-  }, [sessionId, pendingOpId, handlersFor]);
-
-  // A reply lost to a restart or a reconnect: the outcome arrives only as the receipt on the thread's state. It is this
-  // device's to tell when this device confirmed the undo, or when it carries a prompt to hand back (the core scopes
-  // that to the device that ran the undo).
-  const receipt = pending?.receipt;
-  const replyAwaited = local.running === true && local.opId === pending?.opId;
-  const offeredOpId = local.offer?.opId;
-  useEffect(() => {
-    if (!pending || !receipt || replyAwaited) return;
-    const op = undoOp(pending.opId);
-    const prompt = receipt.restoredPrompt;
-    if (!op.mine && !prompt) return;
-    const handlers = handlersFor(sessionId, null, null);
-    if (!op.settled) settleUndo(sessionId, pending.opId, receipt, handlers);
-    else if (prompt && offeredOpId !== prompt.opId) offerPrompt(sessionId, prompt, handlers);
-  }, [pending, receipt, replyAwaited, sessionId, offeredOpId, handlersFor]);
-
-  const forcedFiles =
-    receipt?.outcome.kind === 'committed' || receipt?.outcome.kind === 'abandoned' ? receipt.forcedFiles : undefined;
-  const forcedOpId = forcedFiles?.length ? pending?.opId : undefined;
-  const forcedKey = forcedFiles?.map((entry) => `${entry.path}:${(entry.checkpoints ?? []).join(',')}`).join('|') ?? '';
-  // biome-ignore lint/correctness/useExhaustiveDependencies: forcedKey fingerprints forcedFiles so probes rerun only when the receipt's forced files change
-  useEffect(() => {
-    if (!sessionId || !forcedOpId || !forcedFiles?.length) return;
-    const superseded = forcedOpOf.get(sessionId);
-    if (superseded && superseded !== forcedOpId) retireForcedOp(superseded);
-    forcedOpOf.set(sessionId, forcedOpId);
-    forcedRecords.set(forcedOpId, forcedFiles);
-    let cancelled = false;
-    const probe = () => {
-      void probeForcedStatus(sessionId, forcedFiles).then((status) => {
-        // A retired operation (superseded, or its session released) keeps no status.
-        if (cancelled || !status || !forcedRecords.has(forcedOpId) || forcedStatuses.get(forcedOpId) === status) return;
-        forcedStatuses.set(forcedOpId, status);
-        if (status !== 'reapplied') reappliedHere.delete(forcedOpId);
-        updateSessionUndo(sessionId, {});
-      });
-    };
-    probe();
-    const unsub = subscribeReviewInvalidation(sessionId, probe);
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, [sessionId, forcedOpId, forcedKey]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionId is the reset trigger; a dialog belongs to the session that opened it
-  useEffect(() => {
-    asked.current += 1;
-    setDialog(null);
-  }, [sessionId]);
-
-  const value = useMemo<MessageUndo>(
-    () => ({
-      sessionId,
-      available,
-      locked,
-      pending,
-      open: (target, anchor) => open(target, { anchor, pane: anchor?.closest<HTMLElement>('.pane-cell') ?? null }),
-      retry,
-      abandon,
-    }),
-    [sessionId, available, locked, pending, open, retry, abandon]
-  );
-  return (
-    <SteerContext.Provider value={steer}>
-      <MessageUndoContext.Provider value={value}>
-        {children}
-        {dialog && dialog.sessionId === sessionId && (
-          <MessageUndoDialog
-            anchor={liveAnchor(dialog.place, dialog.target.position)}
-            preview={dialog.preview}
-            error={dialog.error}
-            changed={dialog.changed === true}
-            onCancel={cancel}
-            onConfirm={confirm}
-          />
-        )}
-      </MessageUndoContext.Provider>
-    </SteerContext.Provider>
-  );
 }
+
+registerUndoOps({
+  undoFailureOf,
+  confirmUndo,
+  retryUndoOp,
+  abandonUndoOp,
+  reconcileUndoReceipt,
+  watchForcedUndoFiles,
+} as typeof import('./message-undo'));

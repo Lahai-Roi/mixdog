@@ -614,6 +614,200 @@ async fn a_failed_server_is_connected_again_by_the_next_operation_once_per_opera
     assert_eq!((starts("files"), starts("docs")), (2, 2), "a connected server is not retried again");
     runtime.release("t1");
 }
+/// A server two conversations share, whose reconnect failed, comes back for both by an operation of one of them, in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_server_that_failed_comes_back_for_every_scope_that_holds_it() {
+    let Rig { runtime, hub, configs, .. } = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let (down, counted) = (dir.path().join("down"), dir.path().join("starts"));
+    let entry = json!({"command": mock_bin(), "env": {"MOCK_STARTS": counted, "MOCK_DOWN_WHILE": down}});
+    let starts = || std::fs::read_to_string(&counted).unwrap_or_default().lines().count();
+    *lock(&configs.configs) = vec![McpServerConfig::from_entry("files", &entry, &std::env::vars().collect()).unwrap()];
+    runtime.open("s1", "t1", "").await.unwrap();
+    runtime.open("s2", "t2", "").await.unwrap();
+    let server = hub.server_in("s1", "files").unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    server.call_tool_unlisted("t1", "die_soon", json!({}), &stop, None).await.unwrap();
+    until(&server, |state| matches!(state, ServerState::Failed { .. })).await;
+    std::fs::write(&down, "").unwrap();
+    server.call_tool("t1", "echo", json!({"text": "x"}), &stop, None).await.unwrap_err();
+    assert_eq!(starts(), 2);
+    for scope in ["s1", "s2"] {
+        assert!(hub.tool_in(scope, "mcp__files__echo").is_some(), "{scope} keeps the tools of a server that is away");
+    }
+
+    std::fs::remove_file(&down).unwrap();
+    runtime.run("s1", Op::Only("files".to_owned(), true)).await;
+    for scope in ["s1", "s2"] {
+        assert!(ready(&hub.server_in(scope, "files").unwrap().state()), "{scope}");
+    }
+    assert_eq!(starts(), 3, "connected once for both");
+    hub.close_all().await;
+}
+
+/// A server that was away when a conversation opened joins it at a later turn: each turn start asks it once, one that finds
+/// the asking under way does not ask again, and one that finds it connected asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_away_at_the_first_connect_is_asked_again_when_a_turn_begins() {
+    let Rig { runtime, hub, configs, .. } = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let (down, counted) = (dir.path().join("down"), dir.path().join("starts"));
+    std::fs::write(&down, "").unwrap();
+    let entry = json!({"command": mock_bin(), "env": {"MOCK_STARTS": counted, "MOCK_DOWN_WHILE": down}});
+    let starts = || std::fs::read_to_string(&counted).unwrap_or_default().lines().count();
+    *lock(&configs.configs) = vec![McpServerConfig::from_entry("files", &entry, &std::env::vars().collect()).unwrap()];
+    runtime.open("s1", "t1", "").await.unwrap();
+    let server = hub.server_in("s1", "files").unwrap();
+    assert!(matches!(&*server.state(), ServerState::Failed { .. }));
+    assert_eq!(starts(), 1);
+    // The opener is let on a moment before its connect counts as done.
+    runtime.await_initial_within("s1", BARRIER).await;
+
+    for _ in 0..5 {
+        runtime.turn_begins("s1");
+    }
+    {
+        let mut first_step = std::pin::pin!(runtime.await_initial_within("s1", BARRIER));
+        assert!(futures::poll!(first_step.as_mut()).is_ready(), "the turn's first step does not wait for a server the turn asked again");
+    }
+    server.scheduled_start().unwrap().cancelled().await;
+    assert_eq!(starts(), 2, "five turn starts while it is asked, one attempt");
+
+    std::fs::remove_file(&down).unwrap();
+    runtime.turn_begins("s1");
+    server.scheduled_start().unwrap().cancelled().await;
+    assert!(hub.tool_in("s1", "mcp__files__echo").is_some(), "the server joined the open conversation");
+    let asked = server.scheduled_start().unwrap();
+    runtime.turn_begins("s1");
+    assert!(server.scheduled_start().unwrap().is_cancelled() && asked.is_cancelled());
+    assert_eq!(starts(), 3, "a connected server is not asked");
+    hub.close_all().await;
+}
+
+/// A hung server two conversations share is restarted by an explicit reconnect, once, for both. Only one the user asked for
+/// cuts a call another conversation has running; asked for by the model, the busy server is left alone, shared or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_reconnect_restarts_a_shared_server_and_cuts_a_running_call_only_for_the_user() {
+    let Rig { runtime, hub, configs, .. } = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let server_of = |name: &str, extra: serde_json::Value| {
+        let mut entry = json!({"command": mock_bin(), "timeoutMs": 0, "env": {"MOCK_STARTS": dir.path().join(name)}});
+        entry.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        McpServerConfig::from_entry(name, &entry, &std::env::vars().collect()).unwrap()
+    };
+    let starts = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default().lines().count();
+    // `own` follows its scope's folder, so each scope runs its own.
+    *lock(&configs.configs) = vec![server_of("shared", json!({})), server_of("own", json!({"_mixdogRootsFollowScope": true}))];
+    runtime.open("s1", "t1", "").await.unwrap();
+    runtime.open("s2", "t2", "").await.unwrap();
+    assert_eq!((starts("shared"), starts("own")), (1, 2));
+
+    let hang = |name: &str| {
+        let server = hub.server_in("s2", name).unwrap();
+        tokio::spawn(async move {
+            let stop = tokio_util::sync::CancellationToken::new();
+            server.call_tool_in("s2", "t2", "hang", json!({}), &stop, None).await.map(drop)
+        })
+    };
+    let (shared_call, own_call) = (hang("shared"), hang("own"));
+    for name in ["shared", "own"] {
+        let gate = hub.server_in("s2", name).unwrap().gate_in("s2");
+        while gate.active() < 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let reconnect = |op: Op, only: Option<&'static str>, cut: bool| {
+        let runtime = runtime.clone();
+        async move {
+            let operate = async {
+                for task in runtime.fan_out(&op) {
+                    task.await.unwrap();
+                }
+            };
+            tokio::join!(runtime.restart(only, cut), operate);
+        }
+    };
+
+    // Asked for by the model: by name, then all of them.
+    reconnect(Op::Only("shared".to_owned(), true), Some("shared"), false).await;
+    reconnect(Op::Only("own".to_owned(), true), Some("own"), false).await;
+    assert_eq!((starts("shared"), starts("own")), (1, 3), "only the idle one of `s1` restarted");
+    reconnect(Op::Reconcile, None, false).await;
+    assert_eq!((starts("shared"), starts("own")), (1, 4));
+    assert!(!shared_call.is_finished() && !own_call.is_finished(), "a call of another conversation was cut");
+
+    // Asked for by the user.
+    reconnect(Op::Restart("shared".to_owned()), Some("shared"), true).await;
+    assert!(shared_call.await.unwrap().unwrap_err().to_string().contains("restarted by an explicit reconnect"));
+    assert_eq!(starts("shared"), 2, "restarted once for both");
+    reconnect(Op::Restart("own".to_owned()), Some("own"), true).await;
+    assert!(own_call.await.unwrap().unwrap_err().to_string().contains("restarted by an explicit reconnect"));
+    assert_eq!(starts("own"), 6);
+    for scope in ["s1", "s2"] {
+        assert!(["shared", "own"].iter().all(|name| ready(&hub.server_in(scope, name).unwrap().state())), "{scope}");
+    }
+    hub.close_all().await;
+}
+
+/// With its start limit switched off nothing ends a start that hangs. No operation waits for one, whether it is new, restarted
+/// for one conversation or for all that share the server: the next operation, which may switch the server off, would wait too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_start_no_limit_ends_can_always_be_switched_off() {
+    let Rig { runtime, hub, configs, .. } = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let hung = dir.path().join("hung");
+    let entry = json!({"command": mock_bin(), "startupTimeoutMs": 0, "env": {"MOCK_HANG_INITIALIZE": hung}});
+    let files = McpServerConfig::from_entry("files", &entry, &std::env::vars().collect()).unwrap();
+    let starting = |state: &ServerState| matches!(state, ServerState::Starting);
+    let every_scope = |op: Op| {
+        let runtime = runtime.clone();
+        async move {
+            for task in runtime.fan_out(&op) {
+                tokio::time::timeout(BARRIER, task).await.unwrap_or_else(|_| panic!("{op:?} waits for the start that hangs")).unwrap();
+            }
+        }
+    };
+    let off = async || {
+        lock(&configs.configs).clear();
+        every_scope(Op::Only("files".to_owned(), false)).await;
+        assert!(["s1", "s2"].iter().all(|scope| hub.server_in(scope, "files").is_none()));
+    };
+    runtime.open("s1", "t1", "").await.unwrap();
+    runtime.open("s2", "t2", "").await.unwrap();
+
+    // A plugin update brings a version that hangs.
+    std::fs::write(&hung, "").unwrap();
+    *lock(&configs.configs) = vec![files.clone()];
+    every_scope(Op::Reconcile).await;
+    let updated = hub.server_in("s1", "files").unwrap();
+    assert!(starting(&updated.state()));
+    off().await;
+    assert!(closed(&updated.state()));
+
+    // A server that ran hangs when it is restarted, by the scope's own operation and by the one for all that share it.
+    for shared in [false, true] {
+        std::fs::remove_file(&hung).unwrap();
+        *lock(&configs.configs) = vec![files.clone()];
+        if shared {
+            every_scope(Op::Reconcile).await;
+        } else {
+            runtime.run("s1", Op::Reconcile).await;
+        }
+        let server = hub.server_in("s1", "files").unwrap();
+        until(&server, ready).await;
+        std::fs::write(&hung, "").unwrap();
+        let restart = async {
+            runtime.restart(Some("files"), true).await;
+            runtime.run("s1", Op::Restart("files".to_owned())).await;
+        };
+        tokio::time::timeout(BARRIER, restart).await.expect("the reconnect waits for the start that hangs");
+        assert!(starting(&server.state()), "{}", server.state().describe());
+        off().await;
+        assert!(closed(&server.state()));
+    }
+    hub.close_all().await;
+}
+
 /// A request carries the scope it was resolved to through the work it runs (a thread's own scope is
 /// resolved from its header by `McpRuntime::scope_of_request`, a child's from its parent's).
 /// A session resuming starts its scope while another scope's apply is still building that scope's servers: the generations
@@ -758,7 +952,14 @@ async fn a_sign_in_and_its_completion_follow_up_keep_the_request_scope() {
             lock(&self.started).push(request_scope());
             Ok(Started::Connected)
         }
-        async fn settle(&self, _: &str, _: AccountMode, _: bool, _: Option<String>) -> (bool, Option<mixdog_mcp::mcp_error_codes::McpFailure>) {
+        async fn settle(
+            &self,
+            _: &str,
+            _: AccountMode,
+            _: bool,
+            _: Option<String>,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> (bool, Option<mixdog_mcp::mcp_error_codes::McpFailure>) {
             (true, None)
         }
         fn open_browser(&self, _: &str) {}

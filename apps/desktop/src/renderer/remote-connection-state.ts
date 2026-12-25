@@ -127,8 +127,10 @@ export function reportRemoteConnectionIssue(issue: RemoteConnectionIssue, error?
   // The latest failure is the one that names the cause: only the relay's own
   // "PC offline" close says the PC is unreachable, and any other failure after
   // it means that is no longer known.
-  if (issue === 'websocket-closed' && code === REMOTE_DESKTOP_OFFLINE_CLOSE) data.mixdogRemoteDesktop = 'offline';
-  else delete data.mixdogRemoteDesktop;
+  if (issue === 'websocket-closed' && code === REMOTE_DESKTOP_OFFLINE_CLOSE) {
+    data.mixdogRemoteDesktop = 'offline';
+    delete data.mixdogRemoteRetry;
+  } else delete data.mixdogRemoteDesktop;
   // Held until the state moves on: the retries of a failing sync keep the
   // state at 'syncing', and a new connection or a completed sync clears it.
   if (issue === 'sync-failed') data.mixdogRemoteSync = 'failed';
@@ -163,12 +165,14 @@ export async function onceConnected<T>(ask: () => Promise<T>, signal: AbortSigna
     // A newer connection may have synced before the interruption surfaced.
     if (currentRemoteConnectionState() !== 'connected' && !signal.aborted)
       await new Promise<void>((resolve) => {
+        // The state, not the ready event: a resumed session dispatches none.
         const settle = (): void => {
-          window.removeEventListener(REMOTE_CONNECTION_READY_EVENT, settle);
+          if (currentRemoteConnectionState() !== 'connected' && !signal.aborted) return;
+          unsubscribe();
           signal.removeEventListener('abort', settle);
           resolve();
         };
-        window.addEventListener(REMOTE_CONNECTION_READY_EVENT, settle);
+        const unsubscribe = subscribeRemoteConnectionState(settle);
         signal.addEventListener('abort', settle);
       });
     signal.throwIfAborted();
@@ -195,7 +199,11 @@ export function setRemoteConnectionState(state: RemoteConnectionState): void {
   markRemoteConnectionTimeline(`state=${state}`);
   document.documentElement.dataset.mixdogRemoteConnection = state;
   delete document.documentElement.dataset.mixdogRemoteSync;
-  if (state === 'connected') delete document.documentElement.dataset.mixdogRemoteDesktop;
+  if (state === 'connected') {
+    delete document.documentElement.dataset.mixdogRemoteDesktop;
+    delete document.documentElement.dataset.mixdogRemoteUnanswered;
+    delete document.documentElement.dataset.mixdogRemoteRetry;
+  }
   if (state === 'connected' && document.documentElement.dataset.mixdogRemotePhase) {
     document.documentElement.dataset.mixdogRemotePhase = 'connected';
     delete document.documentElement.dataset.mixdogRemoteError;
@@ -224,6 +232,8 @@ export function clearRemoteConnectionState(): void {
   delete document.documentElement.dataset.mixdogRemoteSync;
   delete document.documentElement.dataset.mixdogRemoteLeg;
   delete document.documentElement.dataset.mixdogRemoteRedialAt;
+  delete document.documentElement.dataset.mixdogRemoteUnanswered;
+  delete document.documentElement.dataset.mixdogRemoteRetry;
   window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
 }
 
@@ -265,6 +275,19 @@ export function isRemoteConnectionOutage(boot: boolean): boolean {
   return false;
 }
 
+/** Whether nothing carries this page to the PC now. A view sync that fails on a live link is no such case: the PC is there. */
+export function isRemoteLinkDown(): boolean {
+  const state = currentRemoteConnectionState();
+  if (state === null) return false;
+  if (state === 'connecting' || state === 'reconnecting') return true;
+  return document.documentElement.dataset.mixdogRemoteLeg === 'lost' || isRemoteDesktopOffline();
+}
+
+/** Whether the remote link is connected with no active outage (including a lost relay leg). */
+export function isRemoteConnectionReady(): boolean {
+  return currentRemoteConnectionState() === 'connected' && !isRemoteConnectionOutage(false);
+}
+
 /** The relay's latest answer was that the PC has no live leg (a parked notice or its 4002 close). */
 export function isRemoteDesktopOffline(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.mixdogRemoteDesktop === 'offline';
@@ -276,6 +299,7 @@ export function markRemoteDesktopOffline(): void {
   if (document.documentElement.dataset.mixdogRemoteDesktop === 'offline') return;
   markRemoteConnectionTimeline('desktop=offline');
   document.documentElement.dataset.mixdogRemoteDesktop = 'offline';
+  delete document.documentElement.dataset.mixdogRemoteRetry;
   window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
 }
 
@@ -285,6 +309,46 @@ export function forgetRemoteDesktopOffline(): void {
   if (!isRemoteDesktopOffline()) return;
   delete document.documentElement.dataset.mixdogRemoteDesktop;
   window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
+}
+
+/** A dial ended before the PC answered it (`true`), or one reached the relay (`false`). The word stands through the redials
+ *  that follow: a relay that runs on the PC itself is as silent as the PC, and never says "offline". */
+export function markRemoteUnanswered(unanswered: boolean): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const data = document.documentElement.dataset;
+  if (unanswered) delete data.mixdogRemoteRetry;
+  if (unanswered) data.mixdogRemoteUnanswered = '1';
+  else delete data.mixdogRemoteUnanswered;
+  window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
+}
+
+/** The dial of the last manual retry has ended: the next one is offered. */
+export function endRemoteRetry(): void {
+  if (typeof document === 'undefined' || document.documentElement.dataset.mixdogRemoteRetry !== '1') return;
+  delete document.documentElement.dataset.mixdogRemoteRetry;
+  window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
+}
+
+export function isRemoteUnanswered(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.dataset.mixdogRemoteUnanswered === '1';
+}
+
+/** Whether a manual retry is offered: something failed since the last one. The dial a retry started is never restarted by
+ *  another tap; an automatic one that hangs is. */
+export function remoteRetryAvailable(): boolean {
+  if (typeof document === 'undefined' || document.documentElement.dataset.mixdogRemoteRetry === '1') return false;
+  return isRemoteDesktopOffline() || isRemoteUnanswered() || remoteRedialAt() !== null;
+}
+
+/** Redials at once, beside the automatic redial; nothing until the last retry's dial has ended. */
+export function retryRemoteConnection(): void {
+  if (!remoteRetryAvailable()) return;
+  markRemoteUnanswered(true);
+  forgetRemoteDesktopOffline();
+  setRemoteRedialAt(null);
+  document.documentElement.dataset.mixdogRemoteRetry = '1';
+  window.dispatchEvent(new window.Event(REMOTE_CONNECTION_STATE_EVENT));
+  window.dispatchEvent(new window.Event(REMOTE_WAKE_EVENT));
 }
 
 export function subscribeRemoteConnectionState(listener: () => void): () => void {
@@ -300,16 +364,15 @@ export function subscribeRemoteConnectionState(listener: () => void): () => void
 export function subscribeRemoteReturn(listener: () => void): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
   const page = document;
-  const linkUp = (): boolean => currentRemoteConnectionState() === 'connected' && !isRemoteConnectionOutage(false);
-  let down = !linkUp();
+  let down = !isRemoteConnectionReady();
   const stateChanged = (): void => {
     if (isRemoteConnectionOutage(false)) down = true;
-    if (!down || !linkUp()) return;
+    if (!down || !isRemoteConnectionReady()) return;
     down = false;
     listener();
   };
   const shown = (): void => {
-    if (page.visibilityState === 'visible' && linkUp()) listener();
+    if (page.visibilityState === 'visible' && isRemoteConnectionReady()) listener();
   };
   const unsubscribe = subscribeRemoteConnectionState(stateChanged);
   page.addEventListener('visibilitychange', shown);

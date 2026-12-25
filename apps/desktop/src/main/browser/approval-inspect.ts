@@ -5,9 +5,13 @@
 import { loadBrowserPageAsset } from './page-asset-loader';
 
 interface ApprovalRulesAsset {
-  postControlName: string;
+  publishControlName: string;
+  sendControlName: string;
+  submitControlName: string;
+  signInControlName: string;
   commitControlLabel: string;
   cardPagePayLabel: string;
+  payButtonLabel: string;
   checkoutEntryLabel: string;
   sensitiveFieldName: string;
   cardNumberValue: string;
@@ -52,6 +56,8 @@ export interface StepDomFacts {
   isNavigatingLink?: boolean;
   hasCredentialField?: boolean;
   isDeleteForm?: boolean;
+  /** The name of the button Enter in this field presses; '' for anything else. */
+  submitterName?: string;
   receiverUrl?: string;
   elementKey?: string;
   rect?: { x: number; y: number; width: number; height: number };
@@ -189,6 +195,7 @@ export function parseInspectedDomFacts(item: unknown): StepDomFacts | null {
     isNavigatingLink: rec.isNavigatingLink === true,
     hasCredentialField: rec.hasCredentialField === true,
     isDeleteForm: rec.isDeleteForm === true,
+    submitterName: typeof rec.submitterName === 'string' ? rec.submitterName : '',
     receiverUrl: typeof rec.receiverUrl === 'string' ? rec.receiverUrl : '',
     elementKey,
     ...(rect ? { rect } : {}),

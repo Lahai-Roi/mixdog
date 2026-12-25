@@ -28,6 +28,7 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::account::AccountMode;
@@ -270,6 +271,8 @@ impl Drop for CacheGuard<'_> {
 }
 
 pub struct McpOAuth {
+    /// Itself, for the renewal that outlives the request it was asked for.
+    me: Weak<Self>,
     binding: OAuthBinding,
     protocol: Protocol,
     files: MarkerFiles,
@@ -347,12 +350,14 @@ impl McpOAuth {
     pub fn new(binding: OAuthBinding, env: &OAuthEnv) -> Result<Arc<Self>, String> {
         let account = account_of(&binding.credential_key);
         let secret_account = env.installation.as_deref().map_or_else(|| account.clone(), |id| secret_account_of(id, &binding.credential_key));
-        Ok(Arc::new(Self {
+        let protocol = Protocol::new()?;
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             credential: Credential::shared(&env.store, secret_account.clone()),
             account,
             secret_account,
             binding,
-            protocol: Protocol::new()?,
+            protocol,
             files: MarkerFiles::new(env.plugin_data.clone(), env.io),
             cache: Mutex::new(Cache::default()),
             held: Arc::default(),
@@ -570,8 +575,8 @@ impl McpOAuth {
         Ok(entry.client_information.as_ref().and_then(ClientCredentials::from_info))
     }
 
-    /// Renews a refused token from the refresh token. A failure that needs the user is
-    /// `ReauthenticationRequired`.
+    /// Renews a refused token from the refresh token. Only a refusal of the grant (or none to renew from) needs the user:
+    /// `ReauthenticationRequired`. A service that did not answer is `NotRenewed`.
     async fn refresh(&self, cache: &mut Cache, rejected: Option<String>, challenge: Option<&str>) -> Result<(), OAuthError> {
         let entry = cache.entry.clone().ok_or(OAuthError::ReauthenticationRequired)?;
         // Another request already renewed it.
@@ -586,7 +591,7 @@ impl McpOAuth {
                 .protocol
                 .discover(&self.binding.url, parse_challenge(challenge).resource_metadata_url.as_deref())
                 .await
-                .map_err(|_| OAuthError::ReauthenticationRequired)?,
+                .map_err(|_| OAuthError::NotRenewed)?,
         };
         // A pre-registered client's provider issues tokens for its own APIs: no resource indicator.
         let resource = self.binding.client.is_none().then(|| discovery.resource(&self.binding.url)).flatten();
@@ -621,9 +626,35 @@ impl McpOAuth {
                 .await?;
                 Err(OAuthError::ReauthenticationRequired)
             }
-            // Any other answer invalidates nothing (the SDK's `auth()` recovers only from the two above).
-            Err(TokenError::Oauth(_) | TokenError::Failed) => Err(OAuthError::ReauthenticationRequired),
+            // The codes of a server that cannot answer now.
+            Err(TokenError::Oauth(code)) if matches!(code.as_str(), "server_error" | "temporarily_unavailable" | "too_many_requests") => {
+                Err(OAuthError::NotRenewed)
+            }
+            // Any other answer invalidates nothing (the SDK's `auth()` recovers only from the first two).
+            Err(TokenError::Oauth(_) | TokenError::Refused) => Err(OAuthError::ReauthenticationRequired),
+            Err(TokenError::Failed) => Err(OAuthError::NotRenewed),
         }
+    }
+
+    /// Renews the stored sign-in and answers `asked`. While other work holds the credential, whoever asks can still give up,
+    /// and then nothing is renewed: a server that does not answer would keep all of them, one after another. Once its turn
+    /// came it runs to its end: the service may already have taken the refresh token when the call that asked is stopped, and
+    /// the one it gave for it is the only one that works from then on.
+    async fn renew_stored(&self, rejected: Option<String>, challenge: Option<String>, mut asked: oneshot::Sender<Result<(), OAuthError>>) {
+        let mut cache = tokio::select! {
+            biased;
+            () = asked.closed() => return,
+            cache = self.lock_cache() => cache,
+        };
+        // A store that never answered is not a sign-in that needs renewing by the user.
+        let renewed = match self.load_locked(&mut cache).await {
+            Ok(()) => self.refresh(&mut cache, rejected, challenge.as_deref()).await,
+            Err(OAuthError::Unavailable) => Err(OAuthError::Unavailable),
+            Err(_) => Err(OAuthError::ReauthenticationRequired),
+        };
+        self.credential.sign_in_required.store(matches!(renewed, Err(OAuthError::ReauthenticationRequired)), Ordering::SeqCst);
+        drop(cache);
+        let _ = asked.send(renewed);
     }
 
     /// Signs out: forgets the stored sign-in, first revoking the grant at the authorization
@@ -744,15 +775,10 @@ impl Authorizer for McpOAuth {
     async fn renew(&self, rejected: Option<String>, challenge: Option<String>) -> Result<(), TransportError> {
         // A refusal without a challenge is still one: it is kept as an empty value.
         *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(challenge.clone().unwrap_or_default());
-        let mut cache = self.lock_cache().await;
-        // A store that never answered is not a sign-in that needs renewing by the user.
-        let renewed = match self.load_locked(&mut cache).await {
-            Ok(()) => self.refresh(&mut cache, rejected, challenge.as_deref()).await,
-            Err(OAuthError::Unavailable) => Err(OAuthError::Unavailable),
-            Err(_) => Err(OAuthError::ReauthenticationRequired),
-        };
-        self.credential.sign_in_required.store(matches!(renewed, Err(OAuthError::ReauthenticationRequired)), Ordering::SeqCst);
-        renewed.map_err(Into::into)
+        let me = self.me.upgrade().expect("a sign-in is only made shared");
+        let (asked, renewed) = oneshot::channel();
+        mixdog_rt::spawn("mcp.oauth.renew", mixdog_rt::TaskClass::Work, async move { me.renew_stored(rejected, challenge, asked).await });
+        renewed.await.unwrap_or(Err(OAuthError::NotRenewed)).map_err(Into::into)
     }
 
     /// The renewed token was refused too: that last refusal's challenge is the one the sign-in must answer.
@@ -829,7 +855,7 @@ fn failure_of(error: OAuthError) -> LoginFailure {
     let message = error.to_string();
     let code = match error {
         OAuthError::ReauthenticationRequired => "reauthenticationRequired",
-        OAuthError::LoginFailed => "loginFailed",
+        OAuthError::LoginFailed | OAuthError::NotRenewed => "loginFailed",
         OAuthError::ScopeNotGranted(_) => "scopeNotGranted",
         OAuthError::Store(_) | OAuthError::Unavailable => "store",
     };

@@ -3,6 +3,7 @@
 //! credentials) over the adapters of this module. The whole job runs as the pinned account of the
 //! lane's provider when it has one: the catalog check, the credentials and the adapter alike.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +29,7 @@ use super::jobs::{DEFAULT_VIDEO_REFERENCES, GeneratedMedia, GenerationRequest, M
 use super::lanes::{LaneError, MediaLanes};
 use super::ledger::LedgerAccounts;
 use super::probe::{FileAccountProbe, ProviderAuth};
+use super::provider_run::{ProviderRun, RunSlot};
 use super::references::{ImageReference, References, Target};
 use super::xai::{self, Pacer};
 
@@ -75,6 +77,12 @@ pub struct StudioGenerator {
 impl StudioGenerator {
     pub fn new(parts: GeneratorParts) -> Self {
         Self { parts }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_http(mut self, http: Arc<dyn JsonPost>) -> Self {
+        self.parts.http = http;
+        self
     }
 
     /// `withProviderAccount(mediaLaneAccountProvider(lane), account, …)`: the scope of a job. A lane
@@ -128,6 +136,24 @@ fn fetch_failure(error: FetchError) -> MediaFailure {
 
 fn adapter_failure(error: AdapterError) -> MediaFailure {
     MediaFailure { message: error.message, code: error.code, usage: error.usage, resets_at: error.resets_at, refusal: error.refusal, wait: error.wait }
+}
+
+/// The run to follow: the one the job already has, else the one `start` starts now, kept with the job before it is followed.
+async fn run_of(slot: &RunSlot, start: impl Future<Output = Result<ProviderRun, AdapterError>>) -> Result<ProviderRun, MediaFailure> {
+    if let Some(run) = slot.known() {
+        return Ok(run);
+    }
+    let run = start.await.map_err(adapter_failure)?;
+    slot.started(&run).await;
+    Ok(run)
+}
+
+/// A run that brought no result.
+fn run_failure(slot: &RunSlot, error: AdapterError) -> MediaFailure {
+    if error.run_ended {
+        slot.end();
+    }
+    adapter_failure(error)
 }
 
 /// How many reference images the model takes: an explicit `0` stays `0`; only an omitted or
@@ -215,7 +241,7 @@ impl MediaGenerator for StudioGenerator {
     }
 
     async fn generate(&self, request: GenerationRequest) -> Result<GeneratedMedia, MediaFailure> {
-        let GenerationRequest { resolved, prompt, options, references, clips, cancel, account, progress, .. } = request;
+        let GenerationRequest { resolved, prompt, options, references, clips, cancel, account, progress, run: slot, .. } = request;
         let lane = resolved.lane.as_str();
         let scope = self.scope(lane, &account)?;
         let file = self.credential_file(&scope, lane).await;
@@ -241,14 +267,16 @@ impl MediaGenerator for StudioGenerator {
                 match resolved.kind.as_str() {
                     "video" => {
                         let pacer = parts.pacer.as_ref();
-                        let out = match clips.first().filter(|_| options.get("videoOperation").is_some_and(|operation| !operation.is_null())) {
-                            Some(source) => xai::transform_video(http, public, pacer, &auth, model, &prompt, &options, source, &cancel, on_progress).await,
-                            None => {
-                                xai::generate_video(http, public, pacer, &auth, (model, &resolved.controls), &prompt, &options, &refs, &cancel, on_progress)
-                                    .await
+                        let source = clips.first().filter(|_| options.get("videoOperation").is_some_and(|operation| !operation.is_null()));
+                        let run = run_of(&slot, async {
+                            match source {
+                                Some(source) => xai::start_transform(http, &auth, model, &prompt, &options, source, &cancel).await,
+                                None => xai::start_video(http, &auth, (model, &resolved.controls), &prompt, &options, &refs, &cancel).await,
                             }
-                        }
-                        .map_err(adapter_failure)?;
+                        })
+                        .await?;
+                        let out =
+                            xai::collect_video(http, public, pacer, &auth, &run, &cancel, on_progress).await.map_err(|error| run_failure(&slot, error))?;
                         Ok(GeneratedMedia::single(out.bytes, out.mime, None, out.duration_seconds.as_f64(), Some(out.usage)))
                     }
                     "audio" => {
@@ -281,21 +309,11 @@ impl MediaGenerator for StudioGenerator {
                 let auth = parts.probe.image_api_auth(lane).await.map_err(fetch_failure)?;
                 if resolved.kind == "video" {
                     let pacer = parts.pacer.as_ref();
-                    let out = gateway_video::generate_video(
-                        http,
-                        public,
-                        pacer,
-                        &auth,
-                        lane,
-                        (model, &resolved.controls),
-                        &prompt,
-                        &options,
-                        &refs,
-                        &cancel,
-                        on_progress,
-                    )
-                    .await
-                    .map_err(adapter_failure)?;
+                    let start = gateway_video::start_video(http, &auth, lane, (model, &resolved.controls), &prompt, &options, &refs, &cancel);
+                    let run = run_of(&slot, start).await?;
+                    let out = gateway_video::collect_video(http, public, pacer, &auth, lane, &run, &cancel, on_progress)
+                        .await
+                        .map_err(|error| run_failure(&slot, error))?;
                     return Ok(GeneratedMedia::single(out.bytes, out.mime, None, out.duration_seconds.as_f64(), Some(out.usage)));
                 }
                 let out = image_api::generate_image(http, public, &auth, lane, model, &prompt, &options, &refs, &cancel).await.map_err(adapter_failure)?;
@@ -360,11 +378,16 @@ impl MediaGenerator for StudioGenerator {
             "gemini" => {
                 let key = parts.probe.api_key_auth("gemini").await.map_err(fetch_failure)?.token;
                 match resolved.kind.as_str() {
+                    "video" if gemini_video::is_omni(model) => {
+                        let out = gemini_video::generate_omni(http, &key, model, &prompt, &options, &refs, &clips, &cancel).await.map_err(adapter_failure)?;
+                        Ok(GeneratedMedia::single(out.bytes, out.mime, None, None, out.usage))
+                    }
                     "video" => {
                         let pacer = parts.pacer.as_ref();
-                        let out = gemini_video::generate_video(http, public, pacer, &key, model, &prompt, &options, &refs, &clips, &cancel, on_progress)
+                        let run = run_of(&slot, gemini_video::start_veo(http, &key, model, &prompt, &options, &refs, &cancel)).await?;
+                        let out = gemini_video::collect_veo(http, public, pacer, &key, &run, &cancel, on_progress)
                             .await
-                            .map_err(adapter_failure)?;
+                            .map_err(|error| run_failure(&slot, error))?;
                         Ok(GeneratedMedia::single(out.bytes, out.mime, None, None, out.usage))
                     }
                     "audio" => {

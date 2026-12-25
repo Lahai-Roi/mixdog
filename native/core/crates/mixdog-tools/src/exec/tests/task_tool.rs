@@ -113,16 +113,21 @@ async fn the_first_job_sweeps_the_ended_jobs_logs_older_than_a_week_once_beside_
         path
     };
     let aged = |name: &str, age| aged_with(name, "", age);
-    let job = |id: &str, state: &str, age| {
-        [
-            aged(&format!("{id}.stdout.log"), age),
-            aged(&format!("{id}.stderr.log"), age),
-            aged_with(&format!("{id}.owner.json"), &format!(r#"{{"pid":1,"state":"{state}"}}"#), age),
-        ]
+    let job_as = |id: &str, record: &str, age| {
+        [aged(&format!("{id}.stdout.log"), age), aged(&format!("{id}.stderr.log"), age), aged_with(&format!("{id}.owner.json"), record, age)]
     };
+    let job = |id: &str, state: &str, age| job_as(id, &format!(r#"{{"pid":1,"state":"{state}"}}"#), age);
     let expired = job("task-old", "finished", day * 8);
     let recent = job("task-recent", "finished", day * 6);
     let live = job("task-live-elsewhere", "running", day * 8);
+    // The record of a foreground command whose runtime was killed says it runs for ever. Its writer is gone, so nothing writes its
+    // logs; the record of a background one is ended by the start that tells its owner.
+    let written_by = |pid: u32, background: bool| format!(r#"{{"clientHostPid":{pid},"state":"running","background":{background}}}"#);
+    let gone = i32::MAX as u32;
+    let cut = job_as("task-cut~1", &written_by(gone, false), day * 8);
+    let cut_recent = job_as("task-cut-recent", &written_by(gone, false), day * 6);
+    let writing = job_as("task-writing", &written_by(std::process::id(), false), day * 8);
+    let untold = job_as("task-untold", &written_by(gone, true), day * 8);
     let users = aged("task-my-personal-notes.stdout.log", day * 8);
     let foreign = aged("notes.txt", day * 8);
     let gate = super::super::spill::sweep_gate::hold(&logs);
@@ -137,6 +142,8 @@ async fn the_first_job_sweeps_the_ended_jobs_logs_older_than_a_week_once_beside_
     assert!(expired.iter().all(|p| !p.exists()), "the ended job's week-old logs and record went");
     assert!(recent.iter().all(|p| p.exists()), "the newer ones stayed");
     assert!(live.iter().all(|p| p.exists()), "a running job's silent logs stay");
+    assert!(cut.iter().all(|p| !p.exists()), "the week-old logs of a command whose runtime is gone went");
+    assert!([cut_recent, writing, untold].iter().flatten().all(|p| p.exists()), "newer ones, those a living runtime writes and an untold job's stay");
     assert!(users.exists() && foreign.exists(), "files with no ownership record stay");
     let later = job("task-later", "finished", day * 8);
     rig.shell.call(&ctx(&rig, "c2"), echo).await.unwrap();

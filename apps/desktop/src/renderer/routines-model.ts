@@ -36,6 +36,14 @@ export interface RoutineHealth {
   pausedAfter: number | null;
   /** A finished run's result the owner's queue refused; the tile offers a retry. */
   deliveryFailed: { error: string } | null;
+  /** Runs in a row whose time passed without one (the PC slept), the latest at `at`; null once a run has finished since. */
+  missed: { at: number; count: number } | null;
+}
+
+function missedRuns(row: RecordValue): RoutineHealth['missed'] {
+  const at = stamp(row.lastMissedAt);
+  if (at === null || (lastOutcome(row)?.at ?? -1) > at) return null;
+  return { at, count: Number(row.missedCount) || 1 };
 }
 
 /** channel-admin's `consecutiveFailures` / `undelivered` as display state. */
@@ -45,6 +53,7 @@ function routineHealth(row: RecordValue): RoutineHealth {
   return {
     pausedAfter: row.enabled === false && failures >= ROUTINE_LIMITS.pauseAfterFailures ? failures : null,
     deliveryFailed: undelivered?.failed === true ? { error: String(undelivered.error || '') } : null,
+    missed: missedRuns(row),
   };
 }
 

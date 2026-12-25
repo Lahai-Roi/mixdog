@@ -462,10 +462,13 @@ impl Tool for ReadTool {
             return run.await;
         }
         let (out, pending) = PENDING_VIEWS
-            .scope(std::cell::RefCell::default(), async {
-                let out = run.await;
-                (out, PENDING_VIEWS.with(std::cell::RefCell::take))
-            })
+            .scope(
+                std::cell::RefCell::default(),
+                WHOLE_READS.scope(std::cell::RefCell::default(), async {
+                    let out = run.await;
+                    (out, PENDING_VIEWS.with(std::cell::RefCell::take))
+                }),
+            )
             .await;
         let mut out = out?;
         self.settle_views(ctx, &mut out, &pending);
@@ -866,13 +869,8 @@ fn incomplete_text_output(text: String) -> ToolOutcome {
 /// spelling applied, preserving the caller's Unicode normalization form so NFD names match
 /// verbatim before any NFC/NFD fallback.
 pub(super) fn normalize_read_path(p: &str) -> String {
-    let mut out: String = mixdog_js::js_trim(p).chars().filter(|c| !matches!(*c, '\u{0}'..='\u{1f}' | '\u{7f}')).collect();
-    if (out == "~" || out.starts_with("~/") || out.starts_with("~\\"))
-        && let Some(home) = read_paths::home_dir()
-    {
-        out = format!("{home}{}", &out[1..]);
-    }
-    read_paths::host_spelling(&out, read_paths::Host::current())
+    let out: String = mixdog_js::js_trim(p).chars().filter(|c| !matches!(*c, '\u{0}'..='\u{1f}' | '\u{7f}')).collect();
+    read_paths::expand_path_spelling(&out)
 }
 
 /// `normalizeInputPath`: trimmed, control characters dropped, `~` expanded, NFC.
@@ -1118,6 +1116,7 @@ impl ReadTool {
             Ok(b) => b.bytes,
             Err(err) => return Err(read_failure(&err, &abs, &shown)),
         };
+        keep_whole_read(&abs, version, &bytes);
         let content = match glance_content(bytes, stat.len, &named) {
             Ok(content) => content,
             Err(refusal) => return Ok(refusal),
@@ -1343,6 +1342,26 @@ struct PendingView {
 tokio::task_local! {
     /// The view lines a read call's answer may carry, settled once that answer is final.
     static PENDING_VIEWS: std::cell::RefCell<Vec<PendingView>>;
+    /// The files a read call has read whole, for tagging the rows it shows of them.
+    static WHOLE_READS: std::cell::RefCell<HashMap<AbsPath, (FileVersion, Arc<[u8]>)>>;
+}
+
+/// Keeps `bytes`, the whole of `abs` at `version`, for [`ReadTool::tagged`]; a file past [`MAX_RETAINED_BATCH_BYTES`] in all
+/// is read again there.
+fn keep_whole_read(abs: &AbsPath, version: Option<FileVersion>, bytes: &[u8]) {
+    let Some(version) = version else { return };
+    let _ = WHOLE_READS.try_with(|reads| {
+        let mut reads = reads.borrow_mut();
+        let held: usize = reads.values().map(|(_, bytes)| bytes.len()).sum();
+        if bytes.len() as u64 <= super::view::MAX_VIEW_FILE_BYTES && held + bytes.len() <= MAX_RETAINED_BATCH_BYTES {
+            reads.insert(abs.clone(), (version, bytes.into()));
+        }
+    });
+}
+
+/// What this call read of `abs`, while `version` is still the one it read.
+fn whole_read(abs: &AbsPath, version: Option<FileVersion>) -> Option<Arc<[u8]>> {
+    WHOLE_READS.try_with(|reads| reads.borrow().get(abs).filter(|(read, _)| Some(*read) == version).map(|(_, bytes)| Arc::clone(bytes))).ok()?
 }
 
 /// A session's key in the read state: the call's thread id (Node's `sessionId`).
@@ -1417,7 +1436,6 @@ fn js_tail(v: &JsonValue) -> Option<u64> {
 /// alternatives through the same path guard before reporting `NotFound`.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn resolve_stat(ctx: &ToolContext, raw: &str) -> Result<Result<(AbsPath, Result<mixdog_core_api::domain::fs::FileStat, FsError>), String>, ToolError> {
-    use unicode_normalization::UnicodeNormalization;
     let abs = match read_target(ctx, raw).await? {
         Ok(abs) => abs,
         Err(refusal) => return Ok(Err(refusal)),
@@ -1425,20 +1443,9 @@ async fn resolve_stat(ctx: &ToolContext, raw: &str) -> Result<Result<(AbsPath, R
     let stat = guarded(ctx, "read", ctx.files.stat(ctx.io.interactive, abs.clone())).await?;
     if let Err(ref err) = stat
         && err.kind == FsErrorKind::NotFound
-        && !raw.is_ascii()
+        && let Some((found, stat)) = existing_form(ctx, "read", &ctx.cwd, raw, super::common::Access::Read).await?
     {
-        let nfc: String = raw.nfc().collect();
-        let nfd: String = raw.nfd().collect();
-        for alt in [nfc, nfd] {
-            if alt == raw {
-                continue;
-            }
-            if let Ok(alt_abs) = read_target(ctx, &alt).await?
-                && let Ok(alt_stat) = guarded(ctx, "read", ctx.files.stat(ctx.io.interactive, alt_abs.clone())).await?
-            {
-                return Ok(Ok((alt_abs, Ok(alt_stat))));
-            }
-        }
+        return Ok(Ok((found, Ok(stat))));
     }
     Ok(Ok((abs, stat)))
 }
@@ -1647,9 +1654,9 @@ impl ReadTool {
     }
 
     /// `body` under the `[path#TAG]` line of the view it shows of the file at `path`, in place of a view line it already
-    /// carries; `None` when it shows no numbered line of a text file. The rows are checked against the file as it is read
-    /// again here, so a file changed after the rendering gets no tag. The session keeps the view only once the call's
-    /// answer delivers these rows ([`Self::settle_views`]).
+    /// carries; `None` when it shows no numbered line of a text file. The rows are checked against the file as it is now:
+    /// what the call read of it while its version is the same, else read again, so a file changed after the rendering gets
+    /// no tag. The session keeps the view only once the call's answer delivers these rows ([`Self::settle_views`]).
     async fn tagged(&self, ctx: &ToolContext, path: &str, body: &str) -> Option<String> {
         self.views()?;
         PENDING_VIEWS.try_with(|_| ()).ok()?;
@@ -1658,10 +1665,14 @@ impl ReadTool {
             return None;
         }
         let (abs, stat) = resolve_stat(ctx, &normalize_read_path(path)).await.ok()?.ok()?;
-        if stat.ok()?.len > super::view::MAX_VIEW_FILE_BYTES {
+        let stat = stat.ok()?;
+        if stat.len > super::view::MAX_VIEW_FILE_BYTES {
             return None;
         }
-        let bytes = guarded(ctx, "read", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await.ok()?.ok()?.bytes;
+        let bytes = match whole_read(&abs, FileVersion::of(&stat)) {
+            Some(bytes) => bytes,
+            None => guarded(ctx, "read", ctx.files.read(ctx.io.interactive, abs.clone(), ReadRange::default())).await.ok()?.ok()?.bytes.into(),
+        };
         // `edit` refuses text that does not decode cleanly, so such a file gets no view.
         let ReadText::Text { text, invalid_bytes: 0 } = decode_for_read(&bytes) else { return None };
         // What the views this answer waits on hold together stays within what the store may keep: past it a file gets no
@@ -2435,6 +2446,7 @@ impl ReadTool {
             Ok(b) => b.bytes,
             Err(err) => return Err(read_failure(&err, &abs, &shown)),
         };
+        keep_whole_read(&abs, version, &bytes);
         // A cached answer is reused only while the bytes still hash as they did.
         if let (Some(state), Some(key), Some(v), true) = (&self.state, &cache_key, version, cacheable)
             && let Some(hit) = state.cache_get(key)

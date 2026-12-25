@@ -71,6 +71,33 @@ fn rename_retries_follow_nodes_schedule_and_skip_read_only_targets() {
 }
 
 #[test]
+fn a_rename_asks_its_check_again_after_every_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (built, target) = (dir.path().join("built"), dir.path().join("t"));
+    mixdog_testkit::write(&built, "new");
+    mixdog_testkit::write(&target, "old");
+    #[cfg(unix)]
+    let denied = libc::EACCES;
+    #[cfg(windows)]
+    let denied = 5;
+    let users = target.clone();
+    let _sleeper = crate::publish::rename_sleep::set(target.clone(), move |_| mixdog_testkit::write(&users, "saved meanwhile"));
+    let mut asked = 0;
+    let refused = rename_with_retry_if(&mixdog_fsio::Unlaned, &built, &target, || {
+        asked += 1;
+        if asked == 1 {
+            return Err(std::io::Error::from_raw_os_error(denied));
+        }
+        let unchanged = mixdog_fsio::read(&mixdog_fsio::Unlaned, &target)? == b"old";
+        if unchanged { Ok(()) } else { Err(std::io::Error::other("changed")) }
+    })
+    .unwrap_err();
+    assert_eq!((refused.to_string().as_str(), asked), ("changed", 2));
+    assert_eq!(mixdog_fsio::read(&mixdog_fsio::Unlaned, &target).unwrap(), b"saved meanwhile");
+    assert_eq!(mixdog_fsio::read(&mixdog_fsio::Unlaned, &built).unwrap(), b"new");
+}
+
+#[test]
 fn only_nul_and_blanks_hold_no_data() {
     assert!(holds_no_data(b""));
     assert!(holds_no_data(b"\0 \t\r\n\0"));

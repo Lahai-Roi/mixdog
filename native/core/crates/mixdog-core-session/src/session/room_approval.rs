@@ -29,6 +29,7 @@ use mixdog_tools::policy::action::GrantKey;
 use mixdog_tools::policy::action::parse_kind;
 use mixdog_tools::policy::card::COMMAND_DETAIL;
 use mixdog_tools::policy::card::command_detail;
+use mixdog_tools::policy::card::detail_limit;
 use mixdog_tools::policy::offer::Caller;
 use mixdog_tools::policy::offer::Card;
 use mixdog_tools::policy::offer::offered_scopes;
@@ -49,7 +50,7 @@ type Obj = Map<String, Value>;
 const HUMAN_REQUEST_KINDS: [&str; 6] = ["approval", "outbound", "secret", "takeover", "permission", "connector"];
 const CONNECTOR_WIDEN_LEVELS: [&str; 2] = ["needs_approval", "auto"];
 const CONNECTOR_LEVELS: [&str; 3] = ["disabled", "needs_approval", "auto"];
-const DETAIL_FIELDS: [&str; 11] = ["to", "cc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
+const DETAIL_FIELDS: [&str; 12] = ["to", "cc", "bcc", "subject", "merchant", "amount", "currency", "recurrence", "count", "size", "messages", "more"];
 const TEXT_LIMIT: usize = 200;
 const PAYLOAD_LIMIT: usize = 40_000;
 const FAVICON_DATA_URL_LIMIT: usize = 16 * 1024;
@@ -254,7 +255,7 @@ fn add_outbound_fields(input: &Obj, fields: &mut Obj) {
         for name in DETAIL_FIELDS {
             let value = details.and_then(|d| d.get(name));
             if !text(value, TEXT_LIMIT).is_empty() {
-                let limit = if name == "messages" { 1_000 } else { TEXT_LIMIT };
+                let limit = if name == "messages" { 1_000 } else { detail_limit(name) };
                 shown.insert(name.into(), json!(text(value, limit)));
             }
         }

@@ -170,7 +170,7 @@ async fn native_rows(ctx: &ToolContext, abs: &AbsPath, walk: &Walk<'_>) -> Resul
     };
     let descent = Descent { max_depth: Some(depth), bare: if include_noise { Vec::new() } else { noise_bare() }, bare_dotted: !hidden, guard: None };
     match super::search::broad_listing(ctx, abs, descent, keep, ABSOLUTE_CAP).await {
-        Ok(walked) if walked.complete && !walked.capped => {
+        Ok(walked) if walked.end.complete() && !walked.end.capped => {
             let mut visited = 0usize;
             let mut noise = 0usize;
             let mut rows = Vec::new();

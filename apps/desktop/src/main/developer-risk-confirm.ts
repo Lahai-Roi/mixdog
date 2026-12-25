@@ -7,7 +7,7 @@ import { withHumanOnlyApproval } from './human-only-approval';
 /** Opens the hidden, unloaded surface over `parent` (host-confirm-window.ts). */
 export type OpenHostConfirmSurface = (parent: BrowserWindow) => BrowserWindow | Promise<BrowserWindow>;
 
-const openRealSurface: OpenHostConfirmSurface = async (parent) =>
+export const openRealSurface: OpenHostConfirmSurface = async (parent) =>
   (await import('./host-confirm-window')).openHostConfirmWindow(parent);
 
 /** Centers the surface over the parent's content at the card's height, then shows it. */
@@ -25,38 +25,40 @@ function present(parent: BrowserWindow, surface: BrowserWindow, height?: number)
   if (!surface.isVisible()) surface.show();
 }
 
-/** Asks `text` on main's surface over `parent`; true only for the person's yes. */
-async function askOnSurface(
+/** Asks `text` on main's surface over `parent`; true only for the person's yes, null when the surface or the asking window failed before
+ *  the person answered. */
+export async function askOnSurface(
   parent: BrowserWindow,
   text: HostConfirmText,
   openSurface: OpenHostConfirmSurface
-): Promise<boolean> {
-  if (parent.isDestroyed() || parent.webContents.isDestroyed()) return false;
+): Promise<boolean | null> {
+  if (parent.isDestroyed() || parent.webContents.isDestroyed()) return null;
   const parentContents = parent.webContents;
-  return new Promise<boolean>((resolve) => {
+  return new Promise<boolean | null>((resolve) => {
     let settled = false;
     let surface: BrowserWindow | null = null;
     let detachSurface = () => {};
+    const fail = () => finish(null);
     const decline = () => finish(false);
     const onParentNavigation = (details: { isMainFrame: boolean; isSameDocument: boolean }) => {
-      if (details.isMainFrame && !details.isSameDocument) decline();
+      if (details.isMainFrame && !details.isSameDocument) fail();
     };
-    const finish = (accepted: boolean) => {
+    const finish = (accepted: boolean | null) => {
       if (settled) return;
       settled = true;
       detachSurface();
       parentContents.removeListener('did-start-navigation', onParentNavigation as never);
-      parentContents.removeListener('render-process-gone', decline);
-      parentContents.removeListener('destroyed', decline);
-      parent.removeListener('closed', decline);
+      parentContents.removeListener('render-process-gone', fail);
+      parentContents.removeListener('destroyed', fail);
+      parent.removeListener('closed', fail);
       if (surface && !surface.isDestroyed()) surface.destroy();
       resolve(accepted);
     };
-    // The asking window is watched from before the surface opens: leaving it meanwhile is a no.
+    // The asking window is watched from before the surface opens: leaving it meanwhile ends the question.
     parentContents.on('did-start-navigation', onParentNavigation as never);
-    parentContents.on('render-process-gone', decline);
-    parentContents.once('destroyed', decline);
-    parent.once('closed', decline);
+    parentContents.on('render-process-gone', fail);
+    parentContents.once('destroyed', fail);
+    parent.once('closed', fail);
 
     const ask = (opened: BrowserWindow) => {
       // Abandoned while it opened: the surface returned afterwards is closed unused.
@@ -74,11 +76,11 @@ async function askOnSurface(
         else if (message?.type === 'size')
           present(parent, opened, Number((message as { height?: unknown }).height) || undefined);
       };
-      // Only the page main loads; any later document (a reload) is a no.
+      // Only the page main loads; any later document (a reload) ends the question.
       const onNavigation = (details: { isMainFrame: boolean; isSameDocument: boolean }) => {
         if (!details.isMainFrame || details.isSameDocument) return;
         if (initialLoad) initialLoad = false;
-        else decline();
+        else fail();
       };
       // A page whose preload never measured it still shows, at the default height.
       const onLoaded = () => {
@@ -88,23 +90,26 @@ async function askOnSurface(
         contents.ipc.removeListener(HOST_CONFIRM_SURFACE_IPC, onMessage);
         contents.removeListener('did-start-navigation', onNavigation as never);
         contents.removeListener('did-finish-load', onLoaded);
-        contents.removeListener('preload-error', decline);
-        contents.removeListener('render-process-gone', decline);
-        opened.removeListener('unresponsive', decline);
-        opened.removeListener('closed', decline);
+        contents.removeListener('preload-error', fail);
+        contents.removeListener('render-process-gone', fail);
+        opened.removeListener('unresponsive', fail);
+        opened.removeListener('close', decline);
+        opened.removeListener('closed', fail);
       };
       contents.ipc.on(HOST_CONFIRM_SURFACE_IPC, onMessage);
       contents.on('did-start-navigation', onNavigation as never);
       contents.on('did-finish-load', onLoaded);
-      contents.on('preload-error', decline);
-      contents.on('render-process-gone', decline);
-      opened.on('unresponsive', decline);
-      opened.once('closed', decline);
-      opened.loadURL(hostConfirmPageUrl(text)).catch(decline);
+      contents.on('preload-error', fail);
+      contents.on('render-process-gone', fail);
+      opened.on('unresponsive', fail);
+      // Closed by the person (Alt+F4), then gone for whatever reason.
+      opened.once('close', decline);
+      opened.once('closed', fail);
+      opened.loadURL(hostConfirmPageUrl(text)).catch(fail);
     };
     Promise.resolve()
       .then(() => openSurface(parent))
-      .then(ask, decline);
+      .then(ask, fail);
   });
 }
 
@@ -118,8 +123,8 @@ export function createAllowAllActionsConfirm(deps: {
 }): () => Promise<boolean> {
   const { window, nativeT, openSurface = openRealSurface } = deps;
   return () =>
-    withHumanOnlyApproval(() =>
-      askOnSurface(
+    withHumanOnlyApproval(async () => {
+      const answer = await askOnSurface(
         window,
         {
           title: nativeT('Allow all actions'),
@@ -131,8 +136,9 @@ export function createAllowAllActionsConfirm(deps: {
           danger: true,
         },
         openSurface
-      )
-    );
+      );
+      return answer === true;
+    });
 }
 
 export { isAllowAllActionsEnable };

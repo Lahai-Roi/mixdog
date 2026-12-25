@@ -9,6 +9,7 @@ import {
   primaryAction,
   queuedPlainAnswer,
   questionAwareSubmit,
+  relayedAnswer,
   steerQueuedAsAnswer,
   questionReducer,
   typeText,
@@ -18,6 +19,9 @@ const questions = [
   { question: 'a?', header: 'A', options: [{ label: 'x' }, { label: 'y' }] },
   { question: 'b?', header: 'B', options: [{ label: 'p' }, { label: 'q' }], multi_select: true },
 ];
+
+const nothingPicked = () => false;
+const tooLong = (max) => `over ${max}`;
 
 test('a plain composer message answers the question and is not sent again', async () => {
   const calls = [];
@@ -33,15 +37,15 @@ test('a plain composer message answers the question and is not sent again', asyn
     calls.push(['dismiss']);
     return true;
   };
-  const wrapped = questionAwareSubmit(submit, answer, dismiss);
+  const wrapped = questionAwareSubmit(submit, answer, dismiss, nothingPicked, tooLong);
   assert.equal(await wrapped('  hello  ', { id: 'x' }), true);
   assert.deepEqual(calls, [['answer', 'hello']]);
   // A refused answer (another device answered first) is not accepted.
-  const refused = questionAwareSubmit(submit, async () => false, dismiss);
+  const refused = questionAwareSubmit(submit, async () => false, dismiss, nothingPicked, tooLong);
   assert.equal(await refused('hi'), false);
 });
 
-test('a reply over the 4000-character cap goes out whole as a message instead of being cut', async () => {
+test('a reply over the 4000-character cap is refused (the composer keeps its draft) and the question stays open', async () => {
   const calls = [];
   const wrapped = questionAwareSubmit(
     async (content) => {
@@ -55,38 +59,104 @@ test('a reply over the 4000-character cap goes out whole as a message instead of
     async () => {
       calls.push(['dismiss']);
       return true;
-    }
+    },
+    nothingPicked,
+    tooLong
   );
   assert.equal(await wrapped('x'.repeat(4000)), true);
-  assert.equal(await wrapped('y'.repeat(4001)), 'sent');
-  assert.deepEqual(calls, [['answer', 4000], ['dismiss'], ['submit', 4001]]);
+  await assert.rejects(wrapped('y'.repeat(4001)), /over 4000/);
+  await assert.rejects(wrapped('y'.repeat(4001), { pastedTexts: { 1: { id: 1, text: 'lines' } } }), /over 4000/);
+  assert.deepEqual(calls, [['answer', 4000]]);
 });
 
-test('attachments and slash commands dismiss the question, then submit', async () => {
-  for (const [content, options] of [
-    ['look', { pastedImages: { 1: { id: 1 } } }],
-    ['see [Pasted text #1]', { pastedTexts: { 1: { id: 1 } } }],
-    ['/model', undefined],
-    [[{ type: 'text', text: 'parts' }], undefined],
+function recorded(picked) {
+  const calls = [];
+  const wrapped = questionAwareSubmit(
+    async (content, options) => {
+      calls.push(['submit', content, options]);
+      return 'sent';
+    },
+    async (reply) => {
+      calls.push(['answer', reply]);
+      return true;
+    },
+    async () => {
+      calls.push(['dismiss']);
+      return true;
+    },
+    () => picked,
+    tooLong
+  );
+  return { calls, wrapped };
+}
+
+test('a message with attachments answers with its words, then its attachments go out alone', async () => {
+  const image = { type: 'image', data: 'x', mimeType: 'image/png', pasteId: 1 };
+  const pastedImages = { 1: { id: 1, metadataText: '[Image: source: shot.png, 10x10]' } };
+  const metadata = { type: 'text', text: '[Image: source: shot.png, 10x10]' };
+  const pastedTexts = { 2: { id: 2, text: 'lines' } };
+  const token = '[Image #1: shot.png]';
+  const file = { type: 'file', data: 'x', mimeType: 'application/pdf', filename: 'a.pdf' };
+  for (const [content, options, reply, sent] of [
+    [
+      [{ type: 'text', text: `use this ${token} here` }, metadata, image],
+      { id: 's1', displayText: `use this ${token} here`, pastedImages },
+      `use this ${token} here`,
+      [[{ type: 'text', text: token }, metadata, image], { id: 's1', pastedImages, displayText: token }],
+    ],
+    [
+      'see [Pasted text #2 +9 lines]',
+      { id: 's2', displayText: 'see [Pasted text #2 +9 lines]', pastedTexts },
+      'see [Pasted text #2 +9 lines]',
+      ['[Pasted text #2 +9 lines]', { id: 's2', pastedTexts, displayText: '[Pasted text #2 +9 lines]' }],
+    ],
+    [
+      [{ type: 'text', text: 'read [PDF #3: a.pdf]' }, file],
+      { id: 's3' },
+      'read [PDF #3: a.pdf]',
+      [[{ type: 'text', text: '[PDF #3: a.pdf]' }, file], { id: 's3', displayText: '[PDF #3: a.pdf]' }],
+    ],
   ]) {
-    const calls = [];
-    const wrapped = questionAwareSubmit(
-      async (c, o) => {
-        calls.push(['submit', c, o]);
-        return 'sent';
-      },
-      async () => {
-        calls.push(['answer']);
-        return true;
-      },
-      async () => {
-        calls.push(['dismiss']);
-        return true;
-      }
-    );
-    assert.equal(await wrapped(content, options), 'sent');
-    assert.deepEqual(calls, [['dismiss'], ['submit', content, options]]);
+    for (const picked of [true, false]) {
+      const { calls, wrapped } = recorded(picked);
+      assert.equal(await wrapped(content, options), 'sent');
+      assert.deepEqual(calls, [
+        ['answer', reply],
+        ['submit', ...sent],
+      ]);
+    }
   }
+});
+
+test('a text the composer did not take for a command is an answer, whatever it starts with', async () => {
+  const { calls, wrapped } = recorded(true);
+  assert.equal(await wrapped('/usr/local/bin'), true);
+  assert.deepEqual(calls, [['answer', '/usr/local/bin']]);
+});
+
+test('a file alone answers nothing: it closes the question and goes out as a message', async () => {
+  const { calls, wrapped } = recorded(false);
+  const file = [{ type: 'file', data: 'x', mimeType: 'application/pdf', filename: 'a.pdf' }];
+  assert.equal(await wrapped(file, { id: 's1' }), 'sent');
+  assert.deepEqual(calls, [['dismiss'], ['submit', file, { id: 's1' }]]);
+});
+
+test('a message no answer can hold sends the picks as the answer first', async () => {
+  const { calls, wrapped } = recorded(true);
+  const long = 'y'.repeat(4001);
+  assert.equal(await wrapped(long, { id: 's1' }), 'sent');
+  assert.deepEqual(calls, [
+    ['answer', ''],
+    ['submit', long, { id: 's1' }],
+  ]);
+});
+
+test('a handed-off question takes text alone', () => {
+  const refusal = { tooLong: (max) => `over ${max}`, notText: () => 'text only' };
+  assert.equal(relayedAnswer('  yes  ', undefined, refusal), 'yes');
+  assert.throws(() => relayedAnswer('x'.repeat(4001), undefined, refusal), /over 4000/);
+  assert.throws(() => relayedAnswer('look', { pastedTexts: { 1: { id: 1 } } }, refusal), /text only/);
+  assert.throws(() => relayedAnswer('/ask gh look', undefined, refusal), /text only/);
 });
 
 test('send path: a failed or throwing answer never enqueues the text', async () => {
@@ -106,11 +176,20 @@ test('send path: a failed or throwing answer never enqueues the text', async () 
       async () => {
         calls.push('dismiss');
         return true;
-      }
+      },
+      () => true,
+      tooLong
     );
-    const outcome = await wrapped('plain', { id: 'q1' }).catch((error) => error.message);
-    assert.ok(outcome === false || outcome === 'offline');
-    assert.deepEqual(calls, []);
+    const attached = { id: 'q1', pastedTexts: { 1: { id: 1 } } };
+    for (const [content, options] of [
+      ['plain', { id: 'q1' }],
+      ['see [Pasted text #1]', attached],
+      ['y'.repeat(4001), { id: 'q1' }],
+    ]) {
+      const outcome = await wrapped(content, options).catch((error) => error.message);
+      assert.ok(outcome === false || outcome === 'offline');
+    }
+    assert.deepEqual(calls, [], 'the composer keeps the draft with its attachments');
   }
 });
 

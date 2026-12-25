@@ -258,10 +258,11 @@ recording_host! {
     turn, HostBrowserTurnParams, HostBrowserTurnResult;
 }
 
-/// What the host pushes, on its way to the lane's sink: the pushed facts are kept here too, and the end of the host's claim forgets
-/// every page.
+/// What the host pushes, on its way to the lane's sink: the pushed facts are kept here too, a page the host says is gone is
+/// forgotten whoever closed it, and the end of the host's claim forgets every page.
 pub(super) struct FactsSink {
     pub(super) inner: Arc<dyn EngineSink>,
+    pub(super) engine: std::sync::Weak<Inner>,
     pub(super) store: Arc<FactsStore>,
 }
 
@@ -272,7 +273,11 @@ impl EngineSink for FactsSink {
 
     fn facts(&self, params: HostBrowserPageFactsParams) {
         self.store.record(&params.facts);
+        let gone = (!params.facts.alive).then(|| params.facts.page_id.clone());
         self.inner.facts(params);
+        if let (Some(page_id), Some(engine)) = (gone, self.engine.upgrade()) {
+            engine.drop_page(&page_id);
+        }
     }
 
     fn user_input(&self, params: HostBrowserUserInputParams) {

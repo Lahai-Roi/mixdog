@@ -8,7 +8,7 @@ import {
   type FileDownloadPurpose,
 } from '../shared/file-downloads';
 import { requiredString } from '../shared/remote-arguments';
-import { VISUALIZE_EXPORT_ID_PREFIX } from '../shared/visualize';
+import { VISUALIZE_EXPORT_ID_PREFIX } from '../shared/visualize-light';
 import {
   fileSearchLimit,
   hostDirectoryPath,
@@ -166,7 +166,7 @@ const MEDIA_ASSET_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ATTACHMENT_ID = /^[a-f0-9]{64}$/;
 
 type DownloadRequest = { sessionId: string; purpose: FileDownloadPurpose } & (
-  | { kind: 'project'; relPath: string }
+  | { kind: 'project'; projectPath?: string; relPath: string }
   | { kind: 'session'; path: string }
   | { kind: 'media'; assetId: string }
   | { kind: 'link'; itemId: string; href: string }
@@ -198,7 +198,14 @@ function downloadRequest(value: unknown): DownloadRequest {
   if (source.kind === 'project') {
     const relPath = requiredText(source.relPath, 'relPath', 4_096);
     if (isAbsolutePath(relPath)) throw new TypeError('relPath must be project-relative.');
-    return { kind: 'project', sessionId, relPath, purpose };
+    if (source.projectPath === undefined) return { kind: 'project', sessionId, relPath, purpose };
+    return {
+      kind: 'project',
+      sessionId,
+      projectPath: requiredText(source.projectPath, 'projectPath', 4_096),
+      relPath,
+      purpose,
+    };
   }
   if (source.kind === 'link') {
     return {
@@ -228,7 +235,7 @@ function downloadRequest(value: unknown): DownloadRequest {
 function readSource(request: DownloadRequest): Params {
   switch (request.kind) {
     case 'project':
-      return { kind: 'file', rel: request.relPath };
+      return { kind: 'file', ...(request.projectPath && { root: request.projectPath }), rel: request.relPath };
     case 'media':
       return { kind: 'mediaAsset', assetId: request.assetId };
     case 'link':
@@ -567,11 +574,14 @@ export const adapter: PhoneProtocolAdapter = {
         return rpc(host, 'projectFs/backup/write', { sourcePath: path, content: text, expectedContent: expected });
       })();
     },
-    deleteEditorBackup: ([projectPath, relPath, accessToken], host) => {
+    deleteEditorBackup: ([projectPath, relPath, accessToken, offeredAt], host) => {
       const target = fileTarget(projectPath, relPath, accessToken);
       return (async () => {
         const path = await entryPath(host, target);
-        await rpc(host, 'projectFs/backup/delete', { sourcePath: path });
+        await rpc(host, 'projectFs/backup/delete', {
+          sourcePath: path,
+          ...(typeof offeredAt === 'number' && { updatedAt: offeredAt }),
+        });
         return null;
       })();
     },

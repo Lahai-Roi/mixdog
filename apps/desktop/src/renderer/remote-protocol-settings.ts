@@ -2,6 +2,7 @@ import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-
 import { normalizeActivityRailPins, storedPinsState, type ActivityRailPinsState } from '../shared/activity-rail-pins';
 import { normalizeDesktopFeedback } from '../shared/contract-feedback';
 import { desktopSettingPath, desktopSettingsFromConfig } from '../shared/desktop-settings';
+import { markdownDefaultViewSetting } from '../shared/editor-settings';
 import { readHostDisplayPreferences } from '../shared/host-display-preferences';
 import {
   activeOverrides,
@@ -21,7 +22,7 @@ import {
   requiredNotificationPreferencesPatch,
   requiredNotificationTarget,
 } from '../shared/settings-input';
-import { phoneCallError } from './remote-protocol-scm';
+import { phoneCallError } from './remote-rpc-helpers';
 import type { NodeCall, PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
 import { record } from './record-utils';
 
@@ -186,6 +187,10 @@ const calls: Record<string, NodeCall> = {
     const saved = await request(host, 'config/value/write', { path, value: enabled, announce: 'desktop' });
     return desktopSettingsFromConfig(record(saved).config);
   }),
+  // Read only: the core takes no write of it from a paired phone (config/service.rs `relay_may_write`).
+  readMarkdownDefaultView: call(async (_args, host) =>
+    markdownDefaultViewSetting(record(record(await answeredConfigTree(host, 'desktop')).editor).markdownDefaultView)
+  ),
   readActivityRailPins: async (_params, host) =>
     storedPinsState(record(await configTree(host, 'desktop')).activityRailPins),
   // remote-methods.ts:915: a phone's update never initializes; only its first argument reaches the store.

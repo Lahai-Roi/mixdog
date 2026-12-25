@@ -25,6 +25,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { default: React, act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { QuestionCard } = await import('./QuestionCard.tsx');
+const { cardSettling } = await import('./approval-prompt.tsx');
 const { setQuestionConfirm } = await import('./question-confirm-preference.ts');
 const { hasUnsentInput } = await import('./unsent-input.ts');
 
@@ -49,14 +50,24 @@ const questions = [
   },
 ];
 
+// A question takes no answer for a moment after it came up (timed by Date.now()): each click waits it out.
+let clockSkew = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockSkew;
+
 async function mount(render) {
   const doc = dom.window.document;
   const root = createRoot(doc.getElementById('root'));
   await act(async () => root.render(render));
   return {
     doc,
+    show: (next) => act(async () => root.render(next)),
     button: (name) => [...doc.querySelectorAll('button')].find((b) => b.dataset.action === name),
-    click: (node) => act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))),
+    click: (node) => {
+      clockSkew += 450;
+      return act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })));
+    },
+    clickAtOnce: (node) => act(async () => node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))),
     type: (input, value) =>
       act(async () => {
         Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(input, value);
@@ -124,6 +135,155 @@ test('step buttons: a multi-select advances by click, Previous goes back, the la
   }
 });
 
+test('the second tap of a double one never answers the question that took the place of the one tapped', async () => {
+  const decisions = [];
+  const [which, keep] = questions;
+  const ui = await mount(
+    React.createElement(QuestionCard, {
+      questions: [keep, { ...keep, question: 'Sure?' }, which],
+      resolve: async (d) => {
+        decisions.push(d);
+        return true;
+      },
+    })
+  );
+  const shown = () => ui.doc.querySelector('.question-text').textContent;
+  const second = () => ui.doc.querySelectorAll('.question-option')[1];
+  try {
+    await ui.click(second());
+    assert.equal(shown(), 'Sure?');
+    await ui.clickAtOnce(second());
+    assert.equal(shown(), 'Sure?', 'not read yet: not answered');
+    assert.equal(ui.doc.querySelector('.question-option[data-selected]'), null);
+    await ui.click(second());
+    assert.equal(shown(), 'Which?');
+    await ui.clickAtOnce(ui.button('send'));
+    assert.deepEqual(decisions, [], 'nor sent with a question skipped unread');
+    await ui.click(ui.button('send'));
+    assert.deepEqual(decisions, [{ approved: true, answers: [{ selected: ['No'] }, { selected: ['No'] }, null] }]);
+  } finally {
+    await ui.done();
+  }
+});
+
+test('the second press of a double one never answers the card that comes up after the one it answered', async () => {
+  const decisions = [];
+  const card = (id) =>
+    React.createElement(QuestionCard, {
+      key: id,
+      questions: [questions[1]],
+      resolve: async ({ approved }) => {
+        decisions.push([id, approved]);
+        return true;
+      },
+    });
+  const ui = await mount(card('first'));
+  const option = () => ui.doc.querySelector('.question-option');
+  const key = (name) =>
+    act(async () => {
+      const init = { key: name, bubbles: true, cancelable: true };
+      const event = new dom.window.KeyboardEvent('keydown', init);
+      ui.doc.querySelector('.question-card').dispatchEvent(event);
+      return event;
+    });
+  try {
+    await ui.click(option());
+    assert.deepEqual(decisions, [['first', true]]);
+    await ui.show(card('next'));
+    await ui.clickAtOnce(option());
+    for (const name of ['1', 'Enter', 'Escape']) await key(name);
+    assert.deepEqual(decisions, [['first', true]], 'not read yet: neither answered nor closed');
+    assert.equal(ui.doc.querySelector('.question-option[data-selected]'), null);
+    await ui.click(option());
+    assert.deepEqual(decisions, [
+      ['first', true],
+      ['next', true],
+    ]);
+    assert.equal(cardSettling(0), true, 'an approval card that comes up now waits as well');
+  } finally {
+    await ui.done();
+  }
+});
+
+/** A card of two single-choice questions; `key` presses on it, or in its answer field, right after what came before. */
+async function mountTwoSteps() {
+  const decisions = [];
+  const [, keep] = questions;
+  const ui = await mount(
+    React.createElement(QuestionCard, {
+      questions: [keep, { ...keep, question: 'Sure?' }],
+      resolve: async (decision) => {
+        decisions.push(decision);
+        return true;
+      },
+    })
+  );
+  const field = () => ui.doc.querySelector('.question-other input');
+  const key = (name, target = ui.doc.querySelector('.question-card')) =>
+    act(async () => {
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+    });
+  const shown = () => ui.doc.querySelector('.question-text').textContent;
+  const settle = () => {
+    clockSkew += 450;
+  };
+  return { ui, decisions, field, key, shown, settle };
+}
+
+test('the second press of a double key never answers, skips or closes the question that key brought up', async () => {
+  for (const first of ['1', 'Enter']) {
+    const { ui, decisions, key, shown, settle } = await mountTwoSteps();
+    try {
+      settle();
+      await key(first);
+      assert.equal(shown(), 'Sure?');
+      for (const name of [first, '1', 'Enter', 'Escape']) await key(name);
+      assert.deepEqual(decisions, [], `after ${first}: not read yet`);
+      assert.equal(ui.doc.querySelector('.question-option[data-selected]'), null);
+      settle();
+      await key('2');
+      const answers = [first === '1' ? { selected: ['Yes'] } : null, { selected: ['No'] }];
+      assert.deepEqual(decisions, [{ approved: true, answers }]);
+    } finally {
+      await ui.done();
+    }
+  }
+});
+
+test('Enter and Escape in the answer field do nothing on a card just come up', async () => {
+  const { ui, decisions, field, key, shown, settle } = await mountTwoSteps();
+  try {
+    await key('Enter', field());
+    await key('Escape', field());
+    assert.deepEqual([shown(), decisions], ['Keep?', []]);
+    settle();
+    await key('Escape', field());
+    assert.deepEqual(decisions, [{ approved: false, reason: 'dismissed by user' }]);
+  } finally {
+    await ui.done();
+  }
+});
+
+test('a double Enter in the answer field answers its question and leaves the next one, unread, as it is', async () => {
+  const { ui, decisions, field, key, shown, settle } = await mountTwoSteps();
+  try {
+    settle();
+    await ui.type(field(), 'mine');
+    await key('Enter', field());
+    assert.equal(shown(), 'Sure?');
+    await key('Enter', field());
+    await key('Escape', field());
+    assert.deepEqual(decisions, [], 'the next question is neither skipped nor closed unread');
+    settle();
+    await ui.type(field(), 'mine too');
+    await key('Enter', field());
+    const typed = (text) => ({ selected: [], text });
+    assert.deepEqual(decisions, [{ approved: true, answers: [typed('mine'), typed('mine too')] }]);
+  } finally {
+    await ui.done();
+  }
+});
+
 test('a single-choice pick answers at once, or waits for Send when this device asks to confirm', async (t) => {
   const single = [questions[1]];
   const run = async () => {
@@ -181,10 +341,12 @@ test('a QuestionCard inside a scrolled-away transcript neither steals focus nor 
       },
     })
   );
-  const press = (target, key) =>
-    act(async () => {
+  const press = (target, key) => {
+    clockSkew += 450;
+    return act(async () => {
       target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
     });
+  };
   try {
     assert.equal(doc.activeElement, doc.body, 'scrolled-away QuestionCard does not steal idle focus');
     await press(doc.body, 'Enter');
@@ -248,10 +410,12 @@ test('a QuestionCard still fully in sight after a small scroll up answers docume
       },
     })
   );
-  const press = (key) =>
-    act(async () => {
+  const press = (key) => {
+    clockSkew += 450;
+    return act(async () => {
       doc.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
     });
+  };
   try {
     const card = doc.querySelector('.question-card');
     card.blur();

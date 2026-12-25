@@ -109,6 +109,18 @@ test('the remote DesktopApi opens a linked file again after its grant ended', as
   assert.equal(read.content, 'linked report');
 });
 
+test('the remote DesktopApi says which offered draft is discarded', async () => {
+  const { createRemoteApi } = await import('./remote-shim-api.ts');
+  const calls = [];
+  const api = createRemoteApi({ call: async (method, params) => void calls.push([method, params]) });
+  await api.deleteEditorBackup('C:/proj', 'a.txt', undefined, 1234);
+  await api.deleteEditorBackup('C:/proj', 'a.txt', 'token');
+  assert.deepEqual(calls, [
+    ['deleteEditorBackup', ['C:/proj', 'a.txt', null, 1234]],
+    ['deleteEditorBackup', ['C:/proj', 'a.txt', 'token', null]],
+  ]);
+});
+
 test('after a client reload a held token is refreshed once and opens', async () => {
   const host = fakeHost();
   const storage = memoryStorage();

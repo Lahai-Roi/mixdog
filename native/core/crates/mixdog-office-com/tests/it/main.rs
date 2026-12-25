@@ -24,6 +24,8 @@ mod excel_edit_live;
 mod excel_read;
 #[path = "../excel_read_live.rs"]
 mod excel_read_live;
+#[path = "../excel_restore.rs"]
+mod excel_restore;
 #[path = "../host_protocol.rs"]
 mod host_protocol;
 #[path = "../no_powershell.rs"]

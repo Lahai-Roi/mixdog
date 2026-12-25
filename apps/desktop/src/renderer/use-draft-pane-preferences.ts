@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { DesktopModelSelection, DesktopOrchestrationMode, DesktopWorkflowState } from '../shared/contract';
-import { sessionDisplayName } from '../main/ipc-validation';
+import { sessionDisplayName } from '../shared/session-name';
 import type { NavigationSelection } from './navigation';
 import type { Snapshot } from './desktop-types';
 import { mergeRoutePreference, routePreferenceStore } from './app-route-preference';
@@ -16,7 +16,7 @@ import {
   writeStoredDraftPanePrefs,
 } from './draft-pane-prefs-store';
 import { useFocusedDraftRoute } from './use-focused-draft-route';
-import { releaseWorktreeDraft } from './worktree-branch-model';
+import { releaseWorktreeDraft } from './worktree-draft-bridge';
 import {
   focusedDraftKey,
   useHostMainRoute,

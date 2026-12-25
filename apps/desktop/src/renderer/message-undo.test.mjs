@@ -225,6 +225,31 @@ test('the preview reads as label/value facts, keeps the files behind a tagged li
   assert.deepEqual(calls.undos, []);
 });
 
+test('the files it takes back that the agent’s edits do not account for are counted in the facts and tagged', async (t) => {
+  pointer(false);
+  const files = [
+    { path: 'src/theme.ts', state: 'revertable' },
+    { path: 'src/both.ts', state: 'revertable', mixedWithToolEdit: true },
+    { path: 'build/out.js', state: 'revertable', outsideTools: true },
+    { path: 'notes.md', state: 'revertable', outsideTools: true },
+    { path: 'old.js', state: 'alreadyReverted', outsideTools: true },
+  ];
+  host({ previewUndo: () => preview({ turns: [turn('t1', 1, files)], files }), undoToPoint: () => ({}) });
+  await mount(t, { sessionId: 's-origins', item: prompt('m1') });
+  await click(button('Undo'));
+  await settle();
+  assert.equal(fact('Files'), '4 reverted');
+  assert.equal(fact('Command, app or by hand'), '2 reverted');
+  assert.equal(fact('May include other changes'), '1 reverted');
+  assert.deepEqual(details(), [
+    'src/theme.ts',
+    'src/both.ts May include other changes',
+    'build/out.js Command, app or by hand',
+    'notes.md Command, app or by hand',
+    'old.js Already reverted',
+  ]);
+});
+
 test('no revertable file closes the files choice and says so in its row; conversation only still undoes', async (t) => {
   pointer(false);
   const settings = { path: 'src/settings.tsx', state: 'notRevertable', reason: 'changedByUser' };

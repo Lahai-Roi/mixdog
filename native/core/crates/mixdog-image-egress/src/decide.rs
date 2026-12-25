@@ -23,6 +23,8 @@ pub struct RenditionFacts {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) encoded_len: u64,
+    /// Only the rendition shows the picture upright to a destination that reads no EXIF orientation.
+    pub(crate) turned: bool,
 }
 
 impl ImageFacts {
@@ -39,7 +41,7 @@ impl ImageFacts {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test_with(kind: ImageKind, width: u32, height: u32, frames: u32, encoded_len: u64, rendition: Option<(ImageKind, u32, u32, u64)>) -> Self {
-        Self::from_manifest(kind, width, height, frames, encoded_len, rendition.map(|(k, w, h, l)| RenditionFacts::from_rendition(k, w, h, l)))
+        Self::from_manifest(kind, width, height, frames, encoded_len, rendition.map(|(k, w, h, l)| RenditionFacts::from_rendition(k, w, h, l, false)))
     }
 
     pub fn kind(&self) -> ImageKind {
@@ -56,8 +58,8 @@ impl ImageFacts {
 }
 
 impl RenditionFacts {
-    pub(crate) fn from_rendition(kind: ImageKind, width: u32, height: u32, encoded_len: u64) -> Self {
-        Self { kind, width, height, encoded_len }
+    pub(crate) fn from_rendition(kind: ImageKind, width: u32, height: u32, encoded_len: u64, turned: bool) -> Self {
+        Self { kind, width, height, encoded_len, turned }
     }
 
     pub fn kind(&self) -> ImageKind {
@@ -98,6 +100,11 @@ pub fn decide_local(origin: &Origin, facts: &ImageFacts, policy: &InputImagePoli
     let multi = facts.frames > 1;
     if matches!(kind, ImageKind::Bmp | ImageKind::Ico) {
         return Err(refuse(origin, Reason::UnsupportedKind(kind)));
+    }
+    if facts.rendition.is_some_and(|r| r.turned)
+        && let Ok(choice) = rendition_choice(origin, facts, policy, Reason::TooLarge)
+    {
+        return Ok(choice);
     }
     if policy.takes_kind(kind) && policy.takes_frames(kind, facts.frames) {
         if fits(policy, facts.width, facts.height, facts.encoded_len) {

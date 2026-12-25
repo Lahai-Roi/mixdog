@@ -17,6 +17,8 @@ pub struct Rendition {
     pub width: u32,
     pub height: u32,
     pub encoded_len: u64,
+    /// The original is stored on its side or mirrored, and this is the upright picture.
+    pub turned: bool,
 }
 
 /// Permanent outcome of validating one original at one validator version.
@@ -100,7 +102,15 @@ impl Manifest {
             Outcome::Accepted { kind, width, height, frames, rendition } => {
                 body.push_str(&format!("kind={}\nwidth={width}\nheight={height}\nframes={frames}\n", kind_name(*kind)));
                 if let Some(r) = rendition {
-                    body.push_str(&format!("rendition={}:{}:{}:{}:{}\n", kind_name(r.kind), r.digest, r.width, r.height, r.encoded_len));
+                    body.push_str(&format!(
+                        "rendition={}:{}:{}:{}:{}{}\n",
+                        kind_name(r.kind),
+                        r.digest,
+                        r.width,
+                        r.height,
+                        r.encoded_len,
+                        if r.turned { ":turned" } else { "" }
+                    ));
                 }
             }
             Outcome::Refused { text } => body.push_str(&format!("refused={}\n", escape(text))),
@@ -147,6 +157,7 @@ impl Manifest {
                         width: parts.next()?.parse().ok()?,
                         height: parts.next()?.parse().ok()?,
                         encoded_len: parts.next()?.parse().ok()?,
+                        turned: parts.next() == Some("turned"),
                     })
                 }
             };
@@ -164,7 +175,7 @@ impl Manifest {
                 *height,
                 *frames,
                 self.encoded_len,
-                rendition.as_ref().map(|r| RenditionFacts::from_rendition(r.kind, r.width, r.height, r.encoded_len)),
+                rendition.as_ref().map(|r| RenditionFacts::from_rendition(r.kind, r.width, r.height, r.encoded_len, r.turned)),
             )),
             Outcome::Refused { .. } => None,
         }
@@ -186,7 +197,7 @@ mod tests {
                 width: 10,
                 height: 20,
                 frames: 1,
-                rendition: Some(Rendition { kind: ImageKind::Png, digest: "b".repeat(64), width: 10, height: 20, encoded_len: 55 }),
+                rendition: Some(Rendition { kind: ImageKind::Png, digest: "b".repeat(64), width: 10, height: 20, encoded_len: 55, turned: false }),
             },
         }
     }
@@ -195,6 +206,10 @@ mod tests {
     fn manifests_round_trip_including_awkward_names_and_refusals() {
         let m = accepted();
         assert_eq!(Manifest::decode(&m.encode()), Some(m.clone()));
+        let mut turned = m.clone();
+        let Outcome::Accepted { rendition: Some(rendition), .. } = &mut turned.outcome else { unreachable!() };
+        rendition.turned = true;
+        assert_eq!(Manifest::decode(&turned.encode()), Some(turned));
         let refused = Manifest { outcome: Outcome::Refused { text: "corrupt\nimage".into() }, ..m };
         assert_eq!(Manifest::decode(&refused.encode()), Some(refused.clone()));
         assert!(refused.facts().is_none());

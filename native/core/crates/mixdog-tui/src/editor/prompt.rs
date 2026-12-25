@@ -280,6 +280,8 @@ pub struct PromptEditor {
     box_rect: Option<BoxRect>,
     render_request: RenderRequest,
     pending_pastes: Vec<PasteTicket>,
+    /// Count of pastes currently waiting for an async reply in this `paste_generation`.
+    pending_paste_count: usize,
     clock: Clock,
 }
 
@@ -309,6 +311,7 @@ impl PromptEditor {
             box_rect: None,
             render_request: RenderRequest::None,
             pending_pastes: Vec::new(),
+            pending_paste_count: 0,
             clock,
         }
     }
@@ -358,6 +361,11 @@ impl PromptEditor {
         std::mem::take(&mut self.pending_pastes)
     }
 
+    /// Whether any paste in the current generation is still waiting for its async reply.
+    pub fn has_pending_pastes(&self) -> bool {
+        self.pending_paste_count > 0
+    }
+
     /// The input events of one read are done: the submit gate opens again.
     pub fn end_input_batch(&mut self) {
         self.submit_gate = false;
@@ -371,6 +379,7 @@ impl PromptEditor {
     /// The input is gone: a paste that settles later is dropped and a pending drag commit is cancelled.
     pub fn unmount(&mut self) {
         self.paste_generation += 1;
+        self.pending_paste_count = 0;
         self.cancel_mouse_extend_coalesce();
     }
 
@@ -473,23 +482,29 @@ impl PromptEditor {
         let pasted = normalize_pasted_text(text);
         let generation = self.paste_generation;
         let reply = cb.on_paste_text(&pasted, source);
-        self.apply_paste_reply(PasteTicket { generation, pasted }, reply, cb);
+        self.apply_paste_reply(PasteTicket { generation, pasted }, reply, false, cb);
     }
 
     /// The answer of a callback that said [`PasteReply::Pending`]. A rejected callback answers [`PasteReply::Fallback`].
     pub fn finish_paste(&mut self, ticket: PasteTicket, reply: PasteReply, cb: &mut dyn PromptCallbacks) {
-        self.apply_paste_reply(ticket, reply, cb);
+        self.apply_paste_reply(ticket, reply, true, cb);
     }
 
-    fn apply_paste_reply(&mut self, ticket: PasteTicket, reply: PasteReply, cb: &mut dyn PromptCallbacks) {
+    fn apply_paste_reply(&mut self, ticket: PasteTicket, reply: PasteReply, from_pending: bool, cb: &mut dyn PromptCallbacks) {
         if ticket.generation != self.paste_generation {
             return;
+        }
+        if from_pending && !matches!(reply, PasteReply::Pending) {
+            self.pending_paste_count = self.pending_paste_count.saturating_sub(1);
         }
         match reply {
             PasteReply::Insert(text) => self.insert_at_draft(&text, cb),
             PasteReply::Drop => {}
             PasteReply::Fallback => self.insert_at_draft(&ticket.pasted, cb),
-            PasteReply::Pending => self.pending_pastes.push(ticket),
+            PasteReply::Pending => {
+                self.pending_paste_count += 1;
+                self.pending_pastes.push(ticket);
+            }
         }
     }
 
@@ -505,6 +520,7 @@ impl PromptEditor {
     /// published override changes in any field, not on its id alone (a restored queue publishes twice within a millisecond).
     pub fn apply_draft_override(&mut self, draft_override: &DraftOverride, cb: &mut dyn PromptCallbacks) {
         self.paste_generation += 1;
+        self.pending_paste_count = 0;
         let length = len16(&draft_override.value);
         let cursor = draft_override.cursor.map_or(length, |cursor| cursor.min(length));
         let selection_anchor = draft_override.selection_anchor.map(|anchor| anchor.min(length));
@@ -518,6 +534,12 @@ impl PromptEditor {
             return;
         }
         if js_trim(&next.value).is_empty() {
+            return;
+        }
+        if self.pending_paste_count > 0 {
+            if next.value != self.draft.value {
+                self.commit(next, cb);
+            }
             return;
         }
         self.submit_gate = true;

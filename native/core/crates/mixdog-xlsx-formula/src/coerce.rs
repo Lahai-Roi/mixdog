@@ -1,7 +1,7 @@
 //! The argument conventions every formula function shares: the `utils/common.js` of `@formulajs/formulajs` 4.6.1
 //! (`flatten`, `parseNumber`, `parseBool`, `parseDate`, `parseString`, `anyIsError`, `argsToArray`, the 1900 date
 //! serial rules, the criteria evaluator of `COUNTIF` and its family) and the JavaScript conversions those rely on
-//! (`String(x)`, `Number(x)`, `parseFloat`, `==`, `<`), so the library modules read arguments one way.
+//! (`String(x)`, `Number(x)`, `parseFloat`), so the library modules read arguments one way.
 //!
 //! Dates are time values in milliseconds read in the local zone (`mixdog_js::time`): `serial_to_date` builds the date
 //! at local midnight as the library does.
@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 #[cfg(test)]
 use mixdog_js::time::local_fields;
 use mixdog_js::time::{local_to_utc_ms, utc_to_ms};
-use mixdog_js::{js_trim_start, math, number_to_string, string_to_number};
+use mixdog_js::{js_trim, js_trim_start, math, number_to_string, string_to_number};
 
 use crate::value::{ErrorValue, Failure, Value};
 
@@ -178,49 +178,19 @@ pub fn js_strict_equals(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// ToPrimitive with the hint `number` (relational operators) or `default` (`==`).
-fn to_primitive(value: &Value, number_hint: bool) -> Value {
-    match value {
-        Value::Array(_) | Value::Error(_) => Value::from_utf16(to_js_utf16(value)),
-        Value::Date(time) if number_hint => Value::Number(*time),
-        Value::Date(_) => Value::from_utf16(to_js_utf16(value)),
-        other => other.clone(),
-    }
-}
-
-fn is_object(value: &Value) -> bool {
-    matches!(value, Value::Array(_) | Value::Error(_) | Value::Date(_))
-}
-
-/// `a == b`.
-pub fn js_loose_equals(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
-        (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-        (Value::Number(x), Value::Number(y)) => x == y,
-        (x, y) if x.is_text() && y.is_text() => x.text_units() == y.text_units(),
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Number(x), y) | (y, Value::Number(x)) if y.is_text() => *x == utf16_number(&y.text_units().unwrap()),
-        (Value::Bool(flag), other) | (other, Value::Bool(flag)) => js_loose_equals(&Value::Number(f64::from(u8::from(*flag))), other),
-        (x, y) if is_object(x) && is_object(y) => js_strict_equals(x, y),
-        (x, y) if is_object(x) => js_loose_equals(&to_primitive(x, false), y),
-        (x, y) => js_loose_equals(x, &to_primitive(y, false)),
+/// What an empty cell stands for beside `other`: 0, "" or FALSE, whichever the other value is. Any other value is itself.
+pub fn beside(value: &Value, other: &Value) -> Value {
+    match (value, other) {
+        (Value::Undefined | Value::Null, Value::Bool(_)) => Value::Bool(false),
+        (Value::Undefined | Value::Null, other) if other.is_text() => Value::Text(String::new()),
+        (Value::Undefined | Value::Null, _) => Value::Number(0.0),
+        _ => value.clone(),
     }
 }
 
 /// Code-unit order of two JavaScript strings.
 pub fn compare_utf16(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
-}
-
-/// The abstract relational comparison `a < b`: `None` is `undefined` (a `NaN` took part).
-fn js_less(a: &Value, b: &Value) -> Option<bool> {
-    let (x, y) = (to_primitive(a, true), to_primitive(b, true));
-    if x.is_text() && y.is_text() {
-        return Some(x.text_units().unwrap() < y.text_units().unwrap());
-    }
-    let (nx, ny) = (to_js_number(&x), to_js_number(&y));
-    if nx.is_nan() || ny.is_nan() { None } else { Some(nx < ny) }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -443,9 +413,15 @@ pub fn is_flat(values: &[Value]) -> bool {
     !values.iter().any(is_array_like)
 }
 
-/// `isDefined(value)`: neither `undefined` nor `null`.
+/// `isDefined(value)`: neither `undefined` nor `null`, which an empty cell is.
 pub fn is_defined(value: &Value) -> bool {
     !matches!(value, Value::Undefined | Value::Null)
+}
+
+/// Two lists that go in pairs, without the pairs an empty cell is in; `None` for lists of two sizes, which is `#N/A`.
+pub fn filled_pairs(first: &Value, second: &Value) -> Option<(Vec<Value>, Vec<Value>)> {
+    let (first, second) = (flatten(std::slice::from_ref(first)), flatten(std::slice::from_ref(second)));
+    (first.len() == second.len()).then(|| first.into_iter().zip(second).filter(|(x, y)| is_defined(x) && is_defined(y)).unzip())
 }
 
 /// `anyError(...values)`: the first error among them.
@@ -607,152 +583,101 @@ pub fn rest(array: &Value, idx: Option<usize>) -> Value {
 // ---------------------------------------------------------------------------------------------------------------
 // Criteria: `COUNTIF(range, ">5")` and its family
 
-#[derive(Debug, Clone)]
-enum CriteriaToken {
-    Operator(String),
-    Literal(Value),
-}
-
 static UNDEFINED: Value = Value::Undefined;
 
-const VALID_SYMBOLS: [&str; 6] = [">", ">=", "<", "<=", "=", "<>"];
+/// The signs a criterion may begin with, the longer ones first.
+const CRITERIA_OPERATORS: [&str; 6] = ["<=", ">=", "<>", "<", ">", "="];
 
-/// `castValueToCorrectType(value)`: text of digits (with one decimal point at most) is the number.
-fn cast_value(text: String) -> Value {
-    let bytes = text.as_bytes();
-    let integer = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    let numeric =
-        integer > 0 && (integer == bytes.len() || (bytes[integer] == b'.' && bytes.len() > integer + 1 && bytes[integer + 1..].iter().all(u8::is_ascii_digit)));
-    if numeric { Value::Number(parse_float(&text)) } else { Value::Text(text) }
+/// The number a text is in a cell: a decimal figure. `0x10` is a number of JavaScript's, not of Excel's.
+pub fn decimal_number(text: &str) -> Option<f64> {
+    let number = string_to_number(text);
+    (number.is_finite() && !text.contains(['x', 'X', 'o', 'O', 'b', 'B'])).then_some(number)
 }
 
-/// `tokenizeExpression(expression)`: runs of the characters `>`, `<` and `=` and runs of everything else.
-fn tokenize_expression(expression: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut value = String::new();
-    let mut symbol = String::new();
-    for c in expression.chars() {
-        if matches!(c, '>' | '<' | '=') {
-            symbol.push(c);
-            if !value.is_empty() {
-                tokens.push(std::mem::take(&mut value));
-            }
-        } else {
-            if !symbol.is_empty() {
-                tokens.push(std::mem::take(&mut symbol));
-            }
-            value.push(c);
-        }
+/// The number or the truth value a text stands for: how a criterion reads its operand and, for equality, the text of a cell.
+fn typed(value: &Value) -> Value {
+    let Value::Text(text) = value else {
+        return value.clone();
+    };
+    if let Some(number) = decimal_number(text).filter(|_| !js_trim(text).is_empty()) {
+        return Value::Number(number);
     }
-    if !value.is_empty() {
-        tokens.push(value);
-    }
-    if !symbol.is_empty() {
-        tokens.push(symbol);
-    }
-    tokens
-}
-
-/// `analyzeTokens(tokens)`.
-fn analyze_tokens(tokens: &[String]) -> Vec<CriteriaToken> {
-    let mut literal = String::new();
-    let mut analyzed = Vec::new();
-    for (at, token) in tokens.iter().enumerate() {
-        if at == 0 && VALID_SYMBOLS.contains(&token.as_str()) {
-            analyzed.push(CriteriaToken::Operator(token.clone()));
-        } else {
-            literal.push_str(token);
-        }
-    }
-    if !literal.is_empty() {
-        analyzed.push(CriteriaToken::Literal(cast_value(literal)));
-    }
-    if matches!(analyzed.first(), Some(CriteriaToken::Literal(_))) {
-        analyzed.insert(0, CriteriaToken::Operator("=".to_owned()));
-    }
-    analyzed
-}
-
-/// `computeExpression(tokens)` and `evaluate(values, operator)`: the first literal is compared with the second by the
-/// last operator, with JavaScript's own `==` and relational rules.
-fn compute_expression(tokens: &[CriteriaToken]) -> bool {
-    let mut values: Vec<&Value> = Vec::new();
-    let mut operator: Option<&str> = None;
-    for token in tokens {
-        match token {
-            CriteriaToken::Operator(symbol) => operator = Some(symbol),
-            CriteriaToken::Literal(value) => values.push(value),
-        }
-    }
-    let first = values.first().copied().unwrap_or(&UNDEFINED);
-    let second = values.get(1).copied().unwrap_or(&UNDEFINED);
-    match operator {
-        Some(">") => js_less(second, first) == Some(true),
-        Some(">=") => js_less(first, second) == Some(false),
-        Some("<") => js_less(first, second) == Some(true),
-        Some("<=") => js_less(second, first) == Some(false),
-        Some("=") => js_loose_equals(first, second),
-        Some("<>") => !js_loose_equals(first, second),
-        _ => false,
+    match text.to_uppercase().as_str() {
+        "TRUE" => Value::Bool(true),
+        "FALSE" => Value::Bool(false),
+        _ => value.clone(),
     }
 }
 
-/// Whether `value` meets `criteria` as `COUNTIF` reads it: `">5"`, `"<>x"`, `"=3"`, a bare value for equality.
+/// The order of a cell and an operand of the same type; two types have none.
+fn criteria_ordering(cell: &Value, operand: &Value) -> Option<Ordering> {
+    match (cell, operand) {
+        (Value::Number(x), Value::Number(y)) => x.partial_cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        (x, y) if x.is_text() && y.is_text() => Some(case_utf16(&to_js_utf16(x), true).cmp(&case_utf16(&to_js_utf16(y), true))),
+        _ => None,
+    }
+}
+
+/// Whether `value` meets `criteria` as `COUNTIF` reads it: `">5"`, `"<>x"`, `"=3"`, a bare value for equality. A cell of
+/// another type than the operand is not equal to it, nor before or after it.
 pub fn meets_criteria(value: &Value, criteria: &Value) -> bool {
-    let mut tokens = vec![CriteriaToken::Literal(value.clone())];
-    let units = to_js_utf16(criteria);
-    if let Ok(text) = String::from_utf16(&units) {
-        tokens.extend(analyze_tokens(&tokenize_expression(&text)));
-    } else {
-        let end = units.iter().take_while(|u| matches!(**u, 60..=62)).count();
-        let operator: String = units[..end].iter().map(|u| char::from_u32(u32::from(*u)).unwrap()).collect();
-        if VALID_SYMBOLS.contains(&operator.as_str()) {
-            tokens.push(CriteriaToken::Operator(operator));
-            tokens.push(CriteriaToken::Literal(Value::from_utf16(units[end..].to_vec())));
+    // An empty cell given as the criterion is 0.
+    let units = if matches!(criteria, Value::Null) { vec![u16::from(b'0')] } else { to_js_utf16(criteria) };
+    let operator = CRITERIA_OPERATORS.into_iter().find(|symbol| units.iter().copied().take(symbol.len()).eq(symbol.bytes().map(u16::from)));
+    let operand = typed(&Value::from_utf16(units[operator.map_or(0, str::len)..].to_vec()));
+    let equal = || {
+        if operand.is_blank() {
+            // `""` asks for a cell that looks empty, `"="` for one that is.
+            matches!(value, Value::Undefined | Value::Null) || (operator.is_none() && value.is_blank())
         } else {
-            tokens.push(CriteriaToken::Operator("=".into()));
-            tokens.push(CriteriaToken::Literal(Value::from_utf16(units)));
+            criteria_ordering(&typed(value), &operand) == Some(Ordering::Equal)
         }
+    };
+    match operator {
+        None | Some("=") => equal(),
+        Some("<>") => !equal(),
+        Some(symbol) => match criteria_ordering(value, &operand) {
+            Some(Ordering::Less) => symbol.starts_with('<'),
+            Some(Ordering::Equal) => symbol.ends_with('='),
+            Some(Ordering::Greater) => symbol.starts_with('>'),
+            None => false,
+        },
     }
-    compute_expression(&tokens)
 }
 
 /// `applyCriteria(range, criteriaRange1, criteria1, ...)`: the numbers of `range` whose position meets every
-/// criterion (all of them: the conditions are joined by AND), or the error the range is.
+/// criterion (all of them: the conditions are joined by AND), or the first error among the cells they choose. Text,
+/// truth values and empty cells are left out, as Excel leaves them out. Ranges of two sizes are `#VALUE!`.
 pub fn apply_criteria(args: &[Value]) -> Result<Vec<Value>, ErrorValue> {
-    let mut args = args.to_vec();
-    if args.is_empty() {
+    let range = flatten(&args[..args.len().min(1)]);
+    if range.is_empty() {
         return Err(ErrorValue::Value);
     }
-    let first = args.remove(0);
-    let range = parse_number_array(&flatten(&[first]))?;
-    let mut criterias = args;
-    let pairs = criterias.len().div_ceil(2);
-    for pair in 0..pairs {
-        criterias[pair * 2] = Value::Array(flatten(&[criterias[pair * 2].clone()]));
+    let conditions: Vec<(Vec<Value>, &Value)> = args[1..].chunks(2).map(|pair| (flatten(&pair[..1]), pair.get(1).unwrap_or(&UNDEFINED))).collect();
+    if conditions.iter().any(|(tested, _)| tested.len() != range.len()) {
+        return Err(ErrorValue::Value);
     }
     let mut values = Vec::new();
-    for (at, number) in range.iter().enumerate() {
-        let mut met = false;
-        for pair in 0..pairs {
-            let Value::Array(tested) = &criterias[pair * 2] else {
-                continue;
-            };
-            let value_to_test = tested.get(at).cloned().unwrap_or(Value::Undefined);
-            let criteria = criterias.get(pair * 2 + 1).cloned().unwrap_or(Value::Undefined);
-            let wildcard = matches!(criteria, Value::Undefined) || matches!(&criteria, Value::Text(text) if text == "*");
-            let computed = wildcard || meets_criteria(&value_to_test, &criteria);
-            if !computed {
-                met = false;
-                break;
-            }
-            met = true;
-        }
-        if met {
-            values.push(number.clone());
+    for (at, cell) in range.iter().enumerate() {
+        let met = !conditions.is_empty()
+            && conditions.iter().all(|(tested, criteria)| {
+                let any = matches!(criteria, Value::Undefined) || matches!(criteria, Value::Text(text) if text == "*");
+                any || meets_criteria(&tested[at], criteria)
+            });
+        match cell {
+            Value::Number(_) if met => values.push(cell.clone()),
+            Value::Error(error) if met => return Err(*error),
+            _ => {}
         }
     }
     Ok(values)
+}
+
+/// What `SUMIF` and `AVERAGEIF` work with: the numbers of `values` (of `range` itself without it) where `range` meets
+/// `criteria`. The evaluator reads `values` in the shape of `range`.
+pub fn apply_criterion(range: &Value, criteria: &Value, values: Option<&Value>) -> Result<Vec<Value>, ErrorValue> {
+    apply_criteria(&[values.unwrap_or(range).clone(), range.clone(), criteria.clone()])
 }
 
 /// `parseDate(value)`: a `Date` (possibly invalid) or the error it is. A number is a serial; text that is not a
@@ -893,15 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn javascript_comparisons() {
-        assert!(js_loose_equals(&n(1.0), &Value::text("1")));
-        assert!(js_loose_equals(&Value::Bool(true), &n(1.0)));
-        assert!(js_loose_equals(&Value::Null, &Value::Undefined));
-        assert!(!js_loose_equals(&Value::Null, &n(0.0)));
-        assert!(js_loose_equals(&Value::Array(vec![n(5.0)]), &n(5.0)));
-        assert_eq!(js_less(&Value::text("10"), &Value::text("9")), Some(true));
-        assert_eq!(js_less(&n(10.0), &Value::text("9")), Some(false));
-        assert_eq!(js_less(&n(1.0), &Value::text("x")), None);
+    fn utf16_order_is_by_code_unit() {
         assert_eq!(compare_utf16("\u{e000}", "\u{10000}"), Ordering::Greater);
     }
 

@@ -1,4 +1,5 @@
 import { DESKTOP_CAPABILITIES, DESKTOP_READ_CAPABILITIES } from '../shared/contract-capabilities';
+import { DESKTOP_WORKTREE_CAPABILITIES, DESKTOP_WORKTREE_READ_CAPABILITIES } from '../shared/contract-worktree';
 import { FILE_DOWNLOAD_RANGES_IN_FLIGHT } from '../shared/file-downloads';
 
 // Visualize commands by what they do (keyed at the dispatch site): a card's picture is read, and the panel's own commands show,
@@ -16,7 +17,16 @@ const VISUALIZE_PANEL_ACTIONS: ReadonlySet<unknown> = new Set([
   'blocked',
 ]);
 
+/** Read-only capabilities that look at a Project's files or branches, and the lane key of a call naming one. */
+const FILE_READ_CAPABILITIES: ReadonlySet<string> = new Set([
+  ...DESKTOP_WORKTREE_READ_CAPABILITIES,
+  'getSessionReviewDiff',
+  'previewUndo',
+]);
+const FILE_CAPABILITY_READ_CALL = 'readCapabilities:files';
+
 const PARALLEL_READS = new Set([
+  FILE_CAPABILITY_READ_CALL,
   'getSnapshot',
   'listProjects',
   'listAgentPool',
@@ -164,15 +174,70 @@ const LOCAL_FILE_CONCURRENCY = 2;
 const FILE_READS: ReadonlySet<string> = new Set(['readProjectFile', 'readAttachmentThumbnail', 'browserPageIdentity']);
 const FILE_READ_CONCURRENCY = 4;
 
-// What the user does in a conversation changes no file, so it waits for no file read.
-const CONVERSATION_CALLS: ReadonlySet<string> = new Set([
-  'prefetchSession',
-  'submitToSession',
-  'submitNewTask',
-  'abortSession',
-  'takeOverTurn',
-  'markSessionRead',
+// The output of a background command (ShellJobOutputView.tsx) is a read the PC answers when there is more, up to 2 s later, and a
+// view asks for the next at once: in slots of its own, one per open view, so no action waits for it.
+const SHELL_OUTPUT_READS: ReadonlySet<string> = new Set(['readShellJobOutput']);
+
+// Git, the GitHub CLI and their installers (remote-protocol-scm.ts). A hook, a network or a download decides how long one takes.
+const SOURCE_CONTROL = /^(git|gh|setGit|starGithub|installGit|installLibreOffice|libreOffice)/;
+
+// The other calls that read or change files a git command may change too: they and it run in the order they were asked.
+const FILE_CALLS: ReadonlySet<string> = new Set([
+  'captureFileSnapshot',
+  'codeGraphQuery',
+  'copyProjectEntry',
+  'createProjectEntry',
+  'fileDownloadBegin',
+  'fileDownloadRange',
+  'listProjectDir',
+  'localPageUrl',
+  'lspApplyWorkspaceEdit',
+  'lspDocument',
+  'lspRequest',
+  'moveProjectEntry',
+  'previewDocumentPages',
+  'previewProjectFile',
+  'previewProjectFileRange',
+  'previewProjectPage',
+  'previewProjectPageFiles',
+  'projectRecovery',
+  'readEditorSettings',
+  'readLocalFile',
+  'readProjectFile',
+  'renameProjectEntry',
+  'replaceWorkspaceText',
+  'resolveLocalPaths',
+  'searchProjectFiles',
+  'searchWorkspaceText',
+  'statProjectFile',
+  'trashProjectEntry',
+  'writeProjectFile',
+  // `restore`, `export` and `network` of a visualize tab.
+  'visualizeCommand',
+  // An undo puts files back.
+  'previewUndo',
+  'undoToPoint',
+  'abandonUndo',
+  'invokeCapability:undoToPoint',
+  'invokeCapability:abandonUndo',
+  'invokeCapability:rewindToItem',
+  'invokeCapability:revertTurnReview',
+  'invokeCapability:revertTurnReviewFile',
+  'invokeCapability:revertTurnChanges',
+  'invokeCapability:reapplyTurnChanges',
+  'invokeCapability:clearProjectUndoSnapshots',
+  'invokeCapability:getTurnReviewDiff',
+  TURN_CHANGES_CALL,
+  TURN_CHANGES_PATCH_CALL,
+  ...REVIEW_FILE_PATCH_CALLS,
+  FILE_CAPABILITY_READ_CALL,
+  ...DESKTOP_WORKTREE_CAPABILITIES.map((capability) => `invokeCapability:${capability}`),
 ]);
+const touchesFiles = (method: string): boolean => SOURCE_CONTROL.test(method) || FILE_CALLS.has(method);
+
+// A summary by a model, minutes long. The PC keeps what a conversation is asked in order from the moment it has the request, and
+// goes on taking messages for it, so each holds its place only until its own request has left.
+const UNTIL_SENT: ReadonlySet<string> = new Set(['invokeCapability:compact', 'inheritSession']);
 
 // An answer a running turn waits for: it names the request it answers, so its order among other calls says nothing, and a message
 // still uploading its pictures must not hold it.
@@ -251,7 +316,7 @@ const runLatest = (
   superseded: (() => Promise<void>) | undefined
 ): Promise<void> => {
   supersedeWaiting(waitingByKey, key);
-  const writes = general.writesSettled();
+  const writes = general.writesSettled(method);
   return new Promise<void>((resolve, reject) => {
     let state: 'waiting' | 'started' | 'superseded' = 'waiting';
     const supersede = (): void => {
@@ -308,6 +373,7 @@ export function createRemoteCallQueue(
   const panel = createCallLane(1);
   const localFiles = createCallLane(LOCAL_FILE_CONCURRENCY);
   const fileReads = createCallLane(FILE_READ_CONCURRENCY);
+  const shellOutput = createCallLane(BESIDE_CONCURRENCY);
   const turnAnswers = createCallLane(BESIDE_CONCURRENCY);
   const uploads = createCallLane(BESIDE_CONCURRENCY);
   const downloadSteps = createCallLane(BESIDE_CONCURRENCY);
@@ -328,6 +394,7 @@ export function createRemoteCallQueue(
     panel,
     localFiles,
     fileReads,
+    shellOutput,
     turnAnswers,
     uploads,
     downloadSteps,
@@ -338,12 +405,14 @@ export function createRemoteCallQueue(
   const waitingSearch = new Map<string, Set<() => void>>();
   return {
     /** `signal`: a read whose caller stopped waiting leaves its lane at once: never run if it still waits, its slot freed if it
-     *  runs (a request already sent cannot be taken back; its answer is dropped). */
+     *  runs (a request already sent cannot be taken back; its answer is dropped). `conversation`: the session the call names.
+     *  `left`: settles once the call's own request has left the phone. */
     run(
       method: string,
       task: () => Promise<void>,
       call?: SideQuestionCall | LatestCall,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      { conversation, left }: { conversation?: string; left?: Promise<void> } = {}
     ): Promise<void> {
       if (TERMINAL_METHODS.has(method)) return terminal.run(method, task);
       if (TURN_ANSWERS.has(method)) return turnAnswers.run(method, task);
@@ -372,18 +441,19 @@ export function createRemoteCallQueue(
       else if (PAGE_READS.has(method)) lane = paneReads;
       else if (LOCAL_FILE_READS.has(method)) lane = localFiles;
       else if (FILE_READS.has(method)) lane = fileReads;
+      else if (SHELL_OUTPUT_READS.has(method)) lane = shellOutput;
       else if (UPLOADS.has(method)) lane = uploads;
       else if (DOWNLOAD_STEPS.has(method)) lane = downloadSteps;
       if (!lane) {
-        if (isRead(method) || CONVERSATION_CALLS.has(method)) return general.run(method, task, signal);
-        const reads = fileReads.pending();
-        if (!reads) return general.run(method, task, signal);
-        return general.run(method, async () => {
-          await reads;
-          await task();
-        });
+        // Only what may change files waits for the file reads before it.
+        const reads = isRead(method) || !touchesFiles(method) ? null : fileReads.pending();
+        const place = async (): Promise<void> => {
+          if (reads) await reads;
+          await (left && UNTIL_SENT.has(method) ? Promise.race([task(), left]) : task());
+        };
+        return general.run(method, place, signal, conversation);
       }
-      const writes = general.writesSettled();
+      const writes = general.writesSettled(method);
       return lane.run(
         method,
         async () => {
@@ -430,12 +500,32 @@ const isRead = (method: string): boolean =>
   FILE_READS.has(method) ||
   TURN_ANSWERS.has(method) ||
   UPLOADS.has(method) ||
+  SHELL_OUTPUT_READS.has(method) ||
   DOWNLOAD_STEPS.has(method);
 
+type QueuedCall = { method: string; conversation?: string };
+
+/** Whether `later` waits for the end of `earlier`, asked before it. Two reads never do; otherwise the order they were asked in
+ *  stands, but for a Stop and a Send now, which reach a running turn now and wait only for the changes of their own conversation,
+ *  and for a git command, which decides nothing outside the files: neither it nor a read of files waiting for it holds a message,
+ *  a setting or another view. */
+function waitsFor(later: QueuedCall, earlier: QueuedCall): boolean {
+  const read = isRead(earlier.method);
+  if (read && isRead(later.method)) return false;
+  if (later.method === 'abortSession' || later.method === 'takeOverTurn')
+    return !read && earlier.conversation === later.conversation;
+  if (touchesFiles(later.method)) return true;
+  return !(read ? touchesFiles(earlier.method) : SOURCE_CONTROL.test(earlier.method));
+}
+
 function createCallLane(concurrency: number) {
-  type Entry = {
+  type Entry = QueuedCall & {
+    /** Its place in the order the calls were asked in. */
+    asked: number;
     read: boolean;
     run: () => Promise<void>;
+    /** Settles once the call has, however it ended. */
+    ended: Promise<void>;
     resolve: () => void;
     reject: (error: unknown) => void;
     signal?: AbortSignal;
@@ -443,80 +533,84 @@ function createCallLane(concurrency: number) {
     withdraw: () => void;
   };
   const queued: Entry[] = [];
-  let active = 0;
-  let writing = false;
+  const running = new Set<Entry>();
+  let calls = 0;
   let closed = false;
-  // Settles once every mutation queued so far has finished or been dropped.
-  let lastWrite: Promise<void> = Promise.resolve();
   let lastCall: Promise<void> = Promise.resolve();
+  const start = (next: Entry): void => {
+    next.signal?.removeEventListener('abort', next.withdraw);
+    running.add(next);
+    const end = (): void => {
+      if (!running.delete(next)) return;
+      next.signal?.removeEventListener('abort', stop);
+      pump();
+    };
+    const stop = (): void => {
+      next.reject(abortError());
+      end();
+    };
+    next.signal?.addEventListener('abort', stop, { once: true });
+    void Promise.resolve().then(next.run).then(next.resolve, next.reject).finally(end);
+  };
   const pump = (): void => {
-    if (closed || writing) return;
-    while (queued.length && active < concurrency) {
-      const next = queued[0];
-      if (!next.read && active > 0) return;
-      queued.shift();
-      next.signal?.removeEventListener('abort', next.withdraw);
-      active += 1;
-      writing = !next.read;
-      let over = false;
-      const end = (): void => {
-        if (over) return;
-        over = true;
-        next.signal?.removeEventListener('abort', stop);
-        active -= 1;
-        writing = false;
-        pump();
-      };
-      const stop = (): void => {
-        next.reject(abortError());
-        end();
-      };
-      next.signal?.addEventListener('abort', stop, { once: true });
-      void Promise.resolve().then(next.run).then(next.resolve, next.reject).finally(end);
-      if (writing) return;
+    if (closed) return;
+    for (const next of [...queued]) {
+      if (next.read && [...running].filter((entry) => entry.read).length >= concurrency) continue;
+      if ([...running, ...queued].some((earlier) => earlier.asked < next.asked && waitsFor(next, earlier))) continue;
+      queued.splice(queued.indexOf(next), 1);
+      start(next);
     }
   };
   return {
-    run(method: string, task: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+    run(method: string, task: () => Promise<void>, signal?: AbortSignal, conversation?: string): Promise<void> {
       if (closed) return Promise.reject(new Error('Remote client disconnected.'));
       const read = isRead(method);
       // A mutation holds its place to the end: what is queued after it relies on its order.
       const stops = read ? signal : undefined;
       if (stops?.aborted) return Promise.reject(abortError());
-      const result = new Promise<void>((resolve, reject) => {
-        const entry: Entry = {
-          read,
-          run: task,
-          resolve,
-          reject,
-          signal: stops,
-          withdraw: () => {
-            const at = queued.indexOf(entry);
-            if (at >= 0) queued.splice(at, 1);
-            reject(abortError());
-          },
-        };
-        queued.push(entry);
-        stops?.addEventListener('abort', entry.withdraw, { once: true });
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const result = new Promise<void>((settled, failed) => {
+        resolve = settled;
+        reject = failed;
       });
       const ended = result.then(
         () => undefined,
         () => undefined
       );
-      if (!read) lastWrite = ended;
+      const entry: Entry = {
+        method,
+        conversation,
+        asked: calls++,
+        read,
+        run: task,
+        ended,
+        resolve,
+        reject,
+        signal: stops,
+        withdraw: () => {
+          const at = queued.indexOf(entry);
+          if (at >= 0) queued.splice(at, 1);
+          reject(abortError());
+        },
+      };
+      queued.push(entry);
+      stops?.addEventListener('abort', entry.withdraw, { once: true });
       lastCall = Promise.all([lastCall, ended]).then(() => undefined);
       pump();
       return result;
     },
-    writesSettled(): Promise<void> {
-      return lastWrite;
+    /** Settles once every mutation queued so far that `method` waits for has finished or been dropped. */
+    writesSettled(method: string): Promise<unknown> {
+      const writes = [...running, ...queued].filter((earlier) => !earlier.read && waitsFor({ method }, earlier));
+      return Promise.all(writes.map((write) => write.ended));
     },
     /** Settles once every call queued so far has; null when none is out. */
     pending(): Promise<void> | null {
-      return queued.length || active ? lastCall : null;
+      return queued.length || running.size ? lastCall : null;
     },
     stats(): { queued: number; active: number } {
-      return { queued: queued.length, active };
+      return { queued: queued.length, active: running.size };
     },
     close(): void {
       closed = true;
@@ -594,10 +688,12 @@ function remoteCallQueueKey(method: string, statName: string): string {
   if (method === 'invokeCapability' || method === 'readCapabilities') {
     const capabilities = statName.slice(method.length + 1).split('+');
     if (capabilities.every((name) => READ_CAPABILITIES.has(name))) {
-      return capabilities.some((name) => SLOW_READ_CAPABILITIES.has(name))
-        ? SLOW_CAPABILITY_READ_CALL
+      if (capabilities.some((name) => SLOW_READ_CAPABILITIES.has(name))) return SLOW_CAPABILITY_READ_CALL;
+      return capabilities.some((name) => FILE_READ_CAPABILITIES.has(name))
+        ? FILE_CAPABILITY_READ_CALL
         : 'readCapabilities';
     }
+    if (FILE_CALLS.has(statName) || UNTIL_SENT.has(statName)) return statName;
   }
   return method;
 }
@@ -615,6 +711,9 @@ function searchLatestKey(method: string, params: unknown[]): string | undefined 
  *  opens the thread again, so it is the one call that waits for nothing that may itself be waiting for that attach. */
 export const replacesAttach = (method: string, params: readonly unknown[]): boolean =>
   method === 'prefetchSession' && (params[3] as { retry?: unknown } | null | undefined)?.retry === true;
+
+/** The calls that name their conversation after what they set in it. */
+const CONVERSATION_SECOND: ReadonlySet<string> = new Set(['setModelRoute', 'setFast']);
 
 /** Shows the page a thread's state again from what this phone holds of it (one resume when it holds none). A conversation on screen
  *  waits for it, and nothing a queued call does is in what it answers. */
@@ -635,7 +734,8 @@ export function runQueued<T>(
   method: string,
   params: unknown[],
   task: () => T | Promise<T>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  left?: Promise<void>
 ): Promise<T> {
   if (method === SHOWN_STATE_CALL || replacesAttach(method, params)) return Promise.resolve().then(task);
   return new Promise<T>((resolve, reject) => {
@@ -646,14 +746,18 @@ export function runQueued<T>(
         reject(error);
       }
     };
-    const sideSessionId = (params[0] as { sessionId?: unknown } | null | undefined)?.sessionId;
+    const [first] = params;
+    const sideSessionId = (first as { sessionId?: unknown } | null | undefined)?.sessionId;
+    let named = typeof first === 'string' ? first : sideSessionId;
+    if (CONVERSATION_SECOND.has(method)) named = params[1];
+    const conversation = typeof named === 'string' ? named : undefined;
     const latest = searchLatestKey(method, params);
     let call: SideQuestionCall | LatestCall | undefined;
     if (typeof sideSessionId === 'string' && sideSessionId)
       call = { sessionId: sideSessionId, superseded: async () => reject(new Error(SIDE_QUESTION_CANCELED)) };
     else if (latest !== undefined) call = { latest, superseded: async () => reject(new Error(SEARCH_SUPERSEDED)) };
     callQueueFor(connection)
-      .run(remoteCallQueueKey(method, remoteCallStatName(method, params)), run, call, signal)
+      .run(remoteCallQueueKey(method, remoteCallStatName(method, params)), run, call, signal, { conversation, left })
       .catch(reject);
   });
 }

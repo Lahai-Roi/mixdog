@@ -207,7 +207,7 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
       const blocked = reply.dialogResult(guest, false);
       if (blocked) return blocked;
     }
-    const refRecovery = reply.refRecoveryFor(guest);
+    const refRecovery = reply.refRecoveryFor(guest, command);
     const reportBaseline = state.peek(guest)?.refSet;
     // The latest observation of this page is what the gesture starts from; a
     // target resolution inside the handler moves it to the fresher one.
@@ -483,7 +483,11 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
                 targetSteps.map(({ step }) => step.target),
                 signal
               );
-              adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved);
+              adoptResolvedTargets(
+                { guest, services, refRecovery, effectBaseline },
+                resolved,
+                targetSteps.map(({ step }) => step.action)
+              );
               for (let i = 0; i < targetSteps.length; i++) {
                 targetSteps[i].step.ref = resolved[i].ref;
               }
@@ -504,7 +508,7 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
               targetFields.map((field) => field.target),
               signal
             );
-            adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved);
+            adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved, []);
             for (let i = 0; i < targetFields.length; i++) {
               targetFields[i].ref = resolved[i].ref;
             }
@@ -519,7 +523,7 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
           shouldPreResolve(command)
         ) {
           const resolved = await services.targets.resolveTargetRefs(guest, [command.target], signal);
-          adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved);
+          adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved, [action]);
           command.ref = resolved[0].ref;
         }
       };
@@ -584,7 +588,7 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
         const uploadReceiver = async () => {
           if (!command.ref && command.target !== undefined && command.target !== null) {
             const resolved = await services.targets.resolveTargetRefs(guest, [command.target], signal);
-            adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved);
+            adoptResolvedTargets({ guest, services, refRecovery, effectBaseline }, resolved, [action]);
             command.ref = resolved[0].ref;
           }
           return services.refActions.uploadReceiver(guest, command.ref ? String(command.ref) : undefined, signal);

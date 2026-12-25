@@ -16,7 +16,9 @@ import type { useAppProjectCatalog } from '../use-app-project-catalog';
 import type { useDesktopUpdater } from '../use-desktop-updater';
 import type { WorkbenchQuickAccessMode } from '../workbench-overlays-loader';
 import type { ExtensionsSection } from '../extension-sections';
-import type { PaneLeaf } from '../pane-layout';
+import { paneDockForeign, paneDockOwnerOf } from '../pane-side-dock-model';
+import { paneDockEntryForSession } from '../session-side-surface-policy';
+import { paneActiveSelection, type PaneLeaf } from '../pane-layout';
 import type { usePaneTabClose } from '../use-pane-tab-close';
 import type { useAppTaskLifecycle } from './use-app-task-lifecycle';
 
@@ -260,12 +262,37 @@ export function useAppSidebarHub({
     closeDesktopUpdate,
   });
 
-  useAppMobileInitialClose({
-    applySidebarOpen,
-    closeFocusedPaneDock: (leafId) => paneSideDocks.setOpen(leafId, false),
-    setBottomPanelOpen: bottomPanel.setOpen,
-    focusedLeafIdRef,
+  const dockOwnerOf = (leafId: string) => {
+    const leaf = paneLeavesRef.current.find((candidate) => candidate.id === leafId);
+    return leaf ? paneDockOwnerOf(paneActiveSelection(leaf)) : null;
+  };
+  const dockOpenOf = (leafId: string) => {
+    const owner = dockOwnerOf(leafId);
+    return owner !== null && paneDockEntryForSession(paneSideDocks.entryFor(leafId), owner).open;
+  };
+  // The dock folding closed. Once the user opens it while folded, it stays as he leaves it.
+  const foldedDock = useRef<{ leafId: string; owner: string | null } | null>(null);
+  // Before useAppMobileInitialClose: the commit that folds still shows it open.
+  useLayoutEffect(() => {
+    if (foldedDock.current && dockOpenOf(foldedDock.current.leafId)) foldedDock.current = null;
   });
+  const reopenDock = useStableEvent(() => {
+    const dock = foldedDock.current;
+    foldedDock.current = null;
+    if (!dock) return;
+    const shown = dockOwnerOf(dock.leafId);
+    if (shown === null) return;
+    // Another conversation's files in front: opening the dock would show this one a panel it never had.
+    if (shown === dock.owner || !paneDockForeign(paneSideDocks.entryFor(dock.leafId), shown))
+      paneSideDocks.setOpen(dock.leafId, true);
+  });
+  const closeDock = useStableEvent(() => {
+    const leafId = focusedLeafIdRef.current;
+    foldedDock.current = dockOpenOf(leafId) ? { leafId, owner: dockOwnerOf(leafId) } : null;
+    paneSideDocks.setOpen(leafId, false);
+    return reopenDock;
+  });
+  useAppMobileInitialClose({ applySidebarOpen, closeDock });
 
   // The Search tree's cached root listing lives with the project the app is on
   // and the registered projects: the current one stays, a removed one leaves.

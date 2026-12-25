@@ -22,13 +22,14 @@ import { useScrollProgress } from './scroll-progress';
 import { AGENT_GROUP_EXPANSION_EVENT, useHiddenAgentGroups } from './agent-group-visibility';
 import { ScmContextMenu, type ScmContextMenuState, contextMenuRowProps } from './ScmContextMenu';
 import { ConnectorsPill } from './connector-card';
-import { beginBootSurface, reportBootSurfaceReady } from './boot-metrics';
+import { holdBootSurface, reportBootSurfaceReady } from './boot-metrics';
 import type { DesktopModelSelection, DesktopSessionSummary } from '../shared/contract';
 import { sessionDisplayTitle } from './session-display-title';
 import { t } from './i18n';
 import { clearableAgentTreeRows, dismissFinishedAgentRows, useVisibleAgentPool } from './agent-dismiss';
 import { useSessionDragSource } from './agent-row-parts';
-import { agentChatTimeLabel } from './agent-chat-summary';
+import { agentChatTimeLabel, nextLocalMidnight } from './agent-chat-summary';
+import { useClockForNext } from './use-clock';
 import { AgentRoomsSection, useAgentRoomRows } from './AgentRoomsSection';
 import { AgentPaneHeaderActions } from './agent-pane-header-actions';
 import { useNotificationSnapshot } from './notification-overrides';
@@ -67,6 +68,7 @@ import { MixyEmptyState, useMixyFirstPane } from './mixy-first';
 import { isAgentChatSession } from './agent-chat-mode';
 import { agentHomeSessionId } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
 import { catchUpClocks } from './use-clock';
+import { useStableEvent } from './use-stable-event';
 import { agentPoolStore } from './agent-activity-model';
 import type { AgentActivityNode } from './agent-activity-model';
 
@@ -77,6 +79,7 @@ import {
   AgentChatStatus,
   agentActivitySessionGroups,
   expandedAgentActivityIds,
+  sameActivityTreeNodes,
   splitAgentHomeGroups,
   useAgentPoolCadence,
 } from './agent-activity-groups';
@@ -100,10 +103,11 @@ const AgentCreateDialog = lazy(() =>
  *  time, last-message preview and the one trailing status. */
 interface AgentContactRowProps {
   contact: AgentContact;
+  timeLabel: string;
   /** Drop target and drag-state marks of the row (usePaneBotReorder). */
   reorderProps?: Record<string, unknown>;
-  /** Changes when the bot list order/contacts change so drag-drop closures stay current. */
-  orderToken?: readonly AgentContact[];
+  /** Changes when the bot list order changes so drag-drop closures stay current. */
+  orderToken?: string;
   /** Alt+Arrow on the row moves the bot (not offered for Mixy). */
   onReorderKey?(contact: AgentContact, event: React.KeyboardEvent<HTMLElement>): void;
   selected: boolean;
@@ -129,11 +133,49 @@ function sameReorderProps(
   );
 }
 
+function sameAvatar(left: AgentContact['avatar'], right: AgentContact['avatar']): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  const a = left as unknown as Record<string, unknown>;
+  const b = right as unknown as Record<string, unknown>;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => Object.is(a[key], b[key]));
+}
+
+function sameIndicator(left: AgentContact['indicator'], right: AgentContact['indicator']): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.kind === right.kind &&
+    (left.kind !== 'unread' || right.kind !== 'unread' || left.count === right.count)
+  );
+}
+
+function sameAgentContact(left: AgentContact, right: AgentContact): boolean {
+  return (
+    left === right ||
+    (left.agentId === right.agentId &&
+      left.name === right.name &&
+      left.mixy === right.mixy &&
+      left.session?.id === right.session?.id &&
+      left.preview === right.preview &&
+      left.at === right.at &&
+      left.unread === right.unread &&
+      left.approvals === right.approvals &&
+      left.asking === right.asking &&
+      left.disabled === right.disabled &&
+      sameAvatar(left.avatar, right.avatar) &&
+      sameIndicator(left.indicator, right.indicator))
+  );
+}
+
 function sameContactRowProps(prev: AgentContactRowProps, next: AgentContactRowProps): boolean {
   return (
-    Object.is(prev.contact, next.contact) &&
+    sameAgentContact(prev.contact, next.contact) &&
+    prev.timeLabel === next.timeLabel &&
     prev.selected === next.selected &&
-    Object.is(prev.subNodes, next.subNodes) &&
+    sameActivityTreeNodes(prev.subNodes, next.subNodes) &&
     prev.subOpen === next.subOpen &&
     prev.onToggleSub === next.onToggleSub &&
     prev.onOpen === next.onOpen &&
@@ -145,8 +187,9 @@ function sameContactRowProps(prev: AgentContactRowProps, next: AgentContactRowPr
   );
 }
 
-const AgentContactRow = memo(function AgentContactRow({
+export const AgentContactRow = memo(function AgentContactRow({
   contact,
+  timeLabel,
   selected,
   subNodes,
   subOpen = false,
@@ -262,7 +305,7 @@ const AgentContactRow = memo(function AgentContactRow({
               data-has-status={contact.indicator ? 'true' : undefined}
               data-unread={contact.unread ? 'true' : undefined}
             >
-              {contact.at > 0 && <time className="agent-chat-time">{agentChatTimeLabel(contact.at)}</time>}
+              {timeLabel && <time className="agent-chat-time">{timeLabel}</time>}
               <AgentChatStatus
                 indicator={contact.indicator}
                 id={`${describedBy}-status`}
@@ -303,6 +346,7 @@ function AgentSubtree({
   onOpenLeadSession?(sessionId: string): void;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
 }): React.ReactElement {
+  const collapseGroup = useCallback(() => setSessionExpanded(ownerId, false), [ownerId, setSessionExpanded]);
   return (
     <AgentActivityTree
       group={{ ownerId, nodes: subAgentNodes(ownerId, nodes), session }}
@@ -311,7 +355,7 @@ function AgentSubtree({
       expandedSessionIds={expandedSessionIds}
       onSetExpanded={setSessionExpanded}
       unreadSessionIds={unreadSessionIds}
-      onCollapseGroup={() => setSessionExpanded(ownerId, false)}
+      onCollapseGroup={collapseGroup}
       onPrefetchSession={onPrefetchSession}
       onOpenLeadSession={onOpenLeadSession}
       onOpenSession={onOpenSession}
@@ -427,6 +471,11 @@ function AgentBotsSection({
     []
   );
   const pinnedDividerAt = contacts.findIndex((contact) => !contact.mixy);
+  const contactOrderKey = useMemo(() => contacts.map((contact) => contact.agentId).join('\0'), [contacts]);
+  const dayNow = useClockForNext(
+    contacts.some((contact) => contact.at > 0),
+    nextLocalMidnight
+  );
   return (
     <>
       {/* biome-ignore lint/a11y/noAriaHiddenOnFocusable: an hr is not focusable; the hairline is decoration */}
@@ -442,8 +491,9 @@ function AgentBotsSection({
               {index > 0 && index === pinnedDividerAt && <li className="agent-contact-divider" aria-hidden="true" />}
               <AgentContactRow
                 contact={contact}
+                timeLabel={contact.at > 0 ? agentChatTimeLabel(contact.at, dayNow) : ''}
                 reorderProps={botList.rowProps(contact)}
-                orderToken={contacts}
+                orderToken={contactOrderKey}
                 onReorderKey={contact.mixy ? undefined : handleReorderKey}
                 subNodes={subNodes}
                 subOpen={subOpen}
@@ -687,10 +737,10 @@ export function AgentActivityPane({
   const roomList = useAgentRoomRows(sessions, needle, unreadSessionIds);
   const loading = agents === null || (!sessionsReady && groups.length === 0);
   const pageRef = useRef<HTMLDivElement | null>(null);
-  if (active) beginBootSurface('agent-activity', 'catalog');
+  useLayoutEffect(() => (active ? holdBootSurface('agent-activity', 'catalog') : undefined), [active]);
   useEffect(() => {
-    if (!loading) reportBootSurfaceReady('agent-activity', 'catalog');
-  }, [loading]);
+    if (active && !loading) reportBootSurfaceReady('agent-activity', 'catalog');
+  }, [active, loading]);
   useScrollProgress(pageRef, undefined, loading);
   const userHidden = useMemo(() => hiddenPaneGroups(botOrder), [botOrder]);
   const hidden: ReadonlySet<PaneToggleId> = needle ? EMPTY_HIDDEN : userHidden;
@@ -710,6 +760,43 @@ export function AgentActivityPane({
       }),
     [contacts, groups, sessions, needle, hidden, hiddenOwnerIds, mixyFirst.mixyCreated, botOrder, needsUser, leadTick]
   );
+  const openLeadMenu = useStableEvent((row: AgentLeadRow, point: { x: number; y: number }): void => {
+    const group = groups.find((entry) => entry.ownerId === row.sessionId);
+    const clearable = group ? clearableAgentTreeRows(group.nodes) : [];
+    setMenu(
+      leadMenuState(row, point, clearable, {
+        expandedSessionIds,
+        setSessionExpanded,
+        onRenameSession,
+        openLook: () => setLeadLookOpen(true),
+        hideGroup,
+      })
+    );
+  });
+  const handleOpenLeadRow = useStableEvent((sessionId: string) => onOpenLeadSession?.(sessionId));
+  // Sub-agent rows (the trees under each Lead, bot and work session).
+  const openSubAgent = onPeekSession ?? onOpenSession;
+  const subtreeProps = useMemo(
+    () => ({
+      expandedSessionIds,
+      unreadSessionIds,
+      setSessionExpanded,
+      onPrefetchSession,
+      onOpenLeadSession,
+      onOpenSession: openSubAgent,
+    }),
+    [expandedSessionIds, unreadSessionIds, setSessionExpanded, onPrefetchSession, onOpenLeadSession, openSubAgent]
+  );
+  const groupsByOwner = useMemo(() => new Map(groups.map((entry) => [entry.ownerId, entry])), [groups]);
+  const renderLeadSubtree = useCallback(
+    (sessionId: string) => {
+      const group = groupsByOwner.get(sessionId);
+      return group ? (
+        <AgentSubtree ownerId={sessionId} nodes={group.nodes} session={group.session} {...subtreeProps} />
+      ) : null;
+    },
+    [groupsByOwner, subtreeProps]
+  );
   if (loading)
     return (
       <div ref={pageRef} className="schedules-page agent-activity-page">
@@ -724,29 +811,6 @@ export function AgentActivityPane({
       : null) ??
     readComposerModel?.() ??
     null;
-  // Sub-agent rows (the trees under each Lead, bot and work session).
-  const openSubAgent = onPeekSession ?? onOpenSession;
-  const subtreeProps = {
-    expandedSessionIds,
-    unreadSessionIds,
-    setSessionExpanded,
-    onPrefetchSession,
-    onOpenLeadSession,
-    onOpenSession: openSubAgent,
-  };
-  const openLeadMenu = (row: AgentLeadRow, point: { x: number; y: number }): void => {
-    const group = groups.find((entry) => entry.ownerId === row.sessionId);
-    const clearable = group ? clearableAgentTreeRows(group.nodes) : [];
-    setMenu(
-      leadMenuState(row, point, clearable, {
-        expandedSessionIds,
-        setSessionExpanded,
-        onRenameSession,
-        openLook: () => setLeadLookOpen(true),
-        hideGroup,
-      })
-    );
-  };
   // Without a representative bot the page shows only its create prompt: no Leads.
   const shownLeadRows = mixyFirst.empty ? [] : leadRows;
   const workCount = visibleGroups.length;
@@ -896,16 +960,11 @@ export function AgentActivityPane({
                 onExpire={rebuildLeadRows}
                 divider={divider || workCount > 0}
                 selectedSessionId={selectedSessionId}
-                onOpen={(sessionId) => onOpenLeadSession?.(sessionId)}
+                onOpen={handleOpenLeadRow}
                 onOpenMenu={openLeadMenu}
                 expandedIds={expandedSessionIds}
                 onToggleExpanded={setSessionExpanded}
-                renderSubtree={(sessionId) => {
-                  const group = groups.find((entry) => entry.ownerId === sessionId);
-                  return group ? (
-                    <AgentSubtree ownerId={sessionId} nodes={group.nodes} session={group.session} {...subtreeProps} />
-                  ) : null;
-                }}
+                renderSubtree={renderLeadSubtree}
               />
             </>
           ),

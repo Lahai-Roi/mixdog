@@ -1,6 +1,18 @@
 //! Requests that rewrite or copy a thread's history: fork, clear and rewind.
 
+use mixdog_core_base::ops::AppliedOp;
+use mixdog_core_base::ops::Begin;
+use mixdog_core_base::ops::OpOutcome;
+use mixdog_core_base::ops::OpRequest;
+use mixdog_core_base::ops::OpTicket;
+use mixdog_core_base::ops::ThreadOpGates;
+
+use super::super::image_choices;
+use super::super::inheritance::Completed;
 use super::*;
+
+/// What a fork is called in the record of its op.
+const FORK_EFFECT: &str = "thread/fork";
 
 impl SessionHandle {
     pub(super) async fn fork_source(&self, idle: bool) -> Result<ForkSource, CoreError> {
@@ -17,14 +29,20 @@ impl SessionHandle {
         Ok(())
     }
 
-    pub(in crate::session) async fn completed_history(&self, source: &ForkSource) -> Result<Vec<Value>, CoreError> {
-        let mut rows = self.history_context().read().await?;
-        self.require_fork_source(source, false).await?;
-        if let Some(input) = &source.active_input {
-            let at = rows.iter().position(|(item, _)| item == input).ok_or_else(super::super::actor::history_conflict)?;
-            rows.truncate(at);
-        }
-        Ok(rows.into_iter().map(|(_, body)| body).collect())
+    pub(in crate::session) async fn completed_history(&self, source: &ForkSource) -> Result<Completed, CoreError> {
+        let rows = self.history_context().read().await?;
+        let completed = match &source.active_input {
+            // What a running turn stores, its end included, stands behind its prompt: nothing of it moves the turns ahead of it.
+            Some(input) => rows.iter().position(|(item, _)| item == input).ok_or_else(super::super::actor::history_conflict)?,
+            None => {
+                self.require_fork_source(source, false).await?;
+                rows.len()
+            }
+        };
+        let mut rows: Vec<Value> = rows.into_iter().map(|(_, body)| body).collect();
+        let images = image_choices::read(&self.deps, &self.id).await?.map(|choices| image_choices::of_copy(choices, &mut rows, completed));
+        rows.truncate(completed);
+        Ok(Completed { rows, images })
     }
 
     pub(super) async fn commit_history(&self, req: CoreRequest, revision: HistoryRevision) -> Result<Reply, CoreError> {
@@ -43,8 +61,35 @@ impl SessionHandle {
         }
     }
 
-    /// `thread/fork`: a new thread whose conversation continues the source's completed history.
+    /// `thread/fork` of a client, run once under its op: a client whose link dropped is told that it still runs, or what it made,
+    /// never that it did not run, and a repeat of the op makes no second heir.
     pub(super) async fn fork(&self, req: CoreRequest) -> Result<Reply, CoreError> {
+        let gates = self.directory.upgrade().and_then(|directory| directory.op_gates());
+        let (Some(op), Some(gates), Caller::Connection(_)) = (req.op.clone(), gates, &req.ctx.caller) else { return self.fork_new(req, None).await };
+        // A source with no stored session has no gate, and the fork itself says what is wrong with it.
+        let Ok(gate) = gates.gate(&self.id, &req.ctx).await else { return self.fork_new(req, None).await };
+        let ticket = match gate.begin(&OpRequest::new(op.clone(), req.method.as_str(), &req.params), &req.ctx).await? {
+            Begin::Execute(ticket) => ticket,
+            Begin::Done(outcome) => {
+                let unread = || CoreError::ExternalOutcomeUnknown { op_id: op.clone(), effect: FORK_EFFECT.into(), target: self.id.as_str().into() };
+                return outcome.into_result(&op)?.result.map(Reply::Value).ok_or_else(unread);
+            }
+        };
+        let forked = self.fork_new(req, Some(&ticket)).await;
+        let outcome = match &forked {
+            Ok(Reply::Value(value)) => OpOutcome::Applied(AppliedOp { seq: None, result: Some(value.clone()) }),
+            Ok(Reply::Subscribe(_)) => OpOutcome::Applied(AppliedOp { seq: None, result: None }),
+            Err(error) => OpOutcome::Rejected(error.clone()),
+        };
+        // The heir stands whether or not its receipt could be stored; without one the op reads as of unknown outcome.
+        if let Err(error) = ticket.finish(outcome).await {
+            tracing::warn!(thread = %self.id, ?error, "a fork's receipt was not stored");
+        }
+        forked
+    }
+
+    /// A new thread whose conversation continues the source's completed history. `ticket`: the op it runs under.
+    async fn fork_new(&self, req: CoreRequest, ticket: Option<&OpTicket>) -> Result<Reply, CoreError> {
         let params: ThreadForkParams =
             serde_json::from_value(req.params.clone()).map_err(|_| CoreError::InvalidParams { path: "params".into(), expected: "ThreadForkParams".into() })?;
         let directory = self.directory.upgrade().ok_or_else(|| self.closing())?;
@@ -54,11 +99,17 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.send_to_actor(Inbox::WritesLanded { tx }).await?;
         rx.await.map_err(|_| self.closing())?.map_err(|_| super::super::actor::history_conflict())?;
+        // Before anything of the heir is written, and before the source's end is read, which this record moves: a core that stops
+        // from here on answers the op as of unknown outcome, never as one that did not run.
+        if let Some(ticket) = ticket {
+            ticket.external_pending(FORK_EFFECT.into(), self.id.as_str().into()).await?;
+        }
         let source = self.fork_source(false).await?;
         let compact = params.compact == Some(true);
         if let Some(heir) = &params.into_thread_id {
             if heirs.try_stored_header(heir).await?.is_some() {
-                return heirs.carry_into(self, heir, &source, super::super::inheritance::CarryMode::Existing { compact }).await;
+                let mode = super::super::inheritance::CarryMode::Existing { compact, read: req.ctx.underway.clone() };
+                return heirs.carry_into(self, heir, &source, mode).await;
             }
             if heir == &self.id {
                 return Err(mixdog_core_base::support::failed("inheritance", "inheritFrom: a session cannot inherit from itself"));
@@ -111,7 +162,8 @@ impl SessionHandle {
                 directory.deps.new_route.boot(&created.id, &created.cell.header.load_full());
             }
             directory.deps.empty_surface.refresh_empty(&created.id).await.map_err(|message| mixdog_core_base::support::failed("session", message))?;
-            heirs.carry_into(self, &created.id, &source, super::super::inheritance::CarryMode::New { compact }).await
+            let mode = super::super::inheritance::CarryMode::New { compact, read: req.ctx.underway.clone() };
+            heirs.carry_into(self, &created.id, &source, mode).await
         }
         .await;
         if result.is_err() {
@@ -132,8 +184,8 @@ impl SessionHandle {
 
     /// The outgoing conversation is recovery data, not a prompt sized for a model.
     pub(super) async fn keep_cleared_copy(&self, source: &ForkSource) -> Result<Option<ThreadId>, CoreError> {
-        let rows = self.completed_history(source).await?;
-        if !super::super::route_session::has_user_conversation(&rows) {
+        let completed = self.completed_history(source).await?;
+        if !super::super::route_session::has_user_conversation(&completed.rows) {
             return Ok(None);
         }
         let directory = self.directory.upgrade().ok_or_else(|| self.closing())?;
@@ -162,7 +214,7 @@ impl SessionHandle {
                     starting: None,
                 })
                 .await?;
-            heirs.carry_into(self, &copy, source, super::super::inheritance::CarryMode::Recovery { rows }).await
+            heirs.carry_into(self, &copy, source, super::super::inheritance::CarryMode::Recovery { completed }).await
         }
         .await;
         if let Err(error) = saved {
@@ -190,6 +242,7 @@ impl SessionHandle {
                 return Err(mixdog_core_base::support::failed("session", "The conversation could not be cleared."));
             }
         }
+        image_choices::taking_back(&self.deps, &self.id, None).await?;
         let reply = if matches!(req.ctx.caller, Caller::Connection(_)) {
             let _waited = if self.cell.gated.load(std::sync::atomic::Ordering::SeqCst) { Some(self.fork_source(true).await?) } else { None };
             let _serial = self.submits.enter(&req.ctx.cancel).await.map_err(caller_cancelled)?;
@@ -214,6 +267,7 @@ impl SessionHandle {
         } else {
             self.to_actor(req).await?
         };
+        image_choices::settle(&self.deps, &self.id).await;
         if !rebuild {
             return Ok(reply);
         }
@@ -267,7 +321,10 @@ impl SessionHandle {
             .await
             .done()
             .ok_or_else(super::super::seams::turn_read_cancelled)??;
-        let (reply, restore) = match (self.commit_history(req, preview.revision).await?, restore) {
+        image_choices::taking_back(&self.deps, &self.id, Some(&preview.item)).await?;
+        let reply = self.commit_history(req, preview.revision).await?;
+        image_choices::settle(&self.deps, &self.id).await;
+        let (reply, restore) = match (reply, restore) {
             (Reply::Value(value), Some(restore)) => (value, restore),
             (reply, _) => return Ok(reply),
         };
@@ -280,16 +337,17 @@ impl SessionHandle {
         Ok(Reply::Value(value))
     }
 
-    /// Resolve the exact row the actor previewed, including a prompt archived by a compaction.
+    /// Resolve the exact row the actor previewed, including a prompt archived by a compaction. Its images come back as the person
+    /// chose to send them.
     pub(in crate::session) async fn rewind_restore(&self, preview: &RewindPreview, restore_files: bool) -> Result<Option<Value>, CoreError> {
         let rows = self.history_context().read().await?;
-        let body = match rows.into_iter().find(|(iid, _)| iid == &preview.item) {
-            Some((_, body)) => body,
+        let (index, body) = match rows.into_iter().enumerate().find(|(_, (iid, _))| iid == &preview.item) {
+            Some((index, (_, body))) => (Some(index), body),
             None => {
                 let directory = self.directory.upgrade().ok_or_else(|| self.closing())?;
                 let found = super::super::SessionDirectory::over(directory).history_row(&self.id, preview.item.as_str()).await?;
                 match found.map(|(_, row)| row.body) {
-                    Some(mixdog_store::schema::blob::Slot::Inline(body)) => body,
+                    Some(mixdog_store::schema::blob::Slot::Inline(body)) => (None, body),
                     _ => return Err(super::super::actor::history_conflict()),
                 }
             }
@@ -297,9 +355,10 @@ impl SessionHandle {
         let Some(content) = body.get("content").filter(|content| content.is_array()).cloned() else {
             return Ok(None);
         };
+        let edits = image_choices::of_message(&self.deps, &self.id, &body, index).await?;
         let (store, text) = (self.deps.attachments.clone(), preview.text.clone());
         on_lane_wait(self.deps.lanes.io, &mixdog_rt::CancellationToken::new(), move |lane| {
-            super::super::restore_hydrate::rewind_restore(&store, lane, &content, &text, restore_files)
+            super::super::restore_hydrate::rewind_restore(&store, lane, &content, &text, restore_files, &edits)
         })
         .await?
     }

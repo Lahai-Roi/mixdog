@@ -559,7 +559,7 @@ impl Worktrees {
         // Node's `assertWorktreeRemovable({ entryId })` leaves `sessionId` undefined, which
         // defaults to the owner: only other sessions' references refuse.
         Self::assert_not_shared(&record, record.owner_session_id.as_deref())?;
-        self.assert_removable(&record, cancel).await?;
+        self.assert_removable(&record, &Default::default(), cancel).await?;
         // `removeManagedWorktree({ entryId, safeOnly: true })`: the branch-row removal keeps
         // the branch.
         Ok(crate::worktree::removal::RemoveRequest { entry_id: record.id.clone(), safe_only: true, ..Default::default() })

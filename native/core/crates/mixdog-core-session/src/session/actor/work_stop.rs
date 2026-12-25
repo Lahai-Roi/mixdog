@@ -209,7 +209,7 @@ impl SessionActor {
         else {
             return;
         };
-        let previous = index.checked_sub(1).map(|i| window[i].item.id().clone());
+        let previous = self.before_rewind(index);
         let taken = self.turns_from(ordinal);
         let record = Record::Rewind(RewindRecord { to_ordinal: ordinal, reason: RewindReason::Rewind, op: None });
         self.transcript_rewritten = true;
@@ -476,33 +476,46 @@ impl SessionActor {
     /// Durably marks queued user "run after the task" (`later`, typed) entries as held by Stop so neither this
     /// settlement nor a restart/eviction-reopen drains them automatically.
     pub(super) fn hold_user_later_prompts(&mut self) -> Vec<StopWait> {
+        use super::super::control;
+        self.hold_prompts(|entry| control::is_user_later_entry(entry) || (control::is_delivery_uncertain(entry) && control::is_user_prompt_entry(entry)))
+    }
+
+    /// What the cancellation of the agent task that runs `turn` keeps of the queue: the prompts a person typed, whatever their
+    /// priority. A slash command stays as it is, for the drain hands it back to its composer.
+    pub(super) fn hold_typed_prompts(&mut self, turn: &TurnId) -> Vec<StopWait> {
+        if self.end_parked() || self.run.as_ref().is_none_or(|run| &run.turn != turn) {
+            return Vec::new();
+        }
+        self.hold_prompts(|entry| super::super::pending::typed_entry(entry) && super::super::control::is_prioritizable_entry(entry))
+    }
+
+    /// Durably marks the queued entries `held` picks as held by Stop, at `later`.
+    fn hold_prompts(&mut self, held: impl Fn(&Value) -> bool) -> Vec<StopWait> {
         let targets: Vec<(String, Value)> = self
             .projected
             .queue
             .iter()
             .filter(|q| {
-                !self.queued_stopped(q)
-                    && !self.sending_steers.contains_key(&q.qid)
-                    && (super::super::control::is_user_later_entry(&q.entry)
-                        || (super::super::control::is_delivery_uncertain(&q.entry) && super::super::control::is_user_prompt_entry(&q.entry)))
-                    && !super::super::control::is_held_by_stop(&q.entry)
+                !self.queued_stopped(q) && !self.sending_steers.contains_key(&q.qid) && held(&q.entry) && !super::super::control::is_held_by_stop(&q.entry)
             })
             .map(|q| (q.qid.clone(), q.entry.clone()))
             .collect();
         let mut waits = Vec::with_capacity(targets.len());
         for (qid, mut entry) in targets {
             entry[super::super::control::HELD_BY_STOP] = json!(true);
-            if super::super::control::is_delivery_uncertain(&entry) && entry.get("priority").and_then(Value::as_str) != Some("later") {
+            let moved = entry.get("priority").and_then(Value::as_str) != Some("later");
+            if moved {
                 entry["priority"] = json!("later");
             }
+            let display = if moved { Display::Queued(self.deps.transcript.queued(&qid, &entry)) } else { Display::None };
             let record = Record::Queue(QueueRecord { qid: id(&qid), action: QueueAction::Update, reason: None, op: None, entry: Some(Slot::Inline(entry)) });
             let (ack, durable) = oneshot::channel();
-            self.accept_record(record, Class::Control, Display::None, Vec::new(), vec![Effect::MarkAck(ack)]);
+            self.accept_record(record, Class::Control, display, Vec::new(), vec![Effect::MarkAck(ack)]);
             let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
                 let result = match durable.await {
                     Ok(Ok(())) => Ok(()),
-                    _ => Err(coded("session", STOP_NOT_SAVED, "The stop was requested here, but holding the queued later message could not be saved.")),
+                    _ => Err(coded("session", STOP_NOT_SAVED, "The stop was requested here, but holding the queued message could not be saved.")),
                 };
                 let _ = tx.send(result);
             });

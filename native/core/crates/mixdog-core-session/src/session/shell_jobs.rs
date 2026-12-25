@@ -467,6 +467,7 @@ mod tests {
             windows: false,
             powershell: false,
             warm_standby: false,
+            task_id: |_, call| format!("task-{call}"),
             now_ms: Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
         });
         let processes = Arc::new(LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default()));

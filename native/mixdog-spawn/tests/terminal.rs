@@ -480,7 +480,7 @@ async fn rig_with(name: &str, set: impl FnOnce(&mut TerminalConfig)) -> Rig {
 
 impl Rig {
     fn request(&self) -> EnsureRequest {
-        EnsureRequest { cwd: Some(self.dir.display().to_string()), profile: Some(self.profile.clone()), cols: Some(100), rows: Some(30) }
+        EnsureRequest { cwd: Some(self.dir.display().to_string()), profile: Some(self.profile.clone()), cols: Some(100), rows: Some(30), opener: None }
     }
 
     fn pty(&self, id: &str) -> Option<PtySize> {
@@ -949,6 +949,130 @@ async fn tabs_reuse_ids_share_one_spawn_and_report_exit() {
     rig.tabs.dispose_all();
     assert!(rig.tabs.session_tabs("x").is_empty());
     assert!(matches!(rig.tabs.ensure(Some("term_after"), rig.request()).await, Err(TerminalError::Disposed)));
+}
+
+/// A tab a device has just opened is its own: an id another tab holds (running, exited or still starting) gives way to the next free
+/// number, the same opener is answered its own terminal again, and an ensure without one goes by the id as it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newly_opened_tab_never_gets_the_terminal_of_another() {
+    let rig = rig("opener").await;
+    let other = rig.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let opened = |opener: &str| EnsureRequest { opener: Some(opener.to_owned()), ..rig.request() };
+    let first = rig.tabs.ensure(Some("session-terminal:s"), rig.request()).await.unwrap();
+    assert_eq!(first.id, "session-terminal:s");
+
+    // Two devices open their second tab at once, each asking for the number its own list says is next.
+    let from_phone = EnsureRequest { cwd: Some(other.display().to_string()), ..opened("phone-1") };
+    let (pc, phone) =
+        tokio::join!(rig.tabs.ensure(Some("session-terminal:s:2"), opened("pc-1")), rig.tabs.ensure(Some("session-terminal:s:2"), from_phone.clone()));
+    let (pc, phone) = (pc.unwrap(), phone.unwrap());
+    let mut ids = [pc.id.as_str(), phone.id.as_str()];
+    ids.sort_unstable();
+    assert_eq!(ids, ["session-terminal:s:2", "session-terminal:s:3"]);
+    assert!(pc.spawned && phone.spawned);
+    let cwd = |id: &str| rig.tabs.list_tabs().into_iter().find(|tab| tab.id == id).unwrap().cwd.unwrap();
+    assert_eq!(cwd(&pc.id), rig.dir.display().to_string());
+    assert_eq!(cwd(&phone.id), other.display().to_string());
+
+    // An answer that was lost is asked again.
+    let again = rig.tabs.ensure(Some("session-terminal:s:2"), from_phone).await.unwrap();
+    assert_eq!((again.id.as_str(), again.spawned), (phone.id.as_str(), false));
+    // An exited tab is still the tab of whoever opened it.
+    let _ = rig.tabs.write("session-terminal:s", "exit 3\r");
+    rig.wait_text("session-terminal:s", "[process exited with code 3]").await;
+    assert_eq!(rig.tabs.ensure(Some("session-terminal:s"), opened("phone-2")).await.unwrap().id, "session-terminal:s:4");
+    // A page that names no opener asks by id: the running terminal, or a new shell under it.
+    let known = rig.tabs.ensure(Some(&pc.id), rig.request()).await.unwrap();
+    assert_eq!((known.id, known.spawned), (pc.id, false));
+    assert_eq!(rig.tabs.ensure(Some("session-terminal:s"), rig.request()).await.unwrap().id, "session-terminal:s");
+    rig.tabs.dispose_all();
+}
+
+/// What the user started from a tab's shell (a program with a console or window of its own: an editor with unsaved work) outlives the tab's
+/// restart and a new shell under the id of one that exited. The manager's own shutdown still ends it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_started_from_a_tab_outlives_its_restart_and_the_reuse_of_its_id() {
+    const START: &str = "$i = New-Object System.Diagnostics.ProcessStartInfo 'ping', '-n 120 127.0.0.1'; $i.UseShellExecute = $false; \
+                         $i.CreateNoWindow = $true; \"CHILD=$([System.Diagnostics.Process]::Start($i).Id)!\"\r";
+    async fn child(rig: &Rig, id: &str) -> u32 {
+        let _ = rig.tabs.write(id, START);
+        let mut output = rig.tabs.subscribe_output(id).unwrap();
+        tokio::time::timeout(EVENT_DEADLINE, async {
+            loop {
+                let text = rig.tabs.snapshot(id, None).unwrap().text;
+                let pid = text.split("CHILD=").skip(1).find_map(|rest| rest.split_once('!')?.0.parse::<u32>().ok());
+                if let Some(pid) = pid {
+                    return pid;
+                }
+                output.changed().await.expect("the shell runs");
+            }
+        })
+        .await
+        .expect("the shell started the program")
+    }
+    let rig = rig("survivor").await;
+    let id = "term_survivor";
+    // No profile: Windows PowerShell, which every Windows has.
+    let asked = || EnsureRequest { profile: None, ..rig.request() };
+    let programs = || rig.tabs.programs().unwrap_or_default().iter().map(|name| name.to_lowercase()).collect::<Vec<_>>();
+    // What the user is asked about before the core stops: not an idle shell, and not a command of the agent.
+    rig.manager.spawn(request(&handle("survivor-agent"), shell("ping -n 120 127.0.0.1 >nul", "sleep 120"))).await.unwrap();
+    rig.tabs.ensure(Some(id), asked()).await.unwrap();
+    let _ = rig.tabs.write(id, "\"idle $(6 * 6)\"\r");
+    rig.wait_text(id, "idle 36").await;
+    rig.events.wait_for("the prompt after the line", |log| matches!(log.last(), Some(Ev::Activity(_, Some(ActivityState::Finished)))));
+    assert_eq!(programs(), Vec::<String>::new());
+    let restarted_over = child(&rig, id).await;
+    assert_eq!(programs(), ["ping"]);
+
+    rig.tabs.dispose(id);
+    rig.tabs.ensure(Some(id), asked()).await.unwrap();
+    assert_eq!(programs(), ["ping"], "started from a shell that is gone");
+    let exited_under = child(&rig, id).await;
+    assert!(pid_alive(restarted_over), "the restart of the tab ended what its first shell had started");
+
+    let _ = rig.tabs.write(id, "exit\r");
+    rig.wait_text(id, "[process exited with code 0]").await;
+    rig.tabs.ensure(Some(id), asked()).await.unwrap();
+    let _ = rig.tabs.write(id, "\"ready $(6 * 7)\"\r");
+    rig.wait_text(id, "ready 42").await;
+    assert!(pid_alive(exited_under), "a new shell under the id ended what the exited one had started");
+
+    rig.manager.shutdown().await;
+    assert!(!pid_alive(restarted_over) && !pid_alive(exited_under), "the shutdown ends every tree it owns");
+    assert_eq!(programs(), Vec::<String>::new());
+}
+
+/// What a shell runs without a process of its own ends with the core as well: a script it reports to be running, and whatever a shell
+/// that reports nothing was given to do (a WSL shell, here one started with arguments).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_the_shell_runs_itself_counts_as_a_program_of_the_tab() {
+    let rig = rig("shell-script").await;
+    let programs = || rig.tabs.programs().unwrap_or_default().iter().map(|name| name.to_lowercase()).collect::<Vec<_>>();
+    let reached = |state: ActivityState| move |log: &[Ev]| matches!(log.last(), Some(Ev::Activity(_, Some(last))) if *last == state);
+    let id = "term_script";
+    // No profile: Windows PowerShell, which every Windows has.
+    rig.tabs.ensure(Some(id), EnsureRequest { profile: None, ..rig.request() }).await.unwrap();
+    rig.events.wait_for("the first prompt", reached(ActivityState::Idle));
+    assert_eq!(programs(), Vec::<String>::new());
+    let stop = rig.dir.join("stop-script");
+    let _ = rig.tabs.write(id, &format!("while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 50 }}\r", stop.display()));
+    rig.events.wait_for("the script", reached(ActivityState::Running));
+    assert_eq!(programs(), ["powershell"]);
+    std::fs::write(&stop, b"1").unwrap();
+    rig.events.wait_for("the script's end", reached(ActivityState::Finished));
+    assert_eq!(programs(), Vec::<String>::new());
+    rig.tabs.dispose(id);
+    let silent = SpawnProfile { args: vec!["-NoLogo".into()], path: "powershell.exe".into(), ..SpawnProfile::default() };
+    rig.tabs.ensure(Some("term_silent"), EnsureRequest { profile: Some(silent), ..rig.request() }).await.unwrap();
+    assert_eq!(programs(), Vec::<String>::new());
+    let _ = rig.tabs.write("term_silent", "\"given $(6 * 6)\"\r");
+    rig.wait_text("term_silent", "given 36").await;
+    assert_eq!(programs(), ["powershell"]);
+    rig.tabs.dispose_all();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

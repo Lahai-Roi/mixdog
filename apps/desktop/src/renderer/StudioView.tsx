@@ -862,6 +862,7 @@ function StudioPaneSurface({
               editEngine={editEngine}
               editEngines={editEngines}
               editImage={editImage}
+              error={error}
               focused={focused}
               localTransport={localTransport}
               makeVideo={makeVideo}

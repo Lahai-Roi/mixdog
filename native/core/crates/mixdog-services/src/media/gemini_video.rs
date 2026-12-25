@@ -16,6 +16,7 @@ use super::gemini_image::encode_uri_component;
 use super::image_api::truthy;
 use super::jobs::MediaClip;
 use super::lanes::LaneError;
+use super::provider_run::{ProviderRun, StatusChecks};
 use super::references::{References, Target, key_account};
 use super::upstream::{decode_base64_media, upstream_error};
 use super::usage::{interactions_usage, reported_usage};
@@ -82,7 +83,7 @@ fn clip_part(clip: &MediaClip) -> Value {
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the call")]
-async fn via_omni(
+pub async fn generate_omni(
     http: &dyn JsonPost,
     key: &str,
     model: &str,
@@ -177,20 +178,22 @@ async fn via_omni(
     Err(error)
 }
 
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
+/// Whether the model answers in its one request, with no run to ask about later.
+pub fn is_omni(model: &str) -> bool {
+    model.to_lowercase().contains("omni")
+}
+
+/// Starts one Veo clip and answers its operation.
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
-async fn via_veo(
+pub async fn start_veo(
     http: &dyn JsonPost,
-    public: &dyn PublicFetch,
-    pacer: &dyn Pacer,
     key: &str,
     model: &str,
     prompt: &str,
     options: &Value,
     references: &References,
     cancel: &CancellationToken,
-    on_progress: &(dyn Fn(f64) + Send + Sync),
-) -> Result<GeminiVideo, AdapterError> {
+) -> Result<ProviderRun, AdapterError> {
     // Veo takes one start image; a second is refused, never ignored, and before any picture is read.
     if references.len() > 1 {
         return Err(LaneError {
@@ -208,7 +211,6 @@ async fn via_veo(
     }
     let (endpoint, account) = (format!("{BASE_URL}/models/{}:predictLongRunning", encode_uri_component(model)), key_account(key));
     let references = references.prepare(&Target { endpoint: &endpoint, account: &account, model, operation: "video-seed" }).await?;
-    let headers = key_headers(key);
     let mut parameters = Map::new();
     parameters.insert("aspectRatio".into(), json!(aspect_for(options)));
     let mut instance = Map::new();
@@ -226,33 +228,55 @@ async fn via_veo(
         parameters.insert("durationSeconds".into(), json!(duration));
     }
 
-    // The budget starts at submission, not after it: a hung predictLongRunning POST would
-    // otherwise run without any ceiling of its own.
-    let deadline = pacer.now() + TOTAL_TIMEOUT_MS;
-    let bounded = || Duration::from_millis((deadline - pacer.now()).clamp(1, REQUEST_TIMEOUT_MS) as u64);
     let body = json!({ "instances": [Value::Object(instance)], "parameters": Value::Object(parameters.clone()) });
-    let started = http.post(&endpoint, &headers, &body, bounded(), cancel).await.map_err(AdapterError::from_http)?;
+    let timeout = Duration::from_millis(REQUEST_TIMEOUT_MS as u64);
+    let started = http.post(&endpoint, &key_headers(key), &body, timeout, cancel).await.map_err(AdapterError::from_http)?;
     if !is_ok(started.status) {
         return Err(upstream_error("Veo video", started.status, &started.body).into());
     }
     let operation = parse_json_body(&started.body)?;
-    let Some(name) = operation.get("name").filter(|n| truthy(Some(n))).map(value_to_string) else {
+    let Some(id) = operation.get("name").filter(|n| truthy(Some(n))).map(value_to_string) else {
         return Err(media("Veo returned no operation name".to_owned(), "MEDIA_UPSTREAM_FAILED", 502));
     };
+    // Veo reports no usage; it bills per generated second. The response does not echo the length, so the requested one
+    // (default 8s) is the billed one.
+    let seconds = parameters.get("durationSeconds").and_then(Value::as_i64).unwrap_or(VEO_DEFAULT_SECONDS);
+    let resolution = parameters.get("resolution").and_then(Value::as_str).unwrap_or("720p").to_owned();
+    Ok(ProviderRun { id, seconds: Some(seconds as f64), resolution: Some(resolution), paid_in_usd: true })
+}
 
+/// Follows a started operation to its end and downloads what it made.
+#[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
+pub async fn collect_veo(
+    http: &dyn JsonPost,
+    public: &dyn PublicFetch,
+    pacer: &dyn Pacer,
+    key: &str,
+    run: &ProviderRun,
+    cancel: &CancellationToken,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
+) -> Result<GeminiVideo, AdapterError> {
+    let headers = key_headers(key);
+    let deadline = pacer.now() + TOTAL_TIMEOUT_MS;
+    let bounded = || Duration::from_millis((deadline - pacer.now()).clamp(1, REQUEST_TIMEOUT_MS) as u64);
+    let ended = |error: AdapterError| AdapterError { run_ended: true, ..error };
+    let mut checks = StatusChecks::default();
     loop {
         if cancel.is_cancelled() {
             return Err(media("canceled".to_owned(), "MEDIA_CANCELED", 499));
         }
         if pacer.now() > deadline {
-            return Err(media("Veo poll budget exceeded".to_owned(), "MEDIA_TIMEOUT", 504));
+            return Err(checks.over("Veo"));
         }
         pacer.sleep(POLL_INTERVAL_MS).await;
-        let poll = http.get(&format!("{BASE_URL}/{name}"), &headers, bounded(), cancel).await.map_err(AdapterError::from_http)?;
-        if !is_ok(poll.status) {
-            return Err(upstream_error("Veo poll", poll.status, &poll.body).into());
-        }
-        let data = parse_json_body(&poll.body)?;
+        let Some(poll) = checks.reply("Veo poll", http.get(&format!("{BASE_URL}/{}", run.id), &headers, bounded(), cancel).await)? else { continue };
+        let data = match parse_json_body(&poll.body) {
+            Ok(data) => data,
+            Err(error) => {
+                checks.unread(error);
+                continue;
+            }
+        };
         if !truthy(data.get("done")) {
             // The operation exposes no percentage; keep the UI moving with a coarse heartbeat
             // instead of a fake number.
@@ -261,7 +285,7 @@ async fn via_veo(
         }
         if let Some(error) = data.get("error").filter(|e| truthy(Some(e))) {
             let message = error.get("message").filter(|m| truthy(Some(m))).map_or_else(|| "unknown error".to_owned(), value_to_string);
-            return Err(media(format!("Veo generation failed: {message}"), "MEDIA_UPSTREAM_FAILED", 502));
+            return Err(ended(media(format!("Veo generation failed: {message}"), "MEDIA_UPSTREAM_FAILED", 502)));
         }
         let response = data.get("response");
         let sample = [
@@ -274,13 +298,10 @@ async fn via_veo(
         let video = sample.and_then(|s| s.get("video"));
         let uri = [video.and_then(|v| v.get("uri")), video.and_then(|v| v.get("fileUri"))].into_iter().find(|u| truthy(*u)).flatten();
         let Some(uri) = uri else {
-            return Err(media("Veo finished without a video URI".to_owned(), "MEDIA_EMPTY_RESULT", 502));
+            return Err(ended(media("Veo finished without a video URI".to_owned(), "MEDIA_EMPTY_RESULT", 502)));
         };
-        // Veo reports no usage; it bills per generated second. The response does not echo the
-        // length, so the requested one (default 8s) is the billed one. A failed download still
-        // leaves the generated seconds billed.
-        let seconds = parameters.get("durationSeconds").and_then(Value::as_i64).unwrap_or(VEO_DEFAULT_SECONDS);
-        let usage = json!({ "seconds": seconds, "resolution": parameters.get("resolution").cloned().unwrap_or_else(|| json!("720p")) });
+        // A failed download still leaves the generated seconds billed.
+        let usage = json!({ "seconds": run.seconds.map(mixdog_js::json_number), "resolution": run.resolution });
         let limits = Limits { label: "Veo video", ..Limits::default() };
         // The download is part of the generation budget: unbounded, it held the job slot and the upstream connection
         // open after the poll loop finished (`boundedSignal(signal, deadline, TOTAL_TIMEOUT_MS)`).
@@ -302,7 +323,8 @@ async fn via_veo(
 }
 
 /// `generateVideo({ model, prompt, options, references, signal, onProgress })`; `key` is the
-/// Gemini API key.
+/// Gemini API key. A Veo clip is started and followed to its end, for a caller that keeps no record of the run between
+/// the two.
 #[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 #[allow(clippy::result_large_err, reason = "preserve the canonical media AdapterError payload and existing caller/error contract without API boxing")]
 pub async fn generate_video(
@@ -318,10 +340,11 @@ pub async fn generate_video(
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeminiVideo, AdapterError> {
-    if model.to_lowercase().contains("omni") {
-        via_omni(http, key, model, prompt, options, references, clips, cancel).await
+    if is_omni(model) {
+        generate_omni(http, key, model, prompt, options, references, clips, cancel).await
     } else {
-        via_veo(http, public, pacer, key, model, prompt, options, references, cancel, on_progress).await
+        let run = start_veo(http, key, model, prompt, options, references, cancel).await?;
+        collect_veo(http, public, pacer, key, &run, cancel, on_progress).await
     }
 }
 

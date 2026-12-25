@@ -71,7 +71,7 @@ impl ComputerCommands for HostComputerCommands {
             host.arm_focus();
         }
         let _operation = self.lock.begin_computer_operation()?;
-        host.execute(command).await.map(Value::Object)
+        host.execute_fill(command).await.map(Value::Object)
     }
 }
 
@@ -361,6 +361,7 @@ mod tests {
         script: Vec<Value>,
         sent: Mutex<Vec<Value>>,
         armed: AtomicUsize,
+        fills: AtomicUsize,
     }
 
     #[async_trait]
@@ -376,6 +377,11 @@ mod tests {
                     None => Ok(step.get("reply").and_then(Value::as_object).cloned().unwrap_or_default()),
                 },
             }
+        }
+
+        async fn execute_fill(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String> {
+            self.fills.fetch_add(1, Ordering::SeqCst);
+            self.execute(command).await
         }
 
         fn arm_focus(&self) {
@@ -430,12 +436,14 @@ mod tests {
         let thread = ThreadId::from("S1");
         let none = HostComputerCommands::new(Arc::new(Hosts(None)), free_lock());
         assert!(none.execute(&thread, json!({ "action": "find" })).await.unwrap_err().starts_with("computer_backend_unavailable"));
-        let helper = Arc::new(Helper { script: Vec::new(), sent: Mutex::new(Vec::new()), armed: AtomicUsize::new(0) });
+        let helper = Arc::new(Helper { script: Vec::new(), sent: Mutex::new(Vec::new()), armed: AtomicUsize::new(0), fills: AtomicUsize::new(0) });
         let some = HostComputerCommands::new(Arc::new(Hosts(Some(helper.clone()))), free_lock());
         assert!(some.execute(&thread, json!("type")).await.is_err());
         assert!(helper.sent.lock().unwrap().is_empty() && helper.armed.load(Ordering::SeqCst) == 0);
         some.execute(&thread, json!({ "action": "find" })).await.unwrap();
         assert_eq!(helper.armed.load(Ordering::SeqCst), 0, "a read does not arm focus");
+        some.execute(&thread, json!({ "action": "type", "text": "x" })).await.unwrap();
+        assert_eq!(helper.fills.load(Ordering::SeqCst), 2, "the fill's own read and write run as such");
     }
 
     /// Each command runs under the human-only lock (`command-attempt.ts` `beginComputerOperation`): one a
@@ -444,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_a_pending_human_only_approval_refuses_never_reaches_the_helper() {
         let thread = ThreadId::from("S1");
-        let helper = Arc::new(Helper { script: Vec::new(), sent: Mutex::new(Vec::new()), armed: AtomicUsize::new(0) });
+        let helper = Arc::new(Helper { script: Vec::new(), sent: Mutex::new(Vec::new()), armed: AtomicUsize::new(0), fills: AtomicUsize::new(0) });
         let lock = free_lock();
         let desktop = CallContext::internal("desktop");
         let hold = lock.hold("Allow all actions", &desktop);

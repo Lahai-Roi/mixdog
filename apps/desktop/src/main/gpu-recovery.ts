@@ -5,7 +5,8 @@ import { writeJsonAtomicSync } from '../../../../src/runtime/shared/atomic-file.
 
 const GPU_CRASH_WINDOW_MS = 30_000;
 const GPU_CRASH_THRESHOLD = 3;
-const GPU_FALLBACK_SCHEMA_VERSION = 1;
+/** 1 was also left behind by users who chose to keep running with the graphics card; those are read as none. */
+const GPU_FALLBACK_SCHEMA_VERSION = 2;
 const GPU_FALLBACK_MARKER_FILE = 'gpu-rendering-fallback.json';
 const GPU_CRASH_REASONS = new Set(['abnormal-exit', 'crashed', 'launch-failed']);
 
@@ -33,7 +34,7 @@ function markerPath(userDataPath: string): string {
   return join(userDataPath, GPU_FALLBACK_MARKER_FILE);
 }
 
-function clearMarker(userDataPath: string): void {
+export function clearGpuFallbackMarker(userDataPath: string): void {
   try {
     rmSync(markerPath(userDataPath), { force: true });
   } catch {
@@ -79,12 +80,12 @@ export function readActiveGpuFallbackMarker(
       parsed.appVersion !== environment.appVersion ||
       parsed.electronVersion !== environment.electronVersion
     ) {
-      clearMarker(userDataPath);
+      clearGpuFallbackMarker(userDataPath);
       return null;
     }
     return parsed as GpuFallbackMarker;
   } catch {
-    if (existsSync(path)) clearMarker(userDataPath);
+    if (existsSync(path)) clearGpuFallbackMarker(userDataPath);
     return null;
   }
 }

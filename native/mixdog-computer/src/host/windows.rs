@@ -398,12 +398,8 @@ impl Host {
         self.authorize(req, info.handle)?;
         let previous = self.desktop.foreground();
         self.remember_focus_origin(previous, info.handle);
-        // Focus moves the desktop first in a session as foreground input does
-        // (input-run-prepare.ts:115-118 reads the baseline for focus_window).
-        let restore_point = self.record_restore_point(info.handle, previous);
-        let mut outcome = self.focus_body(&info, previous);
-        self.report_restore_point(restore_point, &mut outcome);
-        outcome
+        self.note_first_target(info.handle);
+        self.focus_body(&info, previous)
     }
 
     /// Do-Focus (input-window.ps1:1-26) once the target is authorized.

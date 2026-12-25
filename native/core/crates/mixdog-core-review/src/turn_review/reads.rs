@@ -448,7 +448,7 @@ impl Inner {
     /// One turn's frozen changes by exact checkpoint id (TurnChangesReply). An unknown checkpoint
     /// is `missing`; it never resolves to the latest turn.
     pub(super) async fn turn_changes(self: &Arc<Self>, session_id: &str, read: &ChangesRead) -> Result<Reply, ReviewError> {
-        self.reconcile_startup_recovery().await;
+        self.reconcile_recovery().await;
         let owner = clean(session_id).to_owned();
         let checkpoint_id = self.required_checkpoint_id(&read.checkpoint_id)?;
         let (mut record, pending) = self.settled_change_record(&owner, &checkpoint_id).await;

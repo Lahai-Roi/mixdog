@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mixdog_ai::oauth::CredentialFile;
 use mixdog_ai::oauth::CredentialIo;
+use mixdog_ai::oauth::Probe;
 use mixdog_ai::registry::providers::ProviderRegistry;
 use mixdog_ai::service::oauth_usage::GrokClient;
 use mixdog_ai::service::oauth_usage::OAuthUsage;
@@ -356,6 +358,162 @@ async fn a_sign_in_starts_for_the_selected_account_a_new_one_or_a_connected_one_
     assert_eq!(started[..2], ["default", "device:default"]);
     assert!(!started[2].is_empty() && started[2] != "default", "a new account gets its own id: {started:?}");
     assert_eq!(started.len(), 3);
+}
+
+/// Who is signed in, as each account's file says.
+struct Files {
+    accounts: mixdog_ai::accounts::AccountStore,
+    login: FakeOAuth,
+    /// What the provider's own file holds from the moment it is looked at: until then a directory stands in its place, as a
+    /// file that cannot be read.
+    unread: Arc<Mutex<Option<Value>>>,
+    /// The sign-in another process stores in the provider's own file as soon as that was looked at.
+    meanwhile: Arc<Mutex<Option<Value>>>,
+}
+
+#[async_trait]
+impl OAuthProvider for Files {
+    fn id(&self) -> &'static str {
+        self.login.id
+    }
+    #[allow(clippy::disallowed_methods, reason = "test: takes the directory away that stands where the credential file is read")]
+    async fn describe(&self, account: &str) -> Value {
+        let file = self.accounts.credential_file(self.login.id, account).unwrap();
+        let hook = |hook: &Mutex<Option<Value>>| if account == "default" { hook.lock().unwrap().take() } else { None };
+        if let Some(back) = hook(&self.unread) {
+            std::fs::remove_dir(file.path()).unwrap();
+            file.save(&back).await.unwrap();
+        }
+        let described = match file.load_document().await {
+            Probe::Present(doc) => json!({ "authenticated": true, "identityId": doc["account_id"] }),
+            _ => json!({ "authenticated": false }),
+        };
+        if let Some(next) = hook(&self.meanwhile) {
+            file.save(&next).await.unwrap();
+        }
+        described
+    }
+    async fn forget(&self, account: &str) -> Result<Value, String> {
+        self.login.forget(account).await
+    }
+    fn login_flow(&self, account: &str) -> Option<Arc<dyn LoginFlow>> {
+        self.login.login_flow(account)
+    }
+    fn login_flow_without_browser(&self, account: &str) -> Option<Arc<dyn LoginFlow>> {
+        self.login.login_flow_without_browser(account)
+    }
+}
+
+/// "Add account" signed in as the account the provider's own file holds already: what settles it, that file and the one the
+/// new sign-in was stored in.
+struct AddedAgain {
+    rig: Rig,
+    settle: super::flows::Settle,
+    own: CredentialFile,
+    fresh: CredentialFile,
+    /// [`Files::unread`].
+    unread: Arc<Mutex<Option<Value>>>,
+    /// [`Files::meanwhile`].
+    meanwhile: Arc<Mutex<Option<Value>>>,
+}
+
+async fn first_account_added_again(rostered: bool) -> AddedAgain {
+    const ID: &str = "openai-oauth";
+    let mut rig = rig(true, Ok(None)).await;
+    let accounts = rig.world.accounts.clone();
+    let login = FakeOAuth { id: ID, has_flow: true, started: rig.started.clone(), signed_in: rig.signed_in.clone() };
+    let (unread, meanwhile) = (Arc::<Mutex<Option<Value>>>::default(), Arc::<Mutex<Option<Value>>>::default());
+    let files = Files { accounts: accounts.clone(), login, unread: unread.clone(), meanwhile: meanwhile.clone() };
+    Arc::get_mut(&mut rig.admin).unwrap().providers = vec![Arc::new(files)];
+    let own = accounts.credential_file(ID, "default").unwrap();
+    own.save(&json!({ "access_token": "old", "refresh_token": "r-old", "account_id": "acct-a" })).await.unwrap();
+    if rostered {
+        accounts.register(ID, "default", "Work", false).await.unwrap();
+    }
+    let started = rig.admin.begin_oauth_provider_login(ID, &json!({ "addAccount": true }), false).await;
+    let (_session, settle) = started.map_err(|failure| failure.message().to_owned()).unwrap();
+    let minted = rig.started.lock().unwrap().last().cloned().unwrap();
+    let fresh = accounts.credential_file(ID, &minted).unwrap();
+    fresh.save(&json!({ "access_token": "new", "refresh_token": "r-new", "account_id": "acct-a" })).await.unwrap();
+    AddedAgain { rig, settle, own, fresh, unread, meanwhile }
+}
+
+async fn signed_in_with(file: &CredentialFile) -> Option<Value> {
+    match file.load_document().await {
+        Probe::Present(doc) => Some(json!([doc["access_token"], doc["refresh_token"]])),
+        _ => None,
+    }
+}
+
+/// "Add account" with the account that is signed in as the first one renews that sign-in: it stays one account, with the
+/// newest tokens, whether the roster holds it already or it is the provider's own sign-in alone. Before, it was listed twice.
+#[tokio::test]
+async fn adding_the_first_account_again_renews_it_and_lists_it_once() {
+    for rostered in [false, true] {
+        let AddedAgain { rig, settle, own, fresh, .. } = first_account_added_again(rostered).await;
+        assert_eq!(settle(false).await, Ok(true));
+
+        let pool = rig.world.accounts.pool("openai-oauth").await.unwrap();
+        assert_eq!(pool.accounts.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["default"], "rostered: {rostered}");
+        assert_eq!(pool.accounts[0].label.as_deref(), Some(if rostered { "Work" } else { "Account 1" }));
+        assert_eq!(signed_in_with(&own).await, Some(json!(["new", "r-new"])), "the first account stays signed in");
+        assert_eq!(fresh.load_document().await, Probe::Absent, "no second copy of the sign-in stays behind");
+    }
+}
+
+/// Another process stores a sign-in in the first account's file after "Add account" found the same account there and before
+/// it is renewed. Another account's stays, and the new sign-in is an account of its own; newer tokens of the same account
+/// are replaced as the ones before them.
+#[tokio::test]
+async fn adding_an_account_again_replaces_only_the_sign_in_it_was_compared_with() {
+    let (switched, renewed) = (json!(["a-2", "r-2"]), json!(["new", "r-new"]));
+    for (account, stored) in [("acct-b", [Some(switched), Some(renewed.clone())]), ("acct-a", [Some(renewed), None])] {
+        let AddedAgain { rig, settle, own, fresh, meanwhile, .. } = first_account_added_again(true).await;
+        *meanwhile.lock().unwrap() = Some(json!({ "access_token": "a-2", "refresh_token": "r-2", "account_id": account }));
+        assert_eq!(settle(false).await, Ok(true), "{account}");
+
+        assert_eq!([signed_in_with(&own).await, signed_in_with(&fresh).await], stored, "{account}: the first account's file and the new one");
+        let pool = rig.world.accounts.pool("openai-oauth").await.unwrap();
+        assert_eq!(pool.accounts.len(), stored.iter().flatten().count(), "{account}: an account is listed for each");
+    }
+}
+
+/// The first account's file cannot be read for a moment when "Add account" looks at it, and reads again when its account is
+/// named: the sign-in goes through. Another account's sign-in stored right after that name was given is not taken for it.
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "test: puts a directory where the credential file is read")]
+async fn adding_an_account_again_goes_through_when_the_file_could_not_be_read_for_a_moment() {
+    let renewed = json!(["new", "r-new"]);
+    for (next, stored) in [
+        (None, [Some(renewed.clone()), None]),
+        (Some(json!({ "access_token": "a-2", "refresh_token": "r-2", "account_id": "acct-b" })), [Some(json!(["a-2", "r-2"])), Some(renewed)]),
+    ] {
+        let AddedAgain { rig, settle, own, fresh, unread, meanwhile } = first_account_added_again(true).await;
+        own.remove().await.unwrap();
+        std::fs::create_dir(own.path()).unwrap();
+        *unread.lock().unwrap() = Some(json!({ "access_token": "old", "refresh_token": "r-old", "account_id": "acct-a" }));
+        *meanwhile.lock().unwrap() = next;
+        assert_eq!(settle(false).await, Ok(true));
+
+        assert_eq!([signed_in_with(&own).await, signed_in_with(&fresh).await], stored, "the first account's file and the new one");
+        let pool = rig.world.accounts.pool("openai-oauth").await.unwrap();
+        assert_eq!(pool.accounts.len(), stored.iter().flatten().count(), "an account is listed for each");
+    }
+}
+
+/// Another process's refresh is writing the first account's file when "Add account" renews that account: the file is not replaced
+/// under it, and the new sign-in is not lost.
+#[tokio::test]
+async fn adding_an_account_again_does_not_go_past_the_lock_of_its_credential_file() {
+    use mixdog_ai::oauth::lease::{LockProcess, REFRESH_LEASE};
+
+    let AddedAgain { rig: _rig, settle, own, fresh, .. } = first_account_added_again(true).await;
+    let writer = LockProcess::new(mixdog_statefile::LockOwner::another_in_process());
+    let lock = mixdog_statefile::lock_path(own.path());
+    let settled = own.lease(&lock, &writer, &mixdog_ai::oauth::SystemPace, REFRESH_LEASE, settle(false)).await.expect("the other process's lock");
+    assert!(settled.is_err(), "the file is another writer's");
+    assert_eq!(signed_in_with(&own).await, Some(json!(["old", "r-old"])));
+    assert_eq!(signed_in_with(&fresh).await, Some(json!(["new", "r-new"])));
 }
 
 #[tokio::test]

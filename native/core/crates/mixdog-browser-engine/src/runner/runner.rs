@@ -90,6 +90,7 @@ use crate::reply::downloads_text::attach_download;
 use crate::reply::downloads_text::did_not_complete;
 use crate::reply::downloads_text::ended_as;
 use crate::reply::downloads_text::list_text;
+use crate::reply::downloads_text::none_started;
 use crate::reply::downloads_text::none_to_attach;
 use crate::reply::downloads_text::not_complete_to_attach;
 use crate::reply::reply::PageReplyState;
@@ -409,8 +410,10 @@ impl Inner {
         for page_id in ended.closing {
             let params = HostBrowserPagesCloseParams { page_id: page_id.clone(), reason: BrowserPageCloseReason::TurnEnd };
             match self.host.pages_close(params, &CancellationToken::new()).await {
-                Ok(answer) => {
-                    closed += usize::from(answer.closed);
+                // A page the host kept is the person's now, and still there; one that was gone already has said so in its last facts.
+                Ok(answer) if !answer.closed => {}
+                Ok(_) => {
+                    closed += 1;
                     self.drop_page(&page_id);
                 }
                 // A page destroyed while the close ran is closed: nothing is left to try again.
@@ -775,7 +778,9 @@ impl Inner {
         Ok(self.host.downloads(params, cancel.token()).await?.items)
     }
 
-    /// Polls until the selected download (the newest when none is named, which is then recorded in `selected`) completes.
+    /// Polls until the selected download completes. With none named it is the one the agent's last action started, as the host
+    /// marks it: a file of an earlier action, of another page or of the person is never handed over as this one's. The download
+    /// that completed is recorded in `selected`.
     async fn wait_for_download(&self, command: &Value, session: &str, cancel: &CancelView, selected: &mut Option<String>) -> Result<(), RunError> {
         const DEFAULT_WAIT_MS: i64 = 10_000;
         const MIN_WAIT_MS: i64 = 500;
@@ -791,16 +796,17 @@ impl Inner {
             throw_if_cancelled(cancel)?;
             let items = self.recorded_downloads(session, cancel).await?;
             if selected.is_none() {
-                *selected = items.first().map(|item| item.id.clone());
+                *selected = items.iter().find(|item| item.from_last_action == Some(true)).map(|item| item.id.clone());
             }
-            if let Some(item) = items.iter().find(|item| Some(&item.id) == selected.as_ref()).filter(|item| item.state != "in_progress") {
-                if item.state != "completed" {
-                    return Err(RunError::Failed(ended_as(&item.id, &item.state)));
-                }
-                return Ok(());
+            let awaited = items.iter().find(|item| Some(&item.id) == selected.as_ref());
+            if let Some(item) = awaited.filter(|item| item.state != "in_progress") {
+                return if item.state == "completed" { Ok(()) } else { Err(RunError::Failed(ended_as(&item.id, &item.state))) };
             }
             if started.elapsed() >= Duration::from_millis(timeout_ms as u64) {
-                return Err(RunError::Failed(did_not_complete(selected.as_deref(), timeout_ms as u64)));
+                return Err(RunError::Failed(match items.first() {
+                    Some(newest) if selected.is_none() => none_started(newest, timeout_ms as u64),
+                    _ => did_not_complete(selected.as_deref(), timeout_ms as u64),
+                }));
             }
             pause(POLL, cancel).await?;
         }
@@ -822,6 +828,32 @@ impl Inner {
         throw_if_cancelled(cancel)?;
         Ok(attached)
     }
+}
+
+/// Whether a page can answer the command with a download; a sequence is asked for each of its steps.
+fn starts_downloads(action: Action, command: &Value) -> bool {
+    if action == Action::Sequence {
+        return step_names(command).iter().filter_map(|name| Action::parse(name)).any(|step| starts_downloads(step, &Value::Null));
+    }
+    matches!(
+        action,
+        Action::Navigate
+            | Action::Back
+            | Action::Click
+            | Action::Drag
+            | Action::Press
+            | Action::Fill
+            | Action::Type
+            | Action::Select
+            | Action::Upload
+            | Action::HandleDialog
+            | Action::Evaluate
+    )
+}
+
+/// The actions of a sequence's steps, as the command names them.
+fn step_names(command: &Value) -> Vec<String> {
+    command.get("steps").and_then(Value::as_array).into_iter().flatten().map(|step| text_of(step.get("action"))).collect()
 }
 
 /// What the agent may tell the user about an `open`: shown, or pending because the conversation is not on screen.
@@ -972,7 +1004,7 @@ impl BrowserEngine {
 
     /// What the host pushes goes through this: it is `inner` (the lane's sink), and the engine keeps the facts that pass.
     pub fn sink(&self, inner: Arc<dyn EngineSink>) -> Arc<dyn EngineSink> {
-        Arc::new(FactsSink { inner, store: self.inner.store.clone() })
+        Arc::new(FactsSink { inner, engine: Arc::downgrade(&self.inner), store: self.inner.store.clone() })
     }
 
     /// One Browser Use command of `thread`. `input` is the tool's arguments without `action`, with the runtime-set fields the

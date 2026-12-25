@@ -15,10 +15,12 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -45,10 +47,13 @@ use super::ports::ShadowDiffEntry;
 use super::ports::WorktreeBase;
 use super::recovery_fs;
 use super::recovery_fs::GuardedOpError;
+use super::recovery_fs::IntentPathOnDisk;
 use super::recovery_fs::StableReadResult;
 use super::review_diff::Obj;
+use super::service::Done;
 use super::service::Inner;
 use super::service::Tracker;
+use super::service::wait_done;
 use super::shadow::readonly_git_options;
 use super::undo_to_point::fs_ops;
 
@@ -334,6 +339,17 @@ pub struct RecoveryIntentPath {
     pub completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<TurnUndoPathStatus>,
+    /// The direction of the earlier run this row is kept from; `None` for a row of the journal's own run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+impl RecoveryIntentPath {
+    /// The sibling that holds the version this row's effect takes from its place while the effect is not finished: Unix
+    /// exchanges a replaced file with the staged one. A new file takes none.
+    fn aside_name(&self) -> Option<&str> {
+        if cfg!(unix) && self.expected_before.is_some() && self.expected_after.is_some() { self.stage_name.as_deref() } else { self.disp_name.as_deref() }
+    }
 }
 
 /// Durable intent journal written before the first filesystem effect and updated per path.
@@ -1654,9 +1670,12 @@ impl Inner {
             std::fs::create_dir_all(&dir).map_err(|e| format!("create recovery-intents dir: {e}"))?;
             fs_ops::write_durable_atomic(&target, &bytes).map_err(|e| format!("write recovery intent: {e}"))?;
             let _ = fs_ops::sync_dir(&dir);
-            Ok(())
+            Ok::<(), String>(())
         })
-        .await?
+        .await??;
+        self.forget_unread_journal(&intent.session_id, &intent.checkpoint_id);
+        self.unsettled_runs().insert((intent.session_id.clone(), intent.checkpoint_id.clone()), intent.clone());
+        Ok(())
     }
 
     async fn remove_intent_durable(&self, session_id: &str, checkpoint_id: &str) {
@@ -1668,6 +1687,8 @@ impl Inner {
                 let _ = fs_ops::sync_dir(&dir);
             })
             .await;
+        self.forget_unread_journal(session_id, checkpoint_id);
+        self.unsettled_runs().remove(&(session_id.to_owned(), checkpoint_id.to_owned()));
     }
 
     /// Updates `rel_path`'s row of the intent journal, when there is one, and writes it again.
@@ -2010,7 +2031,7 @@ impl Inner {
         reverse: bool,
     ) -> Result<(TurnUndoResult, Option<Obj>), ReviewError> {
         // Always reconcile any interrupted intent for this checkpoint first!
-        self.reconcile_recovery_intent(owner, checkpoint_id).await;
+        let unsettled = self.reconcile_recovery_intent(owner, checkpoint_id, None).await?;
 
         let fresh_record = self.store.load_turn_change_record(owner, checkpoint_id).await.unwrap_or_else(|| record.clone());
         let Some(rec) = record_turn_recovery(&fresh_record) else {
@@ -2064,6 +2085,17 @@ impl Inner {
         let abs_paths: Vec<String> = selected.iter().map(|p| nodepath::resolve_host(&[&rec.root, &p.rel_path])).collect();
         let _path_guards = self.acquire_abs_path_locks(&abs_paths).await;
 
+        let held = self.held_by_unsettled_runs(&abs_paths).await;
+        let mut held_outcomes = Vec::new();
+        let mut free = Vec::with_capacity(selected.len());
+        for (entry, held) in selected.into_iter().zip(held) {
+            match held {
+                Some(detail) => held_outcomes.push(held_outcome(&entry, detail)),
+                None => free.push(entry),
+            }
+        }
+        let selected = free;
+
         // Phase 1: Plan per-path operations, verify live state, and write reapply blobs BEFORE intent.
         let (planned, pins) = self.plan_recovery_ops(&rec, &root_id, selected, target_from, reverse).await;
 
@@ -2075,9 +2107,10 @@ impl Inner {
 
         // Phase 2: Build and durably write intent journal (including pre-allocated private stage/
         // displacement sibling names) BEFORE the first filesystem effect.
-        let (intent_paths, stage_names) = intent_paths_for(&planned);
+        let (mut intent_paths, stage_names) = intent_paths_for(&planned);
 
         let intent = if !intent_paths.is_empty() {
+            intent_paths.extend(unsettled.iter().cloned());
             let intent = RecoveryIntentRecord {
                 session_id: owner.to_owned(),
                 checkpoint_id: checkpoint_id.to_owned(),
@@ -2106,7 +2139,7 @@ impl Inner {
             #[cfg(test)]
             before_place_hook: self.recovery_hooks.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.before_place.clone()),
         };
-        let mut progress = MutationProgress { intent, outcomes: Vec::with_capacity(planned.len()), record_updates: Vec::new(), touched_abs_paths: Vec::new() };
+        let mut progress = MutationProgress { intent, outcomes: held_outcomes, record_updates: Vec::new(), touched_abs_paths: Vec::new() };
         for op in planned {
             self.apply_planned_op(&run, op, &mut progress).await?;
         }
@@ -2130,8 +2163,8 @@ impl Inner {
         }
 
         // Phase 5: Clean up intent journal, release pins, enforce session blob cap, and notify review watchers.
-        if intent.is_some() {
-            self.remove_intent_durable(owner, checkpoint_id).await;
+        if let Some(intent) = intent {
+            self.keep_unsettled_intent(RecoveryIntentRecord { paths: unsettled, ..intent }).await;
         }
         drop(pins);
         if reverse && !touched_abs_paths.is_empty() {
@@ -2408,20 +2441,41 @@ impl Inner {
     /// Reconcile a leftover durable intent journal for `(session_id, checkpoint_id)` after an
     /// interrupted undo or reapply. Never rolls back by overwriting an unexplained live file;
     /// records already-completed rows into the turn change record so a second undo never redoes them.
-    pub(super) async fn reconcile_recovery_intent(&self, session_id: &str, checkpoint_id: &str) {
-        let intent_path = recovery_intent_path(self.store.root(), session_id, checkpoint_id);
-        let Ok(Some(bytes)) = self.disk.read(&intent_path).await else {
-            return;
+    /// Returns the rows that are not settled, which the journal keeps. `own_turn` is the turn that asks before its
+    /// baseline. Errors when a journal is there and cannot be read: writing another one would lose what it names.
+    async fn reconcile_recovery_intent(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        own_turn: Option<&Arc<Tracker>>,
+    ) -> Result<Vec<RecoveryIntentPath>, ReviewError> {
+        let known = self.unsettled_runs().get(&(session_id.to_owned(), checkpoint_id.to_owned())).cloned();
+        let intent = match known {
+            Some(intent) => intent,
+            None => {
+                let read = self.disk.read(&recovery_intent_path(self.store.root(), session_id, checkpoint_id)).await;
+                let Some(bytes) = read.map_err(|e| ReviewError::new(format!("the journal of an interrupted undo or reapply cannot be read: {e}")))? else {
+                    return Ok(Vec::new());
+                };
+                let Ok(intent) = serde_json::from_slice::<RecoveryIntentRecord>(&bytes) else {
+                    self.remove_intent_durable(session_id, checkpoint_id).await;
+                    return Ok(Vec::new());
+                };
+                intent
+            }
         };
-        let Ok(intent) = serde_json::from_slice::<RecoveryIntentRecord>(&bytes) else {
-            self.remove_intent_durable(session_id, checkpoint_id).await;
-            return;
-        };
-        self.reconcile_parsed_intent(intent).await;
+        Ok(self.reconcile_parsed_intent(intent, own_turn).await)
     }
 
-    async fn reconcile_parsed_intent(&self, intent: RecoveryIntentRecord) {
-        let target_state = if intent.direction == "undo" { "reverted" } else { "applied" };
+    async fn reconcile_parsed_intent(&self, mut intent: RecoveryIntentRecord, own_turn: Option<&Arc<Tracker>>) -> Vec<RecoveryIntentPath> {
+        for ip in &mut intent.paths {
+            ip.direction.get_or_insert_with(|| intent.direction.clone());
+        }
+        self.unsettled_runs().insert((intent.session_id.clone(), intent.checkpoint_id.clone()), intent.clone());
+        let abs_paths: Vec<String> = intent.paths.iter().map(|ip| nodepath::resolve_host(&[&intent.root_identity.canonical_path, &ip.rel_path])).collect();
+        let _path_guards = self.acquire_abs_path_locks(&abs_paths).await;
+        // A file put back during a turn would count as changed by that turn.
+        let turn_runs = self.turn_shares_files_with(&intent.root_identity.canonical_path, own_turn);
         let (max_file_bytes, _, _, _) = self.recovery_budgets();
         let root_id = intent.root_identity.clone();
         let paths_to_check = intent.paths.clone();
@@ -2430,21 +2484,25 @@ impl Inner {
         // and place, clean up verified stage/disp temp siblings, and credit an incomplete path as
         // completed ONLY when proven by `stage_file_id` + expected content (never crediting a
         // user's recreated file with identical bytes).
-        let updates: Vec<RecoveryStateUpdate> = match self
+        let (updates, unsettled): (Vec<RecoveryStateUpdate>, Vec<RecoveryIntentPath>) = match self
             .run_recovery_write(move || {
                 let mut out = Vec::new();
-                let root_ok = recovery_fs::verify_root(&root_id).is_ok();
+                let mut unsettled = Vec::new();
+                let may_retry = !turn_runs && recovery_fs::verify_root(&root_id).is_ok();
                 for ip in paths_to_check {
+                    let target_state = if ip.direction.as_deref() == Some("undo") { "reverted" } else { "applied" };
                     if ip.completed {
                         out.push((ip.rel_path, target_state.to_owned(), ip.reapply_blob, None, ip.reapply_absent));
                         continue;
                     }
-                    if !root_ok {
+                    // Later: the folder may be back then (an unplugged drive, one moved for now), or the turn over.
+                    if !may_retry {
+                        unsettled.push(ip);
                         continue;
                     }
                     let exp_before = ip.expected_before.as_ref().map(|b| (b.sha256.as_str(), b.size, b.mode));
                     let exp_after = ip.expected_after.as_ref().map(|a| (a.sha256.as_str(), a.size));
-                    let completed_on_disk = recovery_fs::reconcile_intent_path_on_disk(
+                    let found = recovery_fs::reconcile_intent_path_on_disk(
                         &root_id,
                         &ip.rel_path,
                         exp_before,
@@ -2452,19 +2510,20 @@ impl Inner {
                         ip.stage_name.as_deref(),
                         ip.disp_name.as_deref(),
                         ip.stage_file_id,
-                        ip.reapply_blob.is_some(),
                         max_file_bytes,
                     );
-                    if completed_on_disk {
-                        out.push((ip.rel_path, target_state.to_owned(), ip.reapply_blob, None, ip.reapply_absent));
+                    match found {
+                        IntentPathOnDisk::Landed => out.push((ip.rel_path, target_state.to_owned(), ip.reapply_blob, None, ip.reapply_absent)),
+                        IntentPathOnDisk::NotLanded => {}
+                        IntentPathOnDisk::Unsettled => unsettled.push(ip),
                     }
                 }
-                out
+                (out, unsettled)
             })
             .await
         {
-            Ok(u) => u,
-            Err(_) => return,
+            Ok(found) => found,
+            Err(_) => return intent.paths,
         };
 
         if !updates.is_empty() {
@@ -2479,55 +2538,157 @@ impl Inner {
             {
                 // Keep the intent journal on disk when the checkpoint update fails so a later
                 // reconciliation retries it instead of losing durable completion state.
-                return;
+                return intent.paths;
             }
         }
-        self.remove_intent_durable(&intent.session_id, &intent.checkpoint_id).await;
+        if unsettled.is_empty() || unsettled.len() < intent.paths.len() {
+            self.keep_unsettled_intent(RecoveryIntentRecord { paths: unsettled.clone(), ..intent }).await;
+        }
+        unsettled
+    }
+
+    /// Leaves the journal with `intent`'s rows, none of them settled; a journal without any goes.
+    async fn keep_unsettled_intent(&self, intent: RecoveryIntentRecord) {
+        if intent.paths.is_empty() {
+            self.remove_intent_durable(&intent.session_id, &intent.checkpoint_id).await;
+        } else {
+            // Not written, the journal stands as it was: its settled rows are recorded again.
+            let _ = self.write_intent_durable(&intent).await;
+        }
+    }
+
+    pub(super) fn unsettled_runs(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), RecoveryIntentRecord>> {
+        self.unsettled_runs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unread_journals(&self) -> std::sync::MutexGuard<'_, Option<Vec<PathBuf>>> {
+        self.unread_journals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forget_unread_journal(&self, session_id: &str, checkpoint_id: &str) {
+        let path = recovery_intent_path(self.store.root(), session_id, checkpoint_id);
+        if let Some(unread) = self.unread_journals().as_mut() {
+            unread.retain(|p| *p != path);
+        }
+    }
+
+    /// Reads the journals not read yet into [`Self::unsettled_runs`]. `false` while one is left that cannot be read: whoever
+    /// asks next tries it again.
+    async fn read_journals(&self) -> bool {
+        if self.unread_journals().is_none() {
+            let dir = recovery_intents_dir(self.store.root());
+            let Ok(Ok(mut listed)) = self.run_recovery_read(move || list_journals(&dir)).await else { return false };
+            let mut unread = self.unread_journals();
+            let written: HashSet<PathBuf> = self.unsettled_runs().keys().map(|(s, c)| recovery_intent_path(self.store.root(), s, c)).collect();
+            listed.retain(|path| !written.contains(path));
+            unread.get_or_insert(listed);
+        }
+        let unread = self.unread_journals().clone().unwrap_or_default();
+        if unread.is_empty() {
+            return true;
+        }
+        let read = self.run_recovery_read(move || unread.into_iter().map(|path| (read_journal(&path), path)).collect::<Vec<_>>()).await;
+        let mut unread = self.unread_journals();
+        let unread = unread.get_or_insert_default();
+        for (journal, path) in read.unwrap_or_default() {
+            // Not named there any more, its run wrote or removed it meanwhile.
+            if let Ok(run) = journal
+                && let Some(at) = unread.iter().position(|p| *p == path)
+            {
+                unread.swap_remove(at);
+                if let Some(run) = run {
+                    self.unsettled_runs().entry((run.session_id.clone(), run.checkpoint_id.clone())).or_insert(run);
+                }
+            }
+        }
+        unread.is_empty()
+    }
+
+    /// The one rule for a file an interrupted undo or reapply may have moved aside: until its journal row is settled,
+    /// nothing else touches its place. Whoever is about to touch `abs_paths` asks here, under the path locks; `Some` is the
+    /// reason to leave that one, naming the version moved aside. A journal nobody can read may name any file.
+    pub(super) async fn held_by_unsettled_runs(&self, abs_paths: &[String]) -> Vec<Option<String>> {
+        let unknown = || {
+            let dir = recovery_intents_dir(self.store.root());
+            let detail = format!(
+                "the journal of an interrupted undo or reapply cannot be read, and it may name this file; try again once no other program holds the files in {}",
+                dir.display()
+            );
+            vec![Some(detail); abs_paths.len()]
+        };
+        if !self.read_journals().await {
+            return unknown();
+        }
+        let rows: Vec<Vec<(UndoRootIdentity, RecoveryIntentPath)>> = {
+            let runs = self.unsettled_runs();
+            let mut by_place: HashMap<String, Vec<(UndoRootIdentity, RecoveryIntentPath)>> = HashMap::new();
+            for run in runs.values() {
+                for row in &run.paths {
+                    let place = super::patch::exact_path_key(&nodepath::resolve_host(&[&run.root_identity.canonical_path, &row.rel_path]));
+                    by_place.entry(place).or_default().push((run.root_identity.clone(), row.clone()));
+                }
+            }
+            if by_place.is_empty() {
+                return vec![None; abs_paths.len()];
+            }
+            let rows_at = |path: &String| by_place.get(&super::patch::exact_path_key(&self.worktrees.canonical_path(path))).cloned();
+            abs_paths.iter().map(|path| rows_at(path).unwrap_or_default()).collect()
+        };
+        let details = move || {
+            let held = |rows: &Vec<(UndoRootIdentity, RecoveryIntentPath)>| {
+                let (_, row) = rows.iter().find(|(root, row)| !went_with_its_folder(root, row))?;
+                Some(held_detail(row))
+            };
+            rows.iter().map(held).collect::<Vec<_>>()
+        };
+        self.run_recovery_read(details).await.unwrap_or_else(|_| unknown())
+    }
+
+    /// Tries the unsettled runs in the folders `wanted` names again, once their folder is there; `own_turn` is the turn that
+    /// asks before its baseline. Takes the lock of each run's session: a caller holds none, nor a path lock.
+    pub(super) async fn retry_unsettled_runs(&self, wanted: impl Fn(&str) -> bool, own_turn: Option<&Arc<Tracker>>) {
+        self.read_journals().await;
+        let runs: Vec<((String, String), UndoRootIdentity)> = self.unsettled_runs().iter().map(|(key, run)| (key.clone(), run.root_identity.clone())).collect();
+        for ((session, checkpoint), root) in runs {
+            if !wanted(&root.canonical_path) || !matches!(self.run_recovery_read(move || recovery_fs::verify_root(&root)).await, Ok(Ok(()))) {
+                continue;
+            }
+            let _session = self.mutations.acquire(&session).await;
+            let _ = self.reconcile_recovery_intent(&session, &checkpoint, own_turn).await;
+        }
+    }
+
+    /// [`Self::reconcile_startup_recovery`], then the runs it could not settle. Those of every session: each holds its files
+    /// from all of them, and its own may be gone.
+    pub(super) async fn reconcile_recovery(self: &Arc<Self>) {
+        self.reconcile_startup_recovery().await;
+        self.retry_unsettled_runs(|_| true, None).await;
     }
 
     /// Reconcile any leftover intent journals and orphan recovery blobs once at start-up /
     /// first storage lifecycle event (never by polling).
     pub(super) async fn reconcile_startup_recovery(self: &Arc<Self>) {
-        let done = self.recovery_startup_reconciled.get_or_init(|| {
-            let (tx, done) = tokio::sync::watch::channel(false);
-            let inner = self.clone();
-            // A cancelled first caller must not leave lane writes running outside the barrier.
-            mixdog_rt::spawn("turn_review.startup_recovery", mixdog_rt::TaskClass::Work, async move {
-                inner.run_startup_recovery().await;
-                let _ = tx.send(true);
-            });
-            done
-        });
-        super::service::wait_done(done.clone()).await;
+        let inner = self.clone();
+        once_detached(&self.recovery_startup_reconciled, "turn_review.startup_recovery", async move {
+            inner.reconcile_startup_journals().await;
+            inner.gc_unreferenced_recovery_blobs().await;
+        })
+        .await;
     }
 
-    async fn run_startup_recovery(&self) {
-        let intents_dir = recovery_intents_dir(self.store.root());
-        let intents: Vec<RecoveryIntentRecord> = self
-            .run_recovery_read(move || {
-                let mut out = Vec::new();
-                if let Ok(entries) = std::fs::read_dir(&intents_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("json")
-                            && let Ok(bytes) = std::fs::read(&path)
-                            && let Ok(rec) = serde_json::from_slice::<RecoveryIntentRecord>(&bytes)
-                        {
-                            out.push(rec);
-                        }
-                    }
-                }
-                out
-            })
-            .await
-            .unwrap_or_default();
-        for intent in intents {
-            let _session = self.mutations.acquire(&intent.session_id).await;
-            let paths: Vec<String> = intent.paths.iter().map(|ip| nodepath::resolve_host(&[&intent.root_identity.canonical_path, &ip.rel_path])).collect();
-            let _paths = self.acquire_abs_path_locks(&paths).await;
-            self.reconcile_parsed_intent(intent).await;
+    /// The journals' part of [`Self::reconcile_startup_recovery`], which a turn start does not wait longer than.
+    pub(super) async fn reconcile_startup_journals(self: &Arc<Self>) {
+        let inner = self.clone();
+        once_detached(&self.startup_journals_reconciled, "turn_review.startup_journals", async move { inner.run_startup_journals().await }).await;
+    }
+
+    async fn run_startup_journals(&self) {
+        self.read_journals().await;
+        let runs: Vec<(String, String)> = self.unsettled_runs().keys().cloned().collect();
+        for (session, checkpoint) in runs {
+            let _session = self.mutations.acquire(&session).await;
+            let _ = self.reconcile_recovery_intent(&session, &checkpoint, None).await;
         }
-        self.gc_unreferenced_recovery_blobs().await;
     }
 
     /// Reclaim unreferenced raw recovery blobs (`<store_root>/recovery-blobs/<sha256>`) and stale
@@ -2637,6 +2798,70 @@ impl Inner {
             .map_err(|e| e.to_string())?;
         let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         taken.ok_or_else(|| "recovery write job produced no result".to_owned())
+    }
+}
+
+/// Runs `work` once per `done`, and waits for it to end.
+async fn once_detached(done: &OnceLock<Done>, name: &'static str, work: impl Future<Output = ()> + Send + 'static) {
+    let done = done.get_or_init(|| {
+        let (tx, done) = tokio::sync::watch::channel(false);
+        // A cancelled first caller must not leave lane writes running outside the barrier.
+        mixdog_rt::spawn(name, mixdog_rt::TaskClass::Work, async move {
+            work.await;
+            let _ = tx.send(true);
+        });
+        done
+    });
+    wait_done(done.clone()).await;
+}
+
+fn list_journals(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        listed => listed?.collect::<std::io::Result<Vec<_>>>()?,
+    };
+    Ok(entries.into_iter().map(|e| e.path()).filter(|path| path.extension().is_some_and(|e| e == "json")).collect())
+}
+
+/// `None`: gone, or no journal.
+fn read_journal(path: &Path) -> std::io::Result<Option<RecoveryIntentRecord>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => Ok(serde_json::from_slice(&read?).ok()),
+    }
+}
+
+/// Another folder stands where the one `row`'s run worked in was, and the version moved aside did not come into it: what is
+/// at that path now has nothing to do with the run.
+fn went_with_its_folder(root: &UndoRootIdentity, row: &RecoveryIntentPath) -> bool {
+    let folder = Path::new(&root.canonical_path);
+    let aside = row.aside_name().map(|name| folder.join(&row.rel_path).with_file_name(name));
+    folder.is_dir()
+        && recovery_fs::verify_root(root).is_err()
+        && aside.is_none_or(|path| path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
+fn held_detail(row: &RecoveryIntentPath) -> String {
+    match row.aside_name() {
+        Some(name) => format!(
+            "an interrupted undo or reapply of this file is not finished; if {name} is beside it, that is the version moved aside. This ends by itself once the file's place is free and no turn runs in its folder; if another file stands there now, move or delete {name} to end it"
+        ),
+        None => "an interrupted undo or reapply of this file is not finished; this ends by itself once the file can be read and no turn runs in its folder"
+            .to_owned(),
+    }
+}
+
+/// The outcome of a path [`Inner::held_by_unsettled_runs`] keeps from its undo or reapply.
+fn held_outcome(entry: &RecoveryPathEntry, detail: String) -> TurnUndoPathOutcome {
+    TurnUndoPathOutcome {
+        path: entry.rel_path.clone(),
+        old_path: None,
+        status: TurnUndoPathStatus::LeftUntouchedConflict,
+        exactness: entry.exactness,
+        earlier_version_available: entry.has_earlier_version(),
+        earlier_blob_id: entry.start_blob_id(),
+        detail: Some(detail),
+        excluded_reason: None,
     }
 }
 

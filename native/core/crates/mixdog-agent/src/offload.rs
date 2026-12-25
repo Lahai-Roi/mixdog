@@ -85,6 +85,12 @@ pub trait ArtifactStore: Send + Sync {
     /// must not archive a transcript it will keep. None when the content
     /// has no artifact identity.
     async fn preview(&self, content: &str) -> Option<Artifact>;
+
+    /// Whether `preview` and `persist` always derive `path` and `display_path` uniformly from the
+    /// SHA-256 of `content` alone, independent of content length or value.
+    fn is_uniform_content_addressed(&self) -> bool {
+        false
+    }
 }
 
 /// How an inline image leaves the batch.
@@ -524,10 +530,8 @@ mod tests {
             ContentPart::Text(second.clone(), None),
             ContentPart::Image(ImageSource::Base64 { data: "AAAA".into(), mime_type: "image/png".into(), width: None, height: None }),
         ]);
-        let mut staged = [
-            Some(AgentMessage::tool_text("read", first.clone(), ToolKind::CacheHit)),
-            Some(AgentMessage::tool_result("shell", parts, ToolKind::Normal)),
-        ];
+        let mut staged =
+            [Some(AgentMessage::tool_text("read", first.clone(), ToolKind::CacheHit)), Some(AgentMessage::tool_result("shell", parts, ToolKind::Normal))];
         let original = staged.clone();
         let limit = mixdog_ai::providers::antigravity_cli::host::PROMPT_TEXT_LIMIT;
         assert!(fit_antigravity_results(&store, &calls, &calls, &mut staged, limit).await.is_empty());
@@ -647,10 +651,8 @@ mod tests {
     async fn a_wide_preview_that_would_not_shrink_the_result_is_not_used() {
         let store = Store(Mutex::new(Vec::new()));
         let short = Content::Text("a".repeat(8_100).into());
-        let (a, b) = (
-            offload_result(&store, "list", &short, true, &OffloadLimits::default()).await,
-            offload_result(&store, "list", &short, true, &freedog()).await,
-        );
+        let (a, b) =
+            (offload_result(&store, "list", &short, true, &OffloadLimits::default()).await, offload_result(&store, "list", &short, true, &freedog()).await);
         assert_eq!(a, b);
         assert!(matches!(&b, Content::Text(t) if is_offloaded(t) && u16_len(t) < 1_000));
     }
@@ -711,21 +713,30 @@ mod tests {
     #[test]
     fn narrow_wide_pointer_ignores_embedded_omitted_marker_in_head() {
         let wide_head = format!("{}{}{}", "a".repeat(200), "\n... [preview middle omitted — 9 KB] ...\n", "b".repeat(5_000));
-        let wide = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}END_TAIL\n{TRUNCATED_SUFFIX}");
+        let wide = format!(
+            "[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}END_TAIL\n{TRUNCATED_SUFFIX}"
+        );
         let narrowed = narrow_wide_pointer("list", &wide).expect("embedded head marker must not block narrowing");
         assert!(u16_len(&narrowed) < 1_000, "narrowed too large: {}", u16_len(&narrowed));
         assert!(narrowed.contains("END_TAIL\n"), "lost generated tail: {narrowed}");
 
-        let bad_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{}{TRUNCATED_SUFFIX}", "z".repeat(mixdog_tools::fs::PREVIEW_TAIL + 1));
+        let bad_tail = format!(
+            "[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{}{TRUNCATED_SUFFIX}",
+            "z".repeat(mixdog_tools::fs::PREVIEW_TAIL + 1)
+        );
         assert_eq!(narrow_wide_pointer("list", &bad_tail), None);
 
         let tail_with_invalid_marker = format!("PRE_TAIL{OMITTED_START}unknown\nEND_TAIL");
-        let wide_invalid_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_invalid_marker}{TRUNCATED_SUFFIX}");
+        let wide_invalid_tail = format!(
+            "[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_invalid_marker}{TRUNCATED_SUFFIX}"
+        );
         let narrowed_invalid = narrow_wide_pointer("list", &wide_invalid_tail).expect("invalid tail marker must not block narrowing");
         assert!(narrowed_invalid.contains(&tail_with_invalid_marker), "lost tail with invalid marker: {narrowed_invalid}");
 
         let tail_with_valid_marker = format!("PRE_TAIL{OMITTED_START}3 KB{OMITTED_END}END_TAIL");
-        let wide_valid_tail = format!("[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_valid_marker}{TRUNCATED_SUFFIX}");
+        let wide_valid_tail = format!(
+            "[tool output offloaded: list → /art/x.txt (60 KB, 200 lines)]\n\n{wide_head}{OMITTED_START}54 KB{OMITTED_END}{tail_with_valid_marker}{TRUNCATED_SUFFIX}"
+        );
         let narrowed_valid = narrow_wide_pointer("list", &wide_valid_tail).expect("valid tail marker must keep real tail intact");
         assert!(narrowed_valid.contains(&tail_with_valid_marker), "truncated real tail: {narrowed_valid}");
     }
@@ -746,11 +757,8 @@ mod tests {
             }
         }
 
-        let limits = OffloadLimits::from_knobs(&HarnessKnobs {
-            offload_default_chars: Some(40_000),
-            offload_preview_chars: Some(45_000),
-            ..HarnessKnobs::default()
-        });
+        let limits =
+            OffloadLimits::from_knobs(&HarnessKnobs { offload_default_chars: Some(40_000), offload_preview_chars: Some(45_000), ..HarnessKnobs::default() });
         let wide_text: String = (0..10_000).map(|i| format!("row {i:04}\n")).collect();
         let mut entries: Vec<BatchEntry> = (0..4).map(|_| BatchEntry { tool: "list".into(), content: Content::Text(wide_text.clone().into()) }).collect();
         entries.push(BatchEntry {
@@ -839,7 +847,13 @@ enum Replacement {
 }
 
 // A cancelled persist must leave the caller's entry untouched, including for a multipart result.
-async fn planned_offload(store: &dyn ArtifactStore, tool: &str, content: &Content, force: bool, limits: &OffloadLimits) -> (Option<Replacement>, CompactFallback) {
+async fn planned_offload(
+    store: &dyn ArtifactStore,
+    tool: &str,
+    content: &Content,
+    force: bool,
+    limits: &OffloadLimits,
+) -> (Option<Replacement>, CompactFallback) {
     match content {
         Content::Text(text) => {
             if is_offloaded(text) || (!force && u16_len(text) <= threshold(tool, limits)) {
@@ -908,7 +922,9 @@ fn narrowable_len(tool: &str, content: &Content, fallback: &CompactFallback) -> 
             .iter()
             .enumerate()
             .filter_map(|(i, part)| match part {
-                ContentPart::Text(t, _) if matches!(fallback, CompactFallback::Parts(map) if map.contains_key(&i)) || narrow_wide_pointer(tool, t).is_some() => {
+                ContentPart::Text(t, _)
+                    if matches!(fallback, CompactFallback::Parts(map) if map.contains_key(&i)) || narrow_wide_pointer(tool, t).is_some() =>
+                {
                     Some(u16_len(t))
                 }
                 _ => None,

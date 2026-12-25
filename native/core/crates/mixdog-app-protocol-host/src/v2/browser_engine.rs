@@ -420,6 +420,9 @@ pub struct DownloadItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "number"))]
     pub completed_at: Option<i64>,
+    /// The agent's last action started it, in the page it acted in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_last_action: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1773,7 +1776,7 @@ pub struct HostBrowserUploadReceiverResult {
 #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub enum BrowserSignInOp {
-    /// Before a click, fill or type is sent.
+    /// Before an action a page can answer with a download is sent.
     BeforeAction,
     /// After a command ran: the automatic sign-in, then the linked-identity line.
     AfterCommand,

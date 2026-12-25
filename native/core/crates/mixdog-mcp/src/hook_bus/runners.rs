@@ -31,7 +31,8 @@ use mixdog_js::js_trim;
 use mixdog_js::json_stringify;
 use mixdog_js::value_to_string;
 use mixdog_protocol::ProcessHandle;
-use mixdog_tools::exec::codepage::decode_shell_bytes;
+use mixdog_tools::exec::codepage::Label;
+use mixdog_tools::exec::codepage::ShellStreamDecoder;
 use mixdog_tools::exec::codepage::host_oem;
 use mixdog_tools::exec::signal_name;
 use serde_json::Value;
@@ -103,6 +104,100 @@ impl Drop for KillOnDrop {
             let _ = self.processes.kill(&self.handle);
         }
     }
+}
+
+/// A stretch of a hook's output between two ASCII characters, and the encoding it was surely printed in ([`stretch_label`]).
+struct Stretch {
+    from: usize,
+    to: usize,
+    label: Option<Label>,
+}
+
+/// How many bytes the character `bytes` begins with takes, which is not an ASCII one: as UTF-8 where it reads so, else as the
+/// code page `oem`, whose second byte may be an ASCII one.
+fn character_len(bytes: &[u8], oem: Label) -> usize {
+    let width = match bytes[0] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    };
+    if width > 0 && bytes.get(..width).is_some_and(|character| std::str::from_utf8(character).is_ok()) {
+        return width;
+    }
+    let double = match oem {
+        "euc-kr" | "gbk" | "big5" => true,
+        // Half-width katakana take one byte.
+        "shift_jis" => !(0xA1..=0xDF).contains(&bytes[0]),
+        _ => false,
+    };
+    if double && bytes.get(1).is_some_and(|second| *second >= 0x40) { 2 } else { 1 }
+}
+
+/// The encoding `stretch` was printed in, UTF-8 or the code page `oem`, `None` where it may well be either. Many a syllable of
+/// CP949 reads as UTF-8 too (`책` as `å`), but hardly ever as three-byte Hangul. `ends`: the output ends with the stretch, so its
+/// last character may be cut.
+fn stretch_label(stretch: &[u8], ends: bool, oem: Label) -> Option<Label> {
+    let (text, cut) = match std::str::from_utf8(stretch) {
+        Ok(text) => (text, false),
+        Err(error) if ends && error.error_len().is_none() => (std::str::from_utf8(&stretch[..error.valid_up_to()]).unwrap_or_default(), true),
+        Err(_) => return Some(oem),
+    };
+    let mut decoder = ShellStreamDecoder::new(Some(oem), Some(oem));
+    let mut as_oem = decoder.write(stretch);
+    if !cut {
+        as_oem.push_str(&decoder.end());
+    }
+    let hangul = text.chars().any(|character| ('가'..='힣').contains(&character));
+    (hangul || as_oem.contains('\u{fffd}')).then_some("utf-8")
+}
+
+/// A hook's output as text: UTF-8, which a script that knows its reader prints, or, where it does not read as that, the code
+/// page `oem` of the console, in which Python and PowerShell print on Windows. One answer may hold both (a reason in one, a path
+/// in the other), so each stretch is read for itself: one that may be either is what its neighbours in the same JSON string or
+/// line are, and the code page without any.
+fn decode_output(bytes: &[u8], oem: Option<Label>) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    // A character cut at the end of the output does not make it another encoding.
+    let is_utf8 = std::str::from_utf8(bytes).map_or_else(|error| error.error_len().is_none(), |_| true);
+    let Some(oem) = oem.filter(|_| !is_utf8) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let mut stretches: Vec<Stretch> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] < 0x80 {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        while at < bytes.len() && bytes[at] >= 0x80 {
+            at += character_len(&bytes[at..], oem);
+        }
+        stretches.push(Stretch { from, to: at, label: stretch_label(&bytes[from..at], at == bytes.len(), oem) });
+    }
+    let apart = |from: usize, to: usize| bytes[from..to].iter().any(|byte| matches!(byte, b'"' | b'\n'));
+    for i in 1..stretches.len() {
+        if stretches[i].label.is_none() && !apart(stretches[i - 1].to, stretches[i].from) {
+            stretches[i].label = stretches[i - 1].label;
+        }
+    }
+    for i in (1..stretches.len()).rev() {
+        if stretches[i - 1].label.is_none() && !apart(stretches[i - 1].to, stretches[i].from) {
+            stretches[i - 1].label = stretches[i].label;
+        }
+    }
+    let mut text = String::with_capacity(bytes.len());
+    let mut copied = 0;
+    for stretch in &stretches {
+        text.push_str(&String::from_utf8_lossy(&bytes[copied..stretch.from]));
+        let mut decoder = ShellStreamDecoder::new(Some(oem), Some(stretch.label.unwrap_or(oem)));
+        text.push_str(&decoder.write(&bytes[stretch.from..stretch.to]));
+        text.push_str(&decoder.end());
+        copied = stretch.to;
+    }
+    text.push_str(&String::from_utf8_lossy(&bytes[copied..]));
+    text
 }
 
 /// Runs command handlers.
@@ -212,6 +307,8 @@ fn validate_url(handler: &Value) -> Result<Checked, String> {
 
 #[cfg(test)]
 mod tests {
+    use mixdog_tools::exec::codepage::decode_shell_bytes;
+
     use super::*;
 
     #[test]
@@ -373,6 +470,116 @@ mod tests {
         }
     }
 
+    /// A hook that prints Korean says what it meant whichever encoding it prints in: UTF-8, UTF-8 behind a byte order mark, or
+    /// the CP949 a Korean Windows gives Python and PowerShell, in JSON as in plain text, on stdout as on stderr.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn korean_a_hook_prints_is_read_in_each_encoding() {
+        use super::super::output::parse_handler_output;
+
+        /// `한글` in CP949.
+        const CP949: &[u8] = &[0xC7, 0xD1, 0xB1, 0xDB];
+        let utf8 = "한글".as_bytes();
+        let mut encodings = vec![("utf-8", &b""[..], utf8), ("utf-8 with a mark", &b"\xEF\xBB\xBF"[..], utf8)];
+        if host_oem() == Some("euc-kr") {
+            encodings.push(("cp949", &b""[..], CP949));
+        }
+        let runner = local_runner();
+        let printed = |stream: &str, bytes: Vec<u8>, exit: i32| {
+            let bytes = bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+            let script = format!("$o = [Console]::{stream}(); $b = [byte[]]({bytes}); $o.Write($b, 0, $b.Length); $o.Flush(); exit {exit}");
+            serde_json::json!({"command": script, "shell": "powershell", "timeout": 60})
+        };
+        for (name, mark, korean) in encodings {
+            let json = [mark, br#"{"hookSpecificOutput":{"updatedInput":{"path":"C:/"#, korean, br#"/a.txt"}}}"#].concat();
+            let run = run_hook(&runner, printed("OpenStandardOutput", json, 0), &Value::Null).await;
+            let input = parse_handler_output(&run, "PreToolUse").updated_input.unwrap_or_else(|| panic!("{name}: {run:?}"));
+            assert_eq!(input["path"], "C:/한글/a.txt", "{name}");
+
+            let run = run_hook(&runner, printed("OpenStandardOutput", [mark, korean].concat(), 0), &Value::Null).await;
+            assert_eq!(parse_handler_output(&run, "UserPromptSubmit").additional_context.as_deref(), Some("한글"), "{name}: {run:?}");
+
+            let run = run_hook(&runner, printed("OpenStandardError", [mark, korean].concat(), 2), &Value::Null).await;
+            assert_eq!(parse_handler_output(&run, "PreToolUse").reason.as_deref(), Some("한글"), "{name}: {run:?}");
+        }
+    }
+
+    /// One answer in both encodings, a reason in the console's code page beside a path in UTF-8: a JSON string that cannot well
+    /// be the code page is read as UTF-8, the others are not. A lone `é` is `챕` in CP949, and nothing in it tells which.
+    #[test]
+    fn an_answer_in_two_encodings_is_read_string_by_string() {
+        let oem = Some("euc-kr");
+        // CP949: `차단`, and `크 티`, whose characters read as UTF-8 as well; `크` before and after a character that does not.
+        let (blocked, both) = (&b"\xC2\xF7\xB4\xDC"[..], &b"\xC5\xA9 \xC6\xBC"[..]);
+        let answer = [
+            &br#"{"reason":""#[..],
+            both,
+            b" ",
+            blocked,
+            b" ",
+            both,
+            br#"","path":"C:/"#,
+            "한글/é".as_bytes(),
+            br#".txt","tag":""#,
+            "Ж→日本".as_bytes(),
+            br#"","name":""#,
+            "é".as_bytes(),
+            br#""}"#,
+        ]
+        .concat();
+        let read: Value = serde_json::from_str(&decode_output(&answer, oem)).unwrap();
+        assert_eq!(read, serde_json::json!({"reason": "크 티 차단 크 티", "path": "C:/한글/é.txt", "tag": "Ж→日本", "name": "챕"}));
+
+        // A second byte that is an ASCII letter belongs to its character: `갂`.
+        assert_eq!(decode_output(b"a \x81A.", oem), "a 갂.");
+        for utf8 in ["", "plain", "한글 é"] {
+            assert_eq!(decode_output(utf8.as_bytes(), oem), utf8);
+            assert_eq!(decode_output(utf8.as_bytes(), None), utf8);
+        }
+    }
+
+    /// An answer in CP949 throughout is read as that, whichever syllable a string of it holds: over two hundred of them read
+    /// as UTF-8 too, and a path of one named another file.
+    #[test]
+    fn an_answer_in_the_console_code_page_is_read_as_that_throughout() {
+        let oem = Some("euc-kr");
+        let answer = |path: &[u8]| [&b"{\"reason\":\"\xC2\xF7\xB4\xDC\",\"path\":\"C:/"[..], path, b"/a.txt\"}"].concat();
+        let read: Value = serde_json::from_str(&decode_output(&answer(b"\xC3\xA5"), oem)).unwrap();
+        assert_eq!(read, serde_json::json!({"reason": "차단", "path": "C:/책/a.txt"}));
+        for lead in 0xB0..=0xC8 {
+            for trail in 0xA1..=0xFE {
+                let printed = answer(&[lead, trail]);
+                assert_eq!(decode_output(&printed, oem), decode_shell_bytes(&printed, oem), "{lead:X} {trail:X}");
+            }
+        }
+        // `市` at the end of the output is no UTF-8 character cut there.
+        assert_eq!(decode_output(b"\xC2\xF7\xB4\xDC \xE3\xBC", oem), "차단 市");
+    }
+
+    /// Output that ends inside a character is still read in its encoding, the cut character aside.
+    #[test]
+    fn output_cut_inside_a_character_keeps_its_encoding() {
+        let utf8 = "차단 한글".as_bytes();
+        assert_eq!(decode_output(&utf8[..utf8.len() - 1], Some("euc-kr")), "차단 한\u{fffd}");
+        assert_eq!(decode_output(b"\xC2\xF7\xB4\xDC \xC7\xD1\xB1", Some("euc-kr")), "차단 한\u{fffd}");
+    }
+
+    /// A JSON answer longer than what is kept of it cannot be read: the run failed, so a call it was asked about is refused, not
+    /// let through as if the hook had said nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_json_answer_too_long_to_read_is_a_failed_hook() {
+        let runner = local_runner();
+        let size = MAX_BUFFER_BYTES + 1;
+        let (shell, script) = if cfg!(windows) {
+            ("powershell", format!("[Console]::Out.Write('{{\"decision\":\"block\",\"reason\":\"' + ('x' * {size}) + '\"}}'); [Console]::Out.Flush()"))
+        } else {
+            ("bash", format!("printf '{{\"decision\":\"block\",\"reason\":\"'; head -c {size} /dev/zero | tr '\\0' x; printf '\"}}'"))
+        };
+        let run = run_hook(&runner, serde_json::json!({"command": script, "shell": shell, "timeout": 60}), &Value::Null).await;
+        assert_eq!(run.exit_code, -1, "{}", run.stderr);
+        assert!(run.stderr.contains("10 MiB"), "{}", run.stderr);
+    }
+
     /// A hook that exits without reading its input breaks the pipe the payload is written to: its exit status reports the
     /// run, not the write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -503,6 +710,7 @@ impl CommandRunner {
         let mut write = std::pin::pin!(write);
         let mut written = false;
         let (mut stdout, mut stderr): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        let mut cut = false;
         let exit = loop {
             let event = tokio::select! {
                 result = &mut write, if !written => {
@@ -518,10 +726,9 @@ impl CommandRunner {
             match event {
                 Some(ProcessEvent::Output { stream, bytes, .. }) => {
                     let target = if stream == OutputStream::Stderr { &mut stderr } else { &mut stdout };
-                    if target.len() < MAX_BUFFER_BYTES {
-                        let room = MAX_BUFFER_BYTES - target.len();
-                        target.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                    }
+                    let room = MAX_BUFFER_BYTES - target.len();
+                    target.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    cut |= stream != OutputStream::Stderr && bytes.len() > room;
                 }
                 Some(ProcessEvent::Exited { exit, .. }) => break Some(exit),
                 None => break None,
@@ -532,8 +739,9 @@ impl CommandRunner {
             return HandlerRun::failed(format!("could not write the hook input: {error:?}"), false);
         }
         guard.armed = false;
-        let stdout = String::from_utf8_lossy(&stdout).into_owned();
-        let stderr_text = decode_shell_bytes(&stderr, host_oem());
+        let oem = host_oem();
+        let stdout = decode_output(&stdout, oem);
+        let stderr_text = decode_output(&stderr, oem);
         let Some(exit) = exit else { return HandlerRun::failed("hook process events ended without an exit", false) };
         if exit.killed == Some(KillReason::TimeLimit) {
             return HandlerRun {
@@ -545,6 +753,10 @@ impl CommandRunner {
             };
         }
         match exit.status {
+            // What is left of the answer is no JSON, and its verdict, a block among them, is unknown.
+            ExitStatus::Code(0) if cut && js_trim(&stdout).starts_with(['{', '[']) => {
+                HandlerRun::failed(format!("the hook's JSON answer is longer than {} MiB and was not read", MAX_BUFFER_BYTES / (1024 * 1024)), false)
+            }
             ExitStatus::Code(code) => HandlerRun { exit_code: code, stdout, stderr: stderr_text, ..HandlerRun::default() },
             // `hook command terminated by ${terminationSignal}` (`command-handler.mjs`): the signal's name.
             ExitStatus::Signal(signal) => HandlerRun {

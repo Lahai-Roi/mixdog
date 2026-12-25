@@ -193,8 +193,32 @@ impl Extensions {
                 let names = mcp_names(plugin).join(", ");
                 copy_text(host, &names, &format!("copied plugin MCP server: {names}"));
             }
-            Action::Uninstall => self.plugin_write(host, own.epoch, "removePlugin", plugin, "plugin uninstall failed", false),
+            Action::Uninstall => self.open_plugin_uninstall_confirm(host, plugin),
             _ => {}
+        }
+    }
+
+    fn open_plugin_uninstall_confirm(&mut self, host: &mut dyn ExtensionsHost, plugin: &Value) {
+        let mut own = claim(host);
+        let title = or_text(plugin, "title", &js_text(plugin, "name"));
+        let managed_note =
+            if plugin.get("managed") == Some(&Value::Bool(false)) { "remove from registry only" } else { "remove registry entry and installed files" };
+        let items = vec![
+            ExtItem::new("cancel", "Cancel", "keep this plugin installed", Action::Noop),
+            ExtItem::new("uninstall", "Uninstall plugin", managed_note, Action::Uninstall),
+        ];
+        host.paint(
+            &mut own,
+            Some(ExtPanel::new(&format!("Uninstall {title}?"), "Confirm before removing this plugin.", items, Handler::PluginUninstallConfirm(plugin.clone()))),
+        );
+    }
+
+    pub(super) fn plugin_uninstall_confirm_select(&mut self, host: &mut dyn ExtensionsHost, plugin: &Value, item: &ExtItem) {
+        let mut own = claim(host);
+        host.paint(&mut own, None);
+        match item.action {
+            Action::Uninstall => self.plugin_write(host, own.epoch, "removePlugin", plugin, "plugin uninstall failed", false),
+            _ => self.open_plugin_detail(host, plugin),
         }
     }
 

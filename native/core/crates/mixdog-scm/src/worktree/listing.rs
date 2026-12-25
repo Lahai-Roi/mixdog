@@ -105,8 +105,9 @@ impl Worktrees {
     /// `dirty`, `ignored` and `unmerged` of a ready checkout; `null` when git cannot read them.
     async fn add_checkout_counts(&self, record: &WorktreeRecord, row: &mut Value, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let counts: Result<(usize, usize, u64), ScmFailure> = async {
-            let (changed, ignored, _) = self.automatic_keep_paths(record, cancel).await?;
-            Ok((changed.len() + ignored.len(), ignored.len(), self.checkout_unmerged_count(record, cancel).await?))
+            let kept = self.automatic_keep_paths(record, cancel).await?;
+            let unmerged = self.checkout_unmerged_count(record, cancel).await? + kept.submodules.len() as u64;
+            Ok((kept.dirty.len() + kept.ignored.len(), kept.ignored.len(), unmerged))
         }
         .await;
         match counts {

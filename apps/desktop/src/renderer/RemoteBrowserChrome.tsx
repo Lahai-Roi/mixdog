@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type Dispatch,
   type FormEvent,
@@ -447,6 +448,13 @@ function useTouchContactReader(contentRef: RefObject<HTMLDivElement | null>, tou
   }, [contentRef]);
 }
 
+const NOOP_SUBSCRIBE = () => () => undefined;
+
+function LiveBrowserZoomPill({ zoom }: { zoom: RemoteZoom }) {
+  const level = useSyncExternalStore(zoom.subscribe ?? NOOP_SUBSCRIBE, zoom.getLevel ?? (() => zoom.level));
+  return <BrowserZoomPill level={level} onChange={zoom.set} />;
+}
+
 /** The streamed frame: mouse input goes to the page as is, touch through the
  *  touch controller; connection and action failures show over it. */
 export function RemoteBrowserContent({
@@ -615,7 +623,7 @@ export function RemoteBrowserContent({
           aria-hidden="true"
         />
       )}
-      {zoomPill && zoomBarVisible && imageUrl && <BrowserZoomPill level={zoom.level} onChange={zoom.set} />}
+      {zoomPill && zoomBarVisible && imageUrl && <LiveBrowserZoomPill zoom={zoom} />}
     </div>
   );
 }

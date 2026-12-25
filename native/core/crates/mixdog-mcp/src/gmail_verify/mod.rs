@@ -100,6 +100,11 @@ fn shown(text: &str) -> String {
     clip(&collapse(&URL_QUERY.replace_all(&bracketed, "$1")))
 }
 
+/// What the server or the connection said, as [`shown`], without the password.
+pub(crate) fn said(text: &str, password: &str) -> String {
+    shown(&if password.is_empty() { text.to_owned() } else { text.replace(password, "[redacted]") })
+}
+
 /// `gmailError(error, password)` with its structured `McpErrorCode` set at classification time.
 pub(crate) fn describe_failure(failure: &Failure, password: &str) -> McpFailure {
     let joined = [failure.response.as_deref(), failure.response_text.as_deref(), Some(failure.message.as_str())]

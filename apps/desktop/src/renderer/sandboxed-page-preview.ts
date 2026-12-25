@@ -11,6 +11,7 @@ import { t } from './i18n';
 import { registerMobileBack } from './mobile-back';
 import { PAGE_MEDIA_SHOWN, resourceFailureReason, servePageFetches, withPageFetchBridge } from './page-fetch-bridge';
 import { isPreviewCancelled } from './remote-file-range';
+import { serveBlockedNetwork, withBlockedNetwork } from './visualize-blocked-network';
 
 const PREVIEW_FRAME_PATH = '/preview-frame';
 const PREVIEW_READY = 'mixdog-preview-ready';
@@ -303,11 +304,13 @@ export function loadSandboxedPage(
   };
 }
 
-/** A page for the full-window viewer, or the source of one (`localPageSource`). */
+/** A page for the full-window viewer, or the source of one (`localPageSource`). It reads the project's files, so it reaches
+ *  no outside network, as in the visualize tab it stands in for. */
 export function openSandboxedPagePreview(source: string | LocalPageSource, title: string): () => void {
   const page: LocalPageSource = typeof source === 'string' ? { html: source } : source;
   const { fetch: serve, rest } = page;
-  const bridged = (html: string): string => (serve ? withPageFetchBridge(html, page.page ?? '') : html);
+  const bridged = (html: string): string =>
+    withBlockedNetwork(serve ? withPageFetchBridge(html, page.page ?? '') : html);
   const overlay = document.createElement('div');
   overlay.setAttribute('role', 'dialog');
   overlay.setAttribute('aria-label', title);
@@ -362,12 +365,16 @@ export function openSandboxedPagePreview(source: string | LocalPageSource, title
         if (reference) fail({ ...failure, reference });
       })
     : undefined;
+  const unreport = serveBlockedNetwork(frame, (url) =>
+    fail({ reference: url, reason: t('Outside network is blocked.') })
+  );
   // The phone's back gesture closes the page instead of leaving the app.
   const unregisterBack = registerMobileBack(() => dismiss());
   const dismiss = (): void => {
     unregisterBack();
     unload();
     unserve?.();
+    unreport();
     document.removeEventListener('keydown', onKey, true);
     overlay.remove();
     page.close?.();

@@ -1981,7 +1981,7 @@ test('a paired device downloads a Git diff’s file as the pane’s conversation
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     assert.deepEqual(
       requests.map((request) => request.source),
-      [{ kind: 'project', sessionId: 'sess-1', relPath: 'src/a.ts' }]
+      [{ kind: 'project', sessionId: 'sess-1', projectPath: 'C:/p', relPath: 'src/a.ts' }]
     );
   } finally {
     await act(async () => root.unmount());

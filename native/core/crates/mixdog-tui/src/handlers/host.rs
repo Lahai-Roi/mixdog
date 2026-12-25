@@ -91,6 +91,10 @@ pub trait GlobalKeyHost: PromptHost {
     fn resolve_tool_approval(&mut self, id: &str, decision: ApprovalDecision);
     /// A picker owns the keys.
     fn picker_open(&self) -> bool;
+    /// A text-entry prompt owns the keys.
+    fn text_entry_open(&self) -> bool {
+        false
+    }
     /// `promptSelectionRef.current?.text`.
     fn prompt_selection_text(&self) -> Option<String>;
     /// `dragRef.current.region`: `prompt`, `transcript` or `status`.

@@ -11,7 +11,7 @@ import { REMOTE_CONNECTION_READY_EVENT } from '../remote-connection-state';
 import { invalidateSidebarReferenceForMutation } from '../sidebar-reference-cache';
 import { invalidateSkillCatalogForMutation } from '../composer-skill-mentions';
 import { announceSetupChange, subscribeSetupChanges } from '../setup-change-refresh';
-import { SettingsConfirmDialog } from './capability-controls';
+import { SettingsConfirmDialog, trackSwitchSave } from './capability-controls';
 import {
   type CapabilityApi,
   type CapabilityCategory,
@@ -126,6 +126,8 @@ export const CapabilitySettings = memo(function CapabilitySettings({
   const mutationChain = useRef<Promise<void>>(Promise.resolve());
   useErrorToast(error.summary, 'settings', error.raw);
 
+  // Saves waiting for the read of the stored settings that follows them.
+  const rereads = useRef<{ after: number; resolve(): void }[]>([]);
   const load = useCallback(
     async (force = false) => {
       const sequence = ++loadSequence.current;
@@ -147,6 +149,9 @@ export const CapabilitySettings = memo(function CapabilitySettings({
       setData(next.data);
       setLoadError(next.error);
       setHydrating(false);
+      const landed = rereads.current.filter((reread) => reread.after < sequence);
+      rereads.current = rereads.current.filter((reread) => reread.after >= sequence);
+      for (const reread of landed) reread.resolve();
       // Perf diagnostics (dropped unless MIXDOG_DESKTOP_PERF=1): how long the
       // panel showed skeleton/stale values before real data landed.
       if (!cached) {
@@ -236,6 +241,7 @@ export const CapabilitySettings = memo(function CapabilitySettings({
       if (!api.invokeCapability || hydrating) return undefined;
       const probe = UNQUEUED_PROBES.has(capability);
       const previous = probe ? undefined : mutationChain.current;
+      let reread = Promise.resolve();
       const task = (async (): Promise<T | undefined> => {
         try {
           await previous;
@@ -263,6 +269,8 @@ export const CapabilitySettings = memo(function CapabilitySettings({
             // the full sweep below only reconciles the rest.
             if (extensionCategory) await refreshExtensions();
             if (harnessCategory) await refreshHarness();
+            const after = loadSequence.current;
+            reread = new Promise((resolve) => rereads.current.push({ after, resolve }));
             setRevision((value) => value + 1);
           }
           if (capability === 'updatePlugin' || capability === 'addPlugin') {
@@ -289,6 +297,12 @@ export const CapabilitySettings = memo(function CapabilitySettings({
           () => undefined
         );
       }
+      void trackSwitchSave(
+        task.then(
+          () => reread,
+          () => undefined
+        )
+      );
       return task;
     },
     [api, extensionCategory, harnessCategory, hydrating, refreshExtensions, refreshHarness]

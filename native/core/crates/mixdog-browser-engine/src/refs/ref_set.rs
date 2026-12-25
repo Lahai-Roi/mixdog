@@ -47,6 +47,15 @@ impl RefFingerprint {
             sensitive: element.sensitive == Some(true),
         }
     }
+
+    /// Whether a click may follow what the ref named onto a new element of the same name: a field is only entered by a click, and a
+    /// link is matched by where it leads as well. Any other control acts, and the one named the same now may be another item's.
+    pub fn click_may_follow(&self) -> bool {
+        match self.role.as_str() {
+            "link" => !self.href.is_empty() && !self.href.ends_with('#') && !mixdog_js::js_to_lowercase(&self.href).starts_with("javascript:"),
+            role => matches!(role, "textbox" | "searchbox" | "combobox" | "listbox" | "spinbutton" | "slider"),
+        }
+    }
 }
 
 /// A key that treats two elements as the same thing in the same state (`browserRefStateKey`): role, name, link target,

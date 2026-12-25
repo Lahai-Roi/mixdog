@@ -150,6 +150,25 @@ pub const PUBLISHED_SUBTREES: &[&str] = &[
     "quotaAutoResume",
 ];
 
+/// The keys of the `agent` subtree that carry the environment and header values of MCP servers and plugins. No client is
+/// shown them here: `mcp/getMcpServerConfig` answers one server's config to the editor.
+const HIDDEN_AGENT_KEYS: &[&str] = &["mcpServers", "mcpProjectOverrides", "pluginMcp"];
+
+/// `value`, stored at `path`, as clients are shown it; `None` when they are not.
+fn shown_to_clients(path: &str, value: &Value) -> Option<Value> {
+    match parts_of(path)[..] {
+        [AGENT_SECTION] => {
+            let mut agent = value.clone();
+            if let Some(agent) = agent.as_object_mut() {
+                agent.retain(|key, _| !HIDDEN_AGENT_KEYS.contains(&key.as_str()));
+            }
+            Some(agent)
+        }
+        [AGENT_SECTION, key, ..] if HIDDEN_AGENT_KEYS.contains(&key) => None,
+        _ => Some(value.clone()),
+    }
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     /// `-32602 invalidParams{path, expected}`.
@@ -793,6 +812,11 @@ impl Config {
         get_in(&self.shared.doc.load(), &parts_of(path)).cloned()
     }
 
+    /// [`Config::get`] for an answer to a client.
+    fn get_shown(&self, path: &str) -> Option<Value> {
+        shown_to_clients(path, get_in(&self.shared.doc.load(), &parts_of(path))?)
+    }
+
     pub fn desktop_settings(&self) -> DesktopSettings {
         desktop_settings(&self.shared.doc.load())
     }
@@ -867,8 +891,8 @@ impl Config {
         .await
     }
 
-    /// `batch_write`, answering also the named top-level subtrees of the document it saved (those present), read
-    /// inside the same locked update.
+    /// `batch_write`, answering also the named top-level subtrees of the document it saved (those present, as clients are
+    /// shown them), read inside the same locked update.
     ///
     /// Once saved, `ui/settings/changed` announces `announce` (the writer's own `notifySettingsChanged`), then `notifications`
     /// when an edit is in that subtree (Node's notification store announced every persisted change, notification-preferences.ts
@@ -897,7 +921,7 @@ impl Config {
                     }
                     Ok(())
                 },
-                |doc| subtrees.iter().filter_map(|name| doc.get(*name).map(|v| ((*name).to_owned(), v.clone()))).collect(),
+                |doc| subtrees.iter().filter_map(|name| Some(((*name).to_owned(), shown_to_clients(name, doc.get(*name)?)?))).collect(),
             )
         })
         .await?
@@ -1107,7 +1131,7 @@ impl Shared {
     }
 
     fn publish(&self, subtree: &str, value: Option<&Value>) {
-        let change = value.map_or(SectionChange::Removed, change_of);
+        let change = value.and_then(|value| shown_to_clients(subtree, value)).map_or(SectionChange::Removed, |shown| change_of(&shown));
         self.publisher.publish(SectionName::Config, Some(subtree.to_owned()), change);
     }
 

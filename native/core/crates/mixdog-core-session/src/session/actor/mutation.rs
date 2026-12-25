@@ -812,17 +812,9 @@ impl SessionActor {
                 Record::Queue(QueueRecord { qid: id(&entry.qid), action: QueueAction::Dequeue, reason: Some(DequeueReason::Cancelled), op, entry: None });
             records.push((record, Class::Normal, Display::None, Vec::new()));
         }
-        let mut extra = Vec::new();
-        if params.restore {
-            let device = match req.ctx.caller {
-                Caller::Connection(connection) => self.deps.devices.describe(connection).device,
-                Caller::Internal(name) => name.to_owned(),
-            };
-            let present = |text: &&String| !mixdog_js::js_trim(text).is_empty();
-            let text = taken.iter().map(|entry| &entry.text).filter(present).cloned().collect::<Vec<_>>().join("\n");
-            extra.push(Change::Section(Section::PromptRestore(Some(prompt_restore(submissions_of(&queued), text, device, self.deps.clock.now_ms())))));
-            extra.extend(taken.into_iter().map(|entry| Change::PromptWithout(entry.text)));
-        }
+        // The reply is the one hand-back, for whichever composer asked: in the session state as well, the sender's would take the
+        // text a second time.
+        let extra = if params.restore { taken.into_iter().map(|entry| Change::PromptWithout(entry.text)).collect() } else { Vec::new() };
         Ok(Plan { kind: PlanKind::Records(records, extra), value, after: None, prompt: None })
     }
 
@@ -915,7 +907,9 @@ impl SessionActor {
                 precondition: mixdog_core_api::error::Precondition::Revision { expected: "idle".into(), actual: "running".into() },
             });
         }
-        if self.has_unsaved_history() {
+        // A running turn's own rows on their way to the log stand behind the completed turns a fork takes.
+        let unsettled = if self.run.is_some() { self.has_unsaved_rewrite() } else { self.has_unsaved_history() };
+        if unsettled {
             return Err(history_conflict());
         }
         Ok(HistoryRevision { log_id: self.log_id.clone(), end: self.acked_end, revision: self.acked.history_rev })
@@ -929,7 +923,7 @@ impl SessionActor {
         })
     }
 
-    fn forget_transcript(&mut self) {
+    pub(super) fn forget_transcript(&mut self) {
         self.deps.side.forget(&self.id, crate::session::turn_ops::SideEnd::Transcript);
         let (cancel, waiters) = self.side_asks.turn_starts();
         if cancel {
@@ -1246,8 +1240,16 @@ impl SessionActor {
         // And the keys the same save drops (an inheritance's copy-in-progress marks: the heir stops inheriting with the
         // write that gives it the rows).
         let unset = unset_keys(&req.params)?;
-        let meta = Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set, unset, ..Default::default() }) });
-        records.push((meta, Class::Normal, Display::None, Vec::new()));
+        let meta = |set, unset| {
+            let change = Slot::Inline(HeaderChange { set, unset, ..Default::default() });
+            (Record::Meta(MetaRecord { op: None, change }), Class::Normal, Display::None, Vec::new())
+        };
+        // Which image choices came with the rows is stored ahead of them: a write cut short leaves no row without it.
+        if let Some(carry) = set.shift_remove(super::super::image_choices::CARRY) {
+            let set = serde_json::Map::from_iter([(super::super::image_choices::CARRY.to_owned(), carry)]);
+            records.insert(0, meta(set, Vec::new()));
+        }
+        records.push(meta(set, unset));
         // The room's activity as it stands with these rows rides the same plan: released behind the last of them, so the
         // pass publishes them as one revision (`fold_room_view`).
         let view = self.room_view_change(&req.params)?;

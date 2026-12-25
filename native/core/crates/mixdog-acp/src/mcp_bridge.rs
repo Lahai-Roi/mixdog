@@ -103,6 +103,10 @@ pub fn run() -> std::io::Result<()> {
     let missing = |name: &str| std::io::Error::other(format!("{name} is not set"));
     let port: u16 = std::env::var(PORT_ENV).ok().and_then(|port| port.parse().ok()).ok_or_else(|| missing(PORT_ENV))?;
     let token = std::env::var(TOKEN_ENV).map_err(|_| missing(TOKEN_ENV))?;
+    // The agent starts it in the session's folder, which Windows keeps from being removed while a process works in it.
+    if let Some(own) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
+        let _ = std::env::set_current_dir(own);
+    }
     let writer = Arc::new(Mutex::new(std::io::stdout()));
     run_with(std::io::stdin().lock(), writer, port, &token)
 }

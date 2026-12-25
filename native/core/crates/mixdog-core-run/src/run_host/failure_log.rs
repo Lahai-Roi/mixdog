@@ -476,7 +476,6 @@ impl ToolFailureLog for RunFailureLog {
             execution_intervals,
             result_telemetry,
             local_search,
-            ..
         } = call;
         let mut args = json!({
             "sessionId": self.session_id,

@@ -29,6 +29,7 @@ use mixdog_core_api::domain::provider::Exposure;
 use mixdog_core_api::domain::provider::Message;
 use mixdog_core_api::domain::provider::MessageSource;
 use mixdog_core_api::domain::provider::ModelRequest;
+use mixdog_core_api::domain::provider::PhaseWindows;
 use mixdog_core_api::domain::provider::ProviderError;
 use mixdog_core_api::domain::provider::Role;
 use mixdog_core_api::domain::provider::StopReason;
@@ -67,6 +68,7 @@ use super::acp_wire::TrailingNoticeEnd;
 use super::acp_wire::TrailingNoticeHold;
 use super::acp_wire::add_usage;
 use super::acp_wire::classify_acp_error;
+use super::acp_wire::classify_exit;
 use super::acp_wire::classify_load_error;
 use super::acp_wire::find_config_option;
 use super::acp_wire::initialize_supports_close;
@@ -97,7 +99,9 @@ use super::reconcile::format_late_tool_results_prompt;
 use super::reconcile::format_tool_result_delivery;
 use super::reconcile::hash_system_and_tools;
 use super::reconcile::message_digest;
+#[cfg(test)]
 use super::reconcile::plan_turn;
+use super::reconcile::plan_turn_with_hashes;
 use super::reconcile::sha256_hex;
 use super::session_files::Throwaway;
 use crate::oauth::CredentialFile;
@@ -130,6 +134,11 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_millis(CANCEL_TIMEOUT_MS);
 
 /// Maximum wait for a previous `session/prompt` to settle when a concurrent steering prompt is sent.
 pub const STEER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time a running `session/prompt` may send nothing before the turn gives it up: the longest any provider may stay
+/// silent before its next output, and longer than `agy` itself waits for the server (4 min before a retry the server asked
+/// for, 5 min on an idle stream).
+pub const SILENCE_LIMIT: Duration = PhaseWindows::FALLBACK_FIRST_OUTPUT;
 
 /// Idle duration (ms) after which an unused host shuts down its child `agy acp` process at the latest.
 pub const IDLE_STOP_MS: u64 = 1_800_000;
@@ -178,6 +187,7 @@ pub struct AgyHostTimers {
     pub hold_limit: Duration,
     pub cancel_timeout: Duration,
     pub steer_settle_timeout: Duration,
+    pub silence_limit: Duration,
     pub idle_stop: Duration,
     pub cache_lifetime: Duration,
     pub cache_keepalive_interval: Duration,
@@ -194,6 +204,7 @@ impl Default for AgyHostTimers {
             hold_limit: HOLD_LIMIT,
             cancel_timeout: CANCEL_TIMEOUT,
             steer_settle_timeout: STEER_SETTLE_TIMEOUT,
+            silence_limit: SILENCE_LIMIT,
             idle_stop: IDLE_STOP,
             cache_lifetime: CACHE_LIFETIME,
             cache_keepalive_interval: CACHE_KEEPALIVE_INTERVAL,
@@ -410,7 +421,7 @@ impl LiveAgyTransport {
 
 #[async_trait]
 impl AgyTransport for LiveAgyTransport {
-    async fn start_session(&self, params: &StepParams, _system_prompt: &str, cwd: &Path) -> Result<StartedTransport, ProviderError> {
+    async fn start_session(&self, params: &StepParams, _system_prompt: &str, _cwd: &Path) -> Result<StartedTransport, ProviderError> {
         let io = params.io.or(self.io).ok_or_else(|| transient_error("Antigravity CLI transport requires a configured I/O lane", DeliveryState::NotSent))?;
 
         let bridge = McpBridgeServer::start_with_tools(params.request.tools.clone())
@@ -431,7 +442,8 @@ impl AgyTransport for LiveAgyTransport {
             binary: params.binary.clone(),
             agent_name: agent_cfg.name,
             gemini_dir: params.gemini_dir.clone(),
-            cwd: cwd.to_path_buf(),
+            // The session is opened in its own folder; a process that waits idle in it would keep Windows from removing it.
+            cwd: params.gemini_dir.clone(),
             env,
             extra_args: Vec::new(),
         };
@@ -735,6 +747,12 @@ impl PromptTiming {
         }
     }
 }
+struct StepDigests {
+    system_hash: String,
+    tools_hash: String,
+    prefix_digests: Vec<String>,
+}
+
 /// Stateful host owning one live `agy acp` process, its MCP bridge, its conversation ledger,
 /// parked parallel tool calls, and the 165-second hold watchdog.
 pub struct AgyHost {
@@ -869,6 +887,7 @@ impl AgyHost {
 
         let system_prompt = extract_system_prompt(&request.messages);
         let (system_hash, tools_hash) = hash_system_and_tools(&system_prompt, &request.tools);
+        let mut step_digests = StepDigests { system_hash, tools_hash, prefix_digests: Vec::new() };
         let checkpoint = Checkpoint::for_step(&params, &cwd);
         let mut load_failed = false;
         let mut missing = HashSet::new();
@@ -879,8 +898,13 @@ impl AgyHost {
             let plan = if let Some(prompt) = isolated_summary_prompt(&request) {
                 TurnPlan::Fresh { system_prompt: system_prompt.clone(), replay_blocks: content_to_acp_blocks(prompt) }
             } else {
-                match plan_turn(self.ledger.as_ref(), &request) {
-                    TurnPlan::Resume(delta) if !self.can_resume(&delta, &request, &system_hash, &tools_hash, &cwd, rotating) => {
+                let (plan, matched_digests) =
+                    plan_turn_with_hashes(self.ledger.as_ref(), &request, &system_prompt, &step_digests.system_hash, &step_digests.tools_hash);
+                if !matched_digests.is_empty() {
+                    step_digests.prefix_digests = matched_digests;
+                }
+                match plan {
+                    TurnPlan::Resume(delta) if !self.can_resume(&delta, &request, &step_digests.system_hash, &step_digests.tools_hash, &cwd, rotating) => {
                         TurnPlan::Fresh { system_prompt: system_prompt.clone(), replay_blocks: build_replay_checkpoint(&request.messages) }
                     }
                     plan => plan,
@@ -895,12 +919,24 @@ impl AgyHost {
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            let Some((record, mut blocks)) = slot.matching(&request, &system_hash, &tools_hash, &missing).await else {
+                            let Some((record, mut blocks)) = slot.matching(&request, &step_digests.system_hash, &step_digests.tools_hash, &missing).await
+                            else {
                                 continue;
                             };
                             prepend_load_notice(&mut blocks);
                             let start = SessionStart::Saved(&slot, &record, &blocks);
-                            let result = self.start_fresh_turn(&params, &system_prompt, &system_hash, &tools_hash, &cwd, &replay_blocks, start, &cancel).await;
+                            let result = self
+                                .start_fresh_turn(
+                                    &params,
+                                    &system_prompt,
+                                    &step_digests.system_hash,
+                                    &step_digests.tools_hash,
+                                    &cwd,
+                                    &replay_blocks,
+                                    start,
+                                    &cancel,
+                                )
+                                .await;
                             if matches!(result, Ok(StartOutcome::MissingCheckpoint)) {
                                 missing.insert(record.conversation_id);
                                 tracing::warn!(reason = "native_session_missing", excluded = missing.len(), "Antigravity checkpoint rejected");
@@ -919,9 +955,18 @@ impl AgyHost {
                         Some(result) => result,
                         None => {
                             tracing::debug!(reason = "no_fitting_checkpoint", excluded = missing.len(), "Antigravity using full replay");
-                            self.start_fresh_turn(&params, &system_prompt, &system_hash, &tools_hash, &cwd, &replay_blocks, SessionStart::Fresh, &cancel)
-                                .await
-                                .map(|_| ())
+                            self.start_fresh_turn(
+                                &params,
+                                &system_prompt,
+                                &step_digests.system_hash,
+                                &step_digests.tools_hash,
+                                &cwd,
+                                &replay_blocks,
+                                SessionStart::Fresh,
+                                &cancel,
+                            )
+                            .await
+                            .map(|_| ())
                         }
                     }
                 }
@@ -931,9 +976,18 @@ impl AgyHost {
                         Ok(id) => {
                             detached_usage = self.take_detached_usage();
                             prepend_load_notice(&mut blocks);
-                            self.start_fresh_turn(&params, &system_prompt, &system_hash, &tools_hash, &cwd, &blocks, SessionStart::Rebind(&id), &cancel)
-                                .await
-                                .map(|_| ())
+                            self.start_fresh_turn(
+                                &params,
+                                &system_prompt,
+                                &step_digests.system_hash,
+                                &step_digests.tools_hash,
+                                &cwd,
+                                &blocks,
+                                SessionStart::Rebind(&id),
+                                &cancel,
+                            )
+                            .await
+                            .map(|_| ())
                         }
                         Err(err) => Err((err, false)),
                     }
@@ -974,7 +1028,7 @@ impl AgyHost {
                 }
             }
 
-            match self.stream_active_turn(&request, &tx, &cancel, allow_lost_retry).await {
+            match self.stream_active_turn(&request, &tx, &cancel, allow_lost_retry, &mut step_digests).await {
                 TurnOutcome::Done => {
                     if self.is_turn_free()
                         && self.session.as_ref().is_some_and(|s| s.supports_load)
@@ -1421,14 +1475,18 @@ impl AgyHost {
                 shutdown_started(&connection, started.mcp_bridge).await;
                 return Err((lost_session_error("Antigravity session checkpoint was already claimed"), true));
             }
+            // The conversation and its fork hold the configuration set on it above.
+            let mut record = record.clone();
+            record.signature.model.clone_from(&params.request.model);
+            record.signature.effort.clone_from(&params.request.options.effort);
             if supports_fork
                 && supports_close
                 && let Some(store) = Checkpoint::for_step(params, cwd)
             {
-                store.preserve(&*connection, cwd, record, startup_timeout, cancel).await;
+                store.preserve(&*connection, cwd, &record, startup_timeout, cancel).await;
             }
             if cancel.is_cancelled() {
-                let _ = slot.save(record).await;
+                let _ = slot.save(&record).await;
                 shutdown_started(&connection, started.mcp_bridge).await;
                 return Err((transient_error("Request cancelled", DeliveryState::NotSent), false));
             }
@@ -1725,6 +1783,7 @@ impl AgyHost {
         tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
         cancel: &CancellationToken,
         allow_lost_retry: bool,
+        step_digests: &mut StepDigests,
     ) -> TurnOutcome {
         self.prompt_timing.running_since = Some(Instant::now());
         let Some(mut active_prompt) = self.active_prompt.take() else {
@@ -1750,6 +1809,7 @@ impl AgyHost {
                 Incoming(Option<AcpIncoming>),
                 McpCall(Option<ParkedToolCall>),
                 PromptDone(Result<PromptResult, AcpRpcError>),
+                Silent,
             }
 
             let event = if let Some(queued) = self.queued_calls.pop_front() {
@@ -1764,6 +1824,7 @@ impl AgyHost {
                     inc = recv_incoming(&mut session.buffered_incoming, &mut session.acp_incoming) => LoopEvent::Incoming(inc),
                     call = session.mcp_calls.recv(), if !mcp_closed => LoopEvent::McpCall(call),
                     res = &mut active_prompt => LoopEvent::PromptDone(res),
+                    () = mixdog_rt::time::sleep(self.timers.silence_limit) => LoopEvent::Silent,
                 }
             };
 
@@ -1777,7 +1838,7 @@ impl AgyHost {
                 }
                 LoopEvent::Incoming(Some(incoming @ (AcpIncoming::Permission(_) | AcpIncoming::Update { .. }))) => {
                     if let Err(err) = self.handle_incoming(&connection, &session_id, &request.tools, incoming, &mut announced_mcp_calls, &mut output).await {
-                        return self.finish_incoming_failure(err, &connection, &session_id, Some(&mut active_prompt), &output).await;
+                        return self.finish_incoming_failure(err, &connection, &session_id, Some(&mut active_prompt), &mut output).await;
                     }
                 }
                 LoopEvent::Incoming(exited) => {
@@ -1787,7 +1848,7 @@ impl AgyHost {
                         () = std::future::ready(()) => None,
                     };
                     if let Some(res) = ready_prompt {
-                        let outcome = self.finish_prompt_result(request, &session_id, res, &mut output, cancel).await;
+                        let outcome = self.finish_prompt_result(request, &session_id, res, &mut output, step_digests, cancel).await;
                         if matches!(outcome, TurnOutcome::Done) {
                             self.reset_session().await;
                         }
@@ -1810,6 +1871,7 @@ impl AgyHost {
                             first_call,
                             &mut announced_mcp_calls,
                             &mut output,
+                            step_digests,
                             cancel,
                         )
                         .await
@@ -1820,6 +1882,13 @@ impl AgyHost {
                 LoopEvent::McpCall(None) => {
                     // MCP bridge closed; disable this branch while waiting for active_prompt or incoming exit.
                     mcp_closed = true;
+                }
+                LoopEvent::Silent => {
+                    let silent = format!("Antigravity CLI sent nothing for {} s", self.timers.silence_limit.as_secs());
+                    let mut err = transient_error(silent, DeliveryState::Accepted);
+                    err.timed_out = true;
+                    let failure = IncomingFailure::Fatal(err);
+                    return self.finish_incoming_failure(failure, &connection, &session_id, Some(&mut active_prompt), &mut output).await;
                 }
                 LoopEvent::PromptDone(res) => {
                     // Drain any buffered ACP notifications that raced ahead of the prompt response.
@@ -1836,11 +1905,11 @@ impl AgyHost {
                         }
                         if let Err(err) = self.handle_incoming(&connection, &session_id, &request.tools, incoming, &mut announced_mcp_calls, &mut output).await
                         {
-                            return self.finish_incoming_failure(err, &connection, &session_id, None, &output).await;
+                            return self.finish_incoming_failure(err, &connection, &session_id, None, &mut output).await;
                         }
                     }
 
-                    return self.finish_prompt_result(request, &session_id, res, &mut output, cancel).await;
+                    return self.finish_prompt_result(request, &session_id, res, &mut output, step_digests, cancel).await;
                 }
             }
         }
@@ -1861,22 +1930,29 @@ impl AgyHost {
         connection: &Arc<dyn AcpConnection>,
         session_id: &str,
         active_prompt: Option<&mut PromptFuture>,
-        output: &TurnOutput<'_>,
+        output: &mut TurnOutput<'_>,
     ) -> TurnOutcome {
-        let mut err = match failure {
-            IncomingFailure::LostSession(_) if output.can_retry_lost() => return TurnOutcome::RetryLostSession,
-            IncomingFailure::LostSession(mut err) => {
-                err.should_retry = Some(false);
-                return output.fail(self.transport_failure(session_id, err).await).await;
-            }
-            IncomingFailure::Fatal(err) => err,
-        };
+        let mut said = String::new();
+        let mut usage = None;
         if self.session.is_some()
             && let Some(prompt) = active_prompt
         {
             self.active_prompt = Some(std::mem::replace(prompt, Box::pin(std::future::pending())));
-            err.partial_usage = self.cancel_active_prompt(connection, session_id).await.map(Box::new);
+            usage = self.cancel_prompt(connection, session_id, &mut said).await.map(Box::new);
+        } else if self.drain_cancelled_incoming(session_id, &mut said) {
+            self.reset_session().await;
         }
+        let mut err = match failure {
+            IncomingFailure::Fatal(err) => err,
+            IncomingFailure::Notice(notice) => match classify_acp_error(&output.notices.whole_fatal_notice(&said).unwrap_or(notice), None) {
+                AcpSessionError::LostSession(msg) => lost_session_error(sanitize_diagnostic(&msg)),
+                AcpSessionError::Provider(mut err) => {
+                    err.message = sanitize_diagnostic(&err.message);
+                    err
+                }
+            },
+        };
+        err.partial_usage = usage.or_else(|| err.partial_usage.take());
         output.fail(err).await
     }
 
@@ -1921,13 +1997,7 @@ impl AgyHost {
                         match outcome.action {
                             NoticeChunkAction::FatalNotice(detail) => {
                                 let _ = connection.cancel(session_id);
-                                match classify_acp_error(&detail, None) {
-                                    AcpSessionError::LostSession(msg) => Err(IncomingFailure::LostSession(lost_session_error(sanitize_diagnostic(&msg)))),
-                                    AcpSessionError::Provider(mut err) => {
-                                        err.message = sanitize_diagnostic(&err.message);
-                                        Err(IncomingFailure::Fatal(err))
-                                    }
-                                }
+                                Err(IncomingFailure::Notice(detail))
                             }
                             NoticeChunkAction::Emit(text) => {
                                 output.emit_chunk(kind, text).await;
@@ -2000,6 +2070,7 @@ impl AgyHost {
         first_call: ParkedToolCall,
         announced_mcp_calls: &mut ToolAnnouncements,
         output: &mut TurnOutput<'_>,
+        step_digests: &mut StepDigests,
         cancel: &CancellationToken,
     ) -> Option<TurnOutcome> {
         let tx = output.tx;
@@ -2103,7 +2174,7 @@ impl AgyHost {
                     }
                     CoalesceEvent::PromptDone(res) => {
                         reject_batch(batch, "Antigravity CLI prompt ended before tool calls were emitted.");
-                        return Some(self.finish_prompt_result(request, session_id, res, output, cancel).await);
+                        return Some(self.finish_prompt_result(request, session_id, res, output, step_digests, cancel).await);
                     }
                 }
             }
@@ -2116,7 +2187,7 @@ impl AgyHost {
         };
         if let Some(res) = prompt_already_done {
             reject_batch(batch, "Antigravity CLI prompt ended before tool calls were emitted.");
-            return Some(self.finish_prompt_result(request, session_id, res, output, cancel).await);
+            return Some(self.finish_prompt_result(request, session_id, res, output, step_digests, cancel).await);
         }
 
         if after_cancel {
@@ -2156,7 +2227,7 @@ impl AgyHost {
             assistant_calls.push(ToolCall { arguments: stored, ..domain_call });
         }
 
-        self.record_assistant_message(session_id, request, output, assistant_calls);
+        self.record_assistant_message(session_id, request, output, step_digests, assistant_calls);
 
         self.prompt_timing.park();
         let usage = self.take_step_usage(session_id, &request.model);
@@ -2181,10 +2252,23 @@ impl AgyHost {
         Some(TurnOutcome::Done)
     }
 
-    fn record_assistant_message(&mut self, session_id: &str, request: &ModelRequest, output: &mut TurnOutput<'_>, calls: Vec<ToolCall>) {
+    fn record_assistant_message(
+        &mut self,
+        session_id: &str,
+        request: &ModelRequest,
+        output: &mut TurnOutput<'_>,
+        step_digests: &mut StepDigests,
+        calls: Vec<ToolCall>,
+    ) {
         let mut message = Message::new(Role::Assistant, Content::Text(std::mem::take(&mut output.text).into()));
         message.tool_calls = calls;
-        let mut ledger = Ledger::from_request(session_id, request);
+        let mut ledger = Ledger::from_request_with_precomputed(
+            session_id,
+            request,
+            &step_digests.system_hash,
+            &step_digests.tools_hash,
+            std::mem::take(&mut step_digests.prefix_digests),
+        );
         ledger.message_digests.push(message_digest(&message));
         self.ledger = Some(ledger);
     }
@@ -2195,6 +2279,7 @@ impl AgyHost {
         session_id: &str,
         res: Result<PromptResult, AcpRpcError>,
         output: &mut TurnOutput<'_>,
+        step_digests: &mut StepDigests,
         cancel: &CancellationToken,
     ) -> TurnOutcome {
         let tx = output.tx;
@@ -2264,7 +2349,7 @@ impl AgyHost {
                 reject_queued_calls(&mut self.queued_calls, "Antigravity CLI turn ended before queued tool call ran.");
                 self.drain_buffered_mcp_calls("Antigravity CLI turn ended before buffered tool call ran.");
 
-                self.record_assistant_message(session_id, request, output, Vec::new());
+                self.record_assistant_message(session_id, request, output, step_digests, Vec::new());
 
                 let disposition = self.prompt_timing.take_disposition(false);
                 self.publish_disposition(disposition);
@@ -2488,6 +2573,11 @@ impl AgyHost {
     }
 
     async fn cancel_active_prompt(&mut self, connection: &Arc<dyn AcpConnection>, session_id: &str) -> Option<Usage> {
+        self.cancel_prompt(connection, session_id, &mut String::new()).await
+    }
+
+    /// Cancels the running prompt; what agy still said before it closed goes to `said`.
+    async fn cancel_prompt(&mut self, connection: &Arc<dyn AcpConnection>, session_id: &str, said: &mut String) -> Option<Usage> {
         self.ledger = None;
         let model = self.unreported_usage.as_ref().filter(|(sid, _, _)| sid == session_id).map(|(_, model, _)| model.clone()).unwrap_or_default();
         reject_queued_calls(&mut self.queued_calls, "Request cancelled by user.");
@@ -2506,24 +2596,7 @@ impl AgyHost {
             (true, None)
         };
 
-        let mut exited = false;
-        if let Some(session) = self.session.as_mut() {
-            while let Ok(inc) = try_recv_incoming(&mut session.buffered_incoming, &mut session.acp_incoming) {
-                match inc {
-                    AcpIncoming::Permission(req) => {
-                        let _ = session.connection.respond_permission(req.rpc_id, PermissionDecision::RejectOnce, &req.options);
-                    }
-                    AcpIncoming::ProcessExited(_) => {
-                        exited = true;
-                        break;
-                    }
-                    AcpIncoming::Update { session_id: sid, update: AcpNotification::UsageUpdate { cost: Some(cost), .. } } if sid == session_id => {
-                        self.prompt_cost = Some(cost);
-                    }
-                    AcpIncoming::Update { .. } => {}
-                }
-            }
-        }
+        let exited = self.drain_cancelled_incoming(session_id, said);
         self.prompt_timing = PromptTiming::default();
         self.settle_prompt_usage(session_id, &model, cancelled_usage);
         let usage = self.take_step_usage(session_id, &model);
@@ -2542,6 +2615,28 @@ impl AgyHost {
             self.reset_session().await;
         }
         usage
+    }
+
+    /// Reads what a prompt that is over left unread, its text and thoughts into `said`; `true` once the process exited.
+    fn drain_cancelled_incoming(&mut self, session_id: &str, said: &mut String) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        while let Ok(inc) = try_recv_incoming(&mut session.buffered_incoming, &mut session.acp_incoming) {
+            match inc {
+                AcpIncoming::Permission(req) => {
+                    let _ = session.connection.respond_permission(req.rpc_id, PermissionDecision::RejectOnce, &req.options);
+                }
+                AcpIncoming::ProcessExited(_) => return true,
+                AcpIncoming::Update { session_id: sid, update } if sid == session_id => match update {
+                    AcpNotification::UsageUpdate { cost: Some(cost), .. } => self.prompt_cost = Some(cost),
+                    AcpNotification::TextChunk(text) | AcpNotification::ThoughtChunk(text) => said.push_str(&text),
+                    _ => {}
+                },
+                AcpIncoming::Update { .. } => {}
+            }
+        }
+        false
     }
 
     fn record_unreported_usage(&mut self, session_id: &str, model: &str, usage: AcpUsage) {
@@ -3182,8 +3277,9 @@ enum TurnOutcome {
 }
 
 enum IncomingFailure {
-    LostSession(ProviderError),
     Fatal(ProviderError),
+    /// agy's notice that the plan's quota is spent, its prompt told to cancel.
+    Notice(String),
 }
 
 type PreparedTimer = (u64, CancellationToken);
@@ -4589,15 +4685,10 @@ fn lost_session_error(message: impl Into<String>) -> ProviderError {
 }
 
 fn classify_closed_error(exit_code: Option<i32>, stderr_tail: &str) -> ProviderError {
-    let trimmed = stderr_tail.trim();
-    if !trimmed.is_empty()
-        && let AcpSessionError::Provider(mut err) = classify_acp_error(trimmed, None)
-        && err.kind != ErrorKind::Unknown
-    {
-        err.message = sanitize_diagnostic(&err.message);
+    if let Some(err) = classify_exit(stderr_tail) {
         return err;
     }
-    let sanitized = sanitize_diagnostic(trimmed);
+    let sanitized = sanitize_diagnostic(stderr_tail.trim());
     let detail = if sanitized.is_empty() {
         format!("Antigravity CLI exited unexpectedly (code={exit_code:?})")
     } else {
@@ -7323,6 +7414,61 @@ mod tests {
         }
     }
 
+    /// A saved conversation goes on under another model or effort, set on it once it is loaded; one whose own setting the
+    /// request would silently keep, as it names none, is replayed in a new session.
+    #[tokio::test]
+    async fn a_saved_session_is_loaded_for_another_model_or_effort_the_request_names() {
+        let _ = mixdog_rt::testing::tokens();
+        let updates = |updates: &[(&str, &str)]| updates.iter().map(|(id, value)| ((*id).to_owned(), (*value).to_owned())).collect::<Vec<_>>();
+        for (saved, asked, loaded) in [
+            (("gemini-2.5-pro", Some("low")), ("gemini-2.5-pro", Some("high")), Some(updates(&[("thought_level", "high")]))),
+            (("gemini-2.5-pro", None), ("gemini-2.5-pro", Some("high")), Some(updates(&[("thought_level", "high")]))),
+            (("gemini-2.5-flash", Some("low")), ("gemini-2.5-pro", Some("low")), Some(updates(&[("thought_level", "low")]))),
+            (("gemini-2.5-pro", Some("low")), ("gemini-2.5-flash", None), Some(updates(&[("model", "gemini-2.5-flash")]))),
+            (("gemini-2.5-pro", Some("low")), ("gemini-2.5-pro", None), None),
+            (("gemini-2.5-flash", None), ("default", None), None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut params = saved_thread_params(root.path());
+            let store = Checkpoint::for_step(&params, &resolve_cwd(None, params.io).await).unwrap();
+            let set = |params: &mut StepParams, (model, effort): (&str, Option<&str>)| {
+                let request = Arc::make_mut(&mut params.request);
+                request.model = model.to_owned();
+                request.options.effort = effort.map(str::to_owned);
+            };
+            set(&mut params, saved);
+            store.save(&Ledger::from_request("saved", &params.request)).await.unwrap();
+            set(&mut params, asked);
+            Arc::make_mut(&mut params.request).messages.push(Message::new(Role::User, Content::Text("Continue".into())));
+
+            let (mut conn, mut prompts) = FakeAcpConnection::new("new");
+            Arc::get_mut(&mut conn).unwrap().session_config.models.push(test_model_info("gemini-2.5-flash"));
+            lock(&conn.init_result)["agentCapabilities"]["loadSession"] = json!(true);
+            let (incoming, incoming_rx) = mpsc::unbounded_channel();
+            let (_tools, mcp_rx) = mpsc::unbounded_channel();
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(Arc::clone(&conn), incoming_rx, mcp_rx));
+            let (tx, rx) = mpsc::channel(16);
+            let step = host.run_step(params.clone(), tx, CancellationToken::new());
+            tokio::pin!(step);
+            let prompt = tokio::select! {
+                () = &mut step => panic!("{saved:?} -> {asked:?}: {:?}", collect_events(rx).await),
+                call = prompts.recv() => call.unwrap(),
+            };
+            if let Some(updates) = loaded {
+                assert_eq!(prompt.session_id, "saved", "{saved:?} -> {asked:?}");
+                assert_eq!(prompt.blocks, [AcpContentBlock::text(LOAD_NOTICE), AcpContentBlock::text("Continue")], "{saved:?} -> {asked:?}");
+                assert_eq!(*lock(&conn.config_updates), updates, "{saved:?} -> {asked:?}");
+            } else {
+                assert_eq!(prompt.session_id, "new", "{saved:?} -> {asked:?}");
+                assert_eq!(prompt.blocks, build_replay_checkpoint(&params.request.messages), "{saved:?} -> {asked:?}");
+            }
+            incoming.send(AcpIncoming::Update { session_id: prompt.session_id, update: AcpNotification::TextChunk("ok".into()) }).unwrap();
+            prompt.responder.send(Ok(PromptResult::default())).unwrap();
+            step.await;
+            assert!(matches!(collect_events(rx).await.last(), Some(Ok(StreamEvent::Completed { .. }))), "{saved:?} -> {asked:?}");
+        }
+    }
+
     /// A loaded session whose configuration the provider refuses is no broken checkpoint: the refusal is the turn's answer.
     #[tokio::test]
     async fn a_refused_configuration_of_a_loaded_session_is_answered_and_starts_nothing_else() {
@@ -7678,6 +7824,14 @@ mod tests {
         let closed_err = classify_closed_error(Some(1), "fatal crash Authorization: Bearer ya29.stderr-secret-789");
         assert_eq!(closed_err.kind, ErrorKind::Transient);
         assert!(!closed_err.message.contains("ya29.stderr-secret-789"), "stderr token leaked: {}", closed_err.message);
+
+        // The last thing a process wrote says why it ended: a quota line it had retried before does not spend the account.
+        let quota = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.";
+        let crashed = classify_closed_error(Some(2), &format!("{quota}\npanic: runtime error: index out of range\n\ngoroutine 1 [running]:\nmain.main()\n"));
+        assert_eq!((crashed.kind, crashed.reset_at), (ErrorKind::Transient, None), "{}", crashed.message);
+        assert_eq!(classify_closed_error(Some(1), &format!("starting\n{quota}\n\n")).kind, ErrorKind::QuotaExhausted);
+        let limited = classify_closed_error(Some(1), &format!("{quota}\nRESOURCE_EXHAUSTED (code 429): Rate limited."));
+        assert_eq!((limited.kind, limited.quota_scope, limited.reset_at), (ErrorKind::RateLimited, None, None), "{}", limited.message);
     }
 
     #[tokio::test(start_paused = true)]
@@ -10190,7 +10344,7 @@ mod tests {
                     assert_eq!(fork.session_id, expected);
                     let _ = inc_tx.send(AcpIncoming::Update {
                         session_id: expected.to_owned(),
-                        update: AcpNotification::TextChunk("API error (attempt 7): RESOURCE_EXHAUSTED (code 429)".to_owned()),
+                        update: AcpNotification::TextChunk("API error (attempt 7): RESOURCE_EXHAUSTED (code 429): Individual quota reached.".to_owned()),
                     });
                     assert!(wait_for_condition(&cancel_notify, Duration::from_secs(2), || driver_conn.cancels().iter().any(|s| s == expected)).await);
                     let _ = fork.responder.send(Ok(PromptResult { stop_reason: Some("cancelled".to_owned()), usage: None, raw: Value::Null }));
@@ -10743,7 +10897,7 @@ mod tests {
     async fn thought_chunks_detect_midstream_and_final_quota_notices_even_with_usage() {
         let _ = mixdog_rt::testing::tokens();
 
-        // Part A: mid-stream split retry quota notice inside ThoughtChunk cancels prompt and fails as RateLimited without leaking reasoning.
+        // Part A: mid-stream split plan-quota notice inside ThoughtChunk cancels prompt and fails as QuotaExhausted without leaking reasoning.
         {
             let (conn, mut prompts) = FakeAcpConnection::new("sess-thought-retry");
             let (inc_tx, inc_rx) = mpsc::unbounded_channel();
@@ -10761,7 +10915,7 @@ mod tests {
                 });
                 let _ = inc_tx.send(AcpIncoming::Update {
                     session_id: "sess-thought-retry".to_owned(),
-                    update: AcpNotification::ThoughtChunk("7): RESOURCE_EXHAUSTED (code 429): quota exceeded".to_owned()),
+                    update: AcpNotification::ThoughtChunk("7): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 4h.".to_owned()),
                 });
                 let cancelled = wait_for_condition(&cancel_notify, Duration::from_millis(80), || conn_driver.cancel_count() > 0).await;
                 if cancelled {
@@ -10793,8 +10947,8 @@ mod tests {
                 "mid-stream thought quota notice must not leak output: {events:?}"
             );
             assert!(conn.cancel_count() >= 1, "mid-stream thought quota notice must cancel the active prompt");
-            let err = events.into_iter().find_map(Result::err).expect("expected RateLimited error");
-            assert_eq!(err.kind, ErrorKind::RateLimited);
+            let err = events.into_iter().find_map(Result::err).expect("expected QuotaExhausted error");
+            assert_eq!(err.kind, ErrorKind::QuotaExhausted);
             assert_eq!(err.status, Some(429));
             assert_eq!(err.exposure, Exposure::default());
         }
@@ -10846,6 +11000,163 @@ mod tests {
         let err = events.into_iter().find_map(Result::err).expect("expected RateLimited error");
         assert_eq!(err.kind, ErrorKind::RateLimited);
         assert_eq!(err.exposure, Exposure { text_emitted: true, ..Exposure::default() });
+    }
+
+    /// agy waits out a short rate limit itself: its notice ends nothing, the answer after it stands, and the next turn goes
+    /// on in the same conversation.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_agy_retries_itself_is_waited_out_in_the_same_conversation() {
+        let _ = mixdog_rt::testing::tokens();
+        let (conn, mut prompts) = FakeAcpConnection::new("sess-retry");
+        let (inc_tx, inc_rx) = mpsc::unbounded_channel();
+        let _inc_keep = inc_tx.clone();
+        let (_mcp_tx, mcp_rx) = mpsc::unbounded_channel();
+        let transport = FakeAgyTransport::single(Arc::clone(&conn), inc_rx, mcp_rx);
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), transport.clone());
+        let driver = tokio::spawn(async move {
+            let mut sent = Vec::new();
+            for (updates, read) in
+                [(vec!["⚠\u{fe0f} API error (attempt 1): RESOURCE_EXHAUSTED (code 429): tokens per minute limit exceeded", "Hello"], 30), (vec!["Again"], 40)]
+            {
+                let prompt = prompts.recv().await.expect("prompt");
+                for text in updates {
+                    inc_tx.send(AcpIncoming::Update { session_id: prompt.session_id.clone(), update: AcpNotification::TextChunk(text.to_owned()) }).unwrap();
+                    mixdog_rt::time::sleep(Duration::from_secs(60)).await;
+                }
+                let usage = Some(AcpUsage { input_tokens: read, output_tokens: 5, total_tokens: read + 5, ..Default::default() });
+                let _ = prompt.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".to_owned()), usage, raw: Value::Null }));
+                sent.push(prompt.blocks);
+            }
+            sent
+        });
+        let mut messages = Vec::new();
+        for (question, answer) in [("One", "Hello"), ("Two", "Again")] {
+            messages.push(Message::new(Role::User, Content::Text(question.into())));
+            let (tx, rx) = mpsc::channel(32);
+            host.run_step(make_step_params(messages.clone(), sample_tools()), tx, CancellationToken::new()).await;
+            let events = collect_events(rx).await;
+            assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed { .. }))), "{events:?}");
+            let text: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Ok(StreamEvent::TextDelta(t)) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(text.ends_with(answer), "{text}");
+            messages.push(Message::new(Role::Assistant, Content::Text(text.into())));
+        }
+        let sent = driver.await.unwrap();
+        assert_eq!(sent[1], [AcpContentBlock::text("Two")], "only the new message is sent");
+        assert_eq!((conn.cancel_count(), transport.start_count()), (0, 1));
+    }
+
+    /// The notice of a rate limit that no retry got past, cut within its line, fails the turn with the reset the line ends on,
+    /// whatever the turn used before it.
+    #[tokio::test]
+    async fn a_rate_limit_notice_cut_over_chunks_fails_the_turn_with_its_reset() {
+        let _ = mixdog_rt::testing::tokens();
+        for chunks in [
+            &["You have exhausted", " your capacity on this model. Your quota will reset after 2h36m."][..],
+            &["Rate limited.", "Your quota will reset after 2h36m."],
+            &["Rate limited.", "Your quota will reset after ", "2h36m."],
+        ] {
+            let mut updates: Vec<String> = chunks.iter().map(|&chunk| chunk.to_owned()).collect();
+            updates[0].insert_str(0, "\u{26a0} API error (attempt 7): RESOURCE_EXHAUSTED (code 429): ");
+            let updates = updates.into_iter().map(AcpNotification::TextChunk).collect();
+            let usage = Some(AcpUsage { input_tokens: 80, output_tokens: 12, total_tokens: 92, ..Default::default() });
+            let ended = Ok(PromptResult { stop_reason: Some("end_turn".to_owned()), usage, raw: Value::Null });
+            let events = run_single_turn_script("sess-cut-limit", "Hi", updates, ended).await;
+            assert!(!events.iter().any(|e| matches!(e, Ok(StreamEvent::TextDelta(_) | StreamEvent::Completed { .. }))), "{events:?}");
+            let err = events.into_iter().find_map(Result::err).expect("the rate limit");
+            assert_eq!((err.kind, err.reset_at.is_some()), (ErrorKind::RateLimited, true), "{}", err.message);
+        }
+    }
+
+    /// The turn ends as soon as the notice says the plan's quota is spent; what agy still sends of that notice before the
+    /// cancelled prompt closes completes its reset time.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_quota_notice_cut_over_chunks_still_names_its_reset() {
+        let _ = mixdog_rt::testing::tokens();
+        for (first, rest) in [
+            ("Individual quota reached.", " Contact your administrator to enable overages. Resets in 4h10m37s."),
+            ("Individual quota reached. Resets in 4h", "10m37s."),
+            ("Individual quota reached. Resets in 4h10m37s.", "The request was cancelled. Resets in 1s."),
+        ] {
+            let (conn, mut prompts) = FakeAcpConnection::new("sess-cut");
+            let (inc_tx, inc_rx) = mpsc::unbounded_channel();
+            let _inc_keep = inc_tx.clone();
+            let (_mcp_tx, mcp_rx) = mpsc::unbounded_channel();
+            let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(Arc::clone(&conn), inc_rx, mcp_rx));
+            let (cancel_notify, driver_conn) = (conn.cancel_notify(), Arc::clone(&conn));
+            let driver = tokio::spawn(async move {
+                let prompt = prompts.recv().await.expect("prompt");
+                let chunk = |text: String| AcpIncoming::Update { session_id: "sess-cut".to_owned(), update: AcpNotification::TextChunk(text) };
+                inc_tx.send(chunk(format!("API error (attempt 7): RESOURCE_EXHAUSTED (code 429): {first}"))).unwrap();
+                assert!(wait_for_condition(&cancel_notify, Duration::from_secs(1), || driver_conn.cancel_count() > 0).await, "the turn ends at once");
+                inc_tx.send(chunk(rest.to_owned())).unwrap();
+                let _ = prompt.responder.send(Ok(PromptResult { stop_reason: Some("cancelled".to_owned()), usage: None, raw: Value::Null }));
+            });
+            let before = std::time::SystemTime::now();
+            let (tx, rx) = mpsc::channel(32);
+            host.run_step(make_step_params(vec![Message::new(Role::User, Content::Text("Hi".into()))], sample_tools()), tx, CancellationToken::new()).await;
+            driver.await.unwrap();
+            let err = collect_events(rx).await.into_iter().find_map(Result::err).expect("the quota error");
+            assert_eq!((err.kind, err.should_retry), (ErrorKind::QuotaExhausted, Some(false)), "{first}");
+            let named = err.reset_at.expect("the reset").duration_since(before).unwrap();
+            assert!(named >= Duration::from_secs(15_037) && named < Duration::from_secs(15_042), "{first}: {named:?}");
+            assert!(err.message.starts_with("RESOURCE_EXHAUSTED (code 429): Individual quota reached."), "{}", err.message);
+        }
+    }
+
+    /// The longest any provider may stay silent before its next output bounds agy too; everything it sends, a thought as
+    /// well as an answer, starts the wait anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_agy_ends_the_turn_and_a_long_thinking_phase_does_not() {
+        let _ = mixdog_rt::testing::tokens();
+        let window = mixdog_core_api::domain::provider::PhaseWindows::FALLBACK_FIRST_OUTPUT;
+        let (conn, mut prompts) = FakeAcpConnection::new("sess-silent");
+        let (inc_tx, inc_rx) = mpsc::unbounded_channel();
+        let (_mcp_tx, mcp_rx) = mpsc::unbounded_channel();
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(Arc::clone(&conn), inc_rx, mcp_rx));
+        let driver = tokio::spawn(async move {
+            let prompt = prompts.recv().await.expect("prompt");
+            for _ in 0..3 {
+                mixdog_rt::time::sleep(window - Duration::from_secs(10)).await;
+                inc_tx.send(AcpIncoming::Update { session_id: "sess-silent".to_owned(), update: AcpNotification::ThoughtChunk("hm ".to_owned()) }).unwrap();
+            }
+            // Neither the prompt nor the stream ends: agy is there and says nothing.
+            (prompt, inc_tx, Instant::now())
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let step = host.run_step(make_step_params(vec![Message::new(Role::User, Content::Text("Hi".into()))], sample_tools()), tx, CancellationToken::new());
+        mixdog_rt::time::timeout(window * 10, step).await.expect("a silent agy lets the turn go");
+        let (_prompt, _inc_tx, silent_from) = driver.await.unwrap();
+        let waited = silent_from.elapsed();
+        assert!(waited >= window && waited < window + Duration::from_secs(30), "{waited:?}");
+        let events = collect_events(rx).await;
+        assert_eq!(events.iter().filter(|e| matches!(e, Ok(StreamEvent::ReasoningDelta(_)))).count(), 3);
+        let err = events.into_iter().find_map(Result::err).expect("the failure");
+        assert_eq!((err.kind, err.timed_out), (ErrorKind::Transient, true), "{}", err.message);
+        assert!(conn.cancel_count() >= 1 && conn.was_shut_down(), "a process that does not answer the cancel is stopped");
+    }
+
+    /// Windows keeps the folder a process was started in from being removed for as long as the process runs.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_live_process_does_not_hold_the_sessions_folder() {
+        let tokens = mixdog_rt::testing::tokens();
+        let (root, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let io = CredentialIo { read: tokens.interactive_io, write: tokens.durability_io };
+        let mut params = make_step_params(vec![Message::new(Role::User, Content::Text("Hi".into()))], sample_tools());
+        params.gemini_dir = root.path().to_owned();
+        // A shell given no command of its own reads its input until that closes.
+        params.binary = PathBuf::from(std::env::var_os("ComSpec").expect("the shell"));
+        let started = LiveAgyTransport::with_io(io).start_session(&params, "", folder.path()).await.expect("the process starts");
+        let removed = mixdog_fsio::remove_dir_all(&mixdog_fsio::Unlaned, folder.path());
+        assert!(!started.connection.is_transport_closed(), "the process still runs");
+        shutdown_started(&started.connection, started.mcp_bridge).await;
+        removed.expect("the folder is free");
     }
 
     #[tokio::test]
@@ -12946,6 +13257,55 @@ mod tests {
                 }
                 other => panic!("expected delayed prompt wall [52s, 57s], got {other:?}"),
             }
+        };
+
+        tokio::join!(driver, run);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_step_resume_hashes_system_tools_once_and_each_history_message_once() {
+        let _ = mixdog_rt::testing::tokens();
+        let (conn, mut prompts) = FakeAcpConnection::new("conv-hash-count");
+        let (updates, incoming) = mpsc::unbounded_channel();
+        let (_tools, calls) = mpsc::unbounded_channel();
+        let mut host = AgyHost::with_transport(AgyHostTimers::default(), FakeAgyTransport::single(conn, incoming, calls));
+        let tools = sample_tools();
+
+        let driver = async {
+            let p1 = prompts.recv().await.unwrap();
+            updates.send(AcpIncoming::Update { session_id: "conv-hash-count".into(), update: AcpNotification::TextChunk("Reply 1".into()) }).unwrap();
+            p1.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), usage: None, raw: Value::Null })).unwrap();
+            let p2 = prompts.recv().await.unwrap();
+            updates.send(AcpIncoming::Update { session_id: "conv-hash-count".into(), update: AcpNotification::TextChunk("Reply 2".into()) }).unwrap();
+            p2.responder.send(Ok(PromptResult { stop_reason: Some("end_turn".into()), usage: None, raw: Value::Null })).unwrap();
+        };
+
+        let run = async {
+            // Round 1 (fresh): 1 system + 1 user -> produces 1 assistant message.
+            let mut messages =
+                vec![Message::new(Role::System, Content::Text("System prompt".into())), Message::new(Role::User, Content::Text("Round 1".into()))];
+            let (tx1, rx1) = mpsc::channel(16);
+            let (s0, m0) = super::super::reconcile::test_hash_counts();
+            host.run_step(make_step_params(messages.clone(), tools.clone()), tx1, CancellationToken::new()).await;
+            let events1 = collect_events(rx1).await;
+            assert!(matches!(events1.last(), Some(Ok(StreamEvent::Completed { .. }))), "round 1 must complete: {events1:?}");
+            let (s1, m1) = super::super::reconcile::test_hash_counts();
+            assert_eq!(s1 - s0, 1, "fresh round must hash system+tools once");
+            assert_eq!(m1 - m0, 2, "fresh round hashes 1 user + 1 assistant message once each");
+
+            // Round 2 (resume): 1 system + 2 prior non-system + 1 new user -> 3 history + 1 new assistant = 4 digests.
+            messages.push(Message::new(Role::Assistant, Content::Text("Reply 1".into())));
+            messages.push(Message::new(Role::User, Content::Text("Round 2".into())));
+            let (tx2, rx2) = mpsc::channel(16);
+            let (s2, m2) = super::super::reconcile::test_hash_counts();
+            host.run_step(make_step_params(messages.clone(), tools.clone()), tx2, CancellationToken::new()).await;
+            let events2 = collect_events(rx2).await;
+            assert!(matches!(events2.last(), Some(Ok(StreamEvent::Completed { .. }))), "round 2 must complete: {events2:?}");
+            let (s3, m3) = super::super::reconcile::test_hash_counts();
+            assert_eq!(s3 - s2, 1, "resumed round must hash system+tools once (was 3)");
+            assert_eq!(m3 - m2, 4, "resumed round must hash 2 prefix + 1 tail + 1 assistant once each (was 6)");
+            assert_eq!(host.ledger.as_ref().unwrap().message_digests.len(), 4);
         };
 
         tokio::join!(driver, run);

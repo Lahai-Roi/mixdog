@@ -219,8 +219,11 @@ pub struct Replaced {
     pub count: usize,
 }
 
+/// Where one text ends and another begins: the paragraph of a document or a slide, the string of a workbook, its phonetic reading.
+static TEXT_BOUNDARY: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"<\/?(?:w:p|a:p|si|is|rPh)\b", ""));
+
 /// `replaceAcrossRuns(xml, tag, find, replacement)`: every occurrence of `find` in the joined text of the runs, where a
-/// match may start in one run and end in another; the replacement lands in the first run it touches.
+/// match may start in one run and end in another of the same paragraph or cell; the replacement lands in the first run it touches.
 pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) -> Result<Replaced, String> {
     if find.is_empty() {
         return Err("replace_text requires non-empty find".to_owned());
@@ -229,6 +232,21 @@ pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) 
     if nodes.is_empty() {
         return Ok(Replaced { xml: xml.to_owned(), count: 0 });
     }
+    let mut count = 0;
+    let mut start = 0;
+    while start < nodes.len() {
+        let mut end = start + 1;
+        while end < nodes.len() && !TEXT_BOUNDARY.is_match(cut(xml, nodes[end - 1].end, nodes[end].start)) {
+            end += 1;
+        }
+        count += replace_in_runs(&mut nodes[start..end], find, replacement);
+        start = end;
+    }
+    Ok(Replaced { xml: rebuild_text_nodes(xml, tag, &nodes), count })
+}
+
+/// The occurrences of `find` in the joined text of `nodes` replaced; answers how many.
+fn replace_in_runs(nodes: &mut [TextNode], find: &str, replacement: &str) -> usize {
     let joined: String = nodes.iter().map(|node| node.text.as_str()).collect();
     let mut occurrences = Vec::new();
     let mut cursor = 0;
@@ -240,7 +258,7 @@ pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) 
     }
     for occurrence in occurrences.iter().rev() {
         let (Some((start_index, start_offset)), Some((end_index, end_offset))) =
-            (node_at_offset(&nodes, *occurrence, false), node_at_offset(&nodes, occurrence + find.len(), true))
+            (node_at_offset(nodes, *occurrence, false), node_at_offset(nodes, occurrence + find.len(), true))
         else {
             continue;
         };
@@ -257,7 +275,7 @@ pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) 
         let last = nodes[end_index].text.clone();
         nodes[end_index].text = cut(&last, end_offset, last.len()).to_owned();
     }
-    Ok(Replaced { xml: rebuild_text_nodes(xml, tag, &nodes), count: occurrences.len() })
+    occurrences.len()
 }
 
 /// The tags [`replace_in_paragraphs`] walks: the paragraph, its text run and its soft break.
@@ -678,6 +696,24 @@ mod tests {
         let spaced = replace_across_runs("<w:t>a</w:t>", "w:t", "a", " b ").unwrap();
         assert_eq!(spaced.xml, "<w:t xml:space=\"preserve\"> b </w:t>");
         assert_eq!(replace_across_runs("<w:t>a</w:t>", "w:t", "", "x").unwrap_err(), "replace_text requires non-empty find");
+    }
+
+    #[test]
+    fn a_match_never_crosses_from_one_paragraph_or_cell_into_the_next() {
+        let untouched = |xml: &str, tag: &str| {
+            let replaced = replace_across_runs(xml, tag, "ab", "X").unwrap();
+            assert_eq!((replaced.count, replaced.xml.as_str()), (0, xml));
+        };
+        untouched("<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr/><w:r><w:t>b</w:t></w:r></w:p>", "w:t");
+        untouched("<w:p><w:r><w:t>a</w:t></w:r><w:r><w:txbxContent><w:p><w:r><w:t>b</w:t></w:r></w:p></w:txbxContent></w:r></w:p>", "w:t");
+        untouched("<a:p><a:r><a:t>a</a:t></a:r></a:p><a:p><a:r><a:t>b</a:t></a:r></a:p>", "a:t");
+        untouched("<sst><si><t>a</t></si><si><t>b</t></si></sst>", "t");
+        untouched("<si><t>a</t><rPh sb=\"0\" eb=\"1\"><t>b</t></rPh></si>", "t");
+        untouched("<row><c t=\"inlineStr\"><is><t>a</t></is></c><c t=\"inlineStr\"><is><t>b</t></is></c></row>", "t");
+        let rich = replace_across_runs("<si><r><t>a</t></r><r><rPr/><t>b</t></r></si><si><t>ab</t></si>", "t", "ab", "X").unwrap();
+        assert_eq!((rich.count, rich.xml.as_str()), (2, "<si><r><t>X</t></r><r><rPr/><t></t></r></si><si><t>X</t></si>"));
+        let paragraph = replace_across_runs("<w:p><w:r><w:t>a</w:t></w:r><w:pPr/><w:r><w:t>b</w:t></w:r></w:p>", "w:t", "ab", "X").unwrap();
+        assert_eq!(paragraph.count, 1, "w:pPr is no paragraph");
     }
 
     #[test]

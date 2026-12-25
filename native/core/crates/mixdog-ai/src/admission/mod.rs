@@ -25,6 +25,7 @@ pub use lane::AdmissionError;
 pub use lane::AdmissionMetrics;
 pub use lane::AdmissionRequest;
 pub use lane::Block;
+pub use lane::COOLDOWN_COORDINATION_CAP;
 pub use lane::CooldownNotice;
 pub use lane::Lane;
 pub use lane::LaneKey;

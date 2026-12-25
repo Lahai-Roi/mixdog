@@ -1,3 +1,4 @@
+import { lazyComponent } from './deferred-module';
 import { AudioLines, Download, FileText, FolderOpen, Play, X } from 'lucide-react';
 import {
   useContext,
@@ -10,13 +11,14 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { ImageLightbox, lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox';
+import { t } from './i18n';
+import { lightboxItemsFor, useLightboxRegistration, type LightboxItem } from './image-lightbox-registry';
+const ImageLightbox = lazyComponent(() => import('./image-lightbox').then((module) => module.ImageLightbox));
 import { openProjectFileInDefaultApp, useLocalImagePreview } from './local-image-preview';
 import type { ResolvedLocalLink } from './local-link-resolver';
 import type { TranscriptItem } from './desktop-types';
 import { showErrorToast } from './desktop-toasts';
 import { DocSheet, FileTypeWord, TableThumbnail, delimitedSummary, fileTone } from './file-thumbnail-art';
-import { t } from './i18n';
 import { fileSnapshot, usePersistedThumbnail } from './persisted-thumbnail';
 import { verifyLocalLink } from './local-link-resolver';
 import { MarkdownLink, MarkdownProjectContext, MarkdownSessionContext } from './MarkdownLink';

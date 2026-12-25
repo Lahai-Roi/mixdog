@@ -1642,6 +1642,11 @@ impl ComposedCore {
         &self.local_processes
     }
 
+    /// The terminal tabs.
+    pub fn terminal_tabs(&self) -> &Arc<mixdog_spawn::terminal::TerminalTabs> {
+        self.real.terminal.tabs()
+    }
+
     /// The shell control: ShellJobsService::new takes it.
     pub fn shell_control(&self) -> &Arc<mixdog_tools::exec::ShellControl> {
         &self.shell_control

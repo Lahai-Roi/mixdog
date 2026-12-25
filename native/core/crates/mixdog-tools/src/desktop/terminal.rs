@@ -148,8 +148,50 @@ pub fn validate(args: &Value) -> Result<TerminalAction, String> {
     Ok(TerminalAction::Read { tab, lines, since, grep, offset_lines, wait_ms })
 }
 
+/// One cell of a line. A wide character takes two, the second without a character; a mark belongs to the character it follows.
+#[derive(Clone)]
+struct Cell {
+    char: Option<char>,
+    marks: Vec<char>,
+}
+
+impl Cell {
+    const BLANK: Self = Self::of(' ');
+
+    const fn of(char: char) -> Self {
+        Self { char: Some(char), marks: Vec::new() }
+    }
+}
+
+/// How many cells `c` takes: 0 for a mark, which a Hangul vowel or final letter after its initial is too.
+fn cells_of(c: char) -> usize {
+    match c {
+        '\u{1160}'..='\u{11ff}' => 0,
+        _ if c.is_ascii() => 1,
+        _ => mixdog_termtext::string_width(c.encode_utf8(&mut [0; 4]), mixdog_termtext::StringWidthOptions::default()),
+    }
+}
+
+/// Blanks a wide character that lies across the edge before the cell `at`: one half of it is about to be overwritten or erased.
+fn cut_at(line: &mut [Cell], at: usize) {
+    if at > 0 && line.get(at).is_some_and(|cell| cell.char.is_none()) {
+        line[at - 1] = Cell::BLANK;
+        line[at] = Cell::BLANK;
+    }
+}
+
+/// Blanks the cells `from..to`, as far as the line reaches.
+fn blank(line: &mut [Cell], from: usize, to: usize) {
+    let to = to.min(line.len());
+    if from < to {
+        cut_at(line, from);
+        cut_at(line, to);
+        line[from..to].fill(Cell::BLANK);
+    }
+}
+
 struct TerminalScreen {
-    lines: Vec<Vec<char>>,
+    lines: Vec<Vec<Cell>>,
     row: usize,
     col: usize,
     viewport_top: usize,
@@ -220,7 +262,7 @@ impl TerminalScreen {
         let skip = if self.used_absolute_cursor { self.first_written_row.unwrap_or(0) } else { 0 };
         let mut lines: Vec<String> = Vec::new();
         for row in self.lines.into_iter().skip(skip) {
-            let raw: String = row.into_iter().collect();
+            let raw: String = row.into_iter().flat_map(|cell| cell.char.into_iter().chain(cell.marks)).collect();
             let trimmed = mixdog_js::js_trim_end(&raw);
             let line = if mixdog_js::utf16_len(trimmed) > MAX_LINE_CHARS {
                 format!("{}…", mixdog_js::slice_utf16(trimmed, MAX_LINE_CHARS))
@@ -252,22 +294,32 @@ impl Perform for TerminalScreen {
         if c < ' ' || c == '\x7f' {
             return;
         }
+        let width = cells_of(c);
+        if width == 0 {
+            let written = self.lines.get_mut(self.row).and_then(|line| line.get_mut(..self.col));
+            if let Some(cell) = written.and_then(|cells| cells.iter_mut().rfind(|cell| cell.char.is_some())) {
+                cell.marks.push(c);
+            }
+            return;
+        }
         if self.cr_pending {
             self.overwritten_progress_frames += 1;
             self.cr_pending = false;
         }
         self.row = self.ensure_row(self.row);
-        if self.col < MAX_SCREEN_COL {
+        if self.col + width <= MAX_SCREEN_COL {
             let line = &mut self.lines[self.row];
-            if self.col > line.len() {
-                line.resize(self.col, ' ');
+            let end = self.col + width;
+            cut_at(line, self.col);
+            cut_at(line, end);
+            if line.len() < end {
+                line.resize(end, Cell::BLANK);
             }
-            if self.col == line.len() {
-                line.push(c);
-            } else {
-                line[self.col] = c;
+            line[self.col] = Cell::of(c);
+            for half in &mut line[self.col + 1..end] {
+                *half = Cell { char: None, marks: Vec::new() };
             }
-            self.col += 1;
+            self.col = end;
         }
         self.first_written_row = Some(self.first_written_row.map_or(self.row, |first| first.min(self.row)));
     }
@@ -275,7 +327,7 @@ impl Perform for TerminalScreen {
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\r' => {
-                let has_content = self.lines.get(self.row).is_some_and(|line| line.iter().any(|c| !c.is_whitespace()));
+                let has_content = self.lines.get(self.row).is_some_and(|line| line.iter().any(|cell| cell.char.is_some_and(|c| !c.is_whitespace())));
                 self.col = 0;
                 self.cr_pending = has_content;
             }
@@ -346,16 +398,10 @@ impl Perform for TerminalScreen {
                 let line = &mut self.lines[self.row];
                 match Self::param_zero(params, 0) {
                     0 => {
-                        if self.col < line.len() {
-                            line.truncate(self.col);
-                        }
+                        cut_at(line, self.col);
+                        line.truncate(self.col);
                     }
-                    1 => {
-                        let end = (self.col + 1).min(line.len());
-                        for ch in &mut line[..end] {
-                            *ch = ' ';
-                        }
-                    }
+                    1 => blank(line, 0, self.col + 1),
                     2 => line.clear(),
                     _ => {}
                 }
@@ -365,9 +411,8 @@ impl Perform for TerminalScreen {
                 self.row = self.ensure_row(self.row);
                 match Self::param_zero(params, 0) {
                     0 => {
-                        if self.col < self.lines[self.row].len() {
-                            self.lines[self.row].truncate(self.col);
-                        }
+                        cut_at(&mut self.lines[self.row], self.col);
+                        self.lines[self.row].truncate(self.col);
                         for r in (self.row + 1)..self.lines.len() {
                             self.lines[r].clear();
                         }
@@ -376,10 +421,7 @@ impl Perform for TerminalScreen {
                         for r in self.viewport_top..self.row {
                             self.lines[r].clear();
                         }
-                        let end = (self.col + 1).min(self.lines[self.row].len());
-                        for ch in &mut self.lines[self.row][..end] {
-                            *ch = ' ';
-                        }
+                        blank(&mut self.lines[self.row], 0, self.col + 1);
                     }
                     2 | 3 => {
                         for r in self.viewport_top..self.lines.len() {
@@ -393,13 +435,7 @@ impl Perform for TerminalScreen {
                 self.cr_pending = false;
                 self.row = self.ensure_row(self.row);
                 let n = Self::param(params, 0, 1);
-                let line = &mut self.lines[self.row];
-                let end = (self.col + n).min(line.len());
-                if self.col < end {
-                    for ch in &mut line[self.col..end] {
-                        *ch = ' ';
-                    }
-                }
+                blank(&mut self.lines[self.row], self.col, self.col + n);
             }
             'P' => {
                 self.cr_pending = false;
@@ -408,6 +444,8 @@ impl Perform for TerminalScreen {
                 let line = &mut self.lines[self.row];
                 if self.col < line.len() {
                     let end = (self.col + n).min(line.len());
+                    cut_at(line, self.col);
+                    cut_at(line, end);
                     line.drain(self.col..end);
                 }
             }
@@ -417,7 +455,9 @@ impl Perform for TerminalScreen {
                 let n = Self::param(params, 0, 1).min(MAX_SCREEN_COL);
                 let line = &mut self.lines[self.row];
                 if self.col < line.len() {
-                    line.splice(self.col..self.col, std::iter::repeat_n(' ', n));
+                    cut_at(line, self.col);
+                    line.splice(self.col..self.col, std::iter::repeat_n(Cell::BLANK, n));
+                    cut_at(line, MAX_SCREEN_COL);
                     line.truncate(MAX_SCREEN_COL);
                 }
             }
@@ -589,7 +629,7 @@ impl TabsTerminalPort {
         Self { tabs, host }
     }
 
-    /// The thread's open tab `requested` (its first when none is named), for a read or a wait on it.
+    /// The thread's open tab `requested` (see [`target_of`] when none is named), for a read or a wait on it.
     fn open_tab(&self, thread: &ThreadId, requested: Option<u64>) -> Result<mixdog_spawn::terminal::SessionTab, PortError> {
         let open = self.tabs.session_tabs(session_id(thread)?);
         if open.is_empty() {
@@ -609,9 +649,10 @@ fn info_of(tab: &mixdog_spawn::terminal::SessionTab) -> TabInfo {
     TabInfo { tab: u64::from(tab.tab), id: Some(tab.id.clone()), shell: Some(tab.shell.clone()), running: tab.running, cwd: tab.cwd.clone() }
 }
 
+/// The tab `requested`; when none is named the first whose shell runs, or the first of all when none does.
 fn target_of(tabs: &[mixdog_spawn::terminal::SessionTab], requested: Option<u64>) -> Result<&mixdog_spawn::terminal::SessionTab, PortError> {
     match requested {
-        None => Ok(&tabs[0]),
+        None => Ok(tabs.iter().find(|t| t.running).unwrap_or(&tabs[0])),
         Some(n) => tabs.iter().find(|t| u64::from(t.tab) == n).ok_or_else(|| {
             let open = tabs.iter().map(|t| t.tab.to_string()).collect::<Vec<_>>().join(", ");
             PortError::NotFound { target: format!("terminal tab {n}"), message: format!("no terminal tab {n}; open tabs: {open}") }
@@ -643,15 +684,19 @@ impl TerminalPort for TabsTerminalPort {
     async fn run(&self, thread: &ThreadId, tab: Option<u64>, command: &str, delivery: &TerminalDelivery) -> Result<TerminalRun, PortError> {
         let session = session_id(thread)?;
         let mut open = self.tabs.session_tabs(session);
-        if open.is_empty() {
-            if let Some(n) = tab {
-                return Err(PortError::NotFound { target: format!("terminal tab {n}"), message: format!("no terminal tab {n}; no terminal tabs are open") });
-            }
+        if let (Some(n), true) = (tab, open.is_empty()) {
+            return Err(PortError::NotFound { target: format!("terminal tab {n}"), message: format!("no terminal tab {n}; no terminal tabs are open") });
+        }
+        if tab.is_none() && !open.iter().any(|t| t.running) {
             // The process starts here, whatever the screen shows: a pane that appears later
-            // attaches to it.
-            let id = format!("session-terminal:{session}");
-            let cwd = self.host.session_cwd(session).await;
-            let profile = self.tabs.resolve_profile("").await;
+            // attaches to it. A tab whose shell has exited starts its shell again, in its folder.
+            let ended = open.first();
+            let id = ended.map_or_else(|| format!("session-terminal:{session}"), |t| t.id.clone());
+            let cwd = match ended.and_then(|t| t.cwd.clone()) {
+                Some(cwd) => Some(cwd),
+                None => self.host.session_cwd(session).await,
+            };
+            let profile = self.tabs.resolve_profile(ended.map_or("", |t| &t.shell)).await;
             self.tabs
                 .ensure(Some(&id), mixdog_spawn::terminal::EnsureRequest { cwd, profile, ..Default::default() })
                 .await
@@ -864,13 +909,15 @@ impl TerminalTool {
                         return Ok(format_read(&read, *since, *lines, *offset_lines, grep.as_deref()));
                     }
                     let deadline = wait_deadline(ctx, *wait_ms);
-                    let rx = self.terminals.subscribe(thread, *tab).await?;
                     let initial = self.terminals.read(thread, *tab, *since).await?;
+                    // The wait and what it answers stay with the tab read first, whatever tab would be the default by then.
+                    let tab = Some(initial.tab.tab);
+                    let rx = self.terminals.subscribe(thread, tab).await?;
                     let read = if let Some(mut rx) = rx {
                         let baseline = since.unwrap_or(initial.cursor);
                         let has_output = since.is_some() && (initial.cursor > baseline || initial.reset);
                         wait_for_quiet_output(&mut rx, baseline, has_output, deadline).await;
-                        self.terminals.read(thread, *tab, *since).await?
+                        self.terminals.read(thread, tab, *since).await?
                     } else {
                         initial
                     };
@@ -1027,6 +1074,32 @@ mod tests {
         // Absolute column + cursor-up overwrite (multi-line redraw).
         let cup = "first stale line\r\nsecond line\x1b[1A\x1b[1Gfirst fresh\x1b[K\r\n";
         assert_eq!(clean_terminal_lines(cup), vec!["first fresh", "second line"]);
+    }
+
+    /// Wide characters take two cells: what a program places by column or overwrites lands where it does on the user's screen.
+    #[test]
+    fn korean_lines_keep_their_columns() {
+        let lines = |raw: &str| clean_terminal_lines(raw);
+        // Two columns of a table, placed by absolute column.
+        assert_eq!(lines("이름\x1b[7G크기\r\n보고서\x1b[7G12\r\n"), ["이름  크기", "보고서12"]);
+        // A typed character erased the way a shell does it, and a redraw that goes back over the word.
+        assert_eq!(lines("한글입\x08\x08  \x08\x08력"), ["한글력"]);
+        assert_eq!(lines("PS> 가나다\x1b[6D라마바\x1b[K"), ["PS> 라마바"]);
+        assert_eq!(lines("가나다\x1b[4D\x1b[K"), ["가"]);
+        // A progress line written over a longer one.
+        assert_eq!(lines("진행 10%\r완료\x1b[K")[0], "완료");
+        // Deleted, inserted and blanked cells.
+        assert_eq!(lines("가나다\x1b[1G\x1b[2P"), ["나다"]);
+        assert_eq!(lines("가나\x1b[3G\x1b[2@"), ["가  나"]);
+        assert_eq!(lines("가나다\x1b[3G\x1b[2X"), ["가  다"]);
+        assert_eq!(lines("가나다\x1b[4G\x1b[1K"), ["    다"]);
+        // Half of a wide character overwritten takes the other half with it.
+        assert_eq!(lines("가나\x1b[2Gx"), [" x나"]);
+        assert_eq!(lines("가나\x1b[1Gx"), ["x 나"]);
+        assert_eq!(lines("abcd\x1b[2G가"), ["a가d"]);
+        // Marks take none: a decomposed syllable, an accent.
+        assert_eq!(lines("\u{1112}\u{1161}\u{11ab}\x1b[3G글"), ["\u{1112}\u{1161}\u{11ab}글"]);
+        assert_eq!(lines("e\u{301}x\x1b[2Gy"), ["e\u{301}y"]);
     }
 
     #[test]
@@ -1264,6 +1337,25 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the output never arrived: {:?}", read.raw);
             mixdog_rt::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+
+        // The shell of tab 1 exits: a command and a read that name no tab go to the tab that runs, and with none left the shell of the
+        // first is started again.
+        async fn exit(tabs: &mixdog_spawn::terminal::TerminalTabs, id: &str) {
+            let mut output = tabs.subscribe_output(id).unwrap();
+            let _ = tabs.write(id, "exit\r");
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(60), output.wait_for(|(_, exited)| *exited)).await;
+            ended.expect("the shell ends").unwrap();
+        }
+        let second = mixdog_spawn::terminal::EnsureRequest { profile: tabs.resolve_profile("").await, ..Default::default() };
+        tabs.ensure(Some("session-terminal:port-test:2"), second).await.unwrap();
+        exit(&tabs, "session-terminal:port-test").await;
+        assert_eq!(port.run(&thread, None, "echo second", &TerminalDelivery::default()).await.unwrap().tab.tab, 2);
+        assert_eq!(port.read(&thread, None, None).await.unwrap().tab.tab, 2);
+        exit(&tabs, "session-terminal:port-test:2").await;
+        assert_eq!(port.read(&thread, None, None).await.unwrap().tab.tab, 1, "what an ended terminal printed can still be read");
+        let again = port.run(&thread, None, "echo again", &TerminalDelivery::default()).await.unwrap();
+        assert_eq!((again.tab.tab, again.tab.running), (1, true));
+        assert_eq!(again.tab.cwd, run.tab.cwd);
         tabs.dispose_all();
     }
 }

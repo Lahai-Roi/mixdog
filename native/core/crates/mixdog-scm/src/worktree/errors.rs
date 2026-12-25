@@ -6,6 +6,7 @@ use mixdog_protocol::DomainErrorDetail;
 use mixdog_protocol::RemovalRemnant;
 
 use crate::error::ScmFailure;
+use crate::worktree::holdings::Holdings;
 
 pub const WORKTREE_BUSY_JOBS: &str = "WORKTREE_BUSY_JOBS";
 pub const WORKTREE_BRANCH_OCCUPIED: &str = "WORKTREE_BRANCH_OCCUPIED";
@@ -312,6 +313,11 @@ pub struct DirtyDetail {
     pub restore_error: Option<String>,
     pub entry_id: Option<String>,
     pub ignored: Option<Vec<String>>,
+    pub ignored_count: Option<u64>,
+    pub submodules: Option<Vec<String>>,
+    pub unreadable: Option<Vec<String>>,
+    /// The fingerprint of everything a removal would lose: sent back, it is a yes to exactly that.
+    pub found: Option<String>,
 }
 
 impl DirtyDetail {
@@ -334,6 +340,10 @@ impl DirtyDetail {
                 restore_error: self.restore_error,
                 entry_id: self.entry_id,
                 ignored: self.ignored,
+                ignored_count: self.ignored_count,
+                submodules: self.submodules,
+                unreadable: self.unreadable,
+                found: self.found,
             },
         )
     }
@@ -380,6 +390,39 @@ pub fn dirty_files(entry_id: String, files: Vec<String>) -> ScmFailure {
     DirtyDetail { entry_id: Some(entry_id), ..first_fifty(files) }.failure()
 }
 
+/// A removal by hand would lose what `holdings` names. `reason: ignored` when no uncommitted or unmerged work is known among it.
+pub(crate) fn holds_work(entry_id: String, operating: bool, unmerged: u64, holdings: Holdings, found: String) -> ScmFailure {
+    let Holdings { dirty, ignored, submodules, unreadable, .. } = holdings;
+    let reason = (!operating && dirty.is_empty() && unmerged == 0 && submodules.is_empty()).then(|| "ignored".to_owned());
+    let ignored_count = (!ignored.is_empty()).then_some(ignored.len() as u64);
+    let [ignored, submodules, unreadable] =
+        [ignored, submodules, unreadable].map(|names| (!names.is_empty()).then(|| names.into_iter().take(50).collect::<Vec<_>>()));
+    let message = only_here_text(ignored.as_deref(), submodules.as_deref(), unreadable.as_deref());
+    let base = if operating { DirtyDetail::default() } else { first_fifty(dirty) };
+    let detail = DirtyDetail { entry_id: Some(entry_id), reason, ignored, ignored_count, submodules, unreadable, found: Some(found), ..base };
+    match (detail.failure(), message) {
+        (ScmFailure::Coded { code, detail: Some(detail), .. }, Some(message)) => ScmFailure::coded_with_message(code, *detail, message),
+        (failure, _) => failure,
+    }
+}
+
+/// What a refused removal names beside uncommitted and unmerged work; `None` when it names nothing.
+pub(crate) fn only_here_text(ignored: Option<&[String]>, submodules: Option<&[String]>, unreadable: Option<&[String]>) -> Option<String> {
+    let parts: Vec<String> = [
+        ("Only this worktree holds these files Git ignores:", ignored),
+        ("These submodules hold commits or stashes that exist only here. Removing the worktree loses them:", submodules),
+        ("These folders could not be looked into. Removing the worktree deletes whatever they hold:", unreadable),
+    ]
+    .into_iter()
+    .filter_map(|(text, names)| {
+        let names = names.filter(|names| !names.is_empty())?;
+        let listed = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        Some(format!("{text} {listed}{}", if names.len() > 5 { ", …" } else { "" }))
+    })
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// The project folder has uncommitted tracked changes (`reason: project-dirty`).
 pub fn project_dirty(files: Vec<String>) -> ScmFailure {
     DirtyDetail { reason: Some("project-dirty".into()), ..first_fifty(files) }.failure()
@@ -394,15 +437,15 @@ fn first_fifty(files: Vec<String>) -> DirtyDetail {
 }
 
 /// `WORKTREE_UNMERGED` from a removal check: the checkout holds `commits` unmerged commits.
-pub fn unmerged_commits(entry_id: String, branch: Option<String>, merge_target: Option<String>, commits: u64) -> ScmFailure {
+pub fn unmerged_commits(entry_id: String, branch: Option<String>, merge_target: Option<String>, commits: u64, found: String) -> ScmFailure {
     ScmFailure::coded(
         WORKTREE_UNMERGED,
-        DomainErrorDetail::WorktreeUnmerged { commit: None, entry_id: Some(entry_id), branch, merge_target, commits: Some(commits) },
+        DomainErrorDetail::WorktreeUnmerged { commit: None, entry_id: Some(entry_id), branch, merge_target, commits: Some(commits), found: Some(found) },
     )
 }
 
 pub fn unmerged(entry_id: Option<String>, commit: Option<String>, branch: Option<String>, merge_target: Option<String>) -> ScmFailure {
-    ScmFailure::coded(WORKTREE_UNMERGED, DomainErrorDetail::WorktreeUnmerged { commit, entry_id, branch, merge_target, commits: None })
+    ScmFailure::coded(WORKTREE_UNMERGED, DomainErrorDetail::WorktreeUnmerged { commit, entry_id, branch, merge_target, commits: None, found: None })
 }
 
 /// `delete-branch` of a branch the target does not contain: Node's own text and only the
@@ -410,7 +453,7 @@ pub fn unmerged(entry_id: Option<String>, commit: Option<String>, branch: Option
 pub fn branch_unmerged(commit: String, target: &str) -> ScmFailure {
     ScmFailure::coded_with_message(
         WORKTREE_UNMERGED,
-        DomainErrorDetail::WorktreeUnmerged { commit: Some(commit), entry_id: None, branch: None, merge_target: None, commits: None },
+        DomainErrorDetail::WorktreeUnmerged { commit: Some(commit), entry_id: None, branch: None, merge_target: None, commits: None, found: None },
         format!("The branch is not merged into {target}."),
     )
 }

@@ -540,3 +540,204 @@ test('the Sessions header menu offers Add project, also with zero projects', asy
     restore();
   }
 });
+
+test('S4: sidebar avoids double fork grouping and hidden rail panels skip session-list work', async (t) => {
+  const { root, window } = installTestDom(t, {
+    rootId: 'root',
+    expose: ['HTMLElement', 'CustomEvent'],
+  });
+  polyfillPropertyChange();
+  const { SessionSidebar } = await import('./session-sidebar.tsx');
+
+  // 1) Hidden rail panel (panelActive: true) must not read session rows or run session-list grouping.
+  let hiddenPanelSessionReads = 0;
+  const trackedSessions = Array.from({ length: 60 }, (_, index) => {
+    const id = `hidden-s-${index}`;
+    return {
+      id,
+      get inheritedFromSessionId() {
+        hiddenPanelSessionReads += 1;
+        return index % 5 === 1 ? `hidden-s-${index - 1}` : null;
+      },
+      get archived() {
+        hiddenPanelSessionReads += 1;
+        return false;
+      },
+      title: `Session ${index}`,
+      preview: '',
+      updatedAt: 1000 - index,
+      activityAt: 1000 - index,
+      messageCount: 1,
+      cwd: '',
+      classification: 'task',
+      projectPath: null,
+      working: false,
+    };
+  });
+  const baseProps = {
+    sessionsReady: true,
+    selection: { kind: 'new' },
+    onNewTask() {},
+    onResumeSession() {},
+    async onRenameSession() {},
+    async onArchiveSession() {},
+    async onDeleteSession() {},
+  };
+  await act(async () =>
+    root.render(
+      React.createElement(SessionSidebar, {
+        ...baseProps,
+        open: false,
+        panelActive: true,
+        panelTitle: 'Studio',
+        sessions: trackedSessions,
+        // biome-ignore lint/correctness/noChildrenProp: test harness
+        children: React.createElement('span', null, 'Studio body'),
+      })
+    )
+  );
+  assert.equal(
+    hiddenPanelSessionReads,
+    0,
+    `hidden rail panel read session fields ${hiddenPanelSessionReads} times`
+  );
+
+  // 2) Visible Sessions sidebar with 60 sessions (> VIRTUAL_ROWS_MIN + paged sentinel):
+  //    count fork grouping passes on initial render and getBoundingClientRect calls across 5 selection changes.
+  let forkParentReads = 0;
+  const visibleSessions = Array.from({ length: 60 }, (_, index) => ({
+    id: `vis-s-${index}`,
+    get inheritedFromSessionId() {
+      forkParentReads += 1;
+      return index % 6 === 1 ? `vis-s-${index - 1}` : null;
+    },
+    title: `Visible ${index}`,
+    preview: '',
+    updatedAt: 2000 - index,
+    activityAt: 2000 - index,
+    messageCount: 1,
+    cwd: '',
+    classification: 'task',
+    projectPath: null,
+    working: false,
+  }));
+
+  const nativeRect = window.HTMLElement.prototype.getBoundingClientRect;
+  window.HTMLElement.prototype.getBoundingClientRect = function countedRect() {
+    const id = this.dataset?.sessionId;
+    if (id?.startsWith('vis-s-')) {
+      const idx = Number(id.slice(6));
+      return { top: idx * 32, bottom: idx * 32 + 31, left: 0, right: 200, width: 200, height: 31 };
+    }
+    if (this.classList?.contains('session-sidebar-scroll')) {
+      return { top: 0, bottom: 320, left: 0, right: 200, width: 200, height: 320 };
+    }
+    return nativeRect.call(this);
+  };
+  t.after(() => {
+    window.HTMLElement.prototype.getBoundingClientRect = nativeRect;
+  });
+
+  const renderVisible = (selectedId) =>
+    act(async () =>
+      root.render(
+        React.createElement(SessionSidebar, {
+          ...baseProps,
+          open: true,
+          panelActive: false,
+          sessions: visibleSessions,
+          selection: { kind: 'session', id: selectedId },
+        })
+      )
+    );
+
+  forkParentReads = 0;
+  await renderVisible('vis-s-0');
+  // 60 reads in session ordering projection + 80 reads for one single fork-group pass = 140.
+  // Before the fix, renderForkRows grouped twice and visibleForkRootIds grouped a third time (~300 reads).
+  assert.ok(
+    forkParentReads <= 145,
+    `expected single fork-group pass (<=145 inheritedFromSessionId reads), got ${forkParentReads}`
+  );
+
+  // 5 selection changes within the same visible rows must not re-group forks.
+  forkParentReads = 0;
+  for (const id of ['vis-s-2', 'vis-s-3', 'vis-s-4', 'vis-s-5', 'vis-s-0']) {
+    await renderVisible(id);
+  }
+  assert.equal(forkParentReads, 0, `selection changes re-grouped forks (${forkParentReads} reads)`);
+});
+
+test('S4 item 2: forkRowView keeps only the latest paged view per rows list', async () => {
+  const { forkRowView } = await import('./session-sidebar-render.tsx');
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    id: `page-${i}`,
+    title: `Page ${i}`,
+    updatedAt: 1000 - i,
+  }));
+  const open = {};
+  const first30 = forkRowView(rows, 30, open);
+  assert.equal(forkRowView(rows, 30, open), first30, 'same limit hits cache');
+  const next60 = forkRowView(rows, 60, open);
+  assert.equal(forkRowView(rows, 60, open), next60, 'new limit hits cache');
+  const again30 = forkRowView(rows, 30, open);
+  assert.notEqual(again30, first30, 'earlier prefix was replaced, not retained alongside later limits');
+});
+
+test('S4 item 3: SessionSidebarPanelShell registers session-sidebar boot surface when opened on startup and clears after paint', async (t) => {
+  const { root, window, restore } = installTestDom(null, {
+    rootId: 'root',
+    jsdom: { pretendToBeVisual: true },
+    expose: ['HTMLElement', 'CustomEvent'],
+  });
+  const frames = [];
+  let nextFrameId = 1;
+  const origRaf = window.requestAnimationFrame;
+  const origCancelRaf = window.cancelAnimationFrame;
+  window.requestAnimationFrame = (cb) => {
+    const id = nextFrameId++;
+    frames.push({ id, cb });
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    const index = frames.findIndex((entry) => entry.id === id);
+    if (index >= 0) frames.splice(index, 1);
+  };
+  const { _resetBootMetricsForTest, createBootSurfaceBarrier } = await import('./boot-metrics.ts');
+  const { SessionSidebarPanelShell } = await import('./session-sidebar.tsx');
+  _resetBootMetricsForTest();
+  const barrier = createBootSurfaceBarrier();
+  t.after(async () => {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancelRaf;
+    barrier.dispose();
+    await act(async () => root.unmount());
+    _resetBootMetricsForTest();
+    restore();
+  });
+
+  await act(async () =>
+    root.render(
+      React.createElement(
+        SessionSidebarPanelShell,
+        { open: true, panelTitle: 'Studio' },
+        React.createElement('span', null, 'Studio body')
+      )
+    )
+  );
+  await Promise.resolve();
+  assert.ok(
+    barrier.getSnapshot().pendingKeys.some((key) => key.startsWith('session-sidebar:')),
+    `expected open SessionSidebarPanelShell to register session-sidebar with boot barrier, got ${JSON.stringify(barrier.getSnapshot().pendingKeys)}`
+  );
+
+  // Flush the paint frame: session-sidebar must clear from the boot barrier so the start cover can open.
+  const pendingFrames = frames.splice(0);
+  assert.ok(pendingFrames.length > 0, 'expected paint animation frame to be queued');
+  for (const frame of pendingFrames) frame.cb(16);
+  assert.equal(
+    barrier.getSnapshot().pending,
+    0,
+    `expected session-sidebar boot surface to clear after paint, still pending: ${JSON.stringify(barrier.getSnapshot().pendingKeys)}`
+  );
+});

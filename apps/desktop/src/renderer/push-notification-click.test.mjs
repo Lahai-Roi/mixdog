@@ -133,7 +133,9 @@ test('a tap survives a phone that rebuilt the app around it', async () => {
   });
   await tap(worker, 'session-42');
 
-  assert.deepEqual(await claimNotificationClick({ caches }), { sessionId: 'session-42', hostId: '' });
+  const { createdAt, ...claimed } = await claimNotificationClick({ caches });
+  assert.deepEqual(claimed, { sessionId: 'session-42', hostId: '' });
+  assert.ok(Math.abs(Date.now() - createdAt) < 60_000, 'with the moment it was tapped');
   // One tap, one navigation.
   assert.equal(await claimNotificationClick({ caches }), null);
 });
@@ -314,7 +316,8 @@ test('the worker keeps the sending PC through the notification, its tap and its 
     posted.map(({ sessionId, hostId }) => ({ sessionId, hostId })),
     [{ sessionId: 's-1', hostId: PC_B }]
   );
-  assert.deepEqual(await claimNotificationClick({ caches }), { sessionId: 's-1', hostId: PC_B });
+  const { createdAt: _tappedAt, ...claimed } = await claimNotificationClick({ caches });
+  assert.deepEqual(claimed, { sessionId: 's-1', hostId: PC_B });
 
   // Nothing running: the installed scope opens and is told which PC sent it.
   const cold = loadWorker({ caches: memoryCacheStorage() });
@@ -946,6 +949,33 @@ test('a stated subscription is restated for a re-paired PC and after the PC had 
       assert.equal(calls, 3);
     }
   );
+});
+
+test('installed after its connection was ready, the app states its subscription at once', async () => {
+  for (const connected of [false, true]) {
+    let calls = 0;
+    const api = { registerPushSubscription: async () => (calls += 1) };
+    let ready;
+    const target = { addEventListener: (_name, listener) => (ready = listener), removeEventListener() {} };
+    await withPushGlobals(
+      { getSubscription: async () => fakeSubscription('https://push.example.com/1', null) },
+      async () => {
+        installPushSubscriptionSync(
+          api,
+          'ready',
+          target,
+          { fetch: async () => new Response('', { status: 404 }), now: () => clock },
+          workerMessages(),
+          connected
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(calls, connected ? 1 : 0);
+        ready();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(calls, 1, 'stated once for the connection');
+      }
+    );
+  }
 });
 
 test('only a browser with no push service is told so; transient and unknown failures are retryable', async () => {

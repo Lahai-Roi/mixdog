@@ -6,10 +6,12 @@
 //! dashed outline, their values muted.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use mixdog_fsio::WriteProof;
 use mixdog_js::math::{max, min};
 use mixdog_js::{js_to_lowercase, json_number, value_to_string};
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_pdf::author::draw::parse_color;
 use mixdog_pdf::embed::FontEnv;
 use mixdog_pdf::write::PdfDocument;
@@ -330,7 +332,7 @@ pub fn create_chart_pdf<P: WriteProof>(proof: &P, env: &FontEnv, path: &str, blo
     placed.insert("x".into(), json_number(pad));
     draw_chart_block(&mut flow, &Value::Object(placed), None)?;
     let bytes = save_document(&mut flow.document, &flow.pages, &[&*flow.font, &*flow.bold])?;
-    mixdog_fsio::write(proof, path, bytes).map_err(file_error)?;
+    replace_file(proof, Path::new(path), &bytes).map_err(file_error)?;
     let mut result = Map::new();
     result.insert("path".into(), Value::String(path.to_owned()));
     result.insert("width".into(), json_number(size[0]));

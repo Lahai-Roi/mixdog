@@ -656,3 +656,19 @@ fn double_and_triple_click_select_a_word_and_a_line() {
     h.editor.cursor_anchor(&BoxLayout { top: 0, left: 0, width: 4, height: 1 }, true);
     assert_eq!(h.editor.mouse_offset_at_cell(1, 1), 5);
 }
+
+#[test]
+fn enter_during_a_pending_paste_waits_for_the_paste_instead_of_dropping_it() {
+    let mut h = Harness::new("see ");
+    h.rec.paste_reply = Some(PasteReply::Pending);
+    h.editor.handle_external_paste("/tmp/a.png", PasteSource::Paste, &mut h.rec);
+    let ticket = h.editor.take_pending_pastes().into_iter().next().expect("one pending paste");
+    h.press("", KeyFlags { return_key: true, ..KeyFlags::default() });
+    h.editor.end_input_batch();
+    assert!(h.rec.submits.is_empty(), "enter must wait while a paste is pending");
+    assert_eq!(h.value(), "see ");
+    h.editor.finish_paste(ticket, PasteReply::Insert("[Image #1]".into()), &mut h.rec);
+    assert_eq!(h.value(), "see [Image #1]");
+    h.press("", KeyFlags { return_key: true, ..KeyFlags::default() });
+    assert_eq!(h.rec.submits, vec!["see [Image #1]".to_owned()]);
+}

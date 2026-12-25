@@ -8,7 +8,6 @@ import { transcriptRowHeightStore } from './transcript-row-estimates';
 import { projectSettledTranscriptRows, type TranscriptRowModel } from './transcript-rows';
 import { readTranscriptVirtualSnapshot, TRANSCRIPT_VIRTUAL_OVERSCAN } from './transcript-virtual-cache';
 import { prefetchTurnChanges } from './turn-changes-model';
-import { prefetchTurnReview } from './turn-review-prefetch';
 import { subscribeVisibleSessionIds } from './use-visible-sessions';
 
 /** The rows a session's first paint mounts when it follows its end: from the
@@ -50,7 +49,9 @@ function prepareSessionRows(sessionId: string): void {
       prefetchTurnChanges(sessionId, row.turnChanges.checkpointId, row.turnChanges.boundary);
     }
   }
-  prefetchTurnReview(sessionId, items);
+  void import('./turn-review-prefetch')
+    .then(({ prefetchTurnReview }) => prefetchTurnReview(sessionId, items))
+    .catch(() => undefined);
 }
 
 interface OpenIntent {

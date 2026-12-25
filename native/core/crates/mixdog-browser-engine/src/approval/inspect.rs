@@ -130,6 +130,8 @@ struct RawInspected {
     #[serde(default)]
     is_delete_form: bool,
     #[serde(default)]
+    submitter_name: String,
+    #[serde(default)]
     receiver_url: String,
     #[serde(default)]
     element_key: String,
@@ -192,6 +194,7 @@ impl From<RawInspected> for StepDomFacts {
             is_navigating_link: raw.is_navigating_link,
             has_credential_field: raw.has_credential_field,
             is_delete_form: raw.is_delete_form,
+            submitter_name: raw.submitter_name,
             receiver_url: raw.receiver_url,
             element_key: raw.element_key,
             rect: parse_rect(raw.rect),

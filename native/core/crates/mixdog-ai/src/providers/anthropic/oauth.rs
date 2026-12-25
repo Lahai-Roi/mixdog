@@ -181,20 +181,23 @@ fn file_error(cause: &dyn std::fmt::Display) -> ProviderError {
     err
 }
 
+async fn read_stored(file: &CredentialFile) -> Result<Option<StoredOAuth>, Unusable> {
+    let Some(mut document) = file.credential::<Document>().await? else { return Ok(None) };
+    file.keep(&[&document.oauth.access_token, &document.oauth.refresh_token]);
+    // `_normalizeExpiresAt(oauth.expiresAt ?? oauth.expires_at) || expiryFromAccessToken(oauth.accessToken)`.
+    document.oauth.expires_at = crate::accounts::validity::expiry_or_claim(document.oauth.expires_at, &document.oauth.access_token);
+    Ok(Some(document.oauth))
+}
+
+fn unreadable(why: Unusable) -> ProviderError {
+    why.provider_error("Anthropic OAuth credential file: unreadable")
+}
+
 /// The stored credential, or `None` when signed out. An unreadable file is
 /// an error, never a logout.
 #[allow(clippy::result_large_err, reason = "Keep the canonical structured failure by value and preserve this contract without an extra boxing allocation")]
 async fn load_stored(file: &CredentialFile) -> Result<Option<StoredOAuth>, ProviderError> {
-    match file.credential::<Document>().await {
-        Ok(Some(mut document)) => {
-            file.keep(&[&document.oauth.access_token, &document.oauth.refresh_token]);
-            // `_normalizeExpiresAt(oauth.expiresAt ?? oauth.expires_at) || expiryFromAccessToken(oauth.accessToken)`.
-            document.oauth.expires_at = crate::accounts::validity::expiry_or_claim(document.oauth.expires_at, &document.oauth.access_token);
-            Ok(Some(document.oauth))
-        }
-        Ok(None) => Ok(None),
-        Err(why) => Err(why.provider_error("Anthropic OAuth credential file: unreadable")),
-    }
+    read_stored(file).await.map_err(unreadable)
 }
 
 /// Writes `next` only if the stored login is still `from`: its token pair, for its account. Returns whether it was
@@ -826,8 +829,11 @@ impl PkceProvider for AnthropicLogin {
         let version = token_version(self.cli_version.as_deref()).await;
         let request = exchange_request(&self.token_url, code, redirect_uri, verifier, &state, &version);
         // A fresh sign-in replaces the tokens and the account but keeps the
-        // plan and any unknown fields of the stored credential.
-        let existing = load_stored(&self.file).await.map_err(|e| LoginFailure::Failed { code: "credential_read_failed".into(), message: e.into_message() })?;
+        // plan and any unknown fields of the stored credential. A broken one has none: this sign-in repairs it.
+        let existing = match read_stored(&self.file).await {
+            Err(Unusable::Broken) => None,
+            read => read.map_err(|why| LoginFailure::Failed { code: "credential_read_failed".into(), message: unreadable(why).into_message() })?,
+        };
         let base = existing.unwrap_or_else(blank_credential);
         let credential = self.token_exchange(request, &base, &[code, verifier, &state], &version).await?;
         self.file.keep(&[&credential.access_token, &credential.refresh_token]);

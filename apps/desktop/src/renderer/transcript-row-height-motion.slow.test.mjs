@@ -325,7 +325,8 @@ async function buildAssets() {
               loader: 'js',
             }));
             builder.onResolve({ filter: /.*/ }, (args) =>
-              args.kind === 'dynamic-import' && !/^\.\/(markdown-ast|MarkdownBody)$/.test(args.path)
+              args.kind === 'dynamic-import' &&
+              !/^\.\/(markdown-ast|MarkdownBody|agent-chat-row|agent-task-line)$/.test(args.path)
                 ? { path: args.path, external: true }
                 : null
             );

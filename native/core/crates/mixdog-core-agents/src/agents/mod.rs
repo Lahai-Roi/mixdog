@@ -165,12 +165,7 @@ struct Writes {
 /// One id's saves, archives and restores run one at a time (`withLifecycle`); each rechecks its
 /// eligibility when its turn comes.
 async fn lifecycle(data: &std::path::Path, id: &str) -> Option<mixdog_rt::ChainGuard> {
-    static TURNS: std::sync::OnceLock<Arc<mixdog_rt::KeyedChains>> = std::sync::OnceLock::new();
-    if id.is_empty() {
-        return None;
-    }
-    let key = format!("{}\0{id}", data.display());
-    Some(TURNS.get_or_init(mixdog_rt::KeyedChains::new).acquire(&key).await)
+    if id.is_empty() { None } else { Some(mixdog_mcp::permissions::agent_turn(data, id).await) }
 }
 
 /// What only the sessions and the automation store know.
@@ -274,7 +269,12 @@ impl AgentDefinitions {
         work: impl FnOnce(&Folders, &mixdog_rt::InLane<DurabilityIo>) -> R + Send + 'static,
     ) -> Result<(R, Option<mixdog_rt::ChainGuard>), AgentsError> {
         let folders = self.folders.clone();
-        on_lane(writes.lane, &CancellationToken::new(), move |lane| (work(&folders, lane), turn)).await.map_err(AgentsError::Lane)
+        on_lane(writes.lane, &CancellationToken::new(), move |lane| {
+            let _manifests = mixdog_mcp::permissions::agent_manifest_turn();
+            (work(&folders, lane), turn)
+        })
+        .await
+        .map_err(AgentsError::Lane)
     }
 
     /// `getAgentDefinition`: the definition as the editor shows it.
@@ -413,6 +413,12 @@ impl AgentDefinitions {
     /// for good, its schedules and webhooks first: a failure there ends the purge with the agent
     /// still archived and nothing lost, to be retried.
     pub async fn purge(&self, agent_id: &str) -> Result<Value, AgentsError> {
+        Ok(self.purge_unless_live(agent_id).await?.0)
+    }
+
+    /// [`Self::purge`], and whether it purged nothing because the agent exists (`purged: false` is also the answer for one
+    /// deleted before deleted agents were kept). Read on the purge's own turn: a restore is done before it, or refused after it.
+    pub async fn purge_unless_live(&self, agent_id: &str) -> Result<(Value, bool), AgentsError> {
         let writes = self.writes()?;
         let turn = lifecycle(&self.folders.data, &agent_editor_id(agent_id)).await;
         let wanted = agent_id.to_owned();
@@ -423,7 +429,10 @@ impl AgentDefinitions {
         // crash before the folder is removed leaves a purge to finish.
         let (begin, turn) = self.write_job(&writes, turn, move |_, lane| edit::purge_begin(lane, &begun)).await?;
         if !begin.map_err(AgentsError::Refused)? {
-            return Ok(json!({ "id": id, "purged": false }));
+            let wanted = id.clone();
+            let live = self.job(move |folders, lane| folders.load(lane, &wanted).is_some()).await?;
+            drop(turn);
+            return Ok((json!({ "id": id, "purged": false }), live));
         }
         let routines = writes.effects.delete_owned_routines(&id).await.map_err(AgentsError::Refused)?;
         let removing = plan.clone();
@@ -459,7 +468,7 @@ impl AgentDefinitions {
         if let Err(message) = late {
             out.insert("routinesError".into(), json!(message));
         }
-        Ok(Value::Object(out))
+        Ok((Value::Object(out), false))
     }
 
     /// `getAgentAvatarImage(agentId)`: a custom avatar's images as data URLs by state, `Null`

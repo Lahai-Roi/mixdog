@@ -140,6 +140,16 @@ check(
     reconnectJava.includes('activity.notifyNetworkChanged()'),
   'android immediate background suspend and foreground network-switch notifications'
 );
+check(
+  /savedInstanceState != null\s*\|\| \(getIntent\(\)\.getFlags\(\) & Intent\.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY\) != 0\)\s*setIntent\(new Intent\(this, MainActivity\.class\)\);\s*super\.onCreate/u.test(
+    mainActivity
+  ),
+  'android drops the launch intent of a restored or reopened activity before Capacitor reads it'
+);
+check(
+  read(`${javaDir}MixdogAppUpdater.java`).includes('.setAllowedOverMetered(!automatic)'),
+  'android automatic update downloads wait for an unmetered network'
+);
 check(manifest.includes('android.permission.ACCESS_NETWORK_STATE'), 'manifest ACCESS_NETWORK_STATE');
 const lightColors = read('android/app/src/main/res/values/colors.xml');
 const darkColors = read('android/app/src/main/res/values-night/colors.xml');

@@ -30,10 +30,10 @@ type ReadinessApi = Partial<
  *  disappears by itself once the user (or the app) has finished the setup. */
 const COMPUTER_READINESS_POLL_MS = 3000;
 
-/** Reads Computer Use readiness: once on mount, on every window focus (the
- *  user comes back from System Settings or a terminal), and every few seconds
- *  while `polling` and something is still pending. */
-export function useComputerReadiness(api: ReadinessApi, polling: boolean) {
+/** Reads Computer Use readiness: once when active, on window focus while active
+ *  (the user comes back from System Settings or a terminal), and every few
+ *  seconds while `active`, `polling`, visible, and something is still pending. */
+export function useComputerReadiness(api: ReadinessApi, polling: boolean, active = true) {
   const [readiness, setReadiness] = useState<DesktopComputerReadiness | null>(null);
   const latest = useRef(0);
   const refresh = useCallback(async () => {
@@ -46,20 +46,23 @@ export function useComputerReadiness(api: ReadinessApi, polling: boolean) {
     }
   }, [api]);
   useEffect(() => {
+    if (!active) return;
     void refresh();
     window.addEventListener('focus', refresh);
     return () => {
       latest.current += 1;
       window.removeEventListener('focus', refresh);
     };
-  }, [refresh]);
+  }, [active, refresh]);
   const rows = useMemo(() => computerReadinessRows(readiness), [readiness]);
   const pending = computerReadinessPending(rows);
   useEffect(() => {
-    if (!polling || !pending) return;
-    const timer = window.setInterval(() => void refresh(), COMPUTER_READINESS_POLL_MS);
+    if (!active || !polling || !pending) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') void refresh();
+    }, COMPUTER_READINESS_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [polling, pending, refresh]);
+  }, [active, polling, pending, refresh]);
   return { readiness, rows, refresh };
 }
 

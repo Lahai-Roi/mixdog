@@ -716,6 +716,13 @@ html[data-mixdog-mobile-tabs] .workflows-dialog-route {
   font-weight: var(--mx-weight-regular);
   line-height: var(--mx-line-meta);
 }
+.projects-memory-left-out {
+  margin: 12px 0 0;
+  color: var(--mx-warning);
+  font-size: var(--mx-font-meta);
+  font-weight: var(--mx-weight-regular);
+  line-height: var(--mx-line-meta);
+}
 .projects-memory-editor .core-memory-list {
   padding: 0;
   background: transparent;

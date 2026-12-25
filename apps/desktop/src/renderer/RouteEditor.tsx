@@ -1,4 +1,4 @@
-import { type ReactNode, useId } from 'react';
+import { type ReactNode, useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { DesktopModelOption } from '../shared/contract';
 import { displayEffortLabel, formatAutoEffortLabel } from './auto-effort-store';
@@ -103,6 +103,8 @@ interface RouteEditorProps {
   accountChoice?: RouteSessionChoice;
   /** The trigger is the session panel's row of this name (RouteTrigger). */
   triggerRowLabel?: string;
+  /** Opens immediately on first mount when handed over from the lazy trigger. */
+  initialOpen?: 'toggle' | 'first' | 'last' | 'model' | null;
 }
 
 /** What the sheet shows for the current route: its labels, its rows and the
@@ -230,6 +232,7 @@ export function RouteEditor({
   sessionChoices = [],
   accountChoice,
   triggerRowLabel,
+  initialOpen = null,
 }: RouteEditorProps) {
   const surfaceActive = useSurfaceActive();
   const sheetId = useId().replace(/:/g, '');
@@ -288,6 +291,22 @@ export function RouteEditor({
     show,
     refs,
   });
+  const initialOpened = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fire once on mount when opened from the lazy trigger
+  useEffect(() => {
+    if (!initialOpen || initialOpened.current) return;
+    initialOpened.current = true;
+    // The lazy trigger that had the focus is gone; this one stands in its place.
+    if (document.activeElement === document.body) trigger.current?.focus({ preventScroll: true });
+    if (initialOpen === 'model') {
+      show('first');
+      openPane('model');
+    } else if (initialOpen === 'first' || initialOpen === 'last') {
+      show(initialOpen);
+    } else {
+      toggle();
+    }
+  }, [initialOpen]);
   const submenu = useSubmenu<RouteSheetPane>({
     menuOpen: visible,
     openKey: pane,

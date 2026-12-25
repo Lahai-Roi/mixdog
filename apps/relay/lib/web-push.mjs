@@ -1,8 +1,10 @@
 // Relay-owned Web Push (RFC 8030 delivery, RFC 8292 VAPID). A browser subscription is bound to one applicationServerKey, so the relay owns the single sender identity every PC delivers through; each paired PC holds its own association with the subscription.
 // The desktop encrypts every payload (RFC 8291 aes128gcm) with p256dh/auth that reach it sealed to its E2EE identity; the relay stores and forwards that box and never sees content. The private key never leaves this process or its data dir.
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as cryptoSign } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+
+import { replaceDurably } from './durable-file.mjs';
 
 export const VAPID_FILE = 'webpush-vapid.json';
 export const SUBSCRIPTIONS_FILE = 'webpush-subscriptions.json';
@@ -24,15 +26,13 @@ const URGENCIES = new Set(['very-low', 'low', 'normal', 'high']);
 const TOPIC = /^[A-Za-z0-9_-]{1,32}$/u;
 const B64URL = /^[A-Za-z0-9_-]*$/u;
 
-/** Write-then-rename, owner-only: the VAPID private key lives in one of these. */
+/** Replaced whole, owner-only: the VAPID private key lives in one of these. */
 function writeOwnerOnly(path, text) {
   const directory = dirname(path);
   const temporary = join(directory, `.webpush-${process.pid}-${randomUUID()}.tmp`);
   try {
     mkdirSync(directory, { recursive: true });
-    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, path);
+    replaceDurably(temporary, path, text);
     try {
       chmodSync(path, 0o600);
     } catch {

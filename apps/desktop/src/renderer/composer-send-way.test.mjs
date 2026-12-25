@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test, { after } from 'node:test';
 import React, { act, useState } from 'react';
+import { refuseImports } from './test-support/lazy-import.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { waitFor } from './test-support/wait-for.mjs';
 
 const { restore: restoreBootstrapDom } = installTestDom(null);
 after(restoreBootstrapDom);
@@ -1085,4 +1087,26 @@ test('a draft that cannot be held (a slash command) has no menu while a turn run
   await reset();
   await key({ key: 'Enter', ctrlKey: true });
   assert.deepEqual(counts, { submits: 1, later: 1, stops: 0 }, 'Ctrl+Enter on the disc goes the way it did');
+});
+
+test('a press after the add menu failed to load asks for it again and opens it', async (t) => {
+  const menu = refuseImports(t, 'ComposerAddMenu.tsx');
+  const pane = await mountConversation(t);
+  const toasts = [];
+  window.addEventListener('mixdog:desktop-toast', (event) => toasts.push(event.detail));
+  await pane.show({ shown: 's1', selected: 's1' });
+  const button = () => pane.document.querySelector('form.composer button[aria-label="Add to message"]');
+  await pane.click(button());
+  await act(async () => waitFor(() => menu.refused() > 0));
+  assert.equal(button().getAttribute('aria-expanded'), 'false', 'the button stays');
+  await act(async () => waitFor(() => toasts.length > 0));
+  assert.deepEqual(
+    toasts.map((toast) => [toast.tone, toast.text, toast.action.label]),
+    [['error', "Couldn't open Add to message.", 'Reload interface']],
+    'the press that opened nothing is answered'
+  );
+  menu.allow();
+  await pane.click(button());
+  await act(async () => waitFor(() => button().getAttribute('aria-expanded') === 'true'));
+  assert.ok(pane.document.querySelector('[role="menuitem"]'));
 });

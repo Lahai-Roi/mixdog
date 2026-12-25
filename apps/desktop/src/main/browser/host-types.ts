@@ -65,6 +65,20 @@ export const TABLESS_ACTIONS: ReadonlySet<string> = new Set(['list_tabs', 'downl
  *  else would queue behind the dialog and fire after it closes, so the host
  *  refuses it up front instead of dispatching a ghost gesture. */
 export const DIALOG_TOLERANT_ACTIONS: ReadonlySet<string> = new Set(['handle_dialog', 'status', 'console', 'network']);
+/** The actions a page can answer with a download; a sequence is one when a step of it is. */
+export const DOWNLOAD_STARTING_ACTIONS: ReadonlySet<string> = new Set([
+  'navigate',
+  'back',
+  'click',
+  'drag',
+  'press',
+  'fill',
+  'type',
+  'select',
+  'upload',
+  'handle_dialog',
+  'evaluate',
+]);
 export const EFFECT_REPORT_ACTIONS: ReadonlySet<string> = new Set([
   'click',
   'fill',
@@ -409,6 +423,9 @@ export interface BrowserGuestState extends BrowserDiagnostics {
   /** Who acted on this document last: a person's press, key or dialog
    *  answer, or an agent command. A window it opens is that actor's. */
   actor?: PageActor;
+  /** The agent's action (its number), not a person's, that last brought this page about, in this document or an earlier one: one
+   *  in this page, or in the one it opened from at the time. A file the page then downloads by itself is that action's. */
+  agentAction?: number;
   /** When the person last answered one of this document's dialogs. */
   personDialogAnswerAt?: number;
   /** Chromium's recent Page.windowOpen reports: whether each window being

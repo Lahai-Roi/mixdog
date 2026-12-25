@@ -672,7 +672,7 @@ async fn a_webhook_is_answered_202_and_its_run_settles_the_delivery() {
     assert_eq!(stored.last_payload, Some(json!({"body": {"action": "created"}, "headers": {"x-github-event": "push"}})));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_or_overlapping_webhook_run_marks_its_delivery_and_endpoint() {
+async fn a_failed_webhook_run_marks_its_delivery_and_endpoint() {
     let f = fixture().await;
     let (dispatch, work) = endpoint(&f).await;
     f.host.settles.lock().unwrap().push_back(TurnSettle::Failed("provider down".into()));
@@ -683,11 +683,139 @@ async fn a_failed_or_overlapping_webhook_run_marks_its_delivery_and_endpoint() {
     let stored = f.webhooks.load("gh").await.unwrap().unwrap();
     assert_eq!((stored.consecutive_failures, stored.last_failed_at.is_some()), (1, true));
 
-    let held = f.rt.runs().begin(RoutineKind::Webhook, "gh").unwrap();
+    // One that arrives while the endpoint backs off from that failure is skipped.
     received(&f, "gh", "d2").await;
     dispatch.handle("gh", json!({}), &headers(&[]), "d2", true).await.unwrap();
-    let outcome = settled_delivery(&f, &work, "gh", "d2").await;
-    drop(held);
-    assert_eq!(outcome.0, "skipped");
+    assert_eq!(settled_delivery(&f, &work, "gh", "d2").await.0, "skipped");
     assert!(f.webhooks.load("gh").await.unwrap().unwrap().last_skipped_at.is_some());
+}
+
+/// Delivers `n` as delivery `d<n>` while a run of the endpoint is held.
+async fn deliver(f: &Fixture, dispatch: &HomeWebhookDispatch, n: u32) {
+    let id = format!("d{n}");
+    received(f, "gh", &id).await;
+    let reply = dispatch.handle("gh", json!({"action": format!("event {n}")}), &headers(&[("x-github-event", "push")]), &id, true).await.unwrap();
+    assert_eq!(reply.status, 202);
+}
+
+/// Deliveries that arrive during a run wait for its end; the last one runs, with the instructions the endpoint has by then, also
+/// when the run it waited for failed. The ones it took the place of are skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_webhook_that_arrives_during_a_run_waits_and_only_the_last_one_runs_after_it() {
+    let f = fixture().await;
+    let (dispatch, work) = endpoint(&f).await;
+    let present = f.rt.runs().begin(RoutineKind::Webhook, "gh").unwrap();
+    for n in 1..=3 {
+        deliver(&f, &dispatch, n).await;
+    }
+    assert!(f.host.turns().is_empty(), "nothing runs beside the present run");
+    let edited = EndpointRecord { instructions: "Label the event.".into(), ..f.webhooks.load("gh").await.unwrap().unwrap() };
+    f.webhooks.upsert(&edited).await.unwrap();
+    f.webhooks.mark_run("gh", crate::webhooks::RunStamp::Failed, chrono::Utc::now()).await.unwrap();
+    drop(present);
+
+    assert_eq!(settled_delivery(&f, &work, "gh", "d3").await.0, "done");
+    for earlier in ["d1", "d2"] {
+        assert_eq!(f.webhooks.delivery_row("gh", earlier).await.unwrap().0, "skipped");
+    }
+    let turns = f.host.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].trigger.event.as_deref(), Some("push · event 3"));
+    let text = content_of(&turns[0]);
+    assert!(text.contains("Label the event.") && text.contains("event 3") && text.contains("x-github-event: push"));
+    assert_eq!(f.webhooks.load("gh").await.unwrap().unwrap().waiting, None);
+
+    // The next one finds nothing before it.
+    deliver(&f, &dispatch, 4).await;
+    assert_eq!(settled_delivery(&f, &work, "gh", "d4").await.0, "done");
+    assert_eq!(f.host.turns().len(), 2);
+}
+
+/// A sender without ids posts a body again while it is not the one that waits any more: it runs as it came last, whichever of its
+/// two waits is first in line.
+#[tokio::test]
+async fn a_body_that_waits_again_runs_with_the_headers_it_came_with_last() {
+    let f = fixture().await;
+    let (dispatch, work) = endpoint(&f).await;
+    let present = f.rt.runs().begin(RoutineKind::Webhook, "gh").unwrap();
+    let id_of = |action: &str| crate::webhooks::deliveries::content_delivery_id(action.as_bytes());
+    for (action, event) in [("build", "first"), ("deploy", "other"), ("build", "last")] {
+        received(&f, "gh", &id_of(action)).await;
+        let sent = headers(&[("x-github-event", event)]);
+        assert_eq!(dispatch.handle("gh", json!({"action": action}), &sent, &id_of(action), true).await.unwrap().status, 202);
+    }
+    // Every wait has taken its place in line.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    drop(present);
+    assert_eq!(settled_delivery(&f, &work, "gh", &id_of("build")).await.0, "done");
+    let turns = f.host.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].trigger.event.as_deref(), Some("last · build"));
+    assert!(content_of(&turns[0]).contains("x-github-event: last"), "{}", content_of(&turns[0]));
+}
+
+/// A wait whose end cannot be stored would be taken up again by the next core: the delivery does not run, goes on waiting, and a
+/// later one takes its place as it does during a run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::disallowed_types, reason = "the store's writes are made to fail from outside")]
+async fn a_waiting_webhook_whose_claim_is_not_stored_goes_on_waiting() {
+    let f = fixture().await;
+    let (dispatch, work) = endpoint(&f).await;
+    let present = f.rt.runs().begin(RoutineKind::Webhook, "gh").unwrap();
+    deliver(&f, &dispatch, 1).await;
+    let db = rusqlite::Connection::open(f._dir.path().join("core.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON meta WHEN NEW.key = 'webhook:endpoint:gh' BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )
+    .unwrap();
+    drop(present);
+    assert_eq!(settled_delivery(&f, &work, "gh", "d1").await.0, "processing");
+    assert!(f.host.turns().is_empty(), "it ran though the store still holds it as waiting");
+    assert_eq!(f.webhooks.load("gh").await.unwrap().unwrap().waiting.map(|waiting| waiting.id).as_deref(), Some("d1"));
+
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    deliver(&f, &dispatch, 2).await;
+    assert_eq!(settled_delivery(&f, &work, "gh", "d2").await.0, "done");
+    assert_eq!(f.webhooks.delivery_row("gh", "d1").await.unwrap().0, "skipped");
+    assert_eq!(f.host.turns().iter().map(|turn| turn.trigger.event.as_deref()).collect::<Vec<_>>(), [Some("push · event 2")]);
+    assert_eq!(f.webhooks.load("gh").await.unwrap().unwrap().waiting, None);
+}
+
+/// A core that went down with a delivery waiting takes it up at its next start, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_webhook_is_taken_up_by_the_next_core_once() {
+    let f = fixture().await;
+    let (dispatch, work) = endpoint(&f).await;
+    let present = f.rt.runs().begin(RoutineKind::Webhook, "gh").unwrap();
+    deliver(&f, &dispatch, 1).await;
+    // The next core: other runs in flight, the same store.
+    let records = Arc::new(StoreRoutineRecords::new(f.schedules.clone(), f.webhooks.clone()));
+    let rt = RoutineRuntime::new(f.host.clone(), records, Arc::new(SystemClock), Tz::UTC);
+    let next_work = RunningWork::new();
+    let next = HomeWebhookDispatch::new(rt, f.webhooks.clone(), None, next_work.clone());
+    next.resume().await;
+    assert_eq!(settled_delivery(&f, &next_work, "gh", "d1").await.0, "done");
+    assert_eq!(f.host.turns()[0].trigger.event.as_deref(), Some("push · event 1"));
+    next.resume().await;
+    drop(present);
+    settled_delivery(&f, &work, "gh", "d1").await;
+    assert_eq!(f.host.turns().len(), 1);
+}
+
+/// A released name goes to who waits for it before anyone who comes later, and a waiter that gives up leaves the name free.
+#[tokio::test]
+async fn a_released_name_is_handed_to_the_one_that_waits() {
+    let runs = AutomationRuns::new();
+    let held = runs.begin(RoutineKind::Webhook, "gh").unwrap();
+    let Err(waiting) = runs.begin_or_wait(RoutineKind::Webhook, "gh") else { panic!("the name is held") };
+    drop(held);
+    assert!(runs.begin(RoutineKind::Webhook, "gh").is_none(), "it is the waiter's");
+    let taken = waiting.turn().await;
+    assert!(runs.begin(RoutineKind::Webhook, "gh").is_none());
+    let Err(gives_up) = runs.begin_or_wait(RoutineKind::Webhook, "gh") else { panic!("the name is held") };
+    drop(taken);
+    drop(gives_up);
+    assert!(runs.begin(RoutineKind::Webhook, "gh").is_some());
 }

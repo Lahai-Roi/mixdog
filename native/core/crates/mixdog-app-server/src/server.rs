@@ -106,6 +106,8 @@ use crate::lanes::Lane;
 use crate::lanes::Placed;
 use crate::lanes::Refusal;
 use crate::outgoing::Outgoing;
+use crate::serialization::Behind;
+use crate::serialization::Call;
 use crate::serialization::KeyedQueues;
 use crate::serialization::QueueKey;
 use crate::sharded::lock;
@@ -122,6 +124,7 @@ struct Admitted {
 struct DispatchMeta<'a> {
     spec: &'static MethodSpec,
     after: &'a AfterAnswer,
+    underway: &'a mixdog_rt::CancellationToken,
     request_cancel: Option<mixdog_rt::CancellationToken>,
 }
 
@@ -205,6 +208,21 @@ const STORED_READS: [&str; 6] =
 /// load one.
 const DIRECTORY_SERVED: [&str; 5] =
     ["thread/delete", "thread/fork", "thread/inheritancePreflight", "thread/approval/answerNotification", "thread/approval/answer"];
+
+/// Thread methods that rewrite, copy or end a thread's history: behind a call on it that is under way
+/// (`CallContext::underway`) they wait for its end. Any other starts beside it, as it does beside a compaction the
+/// thread started by itself.
+const HISTORY_CALLS: [&str; 9] = [
+    "thread/clear",
+    "thread/rewind",
+    "thread/undo",
+    "thread/undo/abandon",
+    "thread/delete",
+    "thread/fork",
+    "thread/continueInModel",
+    "thread/compact/start",
+    "turn/retryFailed",
+];
 
 /// What a transport does after handing a message over.
 pub enum Inbound {
@@ -701,6 +719,7 @@ impl Shared {
             return self.initialize(conn, &id, origin, params);
         }
         let scope = typed.serialization_scope();
+        let call = typed.op().map(|(_, op)| Call { method: spec.method, op: op.clone() });
         let params = params.unwrap_or_else(empty_result);
         // What the call keeps until its answer is queued ends right after `finish` queues it, or with the request if it never is.
         let after = AfterAnswer::default();
@@ -710,7 +729,8 @@ impl Shared {
             Some((cancel, guard)) => (Some(cancel), Some(guard)),
             None => (None, None),
         };
-        match self.dispatch(conn, (&id, origin), typed, (params, lone_surrogates), DispatchMeta { spec, after: &after, request_cancel }) {
+        let underway = mixdog_rt::CancellationToken::new();
+        match self.dispatch(conn, (&id, origin), typed, (params, lone_surrogates), DispatchMeta { spec, after: &after, underway: &underway, request_cancel }) {
             Dispatch::Ready(outcome) => {
                 drop(accepted_guard);
                 drop(slot);
@@ -736,7 +756,8 @@ impl Shared {
                 match scope {
                     Some(scope) => {
                         let (key, access) = QueueKey::resolve(scope, || conn.session().map(|session| session.client.name.clone()).unwrap_or_default());
-                        self.queues.enqueue(key, access, conn.cancel.clone(), Box::pin(run));
+                        let behind = if HISTORY_CALLS.contains(&spec.method) { Behind::End } else { Behind::Place };
+                        self.queues.enqueue_call(key, access, behind, call, conn.cancel.clone(), underway, Box::pin(run));
                     }
                     None => {
                         mixdog_rt::spawn("request", class, run);
@@ -991,7 +1012,7 @@ impl Shared {
         op: Option<OpId>,
         meta: DispatchMeta<'_>,
     ) -> Dispatch {
-        let DispatchMeta { spec, after, request_cancel } = meta;
+        let DispatchMeta { spec, after, underway, request_cancel } = meta;
         let mut ctx = self.context(conn, origin);
         if let Some(cancel) = request_cancel {
             ctx.cancel = cancel;
@@ -1003,6 +1024,7 @@ impl Shared {
             return Dispatch::Ready(Err(CoreError::PermissionDenied { method: denied.method.into(), origin }));
         }
         ctx.after_answer = after.clone();
+        ctx.underway = underway.clone();
         ctx.lone_surrogates = lone_surrogates;
         let namespace = namespace(spec.method);
         let thread = THREAD_NAMESPACES.contains(&namespace).then(|| params.get("threadId").and_then(Value::as_str).map(ThreadId::from)).flatten();

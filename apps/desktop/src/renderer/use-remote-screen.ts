@@ -13,7 +13,7 @@ import {
   subscribeRemoteConnectionState,
 } from './remote-connection-state';
 import { remoteWebrtcHost, remoteWebrtcSignal } from './remote-webrtc-bridge';
-import { createRemoteWebrtcViewer, type RemoteWebrtcViewer } from './remote-webrtc-viewer';
+import { createRemoteWebrtcViewer, latestScreenAttempt, type RemoteWebrtcViewer } from './remote-webrtc-viewer';
 import { createControllerKeys } from './remote-screen-controller-key';
 import {
   createScreenHelperGrants,
@@ -133,6 +133,9 @@ export function useRemoteScreen({
   // viewer, the page shown again, a lapsed cooldown) goes through the
   // viewer's `start` below, which is the one place this is checked.
   const decidedRef = useRef(false);
+  /** The last attempt before the user's own latest start: a refusal of it or an earlier one is not about what they asked for since. */
+  const askedAfterRef = useRef<number | null>(null);
+  askedAfterRef.current ??= latestScreenAttempt();
   const relayGeneration = useRef(0);
   /** A new viewer, whose `ready` asks the PC for a new session. */
   const resume = useCallback(() => {
@@ -184,6 +187,7 @@ export function useRemoteScreen({
       createPeer: (configuration) => new RTCPeerConnection(configuration),
       receiveCodecs,
       documentId: () => '',
+      askedAfter: () => askedAfterRef.current ?? 0,
       dropInput: () => {},
       changed: () => {
         setVersion((version) => version + 1);
@@ -296,6 +300,7 @@ export function useRemoteScreen({
   );
   const retry = useCallback(() => {
     decidedRef.current = false;
+    askedAfterRef.current = latestScreenAttempt();
     setResuming(false);
     setAttempt((count) => count + 1);
   }, []);

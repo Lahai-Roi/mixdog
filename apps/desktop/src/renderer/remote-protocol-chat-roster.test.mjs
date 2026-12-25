@@ -198,6 +198,7 @@ async function writtenThrough(wire = (adapter) => adapter) {
       written.push({ method, params, sent: options?.sent });
       return method === 'thread/list' ? { data: [] } : {};
     },
+    status: { state: 'ready' },
     resumeThread: async (_threadId, _window, options) => {
       written.push({ method: 'thread/resume', sent: options?.sent });
       return {};
@@ -302,6 +303,7 @@ test("a pool the core publishes as a stub is read through the router: listAgentP
       written.push({ method, params });
       return method === 'agent/pool/list' ? rows : {};
     },
+    status: { state: 'ready' },
     resumeThread: async () => ({}),
     unsubscribeThread: async () => undefined,
     server: { connection: { device: 'Phone' } },

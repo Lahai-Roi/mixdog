@@ -68,12 +68,8 @@ import { remoteWebrtcPeerCertificate, remoteWebrtcSelectedPair } from './remote-
  *  legacy ones byte for byte. No separate
  *  consent is asked: the transport adds no authority (same E2EE session, the
  *  relay stays the fallback); the page only needs WebRTC to carry it. */
-export function remoteTransportOptIn(
-  challenge: { transportWebrtc?: unknown; binaryFrames?: unknown },
-  webrtcAvailable: boolean = typeof RTCPeerConnection === 'function'
-): boolean {
-  return challenge.transportWebrtc === 1 && challenge.binaryFrames === 1 && webrtcAvailable;
-}
+import { CarrierDeparture, remoteTransportOptIn, type RemoteTransportPeerTimers } from './remote-transport-carrier';
+export { CarrierDeparture, remoteTransportOptIn, type RemoteTransportPeerTimers };
 
 const RELAY: RemoteTransportCarrierId = 'relay';
 /** Outstanding pings remembered for RTT matching: the control anti-replay
@@ -90,87 +86,6 @@ export interface RemoteTransportRelayCarrier {
    *  phone uplink has no droppable lane, and nothing here skips a send. */
   send(data: Uint8Array): void;
   bufferedAmount(): number;
-}
-
-export interface RemoteTransportPeerTimers {
-  setTimeout(callback: () => void, ms: number): unknown;
-  clearTimeout(handle: unknown): void;
-}
-
-/** How often a carrier's buffer is looked at while a claim waits and nothing else prompts a look (the plain WebSocket has no event). */
-const REMOTE_TRANSPORT_DEPARTURE_LOOK_MS = 50;
-
-/** What one carrier's FIFO buffer says about a frame: it has left once the carrier's buffered amount is no greater than the bytes
- *  handed to the carrier AFTER that frame. Traffic sent later therefore never postpones it, and a frame still behind earlier unsent
- *  bytes has not left. It is a fact about this frame's bytes — local departure, never the far end's acknowledgement, which a dead link
- *  does not give. A claim is re-evaluated whenever more is enqueued, whenever the carrier reports its buffer draining (`check`), and by
- *  a local read while one waits (a plain WebSocket has no drain event, and a data channel's event fires only at its low mark, which
- *  does not settle a frame sitting above it). It rejects when the carrier stops being usable first: the bytes then did not leave. */
-export class CarrierDeparture {
-  private enqueued = 0;
-  private waiters: Array<{ after: number; resolve(): void; reject(error: Error): void }> = [];
-  private timer: unknown = null;
-  constructor(
-    private readonly read: () => number,
-    private readonly usable: () => boolean,
-    private readonly timers: RemoteTransportPeerTimers,
-    private readonly everyMs: number = REMOTE_TRANSPORT_DEPARTURE_LOOK_MS
-  ) {}
-
-  /** Where the carrier's queue stands now: a frame enqueued up to here has everything after this behind it. */
-  position(): number {
-    return this.enqueued;
-  }
-
-  /** `bytes` were handed to the carrier. */
-  enqueue(bytes: number): void {
-    this.enqueued += bytes;
-    this.check();
-  }
-
-  /** Resolves once everything handed to the carrier up to `position` has left it. */
-  since(position: number): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      this.waiters.push({ after: position, resolve, reject });
-      this.check();
-    });
-  }
-
-  /** Looks at the carrier again (it enqueued, it reported draining, or the look timer ran). */
-  check(): void {
-    if (this.waiters.length === 0) return;
-    if (!this.usable()) {
-      this.stop();
-      for (const waiter of this.waiters.splice(0))
-        waiter.reject(new Error('The carrier closed before the frame left it.'));
-      return;
-    }
-    const buffered = this.read();
-    // Oldest first: a later frame has more behind it never, less always, so claims resolve in the order they were made.
-    while (this.waiters.length > 0 && buffered <= this.enqueued - this.waiters[0].after)
-      this.waiters.shift()!.resolve();
-    if (this.waiters.length === 0) {
-      this.stop();
-      return;
-    }
-    if (this.timer === null) {
-      this.timer = this.timers.setTimeout(() => {
-        this.timer = null;
-        this.check();
-      }, this.everyMs);
-    }
-  }
-
-  private stop(): void {
-    if (this.timer !== null) this.timers.clearTimeout(this.timer);
-    this.timer = null;
-  }
-
-  /** The carrier or session is over: whoever waits is told it did not leave. */
-  end(): void {
-    this.stop();
-    for (const waiter of this.waiters.splice(0)) waiter.reject(new Error('Relay transport session ended.'));
-  }
 }
 
 export interface RemoteTransportPeerOptions {

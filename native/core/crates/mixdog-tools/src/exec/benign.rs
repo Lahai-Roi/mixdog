@@ -247,7 +247,53 @@ pub(super) fn strip_shell_comment(text: &str) -> String {
     out
 }
 
-const SEARCH_HEADS: [&str; 6] = ["select-string", "sls", "grep", "egrep", "fgrep", "findstr"];
+/// The searches that end with 1 when they find nothing. `Select-String` succeeds then: an exit 1 beside it is another command's.
+const SEARCH_HEADS: [&str; 4] = ["grep", "egrep", "fgrep", "findstr"];
+
+/// The last line a shell leaves on stderr when the search at the end of a pipeline found nothing though every command before it
+/// succeeded: the exit 1 alone may be the failure of one of those, which the shell hands on.
+pub(super) const PIPED_SEARCH_NOTE: &str = "[note: nothing matched; every command before the search succeeded]";
+
+/// `stderr` up to the [`PIPED_SEARCH_NOTE`] it ends with; `None` when it does not end with one.
+pub(super) fn before_piped_search_note(stderr: &str) -> Option<&str> {
+    let before = stderr.trim_end_matches(['\r', '\n']).strip_suffix(PIPED_SEARCH_NOTE)?;
+    (before.is_empty() || before.ends_with('\n')).then_some(before)
+}
+
+/// The statements of `text`, which holds no comments. A pipeline goes on over a line that ends with its pipe, and in PowerShell 7 over
+/// one that starts with it: its last command alone would look like a statement of its own.
+fn statements(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in split_segments(text) {
+        match out.last_mut() {
+            Some(open) if open.ends_with('|') || open.ends_with("|&") || part.starts_with('|') => {
+                open.push('\n');
+                open.push_str(&part);
+            }
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// The statuses, as a shell's `case` pattern, of the pipeline at the end of `command` when its last command is a search that found
+/// nothing and every one before it succeeded (a search before it may have found nothing too). `None` when `command` ends with no
+/// such pipeline.
+pub(super) fn piped_search_statuses(command: &str) -> Option<String> {
+    let text = strip_shell_comment(command);
+    if AMBIGUOUS.is_match(&text) || js_trim(&text).ends_with('\\') {
+        return None;
+    }
+    let stages = split_pipeline_segments(statements(&text).last()?);
+    let is_search = |stage: &String| Some(SEARCH_HEADS.contains(&normalize_head(strip_probe_wrappers(tokenize(stage)?).first()?).as_str()));
+    let searches = stages.iter().map(is_search).collect::<Option<Vec<bool>>>()?;
+    let (last, before) = searches.split_last()?;
+    if !*last || before.is_empty() {
+        return None;
+    }
+    let before: String = before.iter().map(|&search| if search { "[01]\\ " } else { "0\\ " }).collect();
+    Some(format!("{before}1"))
+}
 const GIT_DIFF_EXIT_SIGNAL_FLAGS: [&str; 3] = ["--exit-code", "--quiet", "--check"];
 const GIT_GLOBAL_VALUE_OPTS: [&str; 7] = ["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"];
 
@@ -276,19 +322,21 @@ fn normalize_head(token: &str) -> String {
 /// --exit-code/--quiet/--check` reporting a difference), or when the whole command is one `git diff
 /// --no-index` whose patch is the answer (`differs`) or one conflicted `git merge-tree` reporting
 /// them (`conflicts`): behind a chain or a pipe the exit 1 may be another program's. A search needs
-/// an empty stderr; git's outcomes stand beside its line-ending warnings. `None` when the exit is
-/// a failure; `has_stdout`: the command printed something.
+/// an empty stderr, and behind a pipe its shell's word that no command before it failed ([`PIPED_SEARCH_NOTE`]); git's outcomes
+/// stand beside its line-ending warnings. `None` when the exit is a failure; `has_stdout`: the command printed something.
 pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str, has_stdout: bool) -> Option<&'static str> {
     if signal || exit_code != 1 {
         return None;
     }
+    let noted = before_piped_search_note(stderr);
+    let stderr = noted.unwrap_or(stderr);
     let quiet = js_trim(stderr).is_empty();
     let only_warnings = quiet || only_line_ending_warnings(stderr);
     let text = strip_shell_comment(command);
     if AMBIGUOUS.is_match(&text) {
         return None;
     }
-    let segments = split_segments(&text);
+    let segments = statements(&text);
     let last_segment = segments.last()?;
     if segments.len() > 1 && OR_CHAIN.is_match(&text) {
         return None;
@@ -305,8 +353,9 @@ pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str
     let sole = segments.len() == 1 && stages.len() == 1 && !beside;
     let tokens = strip_probe_wrappers(words);
     let head = normalize_head(tokens.first()?);
+    let its_own = stages.len() == 1 || noted.is_some();
     if SEARCH_HEADS.contains(&head.as_str()) {
-        return quiet.then_some("no-match");
+        return (quiet && its_own).then_some("no-match");
     }
     if head != "git" || !only_warnings {
         return None;
@@ -317,14 +366,14 @@ pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str
     }
     let args = tokens.get(i + 1..).unwrap_or_default();
     match tokens.get(i).map(String::as_str) {
-        Some("grep") => Some("no-match"),
+        Some("grep") => its_own.then_some("no-match"),
         Some("merge-tree") => (sole && has_stdout).then_some("conflicts"),
         Some("diff") => {
             let flags = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
             if sole && has_stdout && flags.iter().any(|a| a == "--no-index") {
                 Some("differs")
             } else {
-                args.iter().any(|t| GIT_DIFF_EXIT_SIGNAL_FLAGS.contains(&t.as_str())).then_some("no-match")
+                (its_own && args.iter().any(|t| GIT_DIFF_EXIT_SIGNAL_FLAGS.contains(&t.as_str()))).then_some("no-match")
             }
         }
         _ => None,
@@ -351,7 +400,7 @@ mod tests {
 
     #[test]
     fn only_a_provable_search_stage_with_exit_one_is_benign() {
-        assert!(benign("cat f | grep x", 1, false, "  \n"));
+        assert!(benign("grep x f", 1, false, "  \n"));
         assert!(benign("git --no-pager diff --exit-code", 1, false, ""));
         assert!(benign("git -C d grep x", 1, false, ""));
         assert!(benign("C:\\bin\\Grep.EXE x f", 1, false, ""));
@@ -362,6 +411,61 @@ mod tests {
         assert!(!benign("grep x f", 1, false, "err"));
         assert!(!benign("echo $(grep x f)", 1, false, ""));
         assert!(!benign("grep 'x f", 1, false, ""));
+    }
+
+    /// A search behind a pipe ends with 1 when it found nothing and when the shell hands on the failure of the command before
+    /// it: only the note the shell itself leaves, that every command before the search succeeded, tells the first.
+    #[test]
+    fn a_search_behind_a_pipe_is_a_no_match_only_when_the_commands_before_it_succeeded() {
+        const NOTE: &str = "[note: nothing matched; every command before the search succeeded]\r\n";
+        for command in ["cat f | grep x", "npm test 2>&1 | findstr FAIL", "cd a; make 2>&1 | grep -i error | egrep x", "git log | git grep x"] {
+            assert!(!benign(command, 1, false, ""), "{command}");
+            assert!(benign(command, 1, false, NOTE), "{command}");
+            assert!(!benign(command, 1, false, &format!("cat: f: No such file\n{NOTE}")), "{command}");
+        }
+        // Written over several lines it is the same pipeline.
+        for command in [
+            "npm test 2>&1 |\nfindstr FAIL",
+            "cd a\r\nnpm test 2>&1 |\r\n  findstr FAIL\r\n",
+            "npm test | # only failures\n\nfindstr FAIL",
+            "npm test |&\ngrep FAIL",
+            "npm test 2>&1\n  | findstr FAIL",
+            "cat f |\n  sort |\n  git grep x",
+        ] {
+            assert!(!benign(command, 1, false, ""), "{command}");
+            assert!(benign(command, 1, false, NOTE), "{command}");
+        }
+        assert!(benign("npm test 2>&1 | sort\nfindstr FAIL out.txt", 1, false, ""));
+        // Select-String without a hit succeeds: an exit 1 beside it is always another command's.
+        for command in ["npm test 2>&1 | Select-String FAIL", "Get-Content f | sls x", "Select-String x f"] {
+            assert!(!benign(command, 1, false, "") && !benign(command, 1, false, NOTE), "{command}");
+        }
+    }
+
+    /// What bash and zsh leave of a pipeline whose search alone found nothing; a command that does not end with one, or may go on
+    /// where a line is added to it, is left as it is.
+    #[test]
+    fn the_statuses_of_a_search_without_hits_are_those_of_a_pipeline_that_ends_with_it() {
+        for (command, statuses) in [
+            ("cat f | grep x", r"0\ 1"),
+            ("cd a; make 2>&1 | grep -i error | egrep x # note", r"0\ [01]\ 1"),
+            ("npm test |& sudo /bin/grep x", r"0\ 1"),
+            ("cd a\nmake 2>&1 |\n  grep error |\n  grep x", r"0\ [01]\ 1"),
+        ] {
+            assert_eq!(piped_search_statuses(command).as_deref(), Some(statuses), "{command}");
+        }
+        for command in [
+            "grep x f",
+            "cat f | sort",
+            "cat f | grep x || true",
+            "cat f | grep x \\",
+            "cat f | grep 'x",
+            "echo $(cat f | grep x)",
+            "cat f | grep x | wc -l",
+            "",
+        ] {
+            assert_eq!(piped_search_statuses(command), None, "{command}");
+        }
     }
 
     /// The two outcomes the git tool had: a `--no-index` diff's patch and a conflicted merge-tree's report are results.

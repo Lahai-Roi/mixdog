@@ -1133,6 +1133,44 @@ async fn purge_does_not_reconcile_unrelated_recovery_intents_or_gc_recovery_blob
     assert!(orphan_blob.is_file(), "purge must not delete unreferenced raw recovery blobs");
 }
 
+/// An interrupted undo whose folder may never come back keeps its journal, but once it was tried it holds up no purge, its
+/// own session's or another's of that project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_waits_for_its_folder_does_not_hold_up_a_purge() {
+    for undone_by in ["s1", "s-other"] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+        let (ws, data) = (base.join("ws"), base.join("data"));
+        copy_tree(&seeded_git_repo_template("purge-errors-a", true, &[("a.txt", b"one\n")]).join("repo"), &ws);
+        let ws_text = plain(&ws);
+        let review = review_at(&data);
+        let turn = review.begin_turn(&ws_text, "s1", TurnOpen { checkpoint_id: "cp1".into() }).await.unwrap();
+        wait_session_start_recovery(&review, "s1").await;
+        std::fs::write(ws.join("a.txt"), b"two\n").unwrap();
+        assert!(review.complete_turn("s1", Some(&turn)).await);
+        drop(review);
+
+        let intent_path = recovery_intent_path(&data.join("turn-snapshots"), undone_by, "cp1");
+        std::fs::create_dir_all(intent_path.parent().unwrap()).unwrap();
+        let intent = RecoveryIntentRecord {
+            session_id: undone_by.into(),
+            checkpoint_id: "cp1".into(),
+            direction: "undo".into(),
+            root_identity: UndoRootIdentity { canonical_path: ws_text, volume: 1, file_id: 2, kind: "git".into() },
+            paths: vec![serde_json::from_value(serde_json::json!({ "relPath": "a.txt" })).unwrap()],
+        };
+        std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        let restarted = review_at(&data);
+        let untried = restarted.purge_session_checkpoints("s1").await.unwrap_err();
+        assert_eq!(untried.code, Some(TurnReviewErrorCode::TurnRunning), "{undone_by}");
+        restarted.turn_changes("s1", ChangesRead { checkpoint_id: "cp1".into(), patch: false, file: None }).await.unwrap();
+        restarted.purge_session_checkpoints("s1").await.unwrap();
+        assert!(shadow_dirs(&data).is_empty(), "{undone_by}");
+        assert!(intent_path.is_file(), "{undone_by}: the journal goes on waiting");
+    }
+}
+
 /// Observing the start-raw-capture `background_done` signal means the project is idle: a purge
 /// issued right after it must not see the capture's root operation as still active.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

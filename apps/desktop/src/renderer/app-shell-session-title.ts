@@ -61,6 +61,7 @@ export function useHeldWorkingIds(live: ReadonlySet<string>, holdMs = WORKING_HO
 export function useAppSessionTitle({ navigationSelection, sessions, tabs, renameSession }: AppSessionTitleProps) {
   const [headerTitleEditingSessionId, setHeaderTitleEditingSessionId] = useState('');
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
+  const openedTitle = useRef('');
   const [headerTitleInvalid, setHeaderTitleInvalid] = useState(false);
 
   const selectedSession =
@@ -88,6 +89,7 @@ export function useAppSessionTitle({ navigationSelection, sessions, tabs, rename
 
   const openHeaderTitleEditor = () => {
     if (!selectedSession) return;
+    openedTitle.current = visibleSessionTitle;
     setHeaderTitleDraft(visibleSessionTitle);
     setHeaderTitleInvalid(false);
     setHeaderTitleEditingSessionId(selectedSession.id);
@@ -108,7 +110,9 @@ export function useAppSessionTitle({ navigationSelection, sessions, tabs, rename
       return;
     }
     closeHeaderTitleEditor();
-    if (title !== visibleSessionTitle) void renameSession(selectedSession.id, title);
+    // An untouched draft is no rename, even when the title changed under the open field.
+    if (headerTitleDraft === openedTitle.current || title === visibleSessionTitle) return;
+    void renameSession(selectedSession.id, title);
   };
 
   return {

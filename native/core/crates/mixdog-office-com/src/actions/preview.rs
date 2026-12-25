@@ -16,6 +16,8 @@ use crate::com::Obj;
 use crate::com::Result;
 use crate::com::Value as Com;
 use crate::host::Emitter;
+use crate::office::OLE_SIGNATURE;
+use crate::office::assert_no_password;
 use crate::office::close_office_document;
 use crate::office::new_hidden_application;
 use crate::office::office_document_count;
@@ -42,9 +44,6 @@ const WORD_PASSWORD_INCORRECT: i32 = 0x800A_1520_u32 as i32;
 
 /// The extensions of Office Open XML packages, which are ZIP files unless they are encrypted.
 const OOXML_EXTENSIONS: [&str; 7] = ["docx", "docm", "dotx", "xlsx", "xlsm", "pptx", "pptm"];
-
-/// The signature of an OLE container, which is what an encrypted package is.
-const OLE_SIGNATURE: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
 
 fn document_of(value: Com) -> Result<Obj> {
     value.into_obj().ok_or_else(|| Error::host("Microsoft Office did not answer a document."))
@@ -128,6 +127,7 @@ struct Held {
 
 fn validate<P: WriteProof>(actions: &Actions<'_, P>, held: &mut Held, path: &str, format: &str) -> std::result::Result<Value, String> {
     let prog_id = prog_id_for_format(format).ok_or_else(|| format!("Unsupported Office format: {format}"))?;
+    assert_no_password(actions.proof, format, path)?;
     let app = new_hidden_application(&actions.env, format, prog_id).map_err(text)?;
     let opened = open_validation_document(&app, format, path);
     held.app = Some(app);

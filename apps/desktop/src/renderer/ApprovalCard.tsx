@@ -19,6 +19,18 @@ import { loginSiteLabel } from '../shared/login-site';
 import { SECRET_SAVE_SUFFIX, SECRET_USERNAME_SUFFIX } from '../shared/secret-slots';
 import { agentHomeTitle } from './agent-contacts-model';
 import { browserPageRequestsAvailable, requestBrowserImport, revealBrowserPane } from './browser-page-request';
+import {
+  controlReadyIds,
+  heldSettled,
+  noteApprovalOwner,
+  publishHeldSettlements,
+  registerApprovalCardModule,
+  releaseApprovalCardState,
+  releaseApprovalSessionState,
+  retainHeldSettlements,
+  subscribeHeld,
+} from './approval-state';
+export { publishHeldSettlements, releaseApprovalCardState, releaseApprovalSessionState, retainHeldSettlements };
 import { showBrowserPage } from './browser-page-view';
 import { clearBorrowedBrowserTab, showBorrowedBrowserTab } from './browser-pane-borrowed-tab';
 import { isMobileRemoteSurface } from './mobile-surface';
@@ -28,12 +40,13 @@ import { useBrowserPageIdentity } from './browser-page-identity';
 import { useLoginTakeover } from './browser-takeover-state';
 import { isSshConnectionWindow } from './desktop-connection';
 import { MarkdownSessionContext } from './MarkdownLink';
-import type { Approval, TranscriptItem } from './desktop-types';
+import type { Approval, } from './desktop-types';
 import type { ScreenNotice } from './ErrorNotice';
 import { t } from './i18n';
 import { useDesktopStatus } from './settings/use-desktop-status';
 import {
   type ApprovalButton,
+  type ApprovalReach,
   ApprovalPageSnapshot,
   type ApprovalPlateHead,
   ApprovalPreviewRow,
@@ -45,7 +58,6 @@ import {
   safeApprovalImageUrl,
 } from './approval-prompt';
 import { PixelIcon, type PixelIconName } from './pixel-icon';
-import { carriedLatest } from './list-carry';
 import { asRecord, textOf } from './text-format';
 import { HeightSeat } from './transcript-height-motion';
 import { ownedFocus } from './own-scroll-writes';
@@ -68,7 +80,7 @@ import {
 import { useRemoteHostImageUrl } from './local-image-preview';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { useSidebarReferences } from './sidebar-reference-cache';
-import { useSurfaceActive } from './surface-activity';
+import { useClockForNext } from './use-clock';
 import { useConversationReleaseHold } from './conversation-release';
 import { useSessionTitle } from './session-glance-store';
 import { approvalAllowIsPointerOnly, permissionChoices } from '../shared/approval-enter-rule';
@@ -168,33 +180,6 @@ function useOwnerChip(
   const title = useSessionTitle(differs ? sessionId : '', t('Session'));
   if (!differs) return null;
   return handoffChip ?? { name: chain || title };
-}
-
-// A takeover's readiness outlives a remount (a virtualized row scrolled away
-// and back) for as long as the request is pending.
-const controlReadyIds = new Set<string>();
-// Each remembered approval id's own session id (never a host chat displaying another session's card).
-const approvalOwners = new Map<string, string>();
-
-function noteApprovalOwner(id: string, ownerSessionId: string): void {
-  if (!id || !ownerSessionId) return;
-  approvalOwners.set(id, ownerSessionId);
-}
-
-/** The request was decided: what its card remembered for a remount goes. */
-export function releaseApprovalCardState(id: string): void {
-  if (!id) return;
-  controlReadyIds.delete(id);
-  approvalOwners.delete(id);
-}
-
-/** Releases every approval card remount state and held-request settlement belonging to `sessionId`. */
-export function releaseApprovalSessionState(sessionId: string): void {
-  if (!sessionId) return;
-  for (const [id, owner] of [...approvalOwners]) {
-    if (owner === sessionId) releaseApprovalCardState(id);
-  }
-  if (heldSettled.delete(sessionId)) notifyHeld();
 }
 
 /** Once the request ended (decided here or answered elsewhere) its card's remount memory goes. */
@@ -683,6 +668,7 @@ function approvalActionBody(model: ApprovalModel, icon: ReactNode): ReactNode {
             [
               [t('To'), model.details.to],
               [t('Cc'), model.details.cc],
+              [t('Bcc'), model.details.bcc],
               [t('Subject'), model.details.subject],
             ] as const
           )
@@ -886,6 +872,19 @@ function editFiles(tool: string, args: Record<string, unknown> | null): EditFile
   ];
 }
 
+/** The arguments `editFiles` draws. */
+function drawnEditArgs(args: Record<string, unknown> | null): string[] {
+  const first = (...names: string[]) =>
+    names.filter((name) => typeof args?.[name] === 'string' && args[name]).slice(0, 1);
+  const patch = first('patch', 'diff', 'input');
+  if (patch.length) return patch;
+  let change = first('content');
+  if (!change.length) {
+    change = Array.isArray(args?.edits) ? ['edits'] : ['old_string', ...first('new_string', 'new_source')];
+  }
+  return [...first('file_path', 'path', 'notebook_path'), ...change];
+}
+
 /** The edit's diff, in the plate's picture slot. */
 function EditDiff({ files }: { files: EditFile[] }) {
   return (
@@ -1066,7 +1065,7 @@ function SecretFields({
   );
 }
 
-// The one lasting choice 항상 허용 stands for, widest first.
+// The one lasting choice 항상 허용 stands for, widest first; the narrower ones stand beside its reach.
 const LASTING_ORDER = ['always', 'agent', 'session'];
 
 /** The card's buttons in reading order: the page or import rows, deny, the
@@ -1086,7 +1085,7 @@ function cardButtons(
     threeChoices: boolean;
     activate: (row: CardRow) => void;
   }
-): { buttons: ApprovalButton[]; denyDecision: CardRow['decision'] | undefined } {
+): { buttons: ApprovalButton[]; reach: ApprovalReach | null; denyDecision: CardRow['decision'] | undefined } {
   const denyRow = rows.find(
     (row) =>
       typeof row.decision === 'object' &&
@@ -1129,7 +1128,8 @@ function cardButtons(
       const rank = LASTING_ORDER.indexOf(remember);
       return rank < 0 ? LASTING_ORDER.length : rank;
     };
-    const lasting = rows.filter(isAlways).sort((a, b) => lastingRank(a) - lastingRank(b))[0];
+    const [lasting, ...narrower] = rows.filter(isAlways).sort((a, b) => lastingRank(a) - lastingRank(b));
+    const reach = lasting && (lasting.desc ?? scopeHint(lasting));
     const always: ApprovalButton = lasting
       ? { ...toButton(lasting, once ? undefined : 'primary'), label: t('Always allow'), always: true }
       : { label: t('Always allow'), disabled: true, always: true };
@@ -1138,6 +1138,7 @@ function cardButtons(
       : { label: t('Allow just once'), disabled: true };
     return {
       buttons: [...denyButton, once ? always : clickHint(always), onceButton],
+      reach: reach ? { label: always.label, text: reach, narrower: narrower.map((row) => toButton(row)) } : null,
       denyDecision: denyRow?.decision,
     };
   }
@@ -1148,7 +1149,12 @@ function cardButtons(
   );
   const choices = others.filter((row) => row !== denyRow && !ownRow(row)).map((row) => toButton(row));
   const buttons: ApprovalButton[] = [...rowButtons, ...denyButton, ...choices, primaryButton];
-  return { buttons, denyDecision: denyRow?.decision };
+  const lasting = rows.find((row) => row.desc);
+  return {
+    buttons,
+    reach: lasting?.desc ? { label: lasting.label, text: lasting.desc, narrower: [] } : null,
+    denyDecision: denyRow?.decision,
+  };
 }
 
 /** The card's one decision path: a decision in flight blocks the next, an
@@ -1328,7 +1334,7 @@ function ToolApprovalCard({
     model.kind === 'permission' ||
     (model.kind === 'approval' && !model.office) ||
     (model.kind === 'outbound' && model.action !== 'payment' && model.action !== 'delete');
-  const { buttons, denyDecision } = cardButtons(rows, { clickOnly, permission, threeChoices, activate });
+  const { buttons, reach, denyDecision } = cardButtons(rows, { clickOnly, permission, threeChoices, activate });
   let onDeny: ((reason: string) => void) | undefined;
   if (denyDecision && typeof denyDecision === 'object') {
     onDeny = (reason) => void decide(reason ? { ...denyDecision, reason } : denyDecision);
@@ -1359,6 +1365,8 @@ function ToolApprovalCard({
   const office = model.office && <OfficeApprovalDetails args={args} />;
   const officePages = model.office ? officePreviewImages(args) : [];
   const edits = model.kind === 'approval' ? editFiles(model.callName.toLowerCase(), args) : null;
+  const drawn = edits ? drawnEditArgs(args) : [];
+  const rest = model.rest.filter(([name]) => !drawn.includes(name));
   const cardText = model.connector ? connectorChangeText(agentName, model.connector) : model.text;
   // The runtime's reason says what the request grants: always the first row.
   // Without one, a command or an edit is its own line and needs no sentence;
@@ -1379,7 +1387,15 @@ function ToolApprovalCard({
     />
   );
   const previewNode =
-    body || editor || office || ownText || model.requestAccount || model.detail || edits || secretFields ? (
+    body ||
+    editor ||
+    office ||
+    ownText ||
+    model.requestAccount ||
+    model.detail ||
+    edits ||
+    rest.length ||
+    secretFields ? (
       <>
         {ownText && <p className="approval-text">{cardText}</p>}
         {body}
@@ -1393,6 +1409,16 @@ function ToolApprovalCard({
           </dl>
         )}
         {edits ? <EditFileRows files={edits} /> : model.detail && <pre className="approval-detail">{model.detail}</pre>}
+        {rest.length > 0 && (
+          <dl className="approval-fields" data-args="">
+            {rest.map(([name, value]) => (
+              <div key={name}>
+                <dt>{name}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
         {office}
         {secretFields}
       </>
@@ -1422,6 +1448,7 @@ function ToolApprovalCard({
       visual={visual}
       preview={previewNode}
       buttons={buttons}
+      reach={reach}
       focus={clickOnly ? 'deny' : 'primary'}
       enterAllows={!clickOnly}
       onDeny={onDeny}
@@ -1442,58 +1469,6 @@ export function approvalRecordLabel(approval: Approval): string {
   if (model.signIn) return model.signIn.site;
   return (model.kind === 'approval' && toolActionNoun(String(approval.name || ''))) || model.title;
 }
-
-// Held requests: which pending home-thread rows already settled. The row that
-// settles one arrives later in the same thread; the conversation publishes the
-// settled ids per session so the earlier row's card can fold away.
-const heldSettled = new Map<string, ReadonlyMap<string, string>>();
-const heldReaders = new Map<string, number>();
-const heldListeners = new Set<() => void>();
-const subscribeHeld = (listener: () => void) => {
-  heldListeners.add(listener);
-  return () => heldListeners.delete(listener);
-};
-const notifyHeld = () => {
-  for (const listener of heldListeners) listener();
-};
-
-/** Retains `sessionId`'s held-settlement table while a conversation pane shows it; drops it when the last pane leaves. */
-export function retainHeldSettlements(sessionId: string): () => void {
-  if (!sessionId) return () => {};
-  heldReaders.set(sessionId, (heldReaders.get(sessionId) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const remaining = (heldReaders.get(sessionId) ?? 1) - 1;
-    if (remaining > 0) {
-      heldReaders.set(sessionId, remaining);
-      return;
-    }
-    heldReaders.delete(sessionId);
-    if (heldSettled.delete(sessionId)) notifyHeld();
-  };
-}
-
-/** Record the settled held requests of `sessionId`'s transcript (`status|device`). */
-export function publishHeldSettlements(sessionId: string, items: readonly TranscriptItem[]): void {
-  const next = heldSettlementsOf(items);
-  const previous = heldSettled.get(sessionId) ?? NO_SETTLEMENTS;
-  if (previous === next) return;
-  if (previous.size === next.size && [...next].every(([key, value]) => previous.get(key) === value)) return;
-  if (next.size) heldSettled.set(sessionId, next);
-  else heldSettled.delete(sessionId);
-  notifyHeld();
-}
-
-const NO_SETTLEMENTS: ReadonlyMap<string, string> = new Map();
-/** The settled held requests of a transcript, each as its newest row states it (`status|device`), carried on from the
- *  list a frame made it from (list-carry.ts). */
-const heldSettlementsOf = carriedLatest((item: TranscriptItem) => {
-  const held = asRecord(item?.heldRequest);
-  if (!held?.id || held.status === 'pending') return undefined;
-  return [String(held.id), `${held.status}|${String(held.device || '')}`] as const;
-});
 
 function heldApproval(held: Record<string, unknown>): Approval {
   const action = String(held.action || '');
@@ -1531,21 +1506,15 @@ export function HeldRequestCard({ held, sessionId }: { held: Record<string, unkn
     () => ''
   );
   const expiresAt = Number(held.expiresAt || 0);
-  const [now, setNow] = useState(() => Date.now());
+  // An off-screen or minimised card does not tick; shown again, it catches up at once.
+  const now = useClockForNext(!settledKey && held.status === 'pending' && Boolean(expiresAt), (clock) =>
+    expiresAt && clock < expiresAt ? Math.min(expiresAt, clock + 1_000) : null
+  );
   // Settled while this card was showing: it stays a moment, disabled, saying who answered.
   const [shownSettled, setShownSettled] = useState<{ approved: boolean; device: string } | null>(null);
   const wasPending = useRef(!settledKey);
   const decidedHere = useRef(false);
   const pending = !settledKey && held.status === 'pending' && (!expiresAt || expiresAt > now);
-  // An off-screen card (retained or parked conversation) does not tick; shown
-  // again, it catches up at once.
-  const surfaceActive = useSurfaceActive();
-  useEffect(() => {
-    if (!pending || !expiresAt || !surfaceActive) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [pending, expiresAt, surfaceActive]);
   useLayoutEffect(() => {
     if (!settledKey || !wasPending.current) return;
     wasPending.current = false;
@@ -1582,3 +1551,5 @@ export function HeldRequestCard({ held, sessionId }: { held: Record<string, unkn
     </HeightSeat>
   );
 }
+
+registerApprovalCardModule({ ApprovalCard, HeldRequestCard, approvalCardModel, approvalRecordLabel });

@@ -1,10 +1,10 @@
 import type React from 'react';
 import { type ComponentType, lazy, memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { beginBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { type DeferredModule, deferredModule, useDeferredModule } from './deferred-module';
 import { InitialSurface } from './InitialSurface';
 import { EditorTextPlaceholder, useEditorTextPlaceholder } from './editor-text-placeholder';
-import { GitDiffPane } from './GitDiffPane';
+import type { GitDiffPane } from './GitDiffPane';
 import { editorPaneModule, type TerminalPane, terminalPaneModule, type EditorPaneProps } from './lazy-widgets';
 import { useMobileRemoteSurface } from './mobile-surface';
 import { PaneSurfaceGate } from './PaneSurfaceGate';
@@ -14,13 +14,14 @@ import type { StudioPane as StudioPaneComponent } from './StudioView';
 import { studioViewModule } from './studio-loader';
 import { t } from './i18n';
 import { navigationKey } from './text-format';
-import { loadWorktreeSettings } from './settings/worktree-settings-store';
 
 // Deferred module, not React.lazy: once loaded, the dialog renders in the same
 // commit as its open request. The worktree settings load with it, so the
 // Work mode page has them in its first frame.
 export const settingsViewModule = deferredModule(() => {
-  void loadWorktreeSettings();
+  void import('./settings/worktree-settings-store')
+    .then(({ loadWorktreeSettings }) => loadWorktreeSettings())
+    .catch(() => undefined);
   return import('./settings/SettingsView');
 });
 export const loadSettingsViewModule = () => settingsViewModule.load();
@@ -248,8 +249,11 @@ export const ReadyStudioPane = memo(function ReadyStudioPane(props: StudioPanePr
   const metricKey = 'studio';
   // Rendered synchronously once the idle lane (or a row hover) has loaded it.
   const studioModule = useDeferredModule(studioViewModule);
-  beginBootSurface('studio', metricKey);
-  reportBootSurfaceStage('studio', metricKey, 'boundary');
+  useLayoutEffect(() => {
+    const release = holdBootSurface('studio', metricKey);
+    reportBootSurfaceStage('studio', metricKey, 'boundary');
+    return release;
+  }, []);
   useEffect(() => {
     reportBootSurfaceReady('studio', metricKey, 'shell');
   }, []);
@@ -278,8 +282,11 @@ export function ReadyTerminalPane(props: React.ComponentProps<typeof TerminalPan
   const metricKey = props.terminalId || 'bottom-terminal';
   // Rendered synchronously once loaded (the phone's lane, a touch-down).
   const terminalModule = useDeferredModule(terminalPaneModule);
-  beginBootSurface('terminal', metricKey);
-  reportBootSurfaceStage('terminal', metricKey, 'boundary');
+  useLayoutEffect(() => {
+    const release = holdBootSurface('terminal', metricKey);
+    reportBootSurfaceStage('terminal', metricKey, 'boundary');
+    return release;
+  }, [metricKey]);
   useEffect(() => {
     reportBootSurfaceReady('terminal', metricKey, 'shell');
   }, [metricKey]);
@@ -311,17 +318,23 @@ export function ReadyTerminalPane(props: React.ComponentProps<typeof TerminalPan
   );
 }
 
+const gitDiffPaneModule = deferredModule(() => import('./GitDiffPane'));
+
 export function ReadyGitDiffPane(props: React.ComponentProps<typeof GitDiffPane>) {
   const metricKey = navigationKey(props.selection);
-  beginBootSurface('diff', metricKey);
-  reportBootSurfaceStage('diff', metricKey, 'boundary');
-  return (
-    <GitDiffPane
+  const diffModule = useDeferredModule(gitDiffPaneModule);
+  useLayoutEffect(() => {
+    const release = holdBootSurface('diff', metricKey);
+    reportBootSurfaceStage('diff', metricKey, 'boundary');
+    return release;
+  }, [metricKey]);
+  return diffModule ? (
+    <diffModule.GitDiffPane
       {...props}
       onReady={() => {
         reportBootSurfaceStage('diff', metricKey, 'dom', 'shell');
         reportBootSurfaceReady('diff', metricKey, 'shell');
       }}
     />
-  );
+  ) : null;
 }

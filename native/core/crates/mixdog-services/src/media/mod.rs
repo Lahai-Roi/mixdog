@@ -33,6 +33,7 @@ pub mod ledger;
 pub mod loader;
 pub mod probe;
 pub mod provider_layer;
+pub mod provider_run;
 pub mod public_fetch;
 pub mod references;
 pub mod renditions;

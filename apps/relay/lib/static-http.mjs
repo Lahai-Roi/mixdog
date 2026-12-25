@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream';
 import { brotliDecompressSync, createGzip, gunzipSync } from 'node:zlib';
 
 import { HASHED_ASSET_NAME } from './hashed-asset-name.mjs';
@@ -521,7 +522,9 @@ export function sendStaticFile(request, response, target, extraHeaders = {}, { v
     }
     return;
   }
-  const source = createReadStream(precompressed ? precompressed.path : target).on('error', () => response.destroy());
-  if (gzip) source.pipe(createGzip({ level: 6 })).pipe(response);
-  else source.pipe(response);
+  // pipeline, not pipe: a download the client aborts must close the file too.
+  const source = createReadStream(precompressed ? precompressed.path : target);
+  const done = () => {};
+  if (gzip) pipeline(source, createGzip({ level: 6 }), response, done);
+  else pipeline(source, response, done);
 }

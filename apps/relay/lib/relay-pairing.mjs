@@ -11,11 +11,17 @@ export const MAX_PENDING_CLAIMS = 64;
 // fills all 64 slots and every other install gets `busy` until they expire.
 export const MAX_PENDING_CLAIMS_PER_DEVICE = 8;
 export const MAX_PENDING_CLAIMS_PER_SOURCE = 8;
+// Every replaced claim was a prompt on the desktop too. The bound is apart from
+// the open claims and wider, so a person who cancels and asks again does not
+// reach it, and one source alone cannot use up a desktop's share.
+export const MAX_REPLACED_CLAIMS_PER_SOURCE = 24;
+export const MAX_REPLACED_CLAIMS_PER_DEVICE = 48;
 // Long enough to walk to the desktop and answer the prompt there.
 export const CLAIM_TTL_MS = 300_000;
 // An approved claim stays readable this long (or until its client registers),
-// so a poll answer lost on the wire can be asked for again.
-export const APPROVED_CLAIM_RETAIN_MS = 60_000;
+// so an answer lost on the wire, or decided while the phone slept, can be asked
+// for again.
+export const APPROVED_CLAIM_RETAIN_MS = CLAIM_TTL_MS;
 // An expired claim keeps answering `expired` this long; after that, like a
 // claim this relay never held, it is `unknown`.
 export const EXPIRED_CLAIM_RETAIN_MS = 60_000;
@@ -169,17 +175,37 @@ function pendingClaimId(claims, deviceId, clientId, publicKey) {
   return null;
 }
 
+/** Whether the desktop's denial of this claim only made way for a newer one of
+ *  the same client (its user cancelled and asked again), not the user's no. */
+export function claimReplaced(claims, claim) {
+  let newer = false;
+  for (const other of claims.values()) {
+    if (other === claim) newer = true;
+    else if (newer && other.deviceId === claim.deviceId && other.clientId === claim.clientId) return true;
+  }
+  return false;
+}
+
 function claimQuotaExceeded(claims, deviceId, source) {
-  let deviceClaims = 0;
-  let sourceClaims = 0;
-  for (const pending of claims.values()) {
-    if (pending.deviceId === deviceId) deviceClaims += 1;
-    if (pending.source === source) sourceClaims += 1;
+  let openClaims = 0;
+  const open = { device: 0, source: 0 };
+  const replaced = { device: 0, source: 0 };
+  for (const claim of claims.values()) {
+    // Its place was held for its whole life; what is left is only the answer
+    // `expired`. The sweep runs on requests, so counting it from there would
+    // charge an idle relay's old claims to the next one who asks.
+    if (claim.status === 'expired') continue;
+    if (!claim.replaced) openClaims += 1;
+    const count = claim.replaced ? replaced : open;
+    if (claim.deviceId === deviceId) count.device += 1;
+    if (claim.source === source) count.source += 1;
   }
   return (
-    claims.size >= MAX_PENDING_CLAIMS ||
-    deviceClaims >= MAX_PENDING_CLAIMS_PER_DEVICE ||
-    sourceClaims >= MAX_PENDING_CLAIMS_PER_SOURCE
+    openClaims >= MAX_PENDING_CLAIMS ||
+    open.device >= MAX_PENDING_CLAIMS_PER_DEVICE ||
+    open.source >= MAX_PENDING_CLAIMS_PER_SOURCE ||
+    replaced.device >= MAX_REPLACED_CLAIMS_PER_DEVICE ||
+    replaced.source >= MAX_REPLACED_CLAIMS_PER_SOURCE
   );
 }
 

@@ -1,11 +1,11 @@
 import { ChevronDown, ChevronRight, type FolderPlus, GitBranch, Plus, Star, Users } from 'lucide-react';
-import { AgentAvatar } from './agent-avatar';
+import { AgentAvatar } from './agent-avatar-lazy';
 import type { AgentContact } from './agent-contacts-model';
 import { useSessionDragSource } from './agent-row-parts';
 import { useBotReorder } from './bot-reorder';
 import type { SidebarRoomRow } from './session-sidebar-agents';
 import { NotificationMuteMark } from './notification-controls';
-import { contextMenuRowProps, elementMenuPoint, isContextMenuKey, pointerMenuPoint } from './ScmContextMenu';
+import { contextMenuRowProps, elementMenuPoint, isContextMenuKey, pointerMenuPoint } from './menu-focus';
 import type { usePersistedListOrder } from './use-persisted-list-order';
 import React, { useContext } from 'react';
 import { createPortal } from 'react-dom';

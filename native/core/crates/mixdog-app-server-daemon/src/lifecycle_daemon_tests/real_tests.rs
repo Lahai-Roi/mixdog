@@ -84,6 +84,7 @@ fn fixture() -> Fixture {
         cut_new_tasks: Arc::new(|| {}),
         reopen_new_tasks: Arc::new(|| {}),
         final_barriers: counter(&barriers),
+        terminal_programs: Arc::new(|| Some(Vec::new())),
         release_decision: {
             let released = Arc::clone(&released);
             Arc::new(move |pid| released.lock().unwrap().push(pid))

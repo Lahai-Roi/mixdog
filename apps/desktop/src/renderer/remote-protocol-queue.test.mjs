@@ -3,7 +3,9 @@ import test from 'node:test';
 import { LinkWindow } from '../../../../packages/protocol-client/src/index.ts';
 import { readRemoteFile } from './remote-file-range.ts';
 import { adapter as attachments } from './remote-protocol-attachments.ts';
+import { adapter as files } from './remote-protocol-files.ts';
 import { createRemoteCallQueue, runQueued } from './remote-protocol-queue.ts';
+import { adapter as scm } from './remote-protocol-scm.ts';
 
 const deferred = () => Promise.withResolvers();
 
@@ -778,4 +780,213 @@ test('a page snapshot render rides the slow-read lane: it holds no read queued a
   render.resolve();
   await capturing;
   queue.close();
+});
+
+const settled = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
+/** A connection whose calls note their start in `seen`; `hold` makes one that runs until it is released. */
+const connectionOf = () => {
+  const connection = {};
+  const seen = [];
+  const name = (method, params) => params[0]?.capability ?? method;
+  return {
+    seen,
+    run: (method, ...params) => runQueued(connection, method, params, async () => void seen.push(name(method, params))),
+    hold: (method, params, left) => {
+      const held = deferred();
+      const task = () => {
+        seen.push(name(method, params));
+        return held.promise;
+      };
+      return { ...held, done: runQueued(connection, method, params, task, undefined, left) };
+    },
+  };
+};
+const capability = (name, sessionId, ...args) => ({ capability: name, args, sessionId });
+
+for (const [method, params] of [
+  ['invokeCapability', [capability('compact', 's1')]],
+  ['inheritSession', ['s1', null, { compact: true }]],
+  ['gitPush', ['C:/repo']],
+  ['gitCommitPaths', ['C:/repo', 'message', ['a.txt']]],
+  ['installLibreOffice', []],
+]) {
+  const long = params[0]?.capability ?? method;
+  test(`while ${long} runs, stopping, sending and settings go on in every conversation`, async () => {
+    const { run, hold, seen } = connectionOf();
+    const running = hold(method, params, Promise.resolve());
+    // What the panels read meanwhile takes no place from the conversations either.
+    const panels = Array.from({ length: 6 }, () => run('gitStatus', 'C:/repo'));
+    const calls = [
+      run('setModelRoute', { provider: 'p', model: 'm' }, 's2'),
+      run('invokeCapability', capability('setEffort', 's1', 'high')),
+      run('markSessionRead', 's1', 3),
+      run('submitToSession', 's1', 'to the same one'),
+      run('submitToSession', 's2', 'to another'),
+      run('submitNewTask', 'new'),
+      run('prefetchSession', 's3'),
+      run('getSnapshot'),
+      run('listSessions'),
+      run('abortSession', 's1'),
+      run('abortSession', 's2'),
+    ];
+    await settled();
+    assert.deepEqual(seen.filter((name) => name !== long && name !== 'gitStatus').sort(), [
+      'abortSession',
+      'abortSession',
+      'getSnapshot',
+      'listSessions',
+      'markSessionRead',
+      'prefetchSession',
+      'setEffort',
+      'setModelRoute',
+      'submitNewTask',
+      'submitToSession',
+      'submitToSession',
+    ]);
+    running.resolve();
+    await Promise.all([running.done, ...panels, ...calls]);
+  });
+}
+
+test('a compaction holds what is asked after it until its own request has left', async () => {
+  const { run, hold, seen } = connectionOf();
+  const left = deferred();
+  const compacting = hold('invokeCapability', [capability('compact', 's1')], left.promise);
+  const calls = [run('submitToSession', 's1', 'after it'), run('abortSession', 's1')];
+  const elsewhere = run('abortSession', 's2');
+  await settled();
+  assert.deepEqual(seen, ['compact', 'abortSession'], 'only the Stop of another conversation passes');
+  left.resolve();
+  await Promise.all([...calls, elsewhere]);
+  assert.deepEqual(seen, ['compact', 'abortSession', 'submitToSession', 'abortSession']);
+  compacting.resolve();
+  await compacting.done;
+});
+
+test('a Stop waits for the calls of its own conversation alone, and what follows waits for the Stop', async () => {
+  const { run, hold, seen } = connectionOf();
+  const renaming = hold('renameSession', ['s2', 'title']);
+  const message = run('submitToSession', 's1', 'may be stopped');
+  const elsewhere = hold('abortSession', ['s3']);
+  const stop = run('abortSession', 's1');
+  const next = run('submitToSession', 's3', 'after its stop');
+  await settled();
+  assert.deepEqual(seen, ['renameSession', 'abortSession'], 's3 is stopped at once, s1 after its message');
+  renaming.resolve();
+  await Promise.all([renaming.done, message]);
+  await stop;
+  await settled();
+  assert.deepEqual(seen, ['renameSession', 'abortSession', 'submitToSession', 'abortSession']);
+  elsewhere.resolve();
+  await Promise.all([elsewhere.done, next]);
+  assert.equal(seen.at(-1), 'submitToSession');
+});
+
+test('Send now goes out beside a push, the save waiting for it and other conversations, behind its own calls alone', async () => {
+  const { run, hold, seen } = connectionOf();
+  const push = hold('gitPush', ['C:/repo']);
+  const save = run('writeProjectFile', 'C:/repo', 'a.txt', 'text');
+  const renamed = run('renameSession', 's3', 'title');
+  const reads = Array.from({ length: 5 }, () => hold('getSnapshot', []));
+  await settled();
+  const waiting = run('submitToSession', 's2', 'about the saved file');
+  const elsewhere = run('takeOverTurn', 's1', { queuedId: 'q1' });
+  const own = run('takeOverTurn', 's2', { queuedId: 'q2' });
+  await settled();
+  assert.deepEqual(
+    seen.filter((name) => name !== 'getSnapshot'),
+    ['gitPush', 'takeOverTurn']
+  );
+  await elsewhere;
+  push.resolve();
+  for (const read of reads) read.resolve();
+  await Promise.all([push.done, save, renamed, waiting, own, ...reads.map((read) => read.done)]);
+  assert.ok(seen.lastIndexOf('takeOverTurn') > seen.indexOf('submitToSession'), 's2 is taken over after its message');
+});
+
+for (const [method, params] of [
+  ['setModelRoute', [{ provider: 'p', model: 'm' }, 's1']],
+  ['setFast', [true, 's1']],
+  ['invokeCapability', [capability('setEffort', 's1', 'high')]],
+]) {
+  test(`Send now follows a ${params[0]?.capability ?? method} of its own conversation`, async () => {
+    const { run, hold, seen } = connectionOf();
+    const picked = hold(method, params);
+    const own = run('takeOverTurn', 's1', { queuedId: 'q1' });
+    const elsewhere = run('takeOverTurn', 's2', { queuedId: 'q2' });
+    await settled();
+    assert.equal(seen.length, 2, 'only the other conversation is taken over');
+    picked.resolve();
+    await Promise.all([picked.done, own, elsewhere]);
+    assert.equal(seen.length, 3);
+  });
+}
+
+test('what a git command may change is read and written after it, in the order asked', async () => {
+  const { run, hold, seen } = connectionOf();
+  const save = hold('writeProjectFile', ['p', 'a.txt', 'text']);
+  const commit = hold('gitCommit', ['p', 'message']);
+  const after = [
+    run('gitStatus', 'p'),
+    run('writeProjectFile', 'p', 'a.txt', 'later'),
+    run('readProjectFile', 'p', 'a.txt'),
+    run('gitReview', 'p'),
+    run('gitPush', 'p'),
+    run('invokeCapability', capability('undoToPoint', 's1', {})),
+  ];
+  const message = run('submitToSession', 's1', 'about the saved file');
+  await settled();
+  assert.deepEqual(seen, ['writeProjectFile'], 'neither the commit nor a message overtakes the save');
+  save.resolve();
+  await save.done;
+  await settled();
+  assert.deepEqual(seen, ['writeProjectFile', 'gitCommit'], 'nothing that touches files overtakes the commit');
+  commit.resolve();
+  await Promise.all([commit.done, message, ...after]);
+  const order = ['gitStatus', 'writeProjectFile', 'gitPush', 'undoToPoint', 'submitToSession'];
+  assert.deepEqual(
+    seen.slice(2).filter((name) => order.includes(name)),
+    order
+  );
+});
+
+test('every call of the source-control and file groups waits for the git command before it, but for those that touch no file', async () => {
+  const beside = new Set([
+    // The list of Projects and the folders to pick one from; drafts kept beside the Project; the end of a download.
+    'addProject',
+    'deleteEditorBackup',
+    'fileDownloadAbort',
+    'fileDownloadAuthorize',
+    'fileDownloadFinish',
+    'listHostDirectories',
+    'listProjects',
+    'readEditorBackup',
+    'removeProject',
+    'renameProject',
+    'writeEditorBackup',
+  ]);
+  for (const method of [...Object.keys(scm.calls), ...Object.keys(files.calls)]) {
+    const { run, hold, seen } = connectionOf();
+    const pull = hold('gitPull', ['p']);
+    const later = run(method, 'p');
+    await settled();
+    assert.deepEqual(seen, beside.has(method) ? ['gitPull', method] : ['gitPull'], method);
+    pull.resolve();
+    await Promise.all([pull.done, later]);
+  }
+});
+
+test('an open shell output view holds no action, and four of them no fifth conversation', async () => {
+  const { run, hold, seen } = connectionOf();
+  const views = Array.from({ length: 4 }, () => hold('readShellJobOutput', ['s1', 'job', 0, 2_000]));
+  const calls = [run('renameSession', 's2', 'title'), run('submitToSession', 's1', 'meanwhile'), run('getSnapshot')];
+  await settled();
+  assert.deepEqual(
+    seen.filter((name) => name !== 'readShellJobOutput'),
+    ['renameSession', 'submitToSession', 'getSnapshot']
+  );
+  for (const view of views) view.resolve();
+  await Promise.all([...views.map((view) => view.done), ...calls]);
 });

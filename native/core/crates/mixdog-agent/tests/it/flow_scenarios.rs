@@ -1100,6 +1100,76 @@ async fn cancelling_an_agent_job_closes_the_turn_it_submitted_with_the_cancel_re
     );
 }
 
+/// The agents the cancelled job's agent started stop with it, at every depth, and their ends are told to nobody: told, they would
+/// wake the agent whose job was cancelled. A job of the same owner beside it runs on.
+#[tokio::test(start_paused = true)]
+async fn cancelling_an_agent_job_stops_the_agents_below_it() {
+    backend();
+    let rig = rig(&json!({}), None);
+    let closes = Arc::new(RecordedCloses::default());
+    let starter =
+        JobStarter::new(rig.shared.board.clone(), closes.clone(), Arc::new(Sess(rig.shared.clone())), Arc::new(Open), Arc::new(NoStarts), Arc::new(|| {}));
+    let start = |caller: &str, session: &str| {
+        let meta = JobMeta { tag: Some(session.into()), session_id: Some(session.into()), ..JobMeta::default() };
+        let context = StartContext { caller_session_id: Some(caller.into()), ..StartContext::default() };
+        let turn = mixdog_agent::agent_tool::flow::reconcile::JobTurn { session_id: session.into(), turn_id: format!("turn-{session}") };
+        starter
+            .start_job("spawn", meta, context, move |job, _| async move {
+                job.set_turn(Some(turn));
+                std::future::pending::<NoResult>().await
+            })
+            .expect("started")
+    };
+    let jobs = [start("lead", "sess_w1"), start("sess_w1", "sess_kid"), start("sess_kid", "sess_grandkid"), start("lead", "sess_beside")];
+    settle().await;
+    rig.shared.board.cancel(jobs[0].task_id(), "user cancelled", CancelNotice::Default);
+    settle().await;
+    let status = |job: &mixdog_agent::agent_tool::flow::reconcile::JobHandle| rig.shared.board.get(job.task_id(), &Scope::default()).expect("listed").status;
+    assert_eq!(jobs.each_ref().map(|job| status(job)), ["cancelled", "cancelled", "cancelled", "running"]);
+    let closed: std::collections::HashSet<String> = lock(&closes.turns).iter().map(|(session, ..)| session.clone()).collect();
+    assert_eq!(closed, std::collections::HashSet::from(["sess_w1", "sess_kid", "sess_grandkid"].map(str::to_owned)), "each stopped turn is closed");
+    let notices = lock(&rig.shared.notices).clone();
+    assert!(!notices.iter().any(|notice| notice.to_string().contains("sess_kid") || notice.to_string().contains("sess_grandkid")), "{notices:?}");
+}
+
+/// The agents below a cancelled job are cancelled and silenced before its turn is closed: one that ends while the close is under way
+/// tells the session nothing, which would wake it again.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_ends_while_its_cancelled_parents_turn_is_closed_wakes_nobody() {
+    use mixdog_agent::agent_tool::board::{Completion, JobOwner, NewJob};
+
+    backend();
+    let rig = rig(&json!({}), None);
+    let (closes, board) = (Arc::new(RecordedCloses::default()), rig.shared.board.clone());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *lock(&closes.hold) = Some(hold.clone());
+    let starter = JobStarter::new(board.clone(), closes.clone(), Arc::new(Sess(rig.shared.clone())), Arc::new(Open), Arc::new(NoStarts), Arc::new(|| {}));
+    let parent = starter
+        .start_job("send", JobMeta { session_id: Some("sess_w1".into()), ..JobMeta::default() }, Default::default(), move |job, _| async move {
+            job.set_turn(job_turn("turn-1"));
+            std::future::pending::<NoResult>().await
+        })
+        .expect("started");
+    settle().await;
+    let kid = board
+        .register(NewJob {
+            operation: "spawn".into(),
+            owner: JobOwner { caller_session_id: Some("sess_w1".into()), ..JobOwner::default() },
+            meta: JobMeta { session_id: Some("sess_kid".into()), ..JobMeta::default() },
+            notify_on_cancel: true,
+            ..NewJob::default()
+        })
+        .unwrap();
+    board.cancel(parent.task_id(), "user cancelled", CancelNotice::Default);
+    closes.arrived.notified().await;
+    assert_eq!(board.get(&kid, &Scope::default()).expect("listed").status, "cancelled", "while the close is under way");
+    board.complete(&kid, Completion::new("completed"));
+    hold.notify_one();
+    settle().await;
+    let notices = lock(&rig.shared.notices).clone();
+    assert!(!notices.iter().any(|notice| notice.to_string().contains(&kid)), "{notices:?}");
+}
+
 /// A cancelled job has nothing on its session before it submitted a turn and once its turn is over: the cancellation
 /// closes nothing then, whatever runs on the session. A turn it submits after the cancellation is closed as it starts.
 #[tokio::test(start_paused = true)]

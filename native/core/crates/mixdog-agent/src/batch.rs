@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use mixdog_core_api::domain::provider::Content;
@@ -70,7 +71,17 @@ fn output_meta(output: Option<&ToolOutput>, key: &str) -> Option<serde_json::Val
 pub(crate) struct EditGroupState {
     pub(crate) total: u32,
     pub(crate) done: u32,
+    /// The matches the text of the members before may hold.
     pub(crate) skip: u32,
+    /// The members before that replaced nothing: their occurrences are still in the file.
+    pub(crate) left: u32,
+}
+
+impl EditGroupState {
+    /// The occurrence the next member takes: its own, behind every match a member before it left or wrote.
+    fn next(&self) -> mixdog_core_api::domain::tool::EditOccurrence {
+        mixdog_core_api::domain::tool::EditOccurrence { expected: self.total.saturating_sub(self.done), skip: self.skip.saturating_add(self.left) }
+    }
 }
 
 pub(crate) type EditGroup = Arc<Mutex<EditGroupState>>;
@@ -158,28 +169,18 @@ impl Drop for Settler {
 /// count.
 pub(crate) fn edit_groups(calls: &[ToolCall]) -> HashMap<String, EditGroup> {
     let mut counts: HashMap<String, (u32, HashSet<String>)> = HashMap::new();
-    for call in calls.iter().filter(|c| c.name == "edit") {
-        let Some(a) = call.arguments.as_object() else {
+    for call in calls {
+        let Some(key) = edit_key(call) else {
             continue;
         };
-        let (Some(file), Some(old)) = (a.get("file_path").and_then(|v| v.as_str()), a.get("old_string").and_then(|v| v.as_str())) else {
-            continue;
-        };
-        let replace_all = match a.get("replace_all") {
-            Some(v) => v.as_bool() == Some(true) || v.to_string().trim_matches('"').eq_ignore_ascii_case("true"),
-            None => false,
-        };
-        if old.is_empty() || replace_all {
-            continue;
-        }
-        let entry = counts.entry(format!("{file}\u{0}{old}")).or_default();
+        let entry = counts.entry(key).or_default();
         entry.0 += 1;
-        entry.1.insert(a.get("new_string").and_then(|v| v.as_str()).unwrap_or("").to_owned());
+        entry.1.insert(call.arguments.get("new_string").and_then(|v| v.as_str()).unwrap_or("").to_owned());
     }
     counts
         .into_iter()
         .filter(|(_, (total, news))| *total >= 2 && news.len() as u32 == *total)
-        .map(|(key, (total, _))| (key, Arc::new(Mutex::new(EditGroupState { total, done: 0, skip: 0 }))))
+        .map(|(key, (total, _))| (key, Arc::new(Mutex::new(EditGroupState { total, ..EditGroupState::default() }))))
         .collect()
 }
 
@@ -207,33 +208,39 @@ pub(crate) fn next_response() -> u64 {
     RESPONSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The group an `edit` call may be a member of; one that replaces every occurrence takes none of its own.
 fn edit_key(call: &ToolCall) -> Option<String> {
     if call.name != "edit" {
         return None;
     }
     let a = call.arguments.as_object()?;
-    Some(format!("{}\u{0}{}", a.get("file_path")?.as_str()?, a.get("old_string")?.as_str()?))
+    let (file, old) = (a.get("file_path")?.as_str()?, a.get("old_string")?.as_str()?);
+    let replace_all = match a.get("replace_all") {
+        Some(v) => v.as_bool() == Some(true) || v.to_string().trim_matches('"').eq_ignore_ascii_case("true"),
+        None => false,
+    };
+    (!old.is_empty() && !replace_all).then(|| format!("{file}\u{0}{old}"))
 }
 
-fn count_done(group: &EditGroup, introduced: u32) {
+/// A member's outcome is recorded: the members after it run, or run again, only from here on.
+fn count_done(group: &EditGroup, call: &ToolCall, replaced: bool) {
     let mut g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     g.done += 1;
-    g.skip = g.skip.saturating_add(introduced);
+    if replaced {
+        g.skip = g.skip.saturating_add(introduced_occurrences(call));
+    } else {
+        g.left += 1;
+    }
 }
 
 async fn run_one(call: ToolCall, env: Arc<CallEnv>, cwd: AbsPath, group: Option<EditGroup>, dispatch_started_at: Option<i64>) -> Executed {
     let initial = group.as_ref().and_then(|g| {
         let g = g.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remaining = g.total.saturating_sub(g.done);
-        (remaining >= 1 && g.skip > 0).then_some(mixdog_core_api::domain::tool::EditOccurrence { expected: remaining, skip: g.skip })
+        let next = g.next();
+        (next.expected >= 1 && g.skip > 0).then_some(next)
     });
     let executed = crate::tools::execute_call_at(call.clone(), Arc::clone(&env), cwd, initial, dispatch_started_at, None).await;
     if initial.is_some() {
-        if !executed.failed
-            && let Some(group) = group
-        {
-            count_done(&group, introduced_occurrences(&call));
-        }
         return executed;
     }
     retry_in_group(call, env, group, executed).await
@@ -245,22 +252,15 @@ pub(crate) async fn retry_in_group(call: ToolCall, env: Arc<CallEnv>, group: Opt
     let Some(group) = group else {
         return executed;
     };
-    let (remaining, skip) = {
-        let g = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (g.total.saturating_sub(g.done), g.skip)
-    };
-    let introduced = introduced_occurrences(&call);
-    if remaining >= 1 && executed.conflict {
-        let occurrence = (remaining >= 2 || skip > 0).then_some(mixdog_core_api::domain::tool::EditOccurrence { expected: remaining, skip });
+    let next = group.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
+    if next.expected >= 1 && executed.conflict {
+        let occurrence = (next.expected >= 2 || next.skip > 0).then_some(next);
         let rerun = crate::tools::execute_call_occupying(call, env, occurrence).await;
         let intervals: Vec<(i64, i64)> = executed.intervals().into_iter().chain(rerun.intervals()).collect();
         let span = executed.tool_ms + rerun.tool_ms;
         executed = rerun;
         executed.tool_ms = span;
         executed.execution_intervals = intervals;
-    }
-    if !executed.failed {
-        count_done(&group, introduced);
     }
     executed
 }
@@ -1171,7 +1171,7 @@ impl Run {
 
     /// A message that takes the turn over leaves its generations running in the background. Their answers are heard before the
     /// turn closes, or the next request would read the calls as cancelled and generate again.
-    async fn hear_handed_on(&self, calls: &[ToolCall], states: &[CallState], running: &mut FuturesUnordered<CallFuture>) {
+    async fn hear_handed_on(&self, calls: &[ToolCall], states: &mut [CallState], running: &mut FuturesUnordered<CallFuture>) {
         if self.config.signal.as_ref().is_none_or(|signal| signal.close_reason() != crate::interrupt::AbortReason::TakenOver) {
             return;
         }
@@ -1181,12 +1181,42 @@ impl Run {
             && let Some((at, result)) = running.next().await
         {
             if waiting.remove(&at) {
-                let mut answer = early_result(&calls[at].id, &result);
-                answer.tool_meta = result.message.tool_meta;
                 // An outside agent's calls are answered by the turn that launched them.
                 if !self.outside {
-                    self.env.observer.handed_on(answer);
+                    self.env.observer.handed_on(early_result(&calls[at].id, &result));
                 }
+            } else {
+                states[at].finish(result);
+            }
+        }
+    }
+
+    /// The calls that settled before the stop are answered as the batch would have committed them (offloaded, their images
+    /// stored, an answer that reads as an error marked one). Their early notices do not stand for them: a notice is the raw text
+    /// alone, one that comes after the stop is not kept, and a call refused for its arguments or served from the cache gave none.
+    /// A call the stop itself ended has no result to keep.
+    async fn keep_settled(&self, calls: &[ToolCall], wire_calls: &[ToolCall], states: &mut [CallState], results: &mut BatchResults, response: u64) {
+        if self.outside {
+            return;
+        }
+        for (i, state) in states.iter_mut().enumerate() {
+            if let CallState::Done { executed, .. } = state
+                && let Some(mut result) = executed.take().filter(|result| !result.cancelled)
+            {
+                results.hits[i] = result.cache_hit.as_ref().map(|(_, kind)| *kind);
+                results.outputs[i] = result.output.take();
+                results.executed[i] = true;
+                results.staged[i] = Some(result.message);
+            }
+        }
+        let BatchResults { staged, executed, outputs, hits, .. } = results;
+        let indices: Vec<usize> = (0..calls.len()).filter(|i| executed[*i] && staged[*i].is_some()).collect();
+        classify_error_results(calls, staged, outputs, &indices);
+        self.adopt_native_tool_search(calls, staged, &indices);
+        self.offload_results(calls, (wire_calls, &[]), staged, hits, &indices, response).await;
+        for i in indices {
+            if let Some(message) = staged[i].take() {
+                self.env.observer.handed_on(message);
             }
         }
     }
@@ -1292,6 +1322,10 @@ impl Run {
             }
             // 2. Record finished outcomes in call order.
             while recorded < n && states[recorded].is_finished() {
+                if let Some(group) = edit_key(&calls[recorded]).and_then(|key| groups.get(&key)) {
+                    let replaced = matches!(&states[recorded], CallState::Done { executed: Some(result), .. } if !result.failed);
+                    count_done(group, &calls[recorded], replaced);
+                }
                 if let CallState::Done { sigs, executed } = &mut states[recorded]
                     && let Some(mut result) = executed.take()
                 {
@@ -1449,7 +1483,12 @@ impl Run {
         let response = self.response_number;
         self.release_eager();
         if aborted {
-            self.hear_handed_on(calls, &states, &mut running).await;
+            self.hear_handed_on(calls, &mut states, &mut running).await;
+            // A call that ended as the stop came is in, though the loop had not taken it yet.
+            while let Some(Some((at, result))) = running.next().now_or_never() {
+                states[at].finish(result);
+            }
+            self.keep_settled(calls, wire_calls, &mut states, &mut results, response).await;
             self.cut_cancelled(calls, running, response);
             return Err(AgentError::Aborted);
         }
@@ -1632,7 +1671,6 @@ impl Run {
                         _ => "normal",
                     },
                     result: if hit.is_some() { serde_json::Value::Null } else { trace_result(&m.message.content) },
-                    result_text: if hit.is_some() { String::new() } else { trace_text(&m.message.content) },
                     timing: m.tool_timing,
                     execution_intervals: std::mem::take(&mut intervals[i]),
                     result_telemetry: output_meta(outputs[i].as_ref(), "resultTelemetry"),
@@ -1673,22 +1711,6 @@ fn classify_error_results(calls: &[ToolCall], staged: &mut [Option<AgentMessage>
     }
 }
 
-/// The text a failure row is cut from: a text as it is, a structured result's text parts joined by
-/// newlines, its images and other parts left out.
-fn trace_text(content: &Content) -> String {
-    match content {
-        Content::Text(text) => text.to_string(),
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|part| match part {
-                mixdog_core_api::domain::provider::ContentPart::Text(text, _) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
-}
-
 /// The result the trace is given: a text as a string, a structured result as its text parts (`{type, text}`).
 fn trace_result(content: &Content) -> serde_json::Value {
     match content {
@@ -1708,14 +1730,16 @@ fn trace_result(content: &Content) -> serde_json::Value {
 /// reads `Error: <message>`, so nothing is prefixed here. A tool that returned an error outcome, or a
 /// gate denial the executor returns as text (`Executed.returned`), is not a thrown call.
 pub(crate) fn early_result(call_id: &str, result: &Executed) -> AgentMessage {
-    if result.failed && !result.returned {
-        let mut early = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Error);
-        early.tool_timing = result.message.tool_timing;
-        return early;
-    }
-    let mut early = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Normal);
-    early.tool_kind = None;
+    let mut early = if result.failed && !result.returned {
+        AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Error)
+    } else {
+        let mut returned = AgentMessage::tool_text(call_id, result.message.text(), ToolKind::Normal);
+        returned.tool_kind = None;
+        returned
+    };
     early.tool_timing = result.message.tool_timing;
+    // The turn may close on this notice: a background result it tells is received, as the row of the result would say.
+    early.tool_meta.clone_from(&result.message.tool_meta);
     early
 }
 
@@ -1741,6 +1765,21 @@ mod early_tests {
         assert_eq!(thrown.text(), "boom");
         assert_eq!(thrown.tool_kind, Some(ToolKind::Error));
         assert!(!thrown.text().starts_with("Error: Error: "), "one prefix");
+    }
+
+    /// The notice names what the result is of (a background task it told the end of), thrown or returned: a stop closes the
+    /// turn on the notice, and its row is the receipt that keeps the task's completion from starting a turn.
+    #[test]
+    fn a_settled_calls_notice_names_the_background_task_its_result_told_the_end_of() {
+        let ended = serde_json::json!({ "code": "task-completion", "executionId": "job-1", "status": "completed" });
+        for failed in [false, true] {
+            let mut executed = Executed::error("c1", "exit 0".to_owned());
+            executed.failed = failed;
+            executed.message.tool_meta = Some(ended.clone());
+            let kept = crate::interrupt::kept_result("c1", &early_result("c1", &executed));
+            let receipt = mixdog_store::completion_receipts::tool_receipt(&crate::message_row::row_of(&kept));
+            assert_eq!(receipt, Some(mixdog_store::completion_receipts::queue_id("job-1", "")), "failed: {failed}");
+        }
     }
 
     #[test]
@@ -1777,5 +1816,55 @@ mod early_tests {
         let groups = edit_groups(&mixed);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[&edit_key(&mixed[1]).unwrap()].lock().unwrap().total, 2, "the range edit is no member");
+    }
+
+    #[test]
+    fn traced_call_derives_failure_text_from_result_without_duplicate_copy() {
+        use crate::env::ToolFailureLog;
+        use mixdog_core_api::domain::provider::{ContentPart, ImageSource};
+
+        #[derive(Default)]
+        struct FailedOnly(Mutex<Vec<crate::env::FailedCall>>);
+        impl crate::env::ToolFailureLog for FailedOnly {
+            fn failed(&self, call: crate::env::FailedCall) {
+                self.0.lock().unwrap().push(call);
+            }
+            fn stall_abort(&self, _: serde_json::Map<String, serde_json::Value>) {}
+        }
+
+        let log = FailedOnly::default();
+        let make = |result_kind: &'static str, content: Option<&Content>| crate::env::TracedCall {
+            iteration: 1,
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            tool_kind: "builtin",
+            tool_ms: 1,
+            tool_args: serde_json::json!({}),
+            model: "m".into(),
+            result_kind,
+            result: content.map_or(serde_json::Value::Null, trace_result),
+            timing: None,
+            execution_intervals: Vec::new(),
+            result_telemetry: None,
+            local_search: None,
+        };
+
+        log.tool(make("error", Some(&Content::Text("Error: missing".into()))));
+        log.tool(make(
+            "error",
+            Some(&Content::Parts(vec![
+                ContentPart::Text("first".into(), None),
+                ContentPart::Image(ImageSource::FileId("blob".into())),
+                ContentPart::Text("second".into(), None),
+            ])),
+        ));
+        log.tool(make("normal", Some(&Content::Text("ignored".into()))));
+        log.tool(make("error", None));
+
+        let rows = log.0.lock().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].result_text, "Error: missing");
+        assert_eq!(rows[1].result_text, "first\nsecond");
+        assert_eq!(rows[2].result_text, "");
     }
 }

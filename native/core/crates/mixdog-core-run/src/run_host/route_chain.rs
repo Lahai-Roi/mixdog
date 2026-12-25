@@ -113,15 +113,17 @@ fn primary_snapshot(session: &Value) -> Value {
     Value::Object(leaf)
 }
 
+/// The route to go back to, for a session about to leave the one it is on; `None` keeps the one on record. A session that
+/// stands on its primary, before its first hop or back from one, leaves it as it is now.
 /// Main can move the selected model to first after a hop. Keep the conversation's rescan policy until a new pick.
 pub(super) fn hop_primary(session: &Value, promoted: bool) -> Option<Value> {
-    let mut primary = if route_fallback_hopped(session) {
-        if !promoted {
-            return None;
-        }
-        session_route_primary(session)
-    } else {
+    let primary = session_route_primary(session);
+    let mut primary = if !route_fallback_hopped(session) || same_route_model(Some(&primary), Some(session)) {
         primary_snapshot(session)
+    } else if promoted {
+        primary
+    } else {
+        return None;
     };
     if promoted {
         primary["promoted"] = Value::Bool(true);
@@ -335,7 +337,10 @@ pub(super) async fn live_route_chain(session: &Value, config: &Obj, bots: &dyn B
             (execution_fallbacks(&route).unwrap_or_default(), Some(primary_snapshot(&selected)), true)
         }
         Some(ChainSource::Owner(route) | ChainSource::Bound(route)) if same_route_model(Some(&route), Some(&selected)) => {
-            (execution_fallbacks(&route).unwrap_or_default(), Some(Value::Object(route_leaf(Some(&route)))), false)
+            // The effort, speed and account the session left the model with are its own; the settings' are a new session's.
+            let left = session.get("routeFallbackPrimary").is_some_and(|primary| truthy(primary.get("provider")).is_some());
+            let primary = if left { primary_snapshot(&selected) } else { Value::Object(route_leaf(Some(&route))) };
+            (execution_fallbacks(&route).unwrap_or_default(), Some(primary), false)
         }
         Some(ChainSource::Owner(route)) => {
             let chain = owner_chain(&route, &selected);

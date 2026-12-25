@@ -3,8 +3,9 @@
 //! A page is drawn at `scale = clamp(maxWidth / pageWidth, 0.25 ..= maximumScale)` on a white field. At most twelve explicit
 //! pages are accepted; every page of a longer document (none named) is composed into at most twelve labelled contact sheets
 //! instead ([`crate::contact_sheets`]). The images land beside the PDF as `<stem>-page-N.png` and `<stem>-pages-A-B.png`,
-//! each reported as a write first, unless `write_images` is false.
+//! each reported as a write first, unless `write_images` is false. A file of that name this module did not make stays.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Once};
 
@@ -27,6 +28,7 @@ use mixdog_pdf::text;
 use mixdog_raster::canvas::{Canvas, ImageData};
 use mixdog_rt::{CancellationToken, CpuBulk, DurabilityIo, InLane, JobHandle, LaneToken, LaneTokens};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::analysis::{js_max, js_min};
 use crate::contact_sheets::{self, MAX_RENDER_IMAGES, Thumbnail};
@@ -103,6 +105,13 @@ impl RenderedImage {
         match self {
             RenderedImage::Page(page) => &page.path,
             RenderedImage::Sheet(sheet) => &sheet.path,
+        }
+    }
+
+    fn set_path(&mut self, path: String) {
+        match self {
+            RenderedImage::Page(page) => page.path = path,
+            RenderedImage::Sheet(sheet) => sheet.path = path,
         }
     }
 
@@ -545,20 +554,82 @@ async fn finish_page(
     }
 }
 
+/// Where the marker chunk goes: behind the signature and the `IHDR` chunk, which is always the first and 13 bytes long.
+const PNG_HEADER_LENGTH: usize = 33;
+
+/// A `tEXt` chunk that ties an image to this program, to the path it was written to and to its every byte: a later render to
+/// the same path replaces a file that still has it. A copy elsewhere and an edited image are the user's.
+fn png_marker(path: &str, header: &[u8], rest: &[u8]) -> Vec<u8> {
+    let digest = Sha256::new().chain_update(path.to_lowercase()).chain_update(b"\0").chain_update(header).chain_update(rest).finalize();
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let named = format!("tEXtSoftware\0Mixdog PDF render {digest}").into_bytes();
+    let mut crc = flate2::Crc::new();
+    crc.update(&named);
+    let mut chunk = (named.len() as u32 - 4).to_be_bytes().to_vec();
+    chunk.extend_from_slice(&named);
+    chunk.extend_from_slice(&crc.sum().to_be_bytes());
+    chunk
+}
+
+/// Whether the file at `path` is what an earlier render wrote there.
+fn is_own_render(path: &str, bytes: &[u8]) -> bool {
+    let length = png_marker(path, &[], &[]).len();
+    if bytes.len() < PNG_HEADER_LENGTH + length {
+        return false;
+    }
+    let (header, marked) = bytes.split_at(PNG_HEADER_LENGTH);
+    let (marker, rest) = marked.split_at(length);
+    marker == png_marker(path, header, rest)
+}
+
+/// Writes `png` to `path`, or to `path` with a number (`name_2.png`, `name_3.png`, ...) when a file that is no earlier
+/// render is there; the path written is returned.
+fn write_image(lane: &InLane<DurabilityIo>, note: &dyn WriteNote, path: &str, png: &[u8]) -> std::io::Result<String> {
+    let (header, rest) = png.split_at(PNG_HEADER_LENGTH.min(png.len()));
+    let stem = path.strip_suffix(".png").unwrap_or(path);
+    let mut target = path.to_owned();
+    let mut number = 1;
+    loop {
+        let free = match mixdog_fsio::symlink_metadata(lane, &target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error),
+            // The old render is removed, not written over: the file may have another name by a hard link.
+            Ok(there) if there.is_file() && mixdog_fsio::read(lane, &target).is_ok_and(|bytes| is_own_render(&target, &bytes)) => {
+                note.note_write(Path::new(&target));
+                mixdog_fsio::remove_file(lane, &target).is_ok()
+            }
+            Ok(_) => false,
+        };
+        if free {
+            note.note_write(Path::new(&target));
+            match mixdog_fsio::File::create_new(lane, &target) {
+                Ok(mut file) => return file.write_all(&[header, &png_marker(&target, header, rest), rest].concat()).map(|()| target),
+                // Another program made it in the meantime.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        number += 1;
+        target = format!("{stem}_{number}.png");
+    }
+}
+
 /// The images land beside the PDF, each reported as a write first.
 async fn write_images(
     lanes: &LaneTokens,
     cancel: &CancellationToken,
     note: Arc<dyn WriteNote>,
-    images: Vec<RenderedImage>,
+    mut images: Vec<RenderedImage>,
 ) -> Result<Vec<RenderedImage>, AnalysisError> {
     let job = move |lane: &InLane<DurabilityIo>| {
         let mut failure = None;
-        for image in &images {
-            note.note_write(Path::new(image.path()));
-            if let Err(error) = mixdog_fsio::write(lane, image.path(), image.png()) {
-                failure = Some(AnalysisError::plain(format!("{}: {error}", image.path())));
-                break;
+        for image in &mut images {
+            match write_image(lane, note.as_ref(), image.path(), image.png()) {
+                Ok(written) => image.set_path(written),
+                Err(error) => {
+                    failure = Some(AnalysisError::plain(format!("{}: {error}", image.path())));
+                    break;
+                }
             }
         }
         (images, failure)

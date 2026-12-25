@@ -56,7 +56,7 @@ function Download({ label }) {
   const sessionId = useContext(MarkdownSessionContext);
   return React.createElement(
     'button',
-    { type: 'button', onClick: () => void startProjectFileDownload(sessionId, 'a.txt') },
+    { type: 'button', onClick: () => void startProjectFileDownload(sessionId, 'C:/work/shown', 'a.txt') },
     label
   );
 }
@@ -76,7 +76,9 @@ test('a download from a retained session after switching back resolves against t
   }
   await f.click(f.document.querySelector('#A button'));
   await tick();
-  assert.deepEqual(f.requests, [{ source: { kind: 'project', sessionId: 'A', relPath: 'a.txt' }, purpose: 'save' }]);
+  assert.deepEqual(f.requests, [
+    { source: { kind: 'project', sessionId: 'A', projectPath: 'C:/work/shown', relPath: 'a.txt' }, purpose: 'save' },
+  ]);
 });
 
 test('surfaces outside the transcript download as the pane session', async (t) => {
@@ -99,7 +101,7 @@ test('surfaces outside the transcript download as the pane session', async (t) =
 
 test('a download without an owning session is refused before asking the host', async (t) => {
   const f = setup(t);
-  await startProjectFileDownload('', 'a.txt');
+  await startProjectFileDownload('', 'C:/work/shown', 'a.txt');
   assert.deepEqual(f.requests, []);
   assert.equal(f.toasts.length, 1);
 });

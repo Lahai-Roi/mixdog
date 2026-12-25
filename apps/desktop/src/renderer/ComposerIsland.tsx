@@ -1,6 +1,17 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import type { IslandAgentRow } from './agent-activity-model';
 import type { JobRow } from './background-jobs-model';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import { useMobileBack } from './mobile-back';
 import {
   ComposerIslandContext,
@@ -14,10 +25,20 @@ import { t } from './i18n';
 import { MxIcon } from './MxIcon';
 import { useSurfaceActive } from './surface-activity';
 import { agentsInProgress, islandAgentCounts, IslandSegLabel, jobsTabMark, StateMark } from './island-marks';
-import { AgentsPanel, useAgentsUsage } from './island-agent-list';
+import { useAgentsUsage } from './island-session-usage';
+import type * as IslandAgentListModule from './island-agent-list';
 import { ShellsPanel } from './island-shell-list';
 import { useSessionJobs } from './session-jobs';
 import { type ComposerIslandQuotaResume, ResumePanel, ResumeSegment } from './island-quota-resume';
+
+const agentsPanelModule = deferredModule(() => import('./island-agent-list'));
+
+function LazyAgentsPanel(props: ComponentProps<typeof IslandAgentListModule.AgentsPanel>) {
+  const mod = useDeferredModule(agentsPanelModule, { retry: true });
+  if (!mod) return null;
+  const Panel = mod.AgentsPanel;
+  return <Panel {...props} />;
+}
 
 /** A short notice the island shows in place of its pill, then returns.
  *  `icon`: the glyph before the text (default the check). */
@@ -32,7 +53,7 @@ export {
   splitCountPhrase,
   widestClocks,
 } from './island-marks';
-export { AgentGroupList, AgentsSummary, useAgentsUsage } from './island-agent-list';
+export { useAgentsUsage } from './island-session-usage';
 export { ShellJobItem, shellStateWords } from './island-shell-list';
 export { clearableAgents, clearFinishedAgents, dismissShellRows, useSessionJobs } from './session-jobs';
 export { type ComposerIslandQuotaResume, useQuotaRemaining } from './island-quota-resume';
@@ -398,7 +419,7 @@ export const ComposerIsland = memo(function ComposerIsland({
               />
             )}
             {agentsPanel && (
-              <AgentsPanel
+              <LazyAgentsPanel
                 sessionId={sessionId}
                 agents={agentRows}
                 shellKeys={shellKeys}

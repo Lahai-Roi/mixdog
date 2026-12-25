@@ -1356,6 +1356,8 @@ impl ScmService {
                 scm.open_or_in_place(&a!().dir(), cancel).await?
             };
         }
+        // A phone, another machine and an internal producer have nobody in front of this screen.
+        let attended = req.ctx.origin == mixdog_protocol::Origin::Local && matches!(req.ctx.caller, mixdog_core_api::call::Caller::Connection(_));
         let value: Value = match method {
             "git/status" => {
                 let options = &a!().args[1];
@@ -1405,10 +1407,10 @@ impl ScmService {
                 let expected_head = a!().args[1].as_str();
                 json!(in_place!().undo_last_commit(expected_head).await?)
             }
-            "git/push" => json!(at!().push().await?),
-            "git/pull" => json!(at!().pull().await?),
-            "git/fetch" => json!(in_place!().fetch().await?),
-            "git/sync" => json!(at!().sync().await?),
+            "git/push" => json!(at!().attended(attended).push().await?),
+            "git/pull" => json!(at!().attended(attended).pull().await?),
+            "git/fetch" => json!(in_place!().attended(attended).fetch().await?),
+            "git/sync" => json!(at!().attended(attended).sync().await?),
             "git/stash" => json!(in_place!().stash(a!().text(1)).await?),
             "git/stashPop" => json!(at!().stash_pop().await?),
             "git/stashApply" => json!(at!().stash_apply(a!().text(1)).await?),

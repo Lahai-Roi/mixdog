@@ -248,7 +248,7 @@ export function createBrowserReply(host: BrowserReplyHost) {
   const recovery = createRefRecovery(host, { dialogResult, reportSnapshot });
 
   return {
-    refRecoveryFor: (guest: WebContents) => refRecoveryFor(state, guest),
+    refRecoveryFor: (guest: WebContents, command: BrowserCommand) => refRecoveryFor(state, guest, command),
     attachFrame,
     dialogResult,
     formatEvaluationValue,

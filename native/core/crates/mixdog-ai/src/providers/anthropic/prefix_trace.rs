@@ -1,5 +1,7 @@
 use std::sync::Mutex;
 use std::sync::PoisonError;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mixdog_core_api::domain::provider::SendIdentity;
 
@@ -259,8 +261,18 @@ fn marker_ttl(marker: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+static FINGERPRINT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn fingerprint_call_count() -> usize {
+    FINGERPRINT_CALLS.load(Ordering::SeqCst)
+}
+
 /// `anthropicPrefixFingerprint(body)`.
 pub fn fingerprint(body: &Map<String, Value>) -> Fingerprint {
+    #[cfg(test)]
+    FINGERPRINT_CALLS.fetch_add(1, Ordering::SeqCst);
     let empty = Vec::new();
     let system = body.get("system").and_then(Value::as_array).unwrap_or(&empty);
     let messages = body.get("messages").and_then(Value::as_array).unwrap_or(&empty);
@@ -834,5 +846,28 @@ mod tests {
         let legacy = legacy_fingerprint(map);
         assert_eq!(streaming, legacy);
         assert_eq!(streaming.persistable(), legacy.persistable());
+    }
+
+    #[test]
+    fn codec_encode_and_vertex_body_skip_unused_prefix_fingerprint() {
+        use std::sync::Arc;
+
+        use mixdog_core_api::domain::provider::{Content, Message, ModelRequest, RequestOptions, Role, WireCodec};
+
+        use super::super::{AnthropicCodec, AnthropicConfig, Flavor, vertex_body};
+
+        let request = ModelRequest {
+            model: "claude-sonnet-4-5".to_owned(),
+            messages: vec![Message::new(Role::User, Content::Text("hello".into()))],
+            tools: Vec::new(),
+            options: RequestOptions::default(),
+        };
+        let codec = AnthropicCodec::new(Flavor::ApiKey, AnthropicConfig::new(Arc::new(|_| None)));
+        let c0 = fingerprint_call_count();
+        let _ = codec.encode(&request).expect("codec encode");
+        let caps: super::super::caps::CapsLookup = Arc::new(|_| None);
+        let _ = vertex_body(&caps, &request, "claude-sonnet-4-5").expect("vertex body");
+        let c1 = fingerprint_call_count();
+        assert_eq!(c1 - c0, 0, "paths that drop prefix fingerprint must not compute it");
     }
 }

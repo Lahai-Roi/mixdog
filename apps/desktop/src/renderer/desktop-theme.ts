@@ -3,12 +3,9 @@
 import { DEFAULT_THEME_ID, THEME_ALIASES, THEME_REGISTRY } from '../../../../src/tui/themes/index.mjs';
 
 import { DESKTOP_THEME_PREFERENCE_KEY } from '../shared/host-display-preferences';
-import { parseThemeFile, resolveTheme } from './appearance/theme-file';
-import { findColorTheme, isThemeSource } from './appearance/theme-presets';
 import { hasLocalDisplayChoice, markHostDisplayChoice, markLocalDisplayChoice } from './display-preference-source';
-import { blend } from './skin-color';
 import { refreshTitleBarDim } from './titlebar-dim';
-import { safeLocalStorage } from './local-storage';
+import { readChoice, writeChoice } from './local-storage';
 
 type ThemePalette = Record<string, string>;
 type ThemeEntry = { id: string; label: string; palette: ThemePalette };
@@ -102,8 +99,14 @@ const THEME_COLOR_DARK = '#181818';
 const THEME_COLOR_LIGHT = '#f7f7f7';
 const NATIVE_SURFACE_DARK = '#111111';
 const NATIVE_SURFACE_LIGHT = '#fcfcfc';
-const USER_THEMES_STORAGE_KEY = 'mixdog.desktop.user-themes.v1';
-const USER_THEME_ACTIVE_STORAGE_KEY = 'mixdog.desktop.user-theme.v1';
+
+type UserThemeBackingResolver = (resolved: string) => { surface: string | null; band: string | null };
+let userThemeBackingResolver: UserThemeBackingResolver | null = null;
+
+/** Registers the user JSON theme's native mobile backing lookup once appearance/user-theme loads. */
+export function registerUserThemeBacking(resolver: UserThemeBackingResolver): void {
+  userThemeBackingResolver = resolver;
+}
 
 function parseHexColor(color: string | undefined): [number, number, number] | null {
   if (!color) return null;
@@ -114,17 +117,6 @@ function parseHexColor(color: string | undefined): [number, number, number] | nu
     Number.parseInt(trimmed.slice(3, 5), 16),
     Number.parseInt(trimmed.slice(5, 7), 16),
   ];
-}
-
-function normalizeOpaqueHexColor(color: string | undefined, backdrop: string): string | null {
-  if (!color) return null;
-  const trimmed = color.trim();
-  if (/^#[0-9a-f]{6}$/iu.test(trimmed)) return trimmed.toLowerCase();
-  if (/^#[0-9a-f]{8}$/iu.test(trimmed)) {
-    const alpha = Number.parseInt(trimmed.slice(7), 16) / 255;
-    return blend(trimmed.slice(0, 7), backdrop, alpha).toLowerCase();
-  }
-  return null;
 }
 
 function mixHexColor(a: string | undefined, b: string | undefined, weightA: number): string | null {
@@ -144,30 +136,7 @@ function activeUserThemeBacking(resolved: string): { surface: string | null; ban
   if (typeof document !== 'undefined' && document.documentElement.dataset.mixdogSkin) {
     return { surface: null, band: null };
   }
-  const storage = safeLocalStorage();
-  const activeId = storage?.getItem(USER_THEME_ACTIVE_STORAGE_KEY) || '';
-  if (!activeId) return { surface: null, band: null };
-  let source = '';
-  try {
-    const parsedList = JSON.parse(storage?.getItem(USER_THEMES_STORAGE_KEY) || '[]') as unknown;
-    source = findColorTheme(activeId, Array.isArray(parsedList) ? parsedList.filter(isThemeSource) : [])?.source ?? '';
-  } catch {
-    return { surface: null, band: null };
-  }
-  if (!source) return { surface: null, band: null };
-  const parsed = parseThemeFile(source);
-  if (!parsed.ok) return { surface: null, band: null };
-  const resolvedUser = resolveTheme(parsed.theme, resolved === 'light' ? 'light' : 'dark');
-  const base = resolvedUser.mode === 'light' ? '#ffffff' : '#000000';
-  const resolvedBackground =
-    normalizeOpaqueHexColor(resolvedUser.colors.background, base) ??
-    (resolvedUser.mode === 'light' ? NATIVE_SURFACE_LIGHT : NATIVE_SURFACE_DARK);
-  return {
-    surface: resolvedUser.supplied.has('background') ? resolvedBackground : null,
-    band: resolvedUser.supplied.has('sidebar')
-      ? normalizeOpaqueHexColor(resolvedUser.colors.sidebar, resolvedBackground)
-      : null,
-  };
+  return userThemeBackingResolver?.(resolved) ?? { surface: null, band: null };
 }
 
 function nativeMobileThemeBacking(resolved: string): { surface: string; band: string; followSystem: boolean } {
@@ -225,7 +194,7 @@ function normalizeDesktopThemePreference(value: string): DesktopThemePreference 
 }
 
 export function getDesktopThemePreference(): DesktopThemePreference | null {
-  return normalizeDesktopThemePreference(safeLocalStorage()?.getItem(DESKTOP_THEME_PREFERENCE_KEY) || '');
+  return normalizeDesktopThemePreference(readChoice(DESKTOP_THEME_PREFERENCE_KEY) || '');
 }
 
 /** Whether this device's theme was chosen here (see display-preference-source.ts).
@@ -287,7 +256,7 @@ let systemPreferenceActive = false;
 
 /** The user's own choice on this device: it wins over the host PC from now on. */
 export function setDesktopThemePreference(preference: DesktopThemePreference): string {
-  safeLocalStorage()?.setItem(DESKTOP_THEME_PREFERENCE_KEY, preference);
+  writeChoice(DESKTOP_THEME_PREFERENCE_KEY, preference);
   markLocalDisplayChoice('theme');
   return applyDesktopThemePreference(preference);
 }
@@ -299,7 +268,7 @@ export function adoptHostThemePreference(value: string): boolean {
   if (!preference) return false;
   markHostDisplayChoice('theme');
   if ((getDesktopThemePreference() ?? 'dark') === preference) return false;
-  safeLocalStorage()?.setItem(DESKTOP_THEME_PREFERENCE_KEY, preference);
+  writeChoice(DESKTOP_THEME_PREFERENCE_KEY, preference);
   applyDesktopThemePreference(preference);
   return true;
 }

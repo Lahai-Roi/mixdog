@@ -408,3 +408,38 @@ fn a_retirement_waits_for_the_fork_view_its_row_needs() {
     retired.try_recv().expect("the retirement is answered once the view is done").expect("clean");
     assert!(!dirty(&w, FORK));
 }
+
+/// A fork whose first frame goes in with the base's frames up to the fork point: its view is the base's state, taken at once.
+#[test]
+fn a_fork_projected_with_its_bases_last_frames_has_its_view_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = writer(&dir);
+    created(&mut w, BASE, None, vec![frame(0, FrameKind::Session { base: None }), item(1)]);
+    w.take(Command::Upsert { head: head(FORK, Some(BASE)), dirty: DirtyMark::Set, ack: None });
+    appended(&mut w);
+    let mut base = project(&mut w, BASE, vec![item(2)]);
+    let first = vec![frame(3, FrameKind::Session { base: Some(fork_base(BASE, 3)) })];
+    w.take(Command::Project { projection: Projection { session: FORK.into(), frames: first, head: head(FORK, Some(BASE)) }, ack: None });
+    w.append_answered();
+    base.try_recv().expect("the base's projection is answered").expect("committed");
+    let state: String = w.conn.query_row("SELECT state FROM message_views WHERE session = ?1", [FORK], |r| r.get(0)).expect("the fork's view");
+    assert_eq!(state, "ready");
+}
+
+/// A fork is retired in the transaction that brings its base up to the fork point: its view can be computed from then on, so
+/// the retirement waits for it, whichever row is written first.
+#[test]
+fn a_retirement_beside_its_bases_last_frames_waits_for_the_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = writer(&dir);
+    created(&mut w, BASE, None, vec![frame(0, FrameKind::Session { base: None }), item(1)]);
+    created(&mut w, FORK, Some(BASE), vec![frame(3, FrameKind::Session { base: Some(fork_base(BASE, 3)) })]);
+    let mut base = project(&mut w, BASE, vec![item(2), item(3)]);
+    let mut retired = retire(&mut w, FORK, Some(BASE), Vec::new(), end_after(3));
+    w.append_answered();
+    base.try_recv().expect("the base's projection is answered").expect("committed");
+    assert!(retired.try_recv().is_err(), "the retirement was answered before the fork's view was computed");
+    viewed(&mut w);
+    retired.try_recv().expect("the retirement is answered once the view is done").expect("clean");
+    assert!(!dirty(&w, FORK));
+}

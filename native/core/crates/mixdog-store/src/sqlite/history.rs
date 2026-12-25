@@ -73,7 +73,7 @@ pub struct ThreadOp {
 }
 
 /// One level of a session's lineage: the session and, for a base, the end of the range
-/// the child continues (`Base::end_ordinal_exclusive`).
+/// the child continues (`Base::end_ordinal_exclusive`). A session whose log is damaged ends at the damage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageLevel {
     pub session: String,

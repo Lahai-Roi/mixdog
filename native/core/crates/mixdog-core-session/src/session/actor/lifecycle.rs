@@ -7,12 +7,13 @@ impl SessionActor {
     pub(super) fn delete(
         &mut self,
         abort: &mixdog_agent::cancel::Abort,
-        idle: bool,
+        spare: super::super::control::Spare,
         guard: Option<super::super::control::DeleteGuard>,
         closed: oneshot::Sender<Result<(), &'static str>>,
         mark: oneshot::Receiver<serde_json::Map<String, Value>>,
         marked: oneshot::Sender<Result<(), RunError>>,
     ) {
+        use super::super::control::Spare;
         // Another delete holds the thread: it is gone for this one.
         if self.deleting {
             let _ = closed.send(Err("missing"));
@@ -25,14 +26,14 @@ impl SessionActor {
         }
         // A favorite marked while the idle delete awaited: the header is reread here, not the one judged earlier, and as
         // accepted: a favorite whose save is still owed is the user's all the same.
-        if idle && super::super::delete::sidebar_flag(&self.projected.header, "favoriteAt") {
+        if spare == Spare::WorkAndFavorites && super::super::delete::sidebar_flag(&self.projected.header, "favoriteAt") {
             let _ = closed.send(Err("favorite"));
             return;
         }
         // In `idleRefusal`'s order, before the guard: a turn that has not settled refuses as it does before the close, whichever
         // of its steps (a completion wake's start and settlement included, which the checks before the close do not see) the
         // close meets.
-        if idle {
+        if spare != Spare::Nothing {
             let refusal = if self.turn_pending() {
                 Some("turn-waiting")
             } else if self.pending_undo_blocking() {
@@ -168,9 +169,9 @@ impl SessionActor {
 
     /// Work besides what [`Self::quiet`] reads that keeps a thread nobody watches loaded (`busy.mjs` `sessionBusy`: the turn
     /// state, `commandBusy`): a turn about to start (a deferred start, a Goal entry checked, a quota resume), a Goal
-    /// continuation being decided, a compaction running or holding the turns after it.
+    /// continuation being decided, a compaction running or holding the turns after it, a repair of the log.
     fn session_busy(&self) -> bool {
-        self.turn_busy() || self.goal_scheduled || self.compactions > 0 || self.compaction_held()
+        self.turn_busy() || self.goal_scheduled || self.compactions > 0 || self.compaction_held() || self.repairing.is_some()
     }
 
     /// Node's `sessionTurnBusy` (`busy.mjs` `stateBusy`: `busy`, `commandBusy`, `queued`) as the core's lifecycle counts the session

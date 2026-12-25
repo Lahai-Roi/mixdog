@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useState } from 'react';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { TranscriptItem, TranscriptRoomRow } from './desktop-types';
 import { showLocalizedErrorToast } from './desktop-toasts';
@@ -10,6 +10,7 @@ import { useAgentRoom } from './agent-room-store';
 import { modelDisplayName, providerDisplayName } from './provider-display';
 import { quotaRemainingLabel } from './quota-continue';
 import { CopyControl } from './transcript-primitives';
+import { useClockForNext } from './use-clock';
 
 function useSpeaker(room: TranscriptRoomRow) {
   const { label } = useRoomContacts();
@@ -41,16 +42,11 @@ export function RoomAddressChip({ room, fromUser = false }: { room: TranscriptRo
   );
 }
 
-/** Now, refreshed twice a minute while `until` is still ahead. */
+/** Now, refreshed twice a minute while `until` is still ahead and the surface is on screen. */
 function useClockUntil(until: number | null): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (until === null) return undefined;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, [until]);
-  return now;
+  return useClockForNext(until !== null, (clock) =>
+    until !== null && clock < until ? Math.min(until, clock + 30_000) : null
+  );
 }
 
 function UsageLimitRow({ room }: { room: TranscriptRoomRow }) {

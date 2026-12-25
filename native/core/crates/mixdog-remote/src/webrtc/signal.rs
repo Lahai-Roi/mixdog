@@ -773,10 +773,11 @@ pub enum ClientSignal {
         video_limit: Option<VideoLimit>,
         viewer_attempt: Option<u64>,
     },
-    /// Uses the existing viewer-left wire shape, with a peer ref only if one was offered.
+    /// Uses the existing close wire shape (`viewer-left` for departure, `unauthorized` to confirm a refusal), with a peer ref only if one was offered.
     CancelScreen {
         source: Source,
         viewer_attempt: u64,
+        reason: CloseReason,
         connection: Option<ConnectionRef>,
     },
     GeometryAck {
@@ -989,11 +990,12 @@ impl ClientSignal {
                 if let Some(value) = input.get("viewerAttempt") {
                     let source = source_ref(input)?;
                     let viewer_attempt = screen_viewer_attempt(&source, value)?;
-                    if CloseReason::parse(field(input, "reason"))? != CloseReason::ViewerLeft {
+                    let reason = CloseReason::parse(field(input, "reason"))?;
+                    if !matches!(reason, CloseReason::ViewerLeft | CloseReason::Unauthorized) {
                         return fail("close reason");
                     }
                     let connection = if input.contains_key("connectionId") || input.contains_key("generation") { Some(connection_ref(input)?) } else { None };
-                    return Ok(Self::CancelScreen { source, viewer_attempt, connection });
+                    return Ok(Self::CancelScreen { source, viewer_attempt, reason, connection });
                 }
                 let connection = connection_ref(input)?;
                 let reason = CloseReason::parse(field(input, "reason"))?;
@@ -1023,13 +1025,13 @@ impl ClientSignal {
                     out.insert("viewerAttempt".into(), json!(attempt));
                 }
             }
-            Self::CancelScreen { source: s, viewer_attempt, connection: peer } => {
+            Self::CancelScreen { source: s, viewer_attempt, reason, connection: peer } => {
                 if let Some(peer) = peer {
                     connection(peer, &mut out);
                 } else {
                     source(s, &mut out);
                 }
-                out.insert("reason".into(), json!(CloseReason::ViewerLeft.wire_name()));
+                out.insert("reason".into(), json!(reason.wire_name()));
                 out.insert("viewerAttempt".into(), json!(viewer_attempt));
             }
             Self::GeometryAck { source: s, geometry_generation } => {
@@ -1113,6 +1115,8 @@ pub enum DesktopSignal {
         connection: ConnectionRef,
         reason: CloseReason,
         retry_after_ms: Option<u64>,
+        /// Which of the phone's attempts a refusal (`unauthorized`) of a screen is about.
+        viewer_attempt: Option<u64>,
     },
 }
 
@@ -1194,7 +1198,8 @@ impl DesktopSignal {
                 let connection = connection_ref(input)?;
                 let reason = CloseReason::parse(field(input, "reason"))?;
                 let retry_after_ms = input.get("retryAfterMs").map(|v| bounded_integer(v, 0.0, MAX_SAFE_INTEGER, "retry after")).transpose()?;
-                Ok(Self::Close { connection, reason, retry_after_ms })
+                let viewer_attempt = input.get("viewerAttempt").map(|value| screen_viewer_attempt(&connection.source, value)).transpose()?;
+                Ok(Self::Close { connection, reason, retry_after_ms, viewer_attempt })
             }
             _ => fail("signal type"),
         }
@@ -1239,12 +1244,15 @@ impl DesktopSignal {
                 out.insert("inputEpoch".into(), json!(input_epoch));
                 out.insert("reason".into(), json!(reason.wire_name()));
             }
-            Self::Close { connection, reason, retry_after_ms } => {
+            Self::Close { connection, reason, retry_after_ms, viewer_attempt } => {
                 connection.put(&mut out);
                 out.insert("type".into(), kind);
                 out.insert("reason".into(), json!(reason.wire_name()));
                 if let Some(retry) = retry_after_ms {
                     out.insert("retryAfterMs".into(), json!(retry));
+                }
+                if let Some(attempt) = viewer_attempt {
+                    out.insert("viewerAttempt".into(), json!(attempt));
                 }
             }
         }

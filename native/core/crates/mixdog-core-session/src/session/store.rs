@@ -14,6 +14,7 @@ use mixdog_rt::DurabilityIo;
 use mixdog_rt::InLane;
 use mixdog_rt::InteractiveIo;
 use mixdog_rt::MaintenanceIo;
+use mixdog_store::blobs::BlobError;
 use mixdog_store::blobs::BlobStore;
 use mixdog_store::context::ContextBlobs;
 use mixdog_store::context::ContextCursor;
@@ -27,9 +28,11 @@ use mixdog_store::encode::EncodeError;
 use mixdog_store::encode::Encoded;
 use mixdog_store::encode::encode_record;
 use mixdog_store::fold::Fold;
+use mixdog_store::fold::FoldError;
 use mixdog_store::fsio::IoLane;
 use mixdog_store::log;
 use mixdog_store::log::AppendError;
+use mixdog_store::log::Damage;
 use mixdog_store::log::LogWriter;
 use mixdog_store::log::OpenAppendError;
 use mixdog_store::log::OpenError;
@@ -65,6 +68,7 @@ use super::seams::EncodedRecord;
 use super::seams::HeadRead;
 use super::seams::OpenedLog;
 use super::seams::RecordCodec;
+use super::seams::Repaired;
 use super::seams::SessionLog;
 use super::seams::StoredMessages;
 use super::seams::StoredOp;
@@ -520,7 +524,7 @@ fn writer_lost() -> BarrierError {
 
 /// A test build's hold at a named point of a log's barrier, run on the barrier's own lane thread: of its sensitive rewrite,
 /// `planned` once the plan has read the log and `held` while the rewrite holds the reads; `appended` once the batch is in
-/// the log and before its projection is sent. Compiled only into a build that asks for `crash-gates`.
+/// the log and before its projection is sent, `sent` right after that. Compiled only into a build that asks for `crash-gates`.
 #[cfg(feature = "crash-gates")]
 pub mod rewrite_holds {
     type Hold = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -556,6 +560,8 @@ pub(super) struct LogShape {
     lineage: Arc<Vec<LineageLevel>>,
     base_cut: Option<u64>,
     history_rev: u64,
+    /// The first record of the thread's own log no reader finds, for a log damaged from there on.
+    unread: Option<u64>,
 }
 
 impl LogShape {
@@ -584,7 +590,7 @@ impl LogShape {
     /// A shape read from no log, which nothing written changes.
     #[cfg(test)]
     pub(super) fn of_no_log() -> Arc<Self> {
-        Arc::new(Self { logs: Vec::new(), versions: Vec::new(), shapes: Vec::new(), lineage: Arc::default(), base_cut: None, history_rev: 0 })
+        Arc::new(Self { logs: Vec::new(), versions: Vec::new(), shapes: Vec::new(), lineage: Arc::default(), base_cut: None, history_rev: 0, unread: None })
     }
 }
 
@@ -632,6 +638,14 @@ fn advance_divider(shown: &mut &[(usize, u64)], level: usize, boundary: u64) {
 /// Context rows read per page.
 const CONTEXT_PAGE_ROWS: usize = 200;
 
+/// Pending seed accumulator for `StoreThreads::context_cache` while reading all pages of a single-lineage open log.
+struct ContextSeed {
+    session: String,
+    epoch: u64,
+    file_stamp: (u32, u64, Option<std::time::SystemTime>),
+    rows: Vec<(ItemId, Value)>,
+}
+
 /// A model-context read between its lane steps.
 struct ContextState {
     lineage: Vec<LineageLevel>,
@@ -643,6 +657,8 @@ struct ContextState {
     generation: u64,
     /// The context's first rows the read leaves out (a restart leaves out as many).
     skip: usize,
+    /// Accumulates full rows to seed `context_cache` when a complete `skip == 0` read finishes cleanly.
+    seed: Option<ContextSeed>,
 }
 
 enum ContextAt {
@@ -654,8 +670,21 @@ enum ContextAt {
     Decoded(DecodedContext),
     /// A decoded page and its blobs, to finish (cpu).
     Finish(DecodedContext, ContextBlobs),
+    /// Validated in-memory model context rows ready to hand directly to the caller (cpu).
+    Cached(Vec<(ItemId, Value)>),
     /// Between a page's finish and its successor.
     Pending,
+}
+
+/// J1's read.
+struct Head {
+    opened: log::OpenedLog,
+    /// Whether what the unfinished runs left is read: not once it was set aside.
+    drafts: bool,
+}
+
+fn head_of(head: &HeadRead) -> &Head {
+    head.0.downcast_ref().expect("StoreThreads head")
 }
 
 /// J2's reads, handed to decode.
@@ -670,6 +699,7 @@ struct Window {
     drafts: Vec<(String, RunDraft)>,
     approvals: Vec<(u64, mixdog_store::schema::record::ApprovalRecord)>,
     queue: Vec<(u64, mixdog_store::schema::record::QueueRecord)>,
+    unread: Option<(u64, ItemRecord)>,
 }
 
 /// Extracts the `TurnEndForm` map already computed by [`StoreThreads::read_window`] so `load`
@@ -678,8 +708,92 @@ pub(super) fn take_window_ends(window: &mut WindowRead) -> Option<std::collectio
     window.0.downcast_mut::<Window>().map(|window| std::mem::take(&mut window.ends))
 }
 
+fn stored_id(id: &str) -> mixdog_store::schema::bounded::Id {
+    mixdog_store::schema::bounded::Id::try_from(id).expect("a stored id")
+}
+
 fn unexpected(what: &str) -> CoreError {
     internal("open-set", &format!("frame is not a {what} record"))
+}
+
+/// `None` for stored data that is lost: a frame that fails its checks, a body whose file is gone or altered. An error that passes
+/// (a file another program holds) stays one, and is asked again.
+fn unless_lost<T>(read: Result<T, CoreError>) -> Result<Option<T>, CoreError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(CoreError::StoreDamaged { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The first record a log damaged from there on does not give.
+fn unread_from(opened: &log::OpenedLog) -> Option<u64> {
+    match opened.status {
+        log::LogStatus::Damaged(damage) => Some(damage.ordinal),
+        _ => None,
+    }
+}
+
+/// Whether the log takes no write before its repair: it is damaged, or a body its state needs is gone.
+fn takes_no_write(opened: &log::OpenedLog) -> bool {
+    unread_from(opened).is_some() || opened.lost.is_some()
+}
+
+/// The damage the user can have set aside ([`ThreadStore::repair_log`]). A lost body is no damage of the log: cutting the log
+/// brings none back.
+fn repairable(opened: &log::OpenedLog) -> Option<Damage> {
+    match opened.status {
+        log::LogStatus::Damaged(damage) if opened.lost.is_none() => Some(damage),
+        _ => None,
+    }
+}
+
+/// Whether `now` reads as the log `then` did.
+fn unchanged(then: &log::OpenedLog, now: &log::OpenedLog) -> bool {
+    then.status == now.status
+        && (&then.files, then.file_len, then.committed_end) == (&now.files, now.file_len, now.committed_end)
+        && (&then.fold.log_id, then.fold.next_ordinal) == (&now.fold.log_id, now.fold.next_ordinal)
+}
+
+/// Where a thread's appends continue: its log as it was opened, until a writer has it, and whether a repair began to cut it. A
+/// damaged one stays: only the repair of that log lets the thread write again.
+struct Position {
+    opened: Option<log::OpenedLog>,
+    cut: bool,
+}
+
+fn position(opened: Option<log::OpenedLog>) -> AppendPosition {
+    AppendPosition(Arc::new(std::sync::Mutex::new(Position { opened, cut: false })))
+}
+
+fn positioned(at: &AppendPosition) -> std::sync::MutexGuard<'_, Position> {
+    at.0.downcast_ref::<std::sync::Mutex<Position>>().expect("StoreThreads position").lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The notice that stands in place of stored records that cannot be read. It is no message: the model is told nothing of it.
+fn unreadable(iid: &str, turn: Option<&str>, code: &str, text: &str) -> ItemRecord {
+    ItemRecord {
+        iid: mixdog_store::schema::bounded::Id::try_from(iid).expect("a stored id"),
+        turn: turn.map(|turn| mixdog_store::schema::bounded::Id::try_from(turn).expect("a stored id")),
+        role: None,
+        form: mixdog_store::schema::record::Form::Display,
+        model: false,
+        visible: true,
+        archive: None,
+        op: None,
+        prompt: None,
+        refs: Vec::new().try_into().expect("empty list fits"),
+        body: Slot::Inline(serde_json::json!({ "kind": "notice", "id": iid, "text": text, "tone": "warn", "code": code })),
+    }
+}
+
+/// The id and the code of [`unread_tail`]'s notice.
+const UNREAD_TAIL: &str = "history-tail-unreadable";
+
+/// What ends the history of a log damaged from the record `from` on.
+fn unread_tail(from: u64) -> (u64, ItemRecord) {
+    let text = "The rest of this conversation could not be read because its file is damaged. The file was left as it is. When you send a message, the damaged part is set aside if it can be, and the conversation goes on from here.";
+    (from, unreadable(UNREAD_TAIL, None, UNREAD_TAIL, text))
 }
 
 /// [`super::FeedFactory`] over WP-FEED's [`mixdog_core_base::feed::CoreFeed`]: one per actor instance,
@@ -1148,7 +1262,7 @@ mod projector_tests {
         mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), move |lane| {
             let body = serde_json::json!({"content": "x".repeat(8192)});
             let text = body["content"].as_str().unwrap().as_ptr();
-            let resolved = threads.resolve(lane, Slot::Inline(body)).expect("inline");
+            let resolved = threads.resolve(lane, &ThreadId::from("inline"), Slot::Inline(body)).expect("inline");
             assert_eq!(resolved["content"].as_str().unwrap().as_ptr(), text);
         })
         .await
@@ -1307,7 +1421,7 @@ mod projector_tests {
 
         let log = mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().durability_io, &mixdog_rt::CancellationToken::new(), {
             let (threads, id) = (threads.clone(), id.clone());
-            move |lane| ThreadStore::open_log(&*threads, lane, &id, AppendPosition(Arc::new(std::sync::Mutex::new(None::<log::OpenedLog>))))
+            move |lane| ThreadStore::open_log(&*threads, lane, &id, position(None))
         })
         .await
         .expect("durability job")
@@ -1330,6 +1444,358 @@ mod projector_tests {
         drop(log);
         let (has_shape, picked_count, _) = threads.kept_for(&id);
         assert_eq!((has_shape, picked_count), (false, 0), "dropping the last unretained StoreLog clears shape and picked header");
+    }
+
+    async fn unloaded_threads(directory: &crate::session::SessionDirectory, count: usize) -> Vec<ThreadId> {
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let id = crate::session::tests::start_thread(directory).await.id.clone();
+            while directory.handle(&id).is_some() {
+                directory.release(&id).await;
+                directory.unload_settled(&id).await;
+                mixdog_rt::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Whether the worker row of `id` was patched to `n` without loading it.
+    async fn patched_cold(directory: &crate::session::SessionDirectory, id: &ThreadId, n: usize) -> bool {
+        let set = serde_json::Map::from_iter([("worker".to_owned(), serde_json::json!({ "n": n }))]);
+        directory.try_cold_patch_header(id, &set, &[]).await.is_some_and(|patched| patched.is_ok())
+    }
+
+    async fn dirty(threads: &StoreThreads) -> std::collections::BTreeSet<String> {
+        threads.index.dirty_sessions().await.expect("the index").into_iter().collect()
+    }
+
+    fn kept_writers(threads: &StoreThreads) -> std::collections::BTreeSet<String> {
+        threads.cold_writers.lock().kept.keys().cloned().collect()
+    }
+
+    async fn clean_within(threads: &StoreThreads, id: &ThreadId, bound: std::time::Duration) {
+        let cleaned = async {
+            while dirty(threads).await.contains(id.as_str()) {
+                mixdog_rt::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        mixdog_rt::time::timeout(bound, cleaned).await.expect("the row stays marked dirty");
+    }
+
+    /// The writers kept for header patches are bounded: the least recently used one is closed and its row written clean, and a
+    /// retirement of all of them (before the agents' storage is reconciled, and at shutdown) leaves no row dirty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writers_kept_for_cold_patches_are_bounded_and_retired_clean() {
+        let (_data, _rig, threads, directory) = kept_rig().await;
+        let ids = unloaded_threads(&directory, COLD_WRITER_CAP + 3).await;
+        assert!(dirty(&threads).await.is_empty(), "unloaded clean");
+        for (n, id) in ids.iter().enumerate() {
+            assert!(patched_cold(&directory, id, n).await, "{id:?} was loaded for its patch");
+            assert!(kept_writers(&threads).len() <= COLD_WRITER_CAP);
+        }
+        assert!(!kept_writers(&threads).contains(ids[0].as_str()), "the first patched is the least recently used");
+        clean_within(&threads, &ids[0], std::time::Duration::from_secs(30)).await;
+        directory.retire_cold_writers().await;
+        assert!(kept_writers(&threads).is_empty() && threads.cold_writers.lock().taken.is_empty());
+        assert_eq!(dirty(&threads).await, Default::default());
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(directory.stored_header(id).await.expect("header").get("worker"), Some(&serde_json::json!({ "n": n })));
+        }
+        assert!(patched_cold(&directory, &ids[0], 99).await, "a retired session is patched cold again");
+        directory.shutdown().await;
+        assert_eq!(dirty(&threads).await, Default::default(), "after the shutdown");
+    }
+
+    /// A writer nobody used for a while is retired by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_cold_writer_is_retired() {
+        let (_data, _rig, threads, directory) = kept_rig().await;
+        let ids = unloaded_threads(&directory, 1).await;
+        assert!(patched_cold(&directory, &ids[0], 1).await);
+        assert!(kept_writers(&threads).contains(ids[0].as_str()) && dirty(&threads).await.contains(ids[0].as_str()), "kept for the next patch");
+        clean_within(&threads, &ids[0], COLD_WRITER_IDLE * 6).await;
+        assert!(kept_writers(&threads).is_empty());
+    }
+
+    /// A writer that made room for another is retired like any: whoever waits for the unloaded sessions' rows waits for its row too,
+    /// however long the index takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retirement_waits_for_the_writers_evicted_before_it() {
+        let (_data, _rig, threads, directory) = kept_rig().await;
+        let durability = mixdog_rt::testing::tokens().durability_io;
+        let ids = unloaded_threads(&directory, COLD_WRITER_CAP + 1).await;
+        let (last, first) = (ids[COLD_WRITER_CAP].clone(), &ids[..COLD_WRITER_CAP]);
+        for (n, id) in first.iter().enumerate() {
+            assert!(patched_cold(&directory, id, n).await);
+        }
+        let evicted = &ids[0];
+        let (reached, release) = threads.projector.hold(None);
+        reached.await.expect("the index takes nothing more");
+        let patched = mixdog_core_base::support::on_lane_wait(durability, &mixdog_rt::CancellationToken::new(), {
+            let threads = threads.clone();
+            move |lane| {
+                let set = serde_json::Map::from_iter([("worker".to_owned(), serde_json::json!({ "n": 1 }))]);
+                ThreadStore::cold_patch_header(&*threads, lane, durability, &last, &set, &[])
+            }
+        })
+        .await
+        .expect("job")
+        .expect("patched");
+        assert!(patched.is_some() && !kept_writers(&threads).contains(evicted.as_str()), "the first patched made room");
+        let mut its_own = ThreadStore::retire_cold_writer(&*threads, durability, Some(evicted));
+        let mut all = ThreadStore::retire_cold_writer(&*threads, durability, None);
+        let bound = std::time::Duration::from_millis(200);
+        assert!(mixdog_rt::time::timeout(bound, &mut its_own).await.is_err(), "its row is not written yet");
+        assert!(mixdog_rt::time::timeout(bound, &mut all).await.is_err(), "its row is not written yet");
+        assert!(dirty(&threads).await.contains(evicted.as_str()));
+        drop(release);
+        its_own.await;
+        assert!(!dirty(&threads).await.contains(evicted.as_str()));
+        all.await;
+        assert_eq!(dirty(&threads).await, Default::default());
+    }
+
+    type OpenLog = Arc<std::sync::Mutex<Box<dyn SessionLog>>>;
+
+    fn stored(record: Record) -> CommitRecord {
+        let encoded = EncodedRecord(encode_record(record.clone()).expect("encodes"));
+        CommitRecord { record: Arc::new(record), encoded }
+    }
+
+    /// A row of the model's context.
+    fn context_row(iid: &str, role: &str, body: Value) -> CommitRecord {
+        let row = serde_json::json!({ "k": "item", "iid": iid, "role": role, "form": "message", "model": true, "visible": true, "refs": [], "body": { "inline": body } });
+        stored(serde_json::from_value(row).expect("a record"))
+    }
+
+    fn said(iid: &str) -> CommitRecord {
+        context_row(iid, "user", serde_json::json!({ "role": "user", "content": iid }))
+    }
+
+    async fn append(log: &OpenLog, batch: Vec<CommitRecord>) {
+        let log = log.clone();
+        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().durability_io, &mixdog_rt::CancellationToken::new(), move |lane| {
+            log.lock().expect("log").commit(lane, &batch).map(drop)
+        })
+        .await
+        .expect("job")
+        .expect("appended");
+    }
+
+    /// The log of a new session `id`, open, with one row the index holds.
+    async fn open_session(threads: &Arc<StoreThreads>, id: &ThreadId) -> OpenLog {
+        let session =
+            serde_json::json!({ "k": "session", "v": 2, "id": id.as_str(), "log_id": "4f1c2a9e0b7d3c5a6e8f9012", "header": { "inline": { "title": "t" } } });
+        let session = stored(serde_json::from_value(session).expect("a record"));
+        let log = mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().durability_io, &mixdog_rt::CancellationToken::new(), {
+            let (threads, id) = (threads.clone(), id.clone());
+            move |lane| ThreadStore::create_log(&*threads, lane, &id, &session).map(|(log, _)| Arc::new(std::sync::Mutex::new(log)))
+        })
+        .await
+        .expect("job")
+        .expect("created");
+        append(&log, vec![said("one")]).await;
+        threads.projected().await;
+        log
+    }
+
+    async fn header_on_disk(threads: &Arc<StoreThreads>, id: &ThreadId) -> (Header, String, Option<(u32, u64, Option<std::time::SystemTime>)>) {
+        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), {
+            let (threads, id) = (threads.clone(), id.clone());
+            move |lane| ThreadStore::read_header_and_log_id(&*threads, lane, &id)
+        })
+        .await
+        .expect("job")
+        .expect("the header")
+    }
+
+    /// Keeps the session's export as a hook's cold read does.
+    async fn keep_export(threads: &Arc<StoreThreads>, id: &ThreadId) {
+        let epoch = mixdog_store::log_epoch::settled(id.as_str()).expect("at rest");
+        let (header, log_id, stamp) = header_on_disk(threads, id).await;
+        ThreadStore::seed_export(&**threads, id, epoch, log_id, header, vec!["one".to_owned()], stamp).expect("kept");
+    }
+
+    async fn exported(threads: &Arc<StoreThreads>, id: &ThreadId) -> Option<crate::session::seams::ExportDelta> {
+        mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), {
+            let (threads, id) = (threads.clone(), id.clone());
+            move |lane| ThreadStore::export_delta(&*threads, lane, &id, None)
+        })
+        .await
+        .expect("job")
+        .expect("the export")
+    }
+
+    /// A deleted session has no export, as its log read anew has none, also while its log is still open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_deleted_while_its_log_is_open_has_no_export() {
+        use crate::session::seams::ExportDelta;
+        use mixdog_store::schema::record::HeaderChange;
+        use mixdog_store::schema::record::MetaRecord;
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_deleted_open");
+        let log = open_session(&threads, &id).await;
+        keep_export(&threads, &id).await;
+        assert!(matches!(exported(&threads, &id).await, Some(ExportDelta::Full { .. })));
+        let set = serde_json::Map::from_iter([(mixdog_store::summary::DELETED.to_owned(), Value::Bool(true))]);
+        let change = Slot::Inline(HeaderChange { set, ..Default::default() });
+        append(&log, vec![stored(Record::Meta(MetaRecord { op: None, change }))]).await;
+        assert!(matches!(exported(&threads, &id).await, Some(ExportDelta::Missing)));
+    }
+
+    /// The result of a task the model was given leaves a receipt in the session's header, and so in its export.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_result_leaves_its_receipt_in_the_kept_export() {
+        use crate::session::seams::ExportDelta;
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_receipt_export");
+        let log = open_session(&threads, &id).await;
+        keep_export(&threads, &id).await;
+        let meta = serde_json::json!({ "code": "task-completion", "status": "completed", "executionId": "exec-1" });
+        let result = serde_json::json!({ "role": "tool", "content": "done", "toolCallId": "call-1", "toolMeta": meta });
+        append(&log, vec![context_row("two", "tool", result)]).await;
+        let Some(ExportDelta::Full { header, messages, .. }) = exported(&threads, &id).await else { panic!("the export is kept") };
+        assert_eq!(messages.len(), 2);
+        assert!(header.contains_key(mixdog_store::completion_receipts::KEY), "{header:?}");
+        assert_eq!(header, header_on_disk(&threads, &id).await.0);
+    }
+
+    /// What a row shows and the model never read (its task card, its turn end) is in the export of an open log no more than in
+    /// one read anew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_with_display_facts_are_exported_as_a_cold_read_exports_them() {
+        use mixdog_mcp::hook_bus::TranscriptExport;
+
+        use crate::session::seams::ExportDelta;
+        use crate::session::transcript_export::TranscriptFiles;
+        let (data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_display_facts");
+        let log = open_session(&threads, &id).await;
+        keep_export(&threads, &id).await;
+        let card = serde_json::json!({ "role": "user", "content": "result", "meta": { "taskCard": { "tag": "w1" } } });
+        let end = serde_json::json!({ "status": "completed", "elapsedMs": 5 });
+        let end = serde_json::json!({ "role": "assistant", "content": "said", "meta": { "source": "hook", "turnEnd": end } });
+        append(&log, vec![context_row("two", "user", card), context_row("three", "assistant", end)]).await;
+        threads.projected().await;
+
+        let Some(ExportDelta::Full { messages: live, .. }) = exported(&threads, &id).await else { panic!("the export is kept") };
+        assert_eq!(live[1..], [r#"{"role":"user","content":"result"}"#, r#"{"role":"assistant","content":"said","meta":{"source":"hook"}}"#]);
+
+        threads.export_cache.lock().expect("exports").remove(id.as_str());
+        let tokens = mixdog_rt::testing::tokens();
+        let lanes = crate::session::SessionLanes { cpu: tokens.cpu_interactive, io: tokens.interactive_io, durability: tokens.durability_io };
+        let files = TranscriptFiles::new(data.path(), threads.clone(), lanes, tokens.maintenance_io);
+        files.transcript_path(id.as_str()).await;
+        let Some(ExportDelta::Full { messages: cold, .. }) = exported(&threads, &id).await else { panic!("the cold read is kept") };
+        assert_eq!(live[1..], cold[1..]);
+    }
+
+    /// Reads beside a batch: until its projection is sent the log is not at rest, so nothing read then is kept; and what a read made
+    /// right after keeps holds the batch already, which the batch's own end does not add again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_an_export_or_context_read_meanwhile_holds_is_not_added_again() {
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_read_beside");
+        let log = open_session(&threads, &id).await;
+        keep_export(&threads, &id).await;
+        let at_rest = Arc::new(std::sync::Mutex::new(Vec::new()));
+        rewrite_holds::set("appended", {
+            let (id, at_rest) = (id.clone(), at_rest.clone());
+            move || at_rest.lock().expect("seen").push(mixdog_store::log_epoch::settled(id.as_str()).is_some())
+        });
+        rewrite_holds::set("sent", {
+            let (id, threads) = (id.clone(), Arc::downgrade(&threads));
+            move || {
+                let Some(threads) = threads.upgrade() else { return };
+                let Some(epoch) = mixdog_store::log_epoch::settled(id.as_str()) else { return };
+                let both = vec!["one".to_owned(), "two".to_owned()];
+                ThreadStore::seed_export(&*threads, &id, epoch, "L".to_owned(), Header::new(), both, None).expect("kept");
+                let rows = ["one", "two"].map(|iid| (ItemId::from(iid), Value::Null)).to_vec();
+                let context = LiveContext { epoch, rewrite_gen: 0, rows, file_stamp: None };
+                threads.context_cache.lock().expect("contexts").insert(id.as_str().to_owned(), context);
+            }
+        });
+        append(&log, vec![said("two")]).await;
+        assert_eq!(*at_rest.lock().expect("seen"), [false], "a read beside the batch would keep what it read");
+        assert!(!threads.export_cache.lock().expect("exports").contains_key(id.as_str()), "the batch was added to an export that holds it");
+        assert!(!threads.context_cache.lock().expect("contexts").contains_key(id.as_str()), "the batch was added to a context that holds it");
+    }
+
+    /// A context read while the index has yet to take a batch of the thread's log is not kept under the version the batch left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_context_read_before_the_index_took_a_batch_is_not_kept() {
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_context_beside");
+        let log = open_session(&threads, &id).await;
+        let kept = async || {
+            mixdog_core_base::support::on_lane_wait(mixdog_rt::testing::tokens().interactive_io, &mixdog_rt::CancellationToken::new(), {
+                let (threads, id) = (threads.clone(), id.clone());
+                move |lane| {
+                    let generation = *threads.read_gate(&id)?;
+                    threads.context_start(lane, &id, generation, 0).map(|read| read.seed.is_some())
+                }
+            })
+            .await
+            .expect("job")
+            .expect("the first page")
+        };
+        assert!(kept().await, "the index holds the whole log");
+        let (reached, release) = threads.projector.hold(None);
+        reached.await.expect("the index takes nothing more");
+        append(&log, vec![said("two")]).await;
+        assert!(!kept().await, "the read misses the batch");
+        drop(release);
+        threads.projected().await;
+        assert!(kept().await, "the index holds the batch");
+    }
+
+    /// The live export and context follow an open log alone: they go with it, also of a thread the directory still holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_log_leaves_no_live_export_or_context() {
+        let (_data, _rig, threads, _directory) = kept_rig().await;
+        let id = ThreadId::from("sess_closed_log");
+        let log = open_session(&threads, &id).await;
+        ThreadStore::retain(&*threads, &id);
+        keep_export(&threads, &id).await;
+        let epoch = mixdog_store::log_epoch::settled(id.as_str()).expect("at rest");
+        let context = LiveContext { epoch, rewrite_gen: 0, rows: Vec::new(), file_stamp: None };
+        threads.context_cache.lock().expect("contexts").insert(id.as_str().to_owned(), context);
+        drop(log);
+        assert!(threads.export_cache.lock().expect("exports").is_empty() && threads.context_cache.lock().expect("contexts").is_empty());
+    }
+
+    /// Patches, opens and retirements of the same sessions at once: none waits for another for ever, no patch is lost, and nothing is
+    /// left dirty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cold_patches_beside_opens_and_retirements_end_clean() {
+        let (_data, _rig, threads, directory) = kept_rig().await;
+        let ids = unloaded_threads(&directory, COLD_WRITER_CAP + 4).await;
+        let ctx = mixdog_core_api::CallContext::internal("test");
+        let work = async {
+            for round in 0..4 {
+                let patches = ids.iter().map(|id| patched_cold(&directory, id, round));
+                let opens = ids.iter().step_by(3).map(|id| directory.open_handle(id, &ctx));
+                let retirements = (0..3).map(|_| directory.retire_cold_writers());
+                let (_, opened, _) =
+                    futures::join!(futures::future::join_all(patches), futures::future::join_all(opens), futures::future::join_all(retirements));
+                assert!(opened.iter().all(Result::is_ok), "every open found its log");
+                for id in &ids {
+                    // An open for use holds its thread until its own background reads are done.
+                    while !patched_cold(&directory, id, 100 + round).await {
+                        directory.release(id).await;
+                        directory.unload_settled(id).await;
+                        mixdog_rt::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+            }
+            for id in &ids {
+                assert_eq!(directory.stored_header(id).await.expect("header").get("worker"), Some(&serde_json::json!({ "n": 103 })));
+            }
+            directory.shutdown().await;
+        };
+        mixdog_rt::time::timeout(std::time::Duration::from_secs(120), work).await.expect("a patch, an open or a retirement waits for ever");
+        assert_eq!(dirty(&threads).await, Default::default());
     }
 
     /// The index reads a store job makes on the read lane run on the job's own thread: a job never waits for a lane slot behind
@@ -1807,6 +2273,8 @@ struct ReadCache {
     retained: std::collections::HashSet<String>,
     /// Open [`StoreLog`] writers per thread.
     open_logs: std::collections::HashMap<String, usize>,
+    /// Active segment `(file_no, committed_end)` of each open [`StoreLog`] writer for zero-read stamp capture.
+    open_log_ends: std::collections::HashMap<String, (u32, u64)>,
     /// Unloaded threads currently present in `shapes` or `picked`, oldest first.
     unloaded_order: std::collections::VecDeque<String>,
     /// What the reads of a thread's rows take from its opened log, by thread, with the stamp of the log it was read from
@@ -1891,10 +2359,296 @@ impl ReadCache {
     }
 }
 
+/// The most writers kept for header patches of unloaded sessions: past it the least recently used one is retired.
+const COLD_WRITER_CAP: usize = 16;
+/// How long such a writer is kept once the sweep found it unused; its session's row stays marked dirty as long. The sweep sees a
+/// patch at its next wake, so a writer goes between one and two of these after its last patch.
+const COLD_WRITER_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Kept append writer for cold unloaded-session header patches (eliminates per-patch open/window/checkpoint/retire churn).
+struct PatchWriter {
+    writer: LogWriter,
+    activation: u64,
+    /// The number of its last use ([`ColdState::uses`]).
+    turn: u64,
+    /// When the sweep first saw it after that use. Read off the clock by the sweep alone, which also sleeps by it: on a replay the
+    /// lane threads have another clock.
+    seen: Option<mixdog_rt::time::Instant>,
+}
+
+impl PatchWriter {
+    /// Closes the log and hands the session's row to the index to be written clean: the index's answer. `None` when the log did not
+    /// close: the row keeps its mark, and the next open settles it.
+    fn retire(mut self, lane: &InLane<DurabilityIo>, projector: &Projector) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+        let closed = self.writer.close(lane).ok()?;
+        let end = self.writer.end()?;
+        let fold = self.writer.fold();
+        let retirement = Retirement { log_id: fold.log_id.clone(), end, activation: self.activation };
+        let projection = match closed {
+            Some(ack) => ack.projection,
+            None => Projection { session: fold.session.clone(), frames: Vec::new(), head: Arc::new(CatalogHead::of(fold)) },
+        };
+        drop(self.writer);
+        Some(projector.retire(projection, retirement))
+    }
+}
+
+#[derive(Default)]
+struct ColdState {
+    kept: std::collections::HashMap<String, PatchWriter>,
+    /// The sessions whose writer is taken, by a patch, by a read or to be retired, until it is put back or the index has answered its
+    /// retirement.
+    taken: std::collections::HashMap<String, tokio::sync::watch::Receiver<()>>,
+    /// How many patches kept their writer.
+    uses: u64,
+    /// A task retires what is idle; it ends once nothing is kept or taken.
+    sweeping: bool,
+}
+
+/// The writers kept for header patches of unloaded sessions. The lock is held for the maps alone, never over a log's close or a wait:
+/// whoever needs a session's log waits for its [`TakenWriter`] instead. That one is released by a job or a task that already runs and
+/// waits for the index alone, never by a caller that may itself wait inside a job.
+struct ColdWriters {
+    state: std::sync::Mutex<ColdState>,
+    projector: Projector,
+    runtime: tokio::runtime::Handle,
+}
+
+/// The kept writers a retirement is for.
+enum Retired {
+    All,
+    Session(Arc<str>),
+    /// Those the sweep saw unused by then.
+    IdleSince(mixdog_rt::time::Instant),
+}
+
+impl Retired {
+    fn names(&self, session: &str, kept: &PatchWriter) -> bool {
+        match self {
+            Self::All => true,
+            Self::Session(of) => **of == *session,
+            Self::IdleSince(since) => kept.seen.is_some_and(|seen| seen <= *since),
+        }
+    }
+}
+
+/// A session's writer is out of [`ColdState::kept`] while this lives.
+struct TakenWriter {
+    session: String,
+    writers: Arc<ColdWriters>,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for TakenWriter {
+    fn drop(&mut self) {
+        self.writers.lock().taken.remove(&self.session);
+    }
+}
+
+impl ColdWriters {
+    fn new(projector: Projector, runtime: tokio::runtime::Handle) -> Arc<Self> {
+        Arc::new(Self { state: std::sync::Mutex::default(), projector, runtime })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ColdState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn mark_taken(self: &Arc<Self>, state: &mut ColdState, session: &str) -> TakenWriter {
+        let (done, finished) = tokio::sync::watch::channel(());
+        state.taken.insert(session.to_owned(), finished);
+        TakenWriter { session: session.to_owned(), writers: self.clone(), _done: done }
+    }
+
+    /// The session's writer, when one is kept, once nobody else has it. Inside a durability job.
+    fn take(self: &Arc<Self>, session: &str) -> (Option<PatchWriter>, TakenWriter) {
+        loop {
+            let mut finished = {
+                let mut state = self.lock();
+                match state.taken.get(session).cloned() {
+                    Some(finished) => finished,
+                    None => return (state.kept.remove(session), self.mark_taken(&mut state, session)),
+                }
+            };
+            let _ = super::job_wait::wait_in_job(&self.runtime, finished.changed());
+        }
+    }
+
+    /// The session's writer, when one is kept that nobody else has: no wait.
+    fn check_out(self: &Arc<Self>, session: &str) -> Option<(TakenWriter, PatchWriter)> {
+        let mut state = self.lock();
+        if state.taken.contains_key(session) {
+            return None;
+        }
+        let writer = state.kept.remove(session)?;
+        Some((self.mark_taken(&mut state, session), writer))
+    }
+
+    /// The writers `which` names, but for those somebody has.
+    fn take_all(self: &Arc<Self>, which: &Retired) -> Vec<(PatchWriter, TakenWriter)> {
+        let mut state = self.lock();
+        let sessions: Vec<String> = state
+            .kept
+            .iter()
+            .filter(|(session, kept)| !state.taken.contains_key(*session) && which.names(session, kept))
+            .map(|(session, _)| session.clone())
+            .collect();
+        sessions.iter().map(|session| (state.kept.remove(session).expect("listed"), self.mark_taken(&mut state, session))).collect()
+    }
+
+    /// Keeps the session's writer after a patch, for the caller that has it taken. The least recently used go when too many are kept,
+    /// and each once it was idle for [`COLD_WRITER_IDLE`].
+    fn keep(self: &Arc<Self>, lane: &InLane<DurabilityIo>, durability: DurabilityIo, session: &str, mut writer: PatchWriter) {
+        let (evicted, sweep) = {
+            let mut state = self.lock();
+            state.uses += 1;
+            (writer.turn, writer.seen) = (state.uses, None);
+            state.kept.insert(session.to_owned(), writer);
+            let mut evicted = Vec::new();
+            while state.kept.len() > COLD_WRITER_CAP {
+                let oldest = state.kept.iter().filter(|(kept, _)| !state.taken.contains_key(*kept)).min_by_key(|(_, kept)| kept.turn);
+                let Some(oldest) = oldest.map(|(oldest, _)| oldest.clone()) else { break };
+                let writer = state.kept.remove(&oldest).expect("listed");
+                evicted.push((writer, self.mark_taken(&mut state, &oldest)));
+            }
+            (evicted, !std::mem::replace(&mut state.sweeping, true))
+        };
+        if !evicted.is_empty() {
+            drop(self.close_all(lane, evicted));
+        }
+        if sweep {
+            drop(mixdog_rt::spawn("core-session.cold-writers", mixdog_rt::TaskClass::Work, Self::sweep(Arc::downgrade(self), durability)));
+        }
+    }
+
+    /// Closes the logs of `taken` and hands their rows to the index. Each session stays taken until the index has answered for it, in a
+    /// task that goes on whether or not anybody waits for it.
+    fn close_all(&self, lane: &InLane<DurabilityIo>, taken: Vec<(PatchWriter, TakenWriter)>) -> tokio::task::JoinHandle<()> {
+        let closed: Vec<_> = taken.into_iter().map(|(kept, taken)| (kept.retire(lane, &self.projector), taken)).collect();
+        mixdog_rt::spawn("core-session.cold-writers-settle", mixdog_rt::TaskClass::Work, async move {
+            for (settled, _taken) in closed {
+                if let Some(settled) = settled {
+                    let _ = settled.await;
+                }
+            }
+        })
+    }
+
+    /// Retires the session's writer before another opens its log. Inside a durability job.
+    fn retire_in_job(self: &Arc<Self>, lane: &InLane<DurabilityIo>, session: &str) {
+        let (kept, _taken) = self.take(session);
+        if let Some(settled) = kept.and_then(|kept| kept.retire(lane, &self.projector)) {
+            let _ = super::job_wait::wait_in_job(&self.runtime, settled);
+        }
+    }
+
+    /// Retires the writers `which` names and nobody has in one durability job, up to the index's answers; false when the lane took no
+    /// job.
+    async fn retire_kept(self: &Arc<Self>, durability: DurabilityIo, which: Retired) -> bool {
+        let due = {
+            let state = self.lock();
+            state.kept.iter().any(|(session, kept)| !state.taken.contains_key(session) && which.names(session, kept))
+        };
+        if !due {
+            return true;
+        }
+        let writers = self.clone();
+        let settling = mixdog_core_base::support::on_lane_wait(durability, &mixdog_rt::CancellationToken::new(), move |lane| {
+            let taken = writers.take_all(&which);
+            writers.close_all(lane, taken)
+        })
+        .await;
+        let Ok(settling) = settling else { return false };
+        let _ = settling.await;
+        true
+    }
+
+    /// Retires the writer of `session`, or every one, those somebody has included: once done, there was a moment at which none was kept,
+    /// patched or awaiting the index's answer.
+    async fn retire(self: Arc<Self>, durability: DurabilityIo, session: Option<String>) {
+        let session = session.map(Arc::<str>::from);
+        loop {
+            // Under one lock: a writer on its way from a patch back to the kept ones is in one of the two.
+            let (kept, taken) = {
+                let asked = |of: &str| session.as_deref().is_none_or(|session| session == of);
+                let state = self.lock();
+                let taken: Vec<_> = state.taken.iter().filter(|(taken, _)| asked(taken)).map(|(_, finished)| finished.clone()).collect();
+                (state.kept.keys().any(|kept| asked(kept)), taken)
+            };
+            if !kept && taken.is_empty() {
+                return;
+            }
+            let ran = !kept || self.retire_kept(durability, session.clone().map_or(Retired::All, Retired::Session)).await;
+            for mut finished in taken {
+                let _ = finished.changed().await;
+            }
+            if !ran {
+                return;
+            }
+        }
+    }
+
+    /// Retires each writer once it was idle, until none is left or the store is gone.
+    async fn sweep(writers: std::sync::Weak<Self>, durability: DurabilityIo) {
+        loop {
+            let due = {
+                let Some(writers) = writers.upgrade() else { return };
+                let now = mixdog_rt::time::Instant::now();
+                let mut state = writers.lock();
+                if state.kept.is_empty() && state.taken.is_empty() {
+                    state.sweeping = false;
+                    return;
+                }
+                for kept in state.kept.values_mut() {
+                    if kept.seen.is_none() {
+                        kept.seen = Some(now);
+                    }
+                }
+                // One somebody has cannot be retired now: it is looked at again after a whole wait.
+                let oldest = state.kept.iter().filter(|(session, _)| !state.taken.contains_key(*session)).filter_map(|(_, kept)| kept.seen).min();
+                oldest.unwrap_or(now) + COLD_WRITER_IDLE
+            };
+            mixdog_rt::time::sleep_until_unrefed(due).await;
+            let Some(writers) = writers.upgrade() else { return };
+            if !writers.retire_kept(durability, Retired::IdleSince(due - COLD_WRITER_IDLE)).await {
+                // The lane is shut down or wedged: the next patch it takes begins a sweep again.
+                writers.lock().sweeping = false;
+                return;
+            }
+        }
+    }
+}
+
+/// The next revision of a hook export: one per content ever exported in this process, so none names two.
+fn next_export_revision() -> u64 {
+    static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Event-driven live hook-export snapshot kept in memory while a session is loaded and cleared on unload.
+struct LiveExport {
+    epoch: u64,
+    rewrite_gen: u64,
+    rev: u64,
+    log_id: String,
+    header: Header,
+    messages: Vec<String>,
+    file_stamp: Option<(u32, u64, Option<std::time::SystemTime>)>,
+}
+
+/// Event-driven live model-context rows kept in memory while a session's log is open and cleared on unload.
+struct LiveContext {
+    epoch: u64,
+    rewrite_gen: u64,
+    rows: Vec<(ItemId, Value)>,
+    file_stamp: Option<(u32, u64, Option<std::time::SystemTime>)>,
+}
+
 /// [`SessionLog`] over a `LogWriter` (which places checkpoints and rotates by itself).
 struct StoreLog {
     /// `None` when the log could not be reopened after a rewrite: the next start settles it (`log_rewrite::recover`).
     writer: Option<LogWriter>,
+    dir: PathBuf,
     projector: Projector,
     redaction: Option<Redaction>,
     /// The store's retention version: moved by every batch this log commits that sets or clears a sidebar retention mark.
@@ -1907,20 +2661,32 @@ struct StoreLog {
     context_lens: Arc<super::context_lens::ContextLens>,
     /// Store read caches: tracks this open log and drops unretained caches when the last log closes.
     read_cache: Arc<std::sync::Mutex<ReadCache>>,
+    /// Live hook export cache kept up to date on append and invalidated on rewrite/non-append.
+    export_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, LiveExport>>>,
+    /// Live model context cache kept up to date on append and invalidated on unload/rewrite/non-append.
+    context_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, LiveContext>>>,
 }
 
 impl Drop for StoreLog {
     fn drop(&mut self) {
+        let mut last = false;
         let mut cache = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(count) = cache.open_logs.get_mut(&self.thread) {
             if *count <= 1 {
+                last = true;
                 cache.open_logs.remove(&self.thread);
+                cache.open_log_ends.remove(&self.thread);
                 if !cache.retained.contains(&self.thread) {
                     cache.clear_entries(&self.thread);
                 }
             } else {
                 *count -= 1;
             }
+        }
+        drop(cache);
+        if last {
+            // Only an open log's commits keep these two current, whether or not the directory still holds the thread.
+            self.forget_live();
         }
     }
 }
@@ -1990,6 +2756,89 @@ impl Redaction {
     }
 }
 impl StoreLog {
+    /// Lets go of the thread's live export and context: the next ask reads them again.
+    fn forget_live(&self) {
+        self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.thread);
+        self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.thread);
+    }
+
+    /// Takes a batch that landed into the thread's live export and context. `before` is the version of the log the batch was appended
+    /// to: an entry of any other version is let go, for one a read made meanwhile may hold the batch already.
+    fn follow(&self, lane: &InLane<DurabilityIo>, batch: &[CommitRecord], before: Option<u64>) {
+        let Some(writer) = self.writer.as_ref() else { return self.forget_live() };
+        let has_export = self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&self.thread);
+        let has_context = self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&self.thread);
+        if !has_export && !has_context {
+            return;
+        }
+        let mut touched_header = false;
+        let mut new_msgs: Vec<String> = Vec::new();
+        let mut new_ctx_rows: Vec<(ItemId, Value)> = Vec::new();
+        for c in batch {
+            match c.record.as_ref() {
+                Record::Item(item) if item.form == mixdog_store::schema::record::Form::Message && item.model => {
+                    let Slot::Inline(body) = &item.body else { return self.forget_live() };
+                    // A task's result the model was given leaves its receipt in the header.
+                    touched_header |= mixdog_store::completion_receipts::tool_receipt(body).is_some();
+                    if has_context {
+                        new_ctx_rows.push((ItemId::from(item.iid.as_str()), body.clone()));
+                    }
+                    if has_export {
+                        let mut msg = body.clone();
+                        mixdog_protocol::message_class::without_display_facts(&mut msg);
+                        mixdog_agent::interrupt::without_recovery_mark(&mut msg);
+                        new_msgs.push(mixdog_js::json_stringify(&msg));
+                    }
+                }
+                Record::Item(item) if item.model => touched_header = true,
+                Record::Meta(_) | Record::WorkStop(_) | Record::ModelSwitch(_) | Record::Queue(_) => touched_header = true,
+                Record::Item(_) | Record::Run(_) | Record::Draft(_) | Record::Approval(_) | Record::Op(_) | Record::Checkpoint(_) => {}
+                Record::Amend(_) | Record::Rewind(_) | Record::Compacted(_) | Record::Session(_) => return self.forget_live(),
+            }
+        }
+        let Some(epoch) = mixdog_store::log_epoch::settled(&self.thread) else { return self.forget_live() };
+        let file_stamp = writer.end().map(|pos| {
+            let mtime = mixdog_statefile::metadata(lane, &self.dir.join(format!("log.{:06}", pos.file_no))).ok().and_then(|m| m.modified().ok());
+            (pos.file_no, pos.offset, mtime)
+        });
+        if has_export {
+            let next_header = touched_header.then(|| writer.fold().header.to_map());
+            let mut exports = self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = exports.get_mut(&self.thread).filter(|entry| before == Some(entry.epoch)) {
+                let mut changed = false;
+                if let Some(header) = next_header
+                    && header != entry.header
+                {
+                    entry.header = header;
+                    changed = true;
+                }
+                if !new_msgs.is_empty() {
+                    entry.messages.extend(new_msgs);
+                    changed = true;
+                }
+                entry.epoch = epoch;
+                entry.file_stamp = file_stamp;
+                if changed {
+                    entry.rev = next_export_revision();
+                }
+            } else {
+                exports.remove(&self.thread);
+            }
+        }
+        if has_context {
+            // A deleted thread's context is read by nobody, as from its log.
+            let deleted = writer.fold().header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true));
+            let mut contexts = self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = contexts.get_mut(&self.thread).filter(|entry| !deleted && before == Some(entry.epoch)) {
+                entry.rows.extend(new_ctx_rows);
+                entry.epoch = epoch;
+                entry.file_stamp = file_stamp;
+            } else {
+                contexts.remove(&self.thread);
+            }
+        }
+    }
+
     /// Runs before the barrier of a batch when the thread took a mark since the last rewrite, or a rewrite of its log
     /// stopped: `log_rewrite`'s steps, with the index taking no projection meanwhile (a read that waits for it sees the
     /// new rows). What fails is tried again at the next barrier, or settled by the next start once the intent is on disk.
@@ -2057,10 +2906,24 @@ impl SessionLog for StoreLog {
         // Entered before the log is touched: a rewind is in the log, and in what a read takes from it, before its
         // projection is on its way to the index.
         let entered = self.context_lens.batch(&self.thread);
+        let redaction_active = self.redaction.as_ref().is_some_and(|r| r.unfinished || r.marks.version(&r.thread) > 0);
         self.redact_written(lane);
         let encoded = self.stored_batch(batch)?;
         let writer = self.writer.as_mut().ok_or_else(writer_lost)?;
-        let ack = writer.append_barrier(lane, encoded).map_err(barrier)?;
+        let before = mixdog_store::log_epoch::settled(&self.thread);
+        // Held until the projection is sent: a read that finds the log at rest then also finds the batch's projection to wait for, and
+        // keeps nothing it read of the index without it.
+        let writing = mixdog_store::log_epoch::appending_dir(&self.dir);
+        let ack = match writer.append_barrier(lane, encoded) {
+            Ok(ack) => ack,
+            Err(err) => {
+                self.forget_live();
+                return Err(barrier(err));
+            }
+        };
+        if let Some(pos) = writer.end() {
+            self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_log_ends.insert(self.thread.clone(), (pos.file_no, pos.offset));
+        }
         rewrite_holds::at("appended");
         let ordinals = ack.positions.iter().map(|p| p.ordinal).collect();
         // The projection is registered before the version moves: a reader that sees the new version then sees the projection
@@ -2069,6 +2932,13 @@ impl SessionLog for StoreLog {
         let marks = batch.iter().any(|c| touches_retention(&c.record));
         let growth = super::context_lens::Growth::of(&ack.projection);
         entered.stored(growth, || self.projector.send_marking(ack.projection, marks));
+        drop(writing);
+        rewrite_holds::at("sent");
+        if redaction_active {
+            self.forget_live();
+        } else {
+            self.follow(lane, batch, before);
+        }
         if marks {
             self.retention.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             rewrite_holds::at("retention-moved");
@@ -2167,6 +3037,12 @@ pub struct StoreThreads {
     read_cache: Arc<std::sync::Mutex<ReadCache>>,
     /// The length of each thread's model context, followed in memory through the thread's own commits.
     context_lens: Arc<super::context_lens::ContextLens>,
+    /// Kept append writers for unloaded-session cold header patches; retired once idle, and before any actor open or shutdown.
+    cold_writers: Arc<ColdWriters>,
+    /// Event-driven live hook-export snapshots for loaded sessions; cleared on unload/forget/rewrite.
+    export_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, LiveExport>>>,
+    /// Event-driven live model-context rows for open sessions; cleared on unload/forget/rewrite.
+    context_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, LiveContext>>>,
     /// A test's pause between a marks read's snapshot and its check.
     #[cfg(any(test, feature = "test-support"))]
     after_snapshot: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -2184,15 +3060,18 @@ impl StoreThreads {
     /// runs the purge after each delete. Call on the Tokio runtime the catalog writes and
     /// projections run on.
     pub fn new(data: &Path, blobs: BlobStore, index: SqliteStore, writer: WriterDeps, maintenance: MaintenanceIo) -> Self {
+        let projector = Projector::spawn(index.clone());
+        let runtime = tokio::runtime::Handle::current();
         Self {
             data: data.to_path_buf(),
             sessions: data.join("sessions"),
             blobs,
-            projector: Projector::spawn(index.clone()),
+            cold_writers: ColdWriters::new(projector.clone(), runtime.clone()),
+            projector,
             index,
             writer,
             maintenance,
-            runtime: tokio::runtime::Handle::current(),
+            runtime,
             sensitive: Arc::new(std::sync::OnceLock::new()),
             journal: Arc::new(std::sync::OnceLock::new()),
             purged_unforgotten: Arc::default(),
@@ -2203,6 +3082,8 @@ impl StoreThreads {
             retention: Arc::default(),
             read_cache: Arc::default(),
             context_lens: Arc::default(),
+            export_cache: Arc::default(),
+            context_cache: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             after_snapshot: std::sync::Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2257,6 +3138,16 @@ impl StoreThreads {
     #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
     fn with_fold<T>(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, pick: impl FnOnce(&Fold) -> T) -> Result<T, CoreError> {
         let _gate = self.read_gate(id)?;
+        // Whether it still is the log's writer is asked of the disk: outside the lock.
+        if let Some((_taken, mut kept)) = self.cold_writers.check_out(id.as_str()) {
+            if kept.writer.still_current() {
+                let deleted = kept.writer.fold().header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true));
+                let picked = (!deleted).then(|| pick(kept.writer.fold()));
+                self.cold_writers.lock().kept.insert(id.as_str().to_owned(), kept);
+                return picked.ok_or_else(|| Self::not_found(id));
+            }
+            // Another process wrote to the log: the writer goes unretired, so the row keeps the mark that has the log read again.
+        }
         if !self.dir(id.as_str()).is_dir() {
             return Err(Self::not_found(id));
         }
@@ -2663,6 +3554,7 @@ impl StoreThreads {
         // The job waits out a full lane: a mark owed is settled, not skipped for a busy one; a quit ends the wait.
         use mixdog_core_base::support::on_lane_wait as wait;
         let id = ThreadId::from(session);
+        self.retire_cold_writer(durability, Some(&id)).await;
         loop {
             let version = marks.version(&id);
             let (dir, data, deps, session) = (self.dir(session), self.data.clone(), self.writer.clone(), session.to_owned());
@@ -2738,13 +3630,18 @@ impl StoreThreads {
             journal: self.journal.get().cloned(),
             rewrites: self.rewrites.clone(),
         });
+        let initial_end = writer.end().map(|pos| (pos.file_no, pos.offset));
         {
             let mut cache = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *cache.open_logs.entry(id.as_str().to_owned()).or_insert(0) += 1;
+            if let Some(end) = initial_end {
+                cache.open_log_ends.insert(id.as_str().to_owned(), end);
+            }
             cache.unloaded_order.retain(|entry| entry != id.as_str());
         }
         Box::new(StoreLog {
             writer: Some(writer),
+            dir: self.dir(id.as_str()),
             projector: self.projector.clone(),
             redaction,
             retention: self.retention.clone(),
@@ -2752,6 +3649,8 @@ impl StoreThreads {
             activation,
             context_lens: self.context_lens.clone(),
             read_cache: self.read_cache.clone(),
+            export_cache: self.export_cache.clone(),
+            context_cache: self.context_cache.clone(),
         })
     }
 
@@ -2826,11 +3725,20 @@ impl StoreThreads {
         CoreError::ThreadNotFound { thread_id: id.clone() }
     }
 
+    /// Stored data of `id` that no later read finds.
+    fn lost(id: &ThreadId, error: &dyn std::fmt::Display) -> CoreError {
+        tracing::warn!("[session-store] stored data of {} is damaged: {error}", id.as_str());
+        CoreError::StoreDamaged { thread_id: id.clone(), file_no: 0, offset: 0 }
+    }
+
+    /// What a log that does not open is answered with: `threadNotFound` when there is none, `storeDamaged` when no later open can
+    /// do better, else `internal`, which a client asks again.
     fn open_error(id: &ThreadId, error: OpenError) -> CoreError {
         match error {
             OpenError::Missing(_) => Self::not_found(id),
             OpenError::Io(e) if e.source.kind() == std::io::ErrorKind::NotFound => Self::not_found(id),
-            other => internal("open", &other),
+            OpenError::Io(_) | OpenError::Blob(BlobError::Io(_)) | OpenError::Fold(FoldError::Lookup(_)) => internal("open", &error),
+            OpenError::Format(_) | OpenError::Blob(_) | OpenError::Fold(_) => Self::lost(id, &error),
         }
     }
 
@@ -2873,6 +3781,7 @@ impl StoreThreads {
                     lineage: held.lineage.clone(),
                     base_cut: held.base_cut,
                     history_rev: held.history_rev,
+                    unread: held.unread,
                 });
                 lock().insert_shape(id.as_str(), shape.clone());
                 return Ok(shape);
@@ -2881,8 +3790,9 @@ impl StoreThreads {
         let mut logs = held.map_or_else(|| vec![id.as_str().to_owned()], |held| held.logs.clone());
         loop {
             let (before, shaped) = (versions(&logs), shapes(&logs));
-            let read = self.open(lane, id).and_then(|opened| Ok((self.lineage(lane, &opened.fold)?, opened.fold.base_cut, opened.fold.history_rev)));
-            let (lineage, base_cut, history_rev) = match read {
+            let read =
+                self.open(lane, id).and_then(|opened| Ok((self.lineage(lane, &opened)?, opened.fold.base_cut, opened.fold.history_rev, unread_from(&opened))));
+            let (lineage, base_cut, history_rev, unread) = match read {
                 Ok(read) => read,
                 Err(error) => {
                     lock().remove_shape(id.as_str());
@@ -2905,6 +3815,7 @@ impl StoreThreads {
                 lineage: Arc::new(lineage),
                 base_cut,
                 history_rev,
+                unread,
             });
             let mut cache = lock();
             if keep {
@@ -2951,37 +3862,50 @@ impl StoreThreads {
     fn read_error(id: &ThreadId, error: ReadError) -> CoreError {
         match error {
             ReadError::Damaged(d) => CoreError::StoreDamaged { thread_id: id.clone(), file_no: u64::from(d.file_no), offset: d.offset },
+            ReadError::Io(e) if e.source.kind() == std::io::ErrorKind::NotFound => Self::lost(id, &e),
             ReadError::Io(e) => internal("read", &e),
         }
     }
 
-    fn resolve<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, slot: Slot<T>) -> Result<T, CoreError> {
+    fn resolve<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, id: &ThreadId, slot: Slot<T>) -> Result<T, CoreError> {
         match slot {
             Slot::Inline(value) => Ok(value),
             Slot::Blob(blob) => {
-                let bytes = self.blobs.read(lane, &blob.descriptor().digest).map_err(|e| internal("blob", &e))?;
-                serde_json::from_slice(&bytes).map_err(|e| internal("blob", &e))
+                let bytes = self.blobs.read(lane, &blob.descriptor().digest).map_err(|error| match error {
+                    BlobError::Io(error) => internal("blob", &error),
+                    lost => Self::lost(id, &lost),
+                })?;
+                serde_json::from_slice(&bytes).map_err(|error| Self::lost(id, &error))
             }
         }
     }
 
-    fn resolve_optional<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, slot: Option<Slot<T>>) -> Result<Option<Slot<T>>, CoreError> {
-        slot.map(|value| self.resolve(lane, value).map(Slot::Inline)).transpose()
+    fn resolve_optional<T: DeserializeOwned, L: IoLane>(&self, lane: &InLane<L>, id: &ThreadId, slot: Option<Slot<T>>) -> Result<Option<Slot<T>>, CoreError> {
+        slot.map(|value| self.resolve(lane, id, value).map(Slot::Inline)).transpose()
     }
 
-    /// `[session, base, base's base, …]` with each base's fork point (FORMAT.md §5.3).
-    fn lineage(&self, lane: &InLane<InteractiveIo>, fold: &Fold) -> Result<Vec<LineageLevel>, CoreError> {
-        let mut levels = vec![LineageLevel { session: fold.session.clone(), end: None }];
+    /// `[session, base, base's base, …]` with each base's fork point (FORMAT.md §5.3). The own level of a damaged log ends at the
+    /// damage: the index may hold rows of the records from there on, which its repair takes out.
+    fn lineage(&self, lane: &InLane<InteractiveIo>, opened: &log::OpenedLog) -> Result<Vec<LineageLevel>, CoreError> {
+        let fold = &opened.fold;
+        let id = ThreadId::from(fold.session.as_str());
+        // The thread is there: a base that is not is a part of it that is lost.
+        let base_error = |error: OpenError| match error {
+            OpenError::Missing(_) => Self::lost(&id, &error),
+            OpenError::Io(e) if e.source.kind() == std::io::ErrorKind::NotFound => Self::lost(&id, &e),
+            error => Self::open_error(&id, error),
+        };
+        let mut levels = vec![LineageLevel { session: fold.session.clone(), end: unread_from(opened) }];
         let mut base = fold.base.clone();
         while let Some(level) = base {
             if levels.len() >= MAX_LINEAGE {
-                return Err(internal("lineage", &"fork chain too deep"));
+                return Err(Self::lost(&id, &"fork chain too deep"));
             }
             // A fork reads its base's log: a base that owes its sensitive rewrite is not read through the fork either.
             self.owes_nothing(level.session.as_str())?;
             let dir = self.dir(level.session.as_str());
-            let head = log::read_head(lane, &dir).map_err(|e| internal("lineage", &e))?;
-            let tail = log::read_tail(lane, head, &self.blobs, &self.index).map_err(|e| internal("lineage", &e))?;
+            let head = log::read_head(lane, &dir).map_err(base_error)?;
+            let tail = log::read_tail(lane, head, &self.blobs, &self.index).map_err(base_error)?;
             base = tail.anchor_fold().base.clone();
             levels.push(LineageLevel { session: level.session.as_str().to_owned(), end: Some(level.end_ordinal_exclusive) });
         }
@@ -2989,8 +3913,9 @@ impl StoreThreads {
     }
 
     /// The draft of the run `rid` that `started` begins: the `draft` records a log written before held, folded over every
-    /// frame from there to the log's end (a checkpoint between them does not carry it), then the run's draft file.
-    fn run_draft(&self, lane: &InLane<InteractiveIo>, dir: &Path, rid: &str, started: FramePos) -> Result<RunDraft, CoreError> {
+    /// frame from there to the log's end (a checkpoint between them does not carry it), then the run's draft file. A record that is
+    /// lost, or everything behind a damage, adds nothing to it.
+    fn run_draft<L: IoLane>(&self, lane: &InLane<L>, id: &ThreadId, dir: &Path, rid: &str, started: FramePos) -> Result<RunDraft, CoreError> {
         let mut draft = RunDraft::default();
         let mut landed = std::collections::HashSet::new();
         let mut tool_rows = Vec::new();
@@ -3001,7 +3926,9 @@ impl StoreThreads {
             for (record, _, _) in read.frames {
                 match record {
                     Record::Draft(record) if record.rid.as_str() == rid => {
-                        draft.apply(&self.resolve(lane, record.body)?);
+                        if let Some(body) = unless_lost(self.resolve(lane, id, record.body))? {
+                            draft.apply(&body);
+                        }
                     }
                     Record::Item(item) if item.turn.as_ref().is_some_and(|turn| turn.as_str() == rid) => {
                         let role = item.role.as_ref().map(|role| role.as_str());
@@ -3022,8 +3949,7 @@ impl StoreThreads {
             }
             match read.next {
                 log::ForwardEnd::More(next) => from = next,
-                log::ForwardEnd::Done { .. } => break,
-                log::ForwardEnd::Damaged(damage) => return Err(internal("drafts", &format!("{damage:?}"))),
+                log::ForwardEnd::Done { .. } | log::ForwardEnd::Damaged(_) => break,
             }
         }
         let bodies = mixdog_store::draft_file::read(lane, dir, rid).map_err(|e| internal("drafts", &e))?;
@@ -3035,20 +3961,147 @@ impl StoreThreads {
         let mut answered = std::collections::HashSet::new();
         if !drafted.is_empty() {
             for body in tool_rows {
-                let row = self.resolve(lane, body)?;
-                if let Some(call) = call_of(&row).filter(|call| drafted.contains(call)) {
+                if let Some(row) = unless_lost(self.resolve(lane, id, body))?
+                    && let Some(call) = call_of(&row).filter(|call| drafted.contains(call))
+                {
                     answered.insert(call);
                 }
             }
         }
         draft.apply_file(&bodies, |iid| landed.contains(iid), |call| answered.contains(call));
         if let Some((iid, body)) = reply {
-            draft.replied = Some((iid, self.resolve(lane, body)?)).filter(|(_, body)| super::turn_draft::completes(body));
+            draft.replied = unless_lost(self.resolve(lane, id, body))?.filter(super::turn_draft::completes).map(|body| (iid, body));
         }
         Ok(draft)
     }
 
-    fn frame_at(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, dir: &Path, pos: FramePos) -> Result<Record, CoreError> {
+    /// The approvals nobody answered in `opened`, with their records.
+    fn open_approvals<L: IoLane>(
+        &self,
+        lane: &InLane<L>,
+        id: &ThreadId,
+        opened: &log::OpenedLog,
+    ) -> Result<Vec<(u64, mixdog_store::schema::record::ApprovalRecord)>, CoreError> {
+        let mut approvals = Vec::new();
+        for approval in &opened.fold.approvals {
+            let mut record = match unless_lost(self.frame_at(lane, id, &opened.dir, approval.requested))? {
+                Some(Record::Approval(record)) => record,
+                Some(_) => return Err(unexpected("approval")),
+                None => mixdog_store::schema::record::ApprovalRecord {
+                    aid: stored_id(&approval.aid),
+                    rid: stored_id(&approval.rid),
+                    phase: mixdog_store::schema::record::ApprovalPhase::Requested,
+                    by_client: None,
+                    at: 0,
+                    op: None,
+                    body: None,
+                },
+            };
+            record.body = unless_lost(self.resolve_optional(lane, id, record.body.take()))?.flatten();
+            approvals.push((approval.requested.ordinal, record));
+        }
+        Ok(approvals)
+    }
+
+    /// Whether a fork of `id` inherits the damaged record `cut` (a fork's first ordinal is the end of what it inherits): it would
+    /// then read what a repair stores in that place.
+    fn forked_past(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, cut: u64) -> Result<bool, CoreError> {
+        self.wait(lane, self.projector.caught_up())?;
+        // A fork whose rows are still owed would be missed, and waiting for a rebuild would hold the thread every write needs.
+        if self.index.owes_projection() {
+            return Err(mixdog_core_base::support::failed(
+                "session",
+                "This conversation's file is damaged and can't be repaired until every conversation is listed again after the start. Try again in a moment.",
+            ));
+        }
+        for fork in self.wait(lane, self.index.forks_of(id.as_str())).map_err(|e| internal("repair", &e))? {
+            match log::first_frame(lane, &self.dir(&fork)) {
+                Ok(first) if first.ordinal > cut => return Ok(true),
+                Ok(_) | Err(OpenError::Missing(_)) => {}
+                Err(OpenError::Io(e)) if e.source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Self::open_error(&ThreadId::from(fork), e)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every frame of `id`'s log before the ordinal `cut` reads: rows rebuilt from it then lack none that is there.
+    fn reads_up_to(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, cut: u64) -> Result<(), CoreError> {
+        let dir = self.dir(id.as_str());
+        let mut from = log::first_frame(lane, &dir).map_err(|e| Self::open_error(id, e))?;
+        loop {
+            match log::read_forward(lane, &dir, from, 1 << 20).map_err(|e| Self::open_error(id, e))?.next {
+                log::ForwardEnd::More(next) => from = next,
+                log::ForwardEnd::Damaged(at) if at.ordinal < cut => return Err(Self::read_error(id, ReadError::Damaged(at))),
+                log::ForwardEnd::Damaged(_) | log::ForwardEnd::Done { .. } => return Ok(()),
+            }
+        }
+    }
+
+    /// The writer over the log `opened`, its session marked dirty first.
+    fn open_writer(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, opened: log::OpenedLog) -> Result<Box<dyn SessionLog>, BarrierError> {
+        // Admission: no writer is opened over a row the mark did not reach.
+        let activation = mixdog_store::sqlite::new_activation();
+        self.wait(lane, self.index.mark_dirty(id.as_str(), &opened.fold.log_id, activation)).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
+        let writer = LogWriter::open(lane, opened, self.writer.clone()).map_err(|e| match e {
+            // A fold that lost state with its blobs (mixdog-store FORMAT.md §4.5): read-only as a damaged log is.
+            OpenAppendError::StoreDamaged(_) | OpenAppendError::BodiesLost(_) => BarrierError::failed(BarrierError::STORE_DAMAGED),
+            OpenAppendError::Fenced(reason) => barrier(AppendError::Fenced { reason, outcome: Outcome::NotApplied }),
+            OpenAppendError::Io(e) => BarrierError::Failed { io_kind: e.op.to_string().into(), cause: e.source.to_string().into() },
+        })?;
+        Ok(self.store_log(id, writer, activation))
+    }
+
+    /// The cut of [`ThreadStore::repair_log`], with every reader out as for a rewrite of the log ([`Redaction::settle`]). The
+    /// index's rows come first: a process that dies in between leaves the damage in the log and no row past it in the index, and
+    /// the session's mark has the next start settle its row, whose status is the log's once the damage is out of it. `cut` is set
+    /// as the log begins to change; `opened` damaged no more is one an earlier call cut.
+    fn cut_damage(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, opened: &log::OpenedLog, damage: Damage, cut: &mut bool) -> Result<(), CoreError> {
+        let session = id.as_str();
+        let failed = |e: DbError| internal("repair", &e);
+        self.wait(lane, self.index.mark_dirty(session, &opened.fold.log_id, mixdog_store::sqlite::new_activation())).map_err(failed)?;
+        let projected = self.wait(lane, self.index.projected(session)).map_err(failed)?;
+        let stale = projected.is_none_or(|next| next.ordinal != damage.ordinal);
+        if stale {
+            self.reads_up_to(lane, id, damage.ordinal)?;
+        }
+        // Dropped with nothing stored, it lets go of the length kept of the context.
+        let _batch = self.context_lens.batch(session);
+        let _rewriting = self.rewrites.start();
+        let (reached, _release) = self.projector.hold(Some(session));
+        self.wait(lane, reached).map_err(|_| internal("repair", &"the index projector stopped"))?;
+        let mut generation = self.gate.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation += 1;
+        self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(session);
+        self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(session);
+        if stale {
+            let rebuilt = mixdog_store::sqlite::Rewritten { data: self.data.clone(), session: session.to_owned(), dirty: DirtyMark::Set };
+            self.wait(lane, self.index.reproject(rebuilt)).map_err(failed)?;
+        }
+        if unread_from(opened).is_some() {
+            self.keep_orphan_drafts(lane, session, opened).map_err(|e| internal("repair", &e))?;
+            let kept = log::repair_damage(lane, &self.data, session, damage).map_err(|e| internal("repair", &e))?;
+            *cut = true;
+            tracing::warn!(thread = %session, ordinal = damage.ordinal, "the damaged end of the log was set aside in {}", kept.display());
+        }
+        self.wait(lane, self.index.set_status(session, mixdog_store::sqlite::SessionStatus::Ok, None)).map_err(failed)
+    }
+
+    /// The drafts of the turns that began in the damaged part of `opened` are kept as those an open left out are: no run of the log
+    /// names them, and the recovery removes such drafts.
+    fn keep_orphan_drafts(&self, lane: &InLane<DurabilityIo>, session: &str, opened: &log::OpenedLog) -> Result<(), mixdog_store::fsio::IoError> {
+        use mixdog_store::draft_file;
+        let mut orphans = draft_file::list(lane, &opened.dir)?;
+        orphans.retain(|rid| !opened.fold.runs.iter().any(|run| run.rid == *rid));
+        if orphans.is_empty() {
+            return Ok(());
+        }
+        let aside = super::recovery_mark::dir(&self.data, session);
+        mixdog_store::fsio::create_dir_durable(&aside)?;
+        orphans.iter().try_for_each(|rid| mixdog_store::fsio::durable_rename(&draft_file::path(&opened.dir, rid), &draft_file::path(&aside, rid)))
+    }
+
+    fn frame_at<L: IoLane>(&self, lane: &InLane<L>, id: &ThreadId, dir: &Path, pos: FramePos) -> Result<Record, CoreError> {
         log::read_frame_at(lane, dir, pos).map_err(|e| Self::read_error(id, e))
     }
 
@@ -3063,12 +4116,13 @@ impl StoreThreads {
         cursor: Option<mixdog_store::sqlite::PageCursor>,
         want: usize,
     ) -> Result<Option<(Vec<ItemRecord>, bool)>, CoreError> {
-        Ok(self.read_rows_marked(lane, id, lineage, cut, cursor, want, None, None)?.map(|(rows, _, complete)| (rows, complete)))
+        Ok(self.read_rows_marked(lane, id, lineage, cut, cursor, want, None, None, true)?.map(|(rows, _, complete)| (rows, complete)))
     }
 
     /// [`read_rows`](Self::read_rows) with the index rows the records were read from (the same order). With
     /// `boundaries`, the page is of occurrences: each compaction boundary among the rows counts for `want` as a row
-    /// does and is added to `boundaries`, in the order read.
+    /// does and is added to `boundaries`, in the order read. A row that is lost fails a `strict` read and is shown as such by any
+    /// other ([`shown_item`](Self::shown_item)).
     #[allow(clippy::too_many_arguments)]
     fn read_rows_marked(
         &self,
@@ -3080,6 +4134,7 @@ impl StoreThreads {
         want: usize,
         ctl: Option<&super::read_trace::ReadCtl>,
         mut boundaries: Option<&mut Vec<Divider>>,
+        strict: bool,
     ) -> Result<Option<StoredHistoryPage>, CoreError> {
         let mut rows = Vec::new();
         let mut marks = Vec::new();
@@ -3109,7 +4164,7 @@ impl StoreThreads {
                         if let Some(ctl) = ctl {
                             ctl.record()?;
                         }
-                        rows.push(self.history_item_with(lane, id, &row, &mut reader)?);
+                        rows.push(if strict { self.history_item_with(lane, id, &row, &mut reader)? } else { self.shown_item(lane, id, &row, &mut reader)? });
                         marks.push(row);
                     }
                     UnitRow::Boundary(divider) => {
@@ -3165,7 +4220,7 @@ impl StoreThreads {
                 match unit {
                     UnitRow::Item(row) => {
                         ctl.record()?;
-                        rows.push(self.history_item_with(lane, id, &row, &mut reader)?);
+                        rows.push(self.shown_item(lane, id, &row, &mut reader)?);
                         marks.push(row);
                     }
                     UnitRow::Boundary(divider) => {
@@ -3215,7 +4270,7 @@ impl StoreThreads {
             }
             if let Ok(Record::Queue(queue)) = self.frame_at(lane, id, &dir, entry.current())
                 && let Some(slot) = queue.entry
-                && let Ok(body) = self.resolve(lane, slot)
+                && let Ok(body) = self.resolve(lane, id, slot)
             {
                 let sub = body.pointer("/options/clientSubmissionId").and_then(Value::as_str).map(mixdog_js::js_trim).filter(|s| !s.is_empty());
                 if sub.is_some_and(|sub| sub == shown || ids.iter().any(|candidate| candidate == sub)) {
@@ -3232,7 +4287,7 @@ impl StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         if lineage.len() > 1 {
             let ancestors: Vec<&str> = lineage[1..].iter().map(|level| level.session.as_str()).collect();
             self.wait(lane, self.projector.caught_up_all(&ancestors))?;
@@ -3302,7 +4357,8 @@ impl StoreThreads {
                 check_turn_read_cancel(cancel)?;
             }
             let shape = self.shape(lane, id)?;
-            let Some((mut rows, marks, complete)) = self.read_rows_marked(lane, id, &shape.lineage, shape.base_cut, None, want, ctl.as_ref(), None)? else {
+            let read = self.read_rows_marked(lane, id, &shape.lineage, shape.base_cut, None, want, ctl.as_ref(), None, false)?;
+            let Some((mut rows, marks, complete)) = read else {
                 continue;
             };
             if let Some(cancel) = cancel {
@@ -3392,16 +4448,16 @@ impl StoreThreads {
         mixdog_store::read_count::add(id.as_str(), 1);
         let dir = self.dir(&row.session);
         let Record::Item(mut item) = reader.read(lane, &dir, row.pos, row.frame_len).map_err(|e| Self::read_error(id, e))? else {
-            return Err(unexpected("item"));
+            return Err(Self::lost(id, &"the frame of a row holds no item"));
         };
         // Newest first, down to the amend whose body replaces the row's: only the amends read after it are extensions.
         let mut extensions = Vec::new();
         let mut replaced = None;
         for &(pos, len) in row.amends.iter().rev() {
             let Record::Amend(amend) = reader.read(lane, &dir, pos, len).map_err(|e| Self::read_error(id, e))? else {
-                return Err(unexpected("amend"));
+                return Err(Self::lost(id, &"the frame of a row's amend holds none"));
             };
-            let body = self.resolve(lane, amend.body)?;
+            let body = self.resolve(lane, id, amend.body)?;
             if !super::transcript::is_extension(&body) {
                 replaced = Some(body);
                 break;
@@ -3410,16 +4466,24 @@ impl StoreThreads {
         }
         let mut body = match replaced {
             Some(body) => body,
-            None => self.resolve(lane, item.body)?,
+            None => self.resolve(lane, id, item.body)?,
         };
         if !extensions.is_empty() {
             extensions.reverse();
             body = super::transcript::amended_body(item.iid.as_str(), body, &extensions);
         }
         item.body = Slot::Inline(body);
-        item.prompt = self.resolve_optional(lane, item.prompt)?;
+        item.prompt = self.resolve_optional(lane, id, item.prompt)?;
         super::transcript::fold_model_switches(&mut item, &row.model_switches);
         Ok(item)
+    }
+
+    /// [`history_item_with`](Self::history_item_with) for a reader that shows the row: a lost one stands as a notice that says so,
+    /// at its place and under its id, so the other rows are shown and a cursor still names it.
+    fn shown_item(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, row: &HistoryRow, reader: &mut log::FrameReader) -> Result<ItemRecord, CoreError> {
+        let read = unless_lost(self.history_item_with(lane, id, row, reader))?;
+        let notice = || unreadable(&row.iid, row.turn.as_deref(), "history-row-unreadable", "This part of the conversation could not be read.");
+        Ok(read.unwrap_or_else(notice))
     }
 
     /// Whether one candidate row is a qualifying user message, reading only its frame (and any
@@ -3448,7 +4512,7 @@ impl StoreThreads {
             if is_model_user && matches!(amend.body, Slot::Blob(_)) {
                 return Ok(true);
             }
-            let body = self.resolve(lane, amend.body)?;
+            let body = self.resolve(lane, id, amend.body)?;
             if !super::transcript::is_extension(&body) {
                 replaced = Some(body);
                 break;
@@ -3458,7 +4522,7 @@ impl StoreThreads {
         let body = match replaced {
             Some(body) => body,
             None if is_model_user && matches!(item.body, Slot::Blob(_)) => return Ok(true),
-            None => self.resolve(lane, item.body)?,
+            None => self.resolve(lane, id, item.body)?,
         };
         let body = if extensions.is_empty() {
             body
@@ -3513,18 +4577,99 @@ impl StoreThreads {
     }
 }
 impl StoreThreads {
+    /// Checks the event-driven `context_cache` for a validated in-memory model context snapshot (0 SQLite/file reads).
+    fn try_cached_context(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, generation: u64, skip: usize) -> Option<ContextState> {
+        if self.owed.holds(id.as_str()) || self.projector.rows_lost(id.as_str()) || self.sensitive.get().is_some_and(|marks| marks.version(id) > 0) {
+            self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return None;
+        }
+        let settled_epoch = mixdog_store::log_epoch::settled(id.as_str())?;
+        let stamp_check = {
+            let cache = self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = cache.get(id.as_str())?;
+            if entry.rewrite_gen != generation || entry.epoch != settled_epoch { None } else { entry.file_stamp }
+        };
+        let Some((file_no, committed_end, expected_mtime)) = stamp_check else {
+            self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return None;
+        };
+        let dir = self.dir(id.as_str());
+        let current_ok = mixdog_statefile::metadata(lane, &dir.join(format!("log.{file_no:06}")))
+            .is_ok_and(|meta| meta.len() == committed_end && meta.modified().ok() == expected_mtime)
+            && mixdog_statefile::metadata(lane, &dir.join(format!("log.{:06}", file_no + 1))).is_err();
+        if !current_ok {
+            self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return None;
+        }
+        let mut cache = self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.get(id.as_str())?;
+        if entry.rewrite_gen != generation || mixdog_store::log_epoch::settled(id.as_str()) != Some(entry.epoch) {
+            cache.remove(id.as_str());
+            return None;
+        }
+        let rows = if skip == 0 {
+            entry.rows.clone()
+        } else if skip < entry.rows.len() {
+            entry.rows[skip..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some(ContextState {
+            lineage: Vec::new(),
+            cut: None,
+            first: true,
+            replay: ContextReplay::default(),
+            at: ContextAt::Cached(rows),
+            generation,
+            skip,
+            seed: None,
+        })
+    }
+
+    /// What the read about to begin over `shape` may be kept under: `None` unless the index holds the whole log as it is now, at rest.
+    fn context_seed(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, shape: &LogShape) -> Option<ContextSeed> {
+        let session = id.as_str().to_owned();
+        if self.owed.holds(&session) || self.sensitive.get().is_some_and(|marks| marks.version(id) > 0) {
+            return None;
+        }
+        let epoch = mixdog_store::log_epoch::settled(&session)?;
+        // Asked after the version: every batch up to it was sent to the index by then, and one that ends later moves the version. The wait
+        // before this read is no answer, as a batch may have landed since; a projection the index refused is told before it is answered.
+        self.projector.settled_watermarks(std::slice::from_ref(&session))?;
+        if self.projector.rows_lost(&session) || !shape.is_current() {
+            return None;
+        }
+        let (file_no, committed_end) = {
+            let rc = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            rc.open_logs.contains_key(&session).then(|| rc.open_log_ends.get(&session).copied()).flatten()?
+        };
+        let dir = self.dir(&session);
+        let meta = mixdog_statefile::metadata(lane, &dir.join(format!("log.{file_no:06}"))).ok()?;
+        let next_absent = mixdog_statefile::metadata(lane, &dir.join(format!("log.{:06}", file_no + 1))).is_err();
+        (meta.len() == committed_end && next_absent).then(|| ContextSeed {
+            session,
+            epoch,
+            file_stamp: (file_no, committed_end, meta.modified().ok()),
+            rows: Vec::new(),
+        })
+    }
+
     /// The first page of the read, over the lineage as of now; the caller holds the read gate at `generation`.
     fn context_start(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, generation: u64, skip: usize) -> Result<ContextState, CoreError> {
+        if let Some(cached) = self.try_cached_context(lane, id, generation, skip) {
+            return Ok(cached);
+        }
         let shape = self.shape(lane, id)?;
         let lineage = shape.lineage.as_ref().clone();
         let cut = shape.base_cut;
+        let seed = if skip == 0 && lineage.len() == 1 { self.context_seed(lane, id, &shape) } else { None };
         let page = if skip == 0 {
             self.index.context_page_on_lane(lane, &self.sessions, &lineage, cut, None, CONTEXT_PAGE_ROWS)
         } else {
             self.index.context_page_from_on_lane(lane, &self.sessions, &lineage, cut, skip)
         }
         .map_err(|e| Self::context_error(&lineage, e))?;
-        Ok(ContextState { lineage, cut, first: true, replay: ContextReplay::default(), at: ContextAt::Page(page), generation, skip })
+        Ok(ContextState { lineage, cut, first: true, replay: ContextReplay::default(), at: ContextAt::Page(page), generation, skip, seed })
     }
 
     /// Why the context of `lineage`'s thread could not be read: `StoreDamaged` when no later read can do better.
@@ -3540,16 +4685,51 @@ impl StoreThreads {
     }
 
     /// The cpu end of a page: its messages, then the next page or the whole context.
-    fn context_finish(lane: &InLane<CpuInteractive>, mut state: ContextState, decoded: DecodedContext, blobs: ContextBlobs) -> Result<ContextStep, CoreError> {
+    fn context_finish(
+        &self,
+        lane: &InLane<CpuInteractive>,
+        mut state: ContextState,
+        decoded: DecodedContext,
+        blobs: ContextBlobs,
+    ) -> Result<ContextStep, CoreError> {
         let next = decoded.next;
+        // The log's stamp says nothing of a body stored out of line: a context that holds one is read from its file every time.
+        if decoded.needs_blobs() {
+            state.seed = None;
+        }
         let messages = state.replay.finish(lane, decoded, blobs).map_err(|e| Self::context_error(&state.lineage, e))?;
-        let rows = messages.into_iter().map(|m| (ItemId::from(m.iid), m.body)).collect();
+        let rows: Vec<(ItemId, Value)> = messages.into_iter().map(|m| (ItemId::from(m.iid), m.body)).collect();
+        if let Some(seed) = state.seed.as_mut() {
+            seed.rows.extend(rows.iter().cloned());
+        }
         let first = state.first;
-        let next = next.map(|cursor| {
-            state.first = false;
-            state.at = ContextAt::Next(cursor);
-            ContextRead(Box::new(state))
-        });
+        let next = match next {
+            Some(cursor) => {
+                state.first = false;
+                state.at = ContextAt::Next(cursor);
+                Some(ContextRead(Box::new(state)))
+            }
+            None => {
+                if let Some(seed) = state.seed.take() {
+                    let has_open_log = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_logs.contains_key(&seed.session);
+                    let tid = ThreadId::from(seed.session.as_str());
+                    if has_open_log
+                        && !self.owed.holds(&seed.session)
+                        && !self.projector.rows_lost(&seed.session)
+                        && !self.sensitive.get().is_some_and(|marks| marks.version(&tid) > 0)
+                        && let Ok(gate) = self.gate.try_read()
+                        && *gate == state.generation
+                        && mixdog_store::log_epoch::settled(&seed.session) == Some(seed.epoch)
+                    {
+                        self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
+                            seed.session,
+                            LiveContext { epoch: seed.epoch, rewrite_gen: state.generation, rows: seed.rows, file_stamp: Some(seed.file_stamp) },
+                        );
+                    }
+                }
+                None
+            }
+        };
         Ok(ContextStep::Page { first, rows, next })
     }
 }
@@ -3575,7 +4755,7 @@ impl StoreThreads {
         let result = op_ref.and_then(|o| o.result.as_ref()).map(|r| r.get().clone());
         let audience = op_ref.and_then(|o| o.audience.as_ref()).map(|a| a.as_str().to_owned());
         let detail = match record {
-            Record::Op(r) => r.detail.map(|slot| self.resolve(lane, slot)).transpose()?,
+            Record::Op(r) => r.detail.map(|slot| self.resolve(lane, id, slot)).transpose()?,
             _ => None,
         };
         Ok(Some(StoredOp { method: row.method, digest: row.payload_digest, audience, state: row.state, seq: row.pos.ordinal, result, detail }))
@@ -3677,16 +4857,23 @@ impl StoreThreads {
         let oldest = mixdog_store::sqlite::AfterCursor { history_rev: rev, level: lineage.len().saturating_sub(1), from: 0 };
         let mut found: Vec<Divider> = Vec::new();
         let boundaries = occurrences.then_some(&mut found);
+        // The notice that ends a damaged log is no row of the index: the rows before it are the newest, and none follow it.
+        let at_notice = match &ask.at {
+            PageAt::Before(shown) | PageAt::After(shown) => shape.unread.is_some() && super::reads::history_cursor_iid(shown).unwrap_or(shown) == UNREAD_TAIL,
+            PageAt::Newest | PageAt::Oldest => false,
+        };
         let (read, named) = match &ask.at {
-            PageAt::Newest => (self.read_rows_marked(lane, id, lineage, cut, Some(newest), ask.records, Some(ctl), boundaries)?, 1),
+            PageAt::Newest => (self.read_rows_marked(lane, id, lineage, cut, Some(newest), ask.records, Some(ctl), boundaries, false)?, 1),
             PageAt::Oldest => (self.read_rows_after(lane, id, lineage, cut, Some(oldest), ask.records, ctl, boundaries)?, 1),
+            PageAt::Before(_) if at_notice => (self.read_rows_marked(lane, id, lineage, cut, Some(newest), ask.records, Some(ctl), boundaries, false)?, 1),
+            PageAt::After(_) if at_notice => (Some((Vec::new(), Vec::new(), true)), 1),
             PageAt::Before(shown) | PageAt::After(shown) => {
                 let Some(named) = anchor(shown)? else { return Ok(PageRead::Unplaced) };
                 if named.cursor.history_rev != rev {
                     return again();
                 }
                 let read = if matches!(ask.at, PageAt::Before(_)) {
-                    self.read_rows_marked(lane, id, lineage, cut, Some(named.cursor), beside, Some(ctl), boundaries)?
+                    self.read_rows_marked(lane, id, lineage, cut, Some(named.cursor), beside, Some(ctl), boundaries, false)?
                 } else {
                     let from = mixdog_store::sqlite::AfterCursor { history_rev: rev, level: named.cursor.level, from: named.cursor.before - 1 };
                     self.read_rows_after(lane, id, lineage, cut, Some(from), beside, ctl, boundaries)?
@@ -3712,13 +4899,19 @@ impl StoreThreads {
             marks.reverse();
         }
         // What follows the newest record belongs to the page that shows the row after it.
-        let decor = self.page_decor(lane, lineage, cut, &marks, reaches_start, reaches_end, !occurrences)?;
+        let mut decor = self.page_decor(lane, lineage, cut, &marks, reaches_start, reaches_end, !occurrences)?;
         if let Some(held) = moved()? {
             return Ok(held);
         }
         let watermark = watermark_before.filter(|before| snapshot().as_ref() == Some(before));
         // The index rows are newest first; the records oldest first.
-        let ordinals = marks.iter().rev().map(|row| row.ordinal).collect();
+        let mut ordinals: Vec<u64> = marks.iter().rev().map(|row| row.ordinal).collect();
+        if let Some(from) = shape.unread.filter(|_| reaches_end || at_notice) {
+            let (ordinal, notice) = unread_tail(from);
+            ordinals.push(ordinal);
+            records.push(notice);
+            decor.push(super::seams::RowDecor::default());
+        }
         let boundaries = found
             .into_iter()
             .map(|divider| super::seams::PageBoundary {
@@ -3744,7 +4937,37 @@ impl ThreadStore for StoreThreads {
         if opened.fold.header.get(mixdog_store::archived_agent::WORKER_ROW_ONLY_KEY).and_then(Value::as_bool) == Some(true) {
             return Err(Self::not_found(id));
         }
-        Ok(HeadRead(Box::new(opened)))
+        // The runs of a damaged log are not recovered ([`super::actor`]'s `recover`): their drafts stay unread for its repair.
+        let drafts = !takes_no_write(&opened);
+        Ok(HeadRead(Box::new(Head { opened, drafts })))
+    }
+
+    fn unfinished(&self, id: &ThreadId, head: &HeadRead) -> Option<super::seams::Unfinished> {
+        let head = head_of(head);
+        if takes_no_write(&head.opened) {
+            return None;
+        }
+        let mut runs: Vec<String> = head.opened.fold.runs.iter().map(|run| run.rid.clone()).collect();
+        runs.sort();
+        (!runs.is_empty()).then(|| super::seams::Unfinished { dir: super::recovery_mark::dir(&self.data, id.as_str()), runs })
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "runs inside an interactive-io lane job (lane proof argument)")]
+    fn set_drafts_aside(&self, _lane: &InLane<InteractiveIo>, id: &ThreadId, mut head: HeadRead, dir: &Path) -> Result<HeadRead, CoreError> {
+        use mixdog_store::draft_file;
+        let _gate = self.read_gate(id)?;
+        let failed = |e: std::io::Error| internal("draft-aside", &e);
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        for run in &head_of(&head).opened.fold.runs {
+            // The end of the run removes the file from the session's folder: a draft that cannot be moved keeps the run open.
+            match std::fs::rename(draft_file::path(&self.dir(id.as_str()), &run.rid), draft_file::path(dir, &run.rid)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+                _ => {}
+            }
+        }
+        mixdog_store::fsio::sync_dir(dir).map_err(|e| internal("draft-aside", &e))?;
+        head.0.downcast_mut::<Head>().expect("StoreThreads head").drafts = false;
+        Ok(head)
     }
 
     fn read_header(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Header, CoreError> {
@@ -3785,6 +5008,11 @@ impl ThreadStore for StoreThreads {
 
     fn listed_rows(&self, lane: &InLane<InteractiveIo>, ids: &[ThreadId], fields: &[&str]) -> Result<Vec<Option<Option<Header>>>, CoreError> {
         let ids: Vec<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        if fields == ["archivedAt"]
+            && let Some(cached) = self.index.listed_archived_at_many_cached(lane, &ids).map_err(|e| internal("listed", &e))?
+        {
+            return Ok(cached);
+        }
         let rows = self.index.listed_many(lane, &ids).map_err(|e| internal("listed", &e))?;
         // A row that does not parse is not an answer: the record is read instead.
         Ok(rows
@@ -3808,19 +5036,19 @@ impl ThreadStore for StoreThreads {
         // The head was read in an earlier job; only the thread's own loaded actor rewrites its log, and a head is read
         // to load the thread, so no rewrite of this log comes between the two.
         let _gate = self.read_gate(id)?;
-        let opened = head.0.downcast_ref::<log::OpenedLog>().expect("StoreThreads head");
+        let Head { opened, drafts: with_drafts } = head_of(head);
         let fold = &opened.fold;
         let lineage = {
             let mut cache = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let held = cache.shapes.get(id.as_str()).cloned();
             match held {
-                Some(held) if !held.logs.is_empty() && held.is_current() && held.base_cut == fold.base_cut && held.history_rev == fold.history_rev => {
+                Some(held) if !held.logs.is_empty() && held.is_current() && held.base_cut == fold.base_cut && held.history_rev == fold.history_rev && held.unread == unread_from(opened) => {
                     cache.touch_if_unloaded(id.as_str());
                     held.lineage.as_ref().clone()
                 }
                 _ => {
                     drop(cache);
-                    self.lineage(lane, fold)?
+                    self.lineage(lane, opened)?
                 }
             }
         };
@@ -3834,7 +5062,7 @@ impl ThreadStore for StoreThreads {
             if let Some(end) = row.end {
                 ends.insert(row.iid.clone(), end);
             }
-            window.push((row.ordinal, self.history_item_with(lane, id, row, &mut reader)?));
+            window.push((row.ordinal, self.shown_item(lane, id, row, &mut reader)?));
         }
         let archived = if !has_older { archived_ordinals(&rows) } else { self.archived_among(lane, &lineage, fold.base_cut, &rows)? };
         let dividers = self.window_dividers(lane, &lineage, fold.base_cut, &rows, has_older, true)?;
@@ -3842,12 +5070,24 @@ impl ThreadStore for StoreThreads {
         let dir = &opened.dir;
         let mut runs = Vec::new();
         let mut drafts = Vec::new();
+        // A record of the open sets that is lost keeps nobody from the conversation: its place is told by the fold.
         for run in &fold.runs {
-            let Record::Run(mut record) = self.frame_at(lane, id, dir, run.started)? else {
-                return Err(unexpected("run"));
+            let mut record = match unless_lost(self.frame_at(lane, id, dir, run.started))? {
+                Some(Record::Run(record)) => record,
+                Some(_) => return Err(unexpected("run")),
+                None => mixdog_store::schema::record::RunRecord {
+                    rid: stored_id(&run.rid),
+                    phase: mixdog_store::schema::record::RunPhase::Started,
+                    attribution: None,
+                    attempt: None,
+                    end: None,
+                    at: None,
+                    op: None,
+                    detail: None,
+                },
             };
-            record.detail = self.resolve_optional(lane, record.detail)?;
-            let mut draft = self.run_draft(lane, dir, &run.rid, run.started)?;
+            record.detail = unless_lost(self.resolve_optional(lane, id, record.detail.take()))?.flatten();
+            let mut draft = if *with_drafts { self.run_draft(lane, id, dir, &run.rid, run.started)? } else { RunDraft::default() };
             // The run's input row is the row just before its start; past the window (a turn of many rows) it is read here.
             if let Some(cursor) = cursor {
                 let before = mixdog_store::sqlite::PageCursor { level: 0, before: run.started.ordinal, ..cursor };
@@ -3857,29 +5097,32 @@ impl ThreadStore for StoreThreads {
             drafts.push((run.rid.clone(), draft));
             runs.push((run.started.ordinal, record));
         }
-        let mut approvals = Vec::new();
-        for approval in &fold.approvals {
-            let Record::Approval(mut record) = self.frame_at(lane, id, dir, approval.requested)? else {
-                return Err(unexpected("approval"));
-            };
-            record.body = self.resolve_optional(lane, record.body)?;
-            approvals.push((approval.requested.ordinal, record));
-        }
+        let approvals = self.open_approvals(lane, id, opened)?;
         let mut queue = Vec::new();
         for entry in &fold.queue {
-            let Record::Queue(mut record) = self.frame_at(lane, id, dir, entry.current())? else {
-                return Err(unexpected("queue"));
+            let mut record = match unless_lost(self.frame_at(lane, id, dir, entry.current()))? {
+                Some(Record::Queue(record)) => record,
+                Some(_) => return Err(unexpected("queue")),
+                None => {
+                    tracing::error!("[session-store] the queued message {} of {} cannot be read: it stays in the log and is not sent", entry.qid, id.as_str());
+                    continue;
+                }
             };
             // The window holds the entry as it stands, queued once at its place.
             record.action = mixdog_store::schema::record::QueueAction::Enqueue;
-            record.entry = self.resolve_optional(lane, record.entry)?;
+            let Some(body) = unless_lost(self.resolve_optional(lane, id, record.entry.take()))? else {
+                tracing::error!("[session-store] the queued message {} of {} cannot be read: it stays in the log and is not sent", entry.qid, id.as_str());
+                continue;
+            };
+            record.entry = body;
             queue.push((entry.enqueued.ordinal, record));
         }
-        Ok(WindowRead(Box::new(Window { window, ends, archived, dividers, has_older, prompts, runs, drafts, approvals, queue })))
+        let unread = unread_from(opened).map(unread_tail);
+        Ok(WindowRead(Box::new(Window { window, ends, archived, dividers, has_older, prompts, runs, drafts, approvals, queue, unread })))
     }
 
     fn decode(&self, _lane: &InLane<CpuInteractive>, _id: &ThreadId, head: HeadRead, window: WindowRead) -> Result<OpenedLog, CoreError> {
-        let opened = *head.0.downcast::<log::OpenedLog>().expect("StoreThreads head");
+        let Head { opened, .. } = *head.0.downcast::<Head>().expect("StoreThreads head");
         let read = *window.0.downcast::<Window>().expect("StoreThreads window");
         let fold = &opened.fold;
         // `thread/clear` rewinds to the lineage's first row: a fork may cut into its base.
@@ -3893,6 +5136,9 @@ impl ThreadStore for StoreThreads {
             approvals: read.approvals,
             queue: read.queue,
             window: read.window,
+            unread: read.unread,
+            damaged: takes_no_write(&opened),
+            damage: repairable(&opened),
             archived: read.archived,
             dividers: read.dividers,
             has_older: read.has_older,
@@ -3901,7 +5147,7 @@ impl ThreadStore for StoreThreads {
             next_ordinal: fold.next_ordinal,
             tail: Vec::new(),
             drafts: read.drafts,
-            append: AppendPosition(std::sync::Arc::new(std::sync::Mutex::new(Some(opened)))),
+            append: position(Some(opened)),
         })
     }
 
@@ -3911,7 +5157,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         let prompts = self.index.prompts_on_lane(lane, &lineage, opened.fold.base_cut).map_err(|e| internal("prompts", &e))?;
         // Oldest first, as the seam returns rows; only `prompt` is read by the caller.
         Ok(prompts.into_iter().rev().map(prompt_row).collect())
@@ -3929,7 +5175,7 @@ impl ThreadStore for StoreThreads {
         let _gate = self.read_gate(id)?;
         'read: loop {
             let opened = self.open(lane, id)?;
-            let lineage = self.lineage(lane, &opened.fold)?;
+            let lineage = self.lineage(lane, &opened)?;
             let mut cursor = None;
             let mut step = 0usize;
             loop {
@@ -3988,7 +5234,7 @@ impl ThreadStore for StoreThreads {
                     if row.form != mixdog_store::schema::record::Form::Display {
                         continue;
                     }
-                    let record = self.history_item(lane, id, row)?;
+                    let record = self.shown_item(lane, id, row, &mut log::FrameReader::default())?;
                     let Slot::Inline(Value::Object(body)) = &record.body else {
                         continue;
                     };
@@ -4099,7 +5345,7 @@ impl ThreadStore for StoreThreads {
             .iter()
             .map(|row| {
                 check_turn_read_cancel(cancel)?;
-                self.history_item(lane, id, row)
+                self.shown_item(lane, id, row, &mut log::FrameReader::default())
             })
             .collect::<Result<Vec<_>, _>>();
         check_turn_read_cancel(cancel)?;
@@ -4124,7 +5370,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         // The rows `read_window` reads, and its verdict of them.
         let (rows, _) = self.index.history_page_on_lane(lane, &lineage, opened.fold.base_cut, None, WINDOW_ROWS).map_err(|e| internal("window", &e))?;
         Ok(archived_ordinals(&rows))
@@ -4166,7 +5412,7 @@ impl ThreadStore for StoreThreads {
         // Read after the rows: a rewind that landed meanwhile answers another revision, which the caller refuses.
         let rev = self.index.history_rev_on_lane(lane, &shape.lineage).map_err(|e| internal("history", &e))?;
         let mut reader = log::FrameReader::default();
-        let records = rows.iter().map(|row| self.history_item_with(lane, id, row, &mut reader)).collect::<Result<Vec<_>, _>>()?;
+        let records = rows.iter().map(|row| self.shown_item(lane, id, row, &mut reader)).collect::<Result<Vec<_>, _>>()?;
         Ok((rev, records))
     }
 
@@ -4258,7 +5504,7 @@ impl ThreadStore for StoreThreads {
                     seq: pos.ordinal,
                     result: found.result.as_ref().map(|r| r.get().clone()),
                     detail: match record {
-                        Record::Op(r) => r.detail.map(|slot| self.resolve(lane, slot)).transpose()?,
+                        Record::Op(r) => r.detail.map(|slot| self.resolve(lane, id, slot)).transpose()?,
                         _ => None,
                     },
                 }));
@@ -4302,7 +5548,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         self.index.rewind_targets_on_lane(lane, &lineage, opened.fold.base_cut, before, limit).map_err(|e| internal("rewind", &e))
     }
 
@@ -4310,7 +5556,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         let cut = opened.fold.base_cut;
         let (ids, alias) = match super::reads::history_cursor_iid(shown) {
             Some(iid) => (vec![iid.to_owned()], ""),
@@ -4322,7 +5568,7 @@ impl ThreadStore for StoreThreads {
         // The newest row below the target, in its level or a base's.
         let below = mixdog_store::sqlite::PageCursor { history_rev: rev, level: target.level, before: target.ordinal };
         let previous = match self.index.history_page_on_lane(lane, &lineage, cut, Some(below), 1) {
-            Ok((page, _)) => page.first().map(|row| self.history_item(lane, id, row)).transpose()?,
+            Ok((page, _)) => page.first().map(|row| self.shown_item(lane, id, row, &mut log::FrameReader::default())).transpose()?,
             // The history moved under the read: the target is of a revision that no longer stands.
             Err(DbError::CursorStale) => return Err(super::actor::history_conflict()),
             Err(e) => return Err(internal("rewind", &e)),
@@ -4336,7 +5582,7 @@ impl ThreadStore for StoreThreads {
         let _gate = self.read_gate(id)?;
         'read: loop {
             let opened = self.open(lane, id)?;
-            let lineage = self.lineage(lane, &opened.fold)?;
+            let lineage = self.lineage(lane, &opened)?;
             let mut cursor = None;
             loop {
                 let (page, next) = match self.index.history_page_on_lane(lane, &lineage, opened.fold.base_cut, cursor, WINDOW_ROWS) {
@@ -4359,7 +5605,7 @@ impl ThreadStore for StoreThreads {
         self.wait(lane, self.projector.caught_up_of(id.as_str()))?;
         let _gate = self.read_gate(id)?;
         let opened = self.open(lane, id)?;
-        let lineage = self.lineage(lane, &opened.fold)?;
+        let lineage = self.lineage(lane, &opened)?;
         self.index.compaction_entry_on_lane(lane, &lineage, opened.fold.base_cut, iid).map_err(|e| internal("history", &e))
     }
 
@@ -4399,6 +5645,9 @@ impl ThreadStore for StoreThreads {
     fn forget(&self, id: &ThreadId) {
         self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(id.as_str());
         self.context_lens.forget(id.as_str());
+        self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+        self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+        self.cold_writers.lock().kept.remove(id.as_str());
     }
 
     fn unheld_all(&self, ids: &[ThreadId]) -> futures::future::BoxFuture<'static, ()> {
@@ -4477,7 +5726,7 @@ impl ThreadStore for StoreThreads {
                 let blobs = read_context_blobs(lane, &self.blobs, &decoded).map_err(|e| Self::context_error(&state.lineage, e))?;
                 ContextAt::Finish(decoded, blobs)
             }
-            ContextAt::Page(_) | ContextAt::Finish(..) | ContextAt::Pending => {
+            ContextAt::Page(_) | ContextAt::Finish(..) | ContextAt::Cached(_) | ContextAt::Pending => {
                 return Err(internal("context", &"io step on a cpu state"));
             }
         };
@@ -4486,9 +5735,10 @@ impl ThreadStore for StoreThreads {
 
     fn context_cpu(&self, lane: &InLane<CpuInteractive>, read: ContextRead) -> Result<ContextStep, CoreError> {
         let state = *read.0.downcast::<ContextState>().expect("StoreThreads context");
-        let ContextState { lineage, cut, first, replay, at, generation, skip } = state;
-        let rest = |at| ContextState { lineage, cut, first, replay, at, generation, skip };
+        let ContextState { lineage, cut, first, replay, at, generation, skip, seed } = state;
+        let rest = |at| ContextState { lineage, cut, first, replay, at, generation, skip, seed };
         match at {
+            ContextAt::Cached(rows) => Ok(ContextStep::Page { first: true, rows, next: None }),
             ContextAt::Page(page) => {
                 let decoded = match decode_context(lane, page) {
                     Ok(decoded) => decoded,
@@ -4499,9 +5749,9 @@ impl ThreadStore for StoreThreads {
                     return Ok(ContextStep::More(ContextRead(Box::new(state))));
                 }
                 let (state, blobs) = (rest(ContextAt::Pending), ContextBlobs::default());
-                Self::context_finish(lane, state, decoded, blobs)
+                self.context_finish(lane, state, decoded, blobs)
             }
-            ContextAt::Finish(decoded, blobs) => Self::context_finish(lane, rest(ContextAt::Pending), decoded, blobs),
+            ContextAt::Finish(decoded, blobs) => self.context_finish(lane, rest(ContextAt::Pending), decoded, blobs),
             ContextAt::Next(_) | ContextAt::Decoded(_) | ContextAt::Pending => Err(internal("context", &"cpu step on an io state")),
         }
     }
@@ -4546,27 +5796,90 @@ impl ThreadStore for StoreThreads {
         if self.owed.holds(id.as_str()) {
             return Err(BarrierError::failed("sensitiveRewriteOwed"));
         }
+        // Whatever stands in the file now, a thread opened on a damaged log writes to none but the repaired one.
+        let held = {
+            let mut held = positioned(&at);
+            if held.opened.as_ref().is_some_and(|opened| unread_from(opened).is_some()) {
+                return Err(BarrierError::failed(BarrierError::STORE_DAMAGED));
+            }
+            held.opened.take()
+        };
+        self.cold_writers.retire_in_job(lane, id.as_str());
         // A failed open leaves the position empty: the next attempt reads the log again.
-        let held =
-            at.0.downcast_ref::<std::sync::Mutex<Option<log::OpenedLog>>>().expect("StoreThreads position").lock().unwrap_or_else(|p| p.into_inner()).take();
         let opened = match held {
             Some(opened) => opened,
             None => log::open_log(lane, &self.dir(id.as_str()), &self.blobs, &self.index).map_err(|e| BarrierError::failed(&format!("reopen:{e}")))?,
         };
-        // Admission: no writer is opened over a row the mark did not reach.
-        let activation = mixdog_store::sqlite::new_activation();
-        self.wait(lane, self.index.mark_dirty(id.as_str(), &opened.fold.log_id, activation)).map_err(|e| BarrierError::failed(&format!("index:{e}")))?;
-        let writer = LogWriter::open(lane, opened, self.writer.clone()).map_err(|e| match e {
-            // A fold that lost state with its blobs (mixdog-store FORMAT.md §4.5): read-only as a damaged log is.
-            OpenAppendError::StoreDamaged(_) | OpenAppendError::BodiesLost(_) => BarrierError::failed(BarrierError::STORE_DAMAGED),
-            OpenAppendError::Fenced(reason) => barrier(AppendError::Fenced { reason, outcome: Outcome::NotApplied }),
-            OpenAppendError::Io(e) => BarrierError::Failed { io_kind: e.op.to_string().into(), cause: e.source.to_string().into() },
-        })?;
-        Ok(self.store_log(id, writer, activation))
+        self.open_writer(lane, id, opened)
+    }
+
+    fn repair_log(
+        &self,
+        lane: &InLane<DurabilityIo>,
+        id: &ThreadId,
+        at: &AppendPosition,
+        damage: Damage,
+        records: &[Record],
+    ) -> Result<(Box<dyn SessionLog>, Repaired), CoreError> {
+        let session = id.as_str();
+        self.owes_nothing(session)?;
+        self.cold_writers.retire_in_job(lane, session);
+        let mut held = positioned(at);
+        let dir = self.dir(session);
+        let read = || log::open_log(lane, &dir, &self.blobs, &self.index).map_err(|e| Self::open_error(id, e));
+        let opened = read()?;
+        if opened.fold.header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true)) {
+            return Err(Self::not_found(id));
+        }
+        if let Some(lost) = &opened.lost {
+            return Err(Self::lost(id, lost));
+        }
+        // The log ends whole where the damage began.
+        let whole = |log: &log::OpenedLog| log.status == log::LogStatus::Clean && log.lost.is_none() && log.fold.next_ordinal == damage.ordinal;
+        let damaged = repairable(&opened) == Some(damage) && held.opened.as_ref().is_some_and(|then| unchanged(then, &opened));
+        // A repair that failed once the damage was out of the log goes on from there.
+        let cut_same = held.cut && whole(&opened) && held.opened.as_ref().is_some_and(|then| opened.fold.log_id == then.fold.log_id);
+        if !damaged && !cut_same {
+            return Err(mixdog_core_base::support::failed(
+                "session",
+                "This conversation's file changed after the conversation was opened, so it was not repaired. Restart the app and open the conversation again.",
+            ));
+        }
+        if self.forked_past(lane, id, damage.ordinal)? {
+            return Err(mixdog_core_base::support::failed(
+                "session",
+                "This conversation's file is damaged and can't be repaired, because another conversation that continues it still uses the damaged part.",
+            ));
+        }
+        // Everything the answer reads is read before anything is changed.
+        let approvals = self.open_approvals(lane, id, &opened)?;
+        let mut drafts = Vec::new();
+        for run in &opened.fold.runs {
+            drafts.push((run.rid.clone(), self.run_draft(lane, id, &dir, &run.rid, run.started)?));
+        }
+        self.cut_damage(lane, id, &opened, damage, &mut held.cut)?;
+        // Read again: a writer cuts a torn end off, and this one is given none.
+        let cut = read()?;
+        if !whole(&cut) || cut.fold.log_id != opened.fold.log_id {
+            return Err(internal("repair", &"the log does not end where it was cut"));
+        }
+        let refused = |e: BarrierError| match e {
+            BarrierError::Failed { io_kind, .. } => CoreError::BarrierFailed { scope: "thread".into(), io_kind },
+            BarrierError::Indeterminate { .. } => CoreError::StorageIndeterminate { scope: "thread".into() },
+        };
+        let mut writer = self.open_writer(lane, id, cut).map_err(refused)?;
+        let mut batch = Vec::with_capacity(records.len());
+        for record in records {
+            let encoded = EncodedRecord(encode_record(record.clone()).map_err(|e| internal("repair", &e))?);
+            batch.push(CommitRecord { record: Arc::new(record.clone()), encoded });
+        }
+        let ordinals = writer.commit(lane, &batch).map_err(refused)?;
+        Ok((writer, Repaired { ordinals, approvals, drafts }))
     }
 
     /// RL §9.2 rule 4: the catalog row (dirty) is committed before `log.000000` is published.
     fn create_log(&self, lane: &InLane<DurabilityIo>, id: &ThreadId, session: &CommitRecord) -> Result<(Box<dyn SessionLog>, u64), BarrierError> {
+        self.cold_writers.retire_in_job(lane, id.as_str());
         let failed = BarrierError::failed;
         let Record::Session(record) = session.record.as_ref() else {
             return Err(failed("notASession"));
@@ -4609,6 +5922,173 @@ impl ThreadStore for StoreThreads {
                 .and_then(|rids| rids.iter().filter(|rid| !open.contains(rid)).try_for_each(|rid| draft_file::remove(lane, &dir, rid))),
         };
         done.map_err(|e| internal("draft", &e))
+    }
+
+    fn cold_patch_header(
+        &self,
+        lane: &InLane<DurabilityIo>,
+        durability: DurabilityIo,
+        id: &ThreadId,
+        set: &serde_json::Map<String, Value>,
+        unset: &[String],
+    ) -> Result<Option<()>, CoreError> {
+        use mixdog_store::schema::record::HeaderChange;
+        use mixdog_store::schema::record::MetaRecord;
+
+        if self.owed.holds(id.as_str()) {
+            return Ok(None);
+        }
+        let has_sensitive = self.sensitive.get().is_some_and(|marks| marks.version(id) > 0);
+        if has_sensitive {
+            self.cold_writers.retire_in_job(lane, id.as_str());
+            return Ok(None);
+        }
+
+        let (cached, _taken) = self.cold_writers.take(id.as_str());
+        let mut pw = match cached {
+            Some(pw) => pw,
+            None => {
+                let dir = self.dir(id.as_str());
+                let opened = match log::open_log(lane, &dir, &self.blobs, &self.index) {
+                    Ok(opened) => opened,
+                    Err(_) => return Ok(None),
+                };
+                if !matches!(opened.status, log::LogStatus::Clean)
+                    || opened.lost.is_some()
+                    || !opened.fold.runs.is_empty()
+                    || opened.fold.header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true))
+                    || opened.fold.header.get(mixdog_store::archived_agent::WORKER_ROW_ONLY_KEY) == Some(&Value::Bool(true))
+                {
+                    return Ok(None);
+                }
+                let activation = mixdog_store::sqlite::new_activation();
+                if self.wait(lane, self.index.mark_dirty(id.as_str(), &opened.fold.log_id, activation)).is_err() {
+                    return Ok(None);
+                }
+                let Ok(writer) = LogWriter::open(lane, opened, self.writer.clone()) else {
+                    return Ok(None);
+                };
+                PatchWriter { writer, activation, turn: 0, seen: None }
+            }
+        };
+
+        let record =
+            Record::Meta(MetaRecord { op: None, change: Slot::Inline(HeaderChange { set: set.clone(), unset: unset.to_vec(), ..Default::default() }) });
+        let encoded = match encode_record(record.clone()) {
+            Ok(encoded) => encoded,
+            Err(_) => {
+                self.cold_writers.keep(lane, durability, id.as_str(), pw);
+                return Ok(None);
+            }
+        };
+        let ack = match pw.writer.append_barrier(lane, vec![encoded]) {
+            Ok(ack) => ack,
+            Err(_) => {
+                // External append (`alone()`), fence, or I/O error: drop cached writer and fall back to full actor reconciliation.
+                self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+                self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+                return Ok(None);
+            }
+        };
+        self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+        self.context_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+        let marks = touches_retention(&record);
+        self.projector.send_marking(ack.projection, marks);
+        if marks {
+            self.retention.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.cold_writers.keep(lane, durability, id.as_str(), pw);
+        Ok(Some(()))
+    }
+
+    fn retire_cold_writer(&self, durability: DurabilityIo, id: Option<&ThreadId>) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(self.cold_writers.clone().retire(durability, id.map(|id| id.as_str().to_owned())))
+    }
+
+    fn read_header_and_log_id(
+        &self,
+        lane: &InLane<InteractiveIo>,
+        id: &ThreadId,
+    ) -> Result<(Header, String, Option<(u32, u64, Option<std::time::SystemTime>)>), CoreError> {
+        let _gate = self.read_gate(id)?;
+        let opened = self.open(lane, id)?;
+        let log_path = self.dir(id.as_str()).join(format!("log.{:06}", opened.newest_file_no));
+        let mtime = mixdog_statefile::metadata(lane, &log_path).ok().and_then(|m| m.modified().ok());
+        Ok((opened.fold.header.to_map(), opened.fold.log_id, Some((opened.newest_file_no, opened.committed_end, mtime))))
+    }
+
+    fn export_delta(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, known: Option<u64>) -> Result<Option<super::seams::ExportDelta>, CoreError> {
+        use super::seams::ExportDelta;
+
+        let gate = self.read_gate(id)?;
+        if self.sensitive.get().is_some_and(|marks| marks.version(id) > 0) {
+            self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return Ok(None);
+        }
+        let settled_epoch = mixdog_store::log_epoch::settled(id.as_str());
+        let stamp_check = {
+            let cache = self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = cache.get(id.as_str()) else {
+                return Ok(None);
+            };
+            if entry.rewrite_gen != *gate || settled_epoch != Some(entry.epoch) { None } else { entry.file_stamp }
+        };
+        let Some((file_no, committed_end, expected_mtime)) = stamp_check else {
+            self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return Ok(None);
+        };
+        // Validate against second-process writes: segment size, mtime, and absence of a rotated next segment.
+        let dir = self.dir(id.as_str());
+        let current_ok = mixdog_statefile::metadata(lane, &dir.join(format!("log.{file_no:06}")))
+            .is_ok_and(|meta| meta.len() == committed_end && meta.modified().ok() == expected_mtime)
+            && mixdog_statefile::metadata(lane, &dir.join(format!("log.{:06}", file_no + 1))).is_err();
+        if !current_ok {
+            self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id.as_str());
+            return Ok(None);
+        }
+        let mut cache = self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = cache.get(id.as_str()) else {
+            return Ok(None);
+        };
+        if entry.rewrite_gen != *gate || mixdog_store::log_epoch::settled(id.as_str()) != Some(entry.epoch) {
+            cache.remove(id.as_str());
+            return Ok(None);
+        }
+        if entry.header.get(mixdog_store::summary::DELETED) == Some(&Value::Bool(true)) {
+            return Ok(Some(ExportDelta::Missing));
+        }
+        if entry.messages.is_empty() {
+            return Ok(Some(ExportDelta::Empty));
+        }
+        if known == Some(entry.rev) {
+            return Ok(Some(ExportDelta::Unchanged { rev: entry.rev }));
+        }
+        Ok(Some(ExportDelta::Full { rev: entry.rev, log_id: entry.log_id.clone(), header: entry.header.clone(), messages: entry.messages.clone() }))
+    }
+
+    fn seed_export(
+        &self,
+        id: &ThreadId,
+        epoch: u64,
+        log_id: String,
+        header: Header,
+        messages: Vec<String>,
+        file_stamp: Option<(u32, u64, Option<std::time::SystemTime>)>,
+    ) -> Option<u64> {
+        let has_open_log = self.read_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_logs.contains_key(id.as_str());
+        if !has_open_log || self.owed.holds(id.as_str()) || self.sensitive.get().is_some_and(|marks| marks.version(id) > 0) {
+            return None;
+        }
+        let Ok(gate) = self.gate.try_read() else {
+            return None;
+        };
+        if mixdog_store::log_epoch::settled(id.as_str()) != Some(epoch) {
+            return None;
+        }
+        let mut cache = self.export_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rev = next_export_revision();
+        cache.insert(id.as_str().to_owned(), LiveExport { epoch, rewrite_gen: *gate, rev, log_id, header, messages, file_stamp });
+        Some(rev)
     }
 }
 

@@ -395,6 +395,12 @@ impl Outbox {
             .any(|entry| entry.durable.as_ref().is_some_and(|durable| !matches!(durable.stage, Stage::Acked(_))))
     }
 
+    /// No record is on its way to the log: each is stored, or waits for a retry.
+    pub fn settled(&self) -> bool {
+        let on_its_way = |entry: &Entry| matches!(entry.durable, Some(Durable { stage: Stage::Encoding | Stage::Encoded(_) | Stage::Handed(_), .. }));
+        !self.entries.iter().any(on_its_way)
+    }
+
     /// Some record a failed barrier left, held or kept, waits for a retry.
     pub fn awaits_retry(&self) -> bool {
         self.entries.iter().any(|entry| matches!(entry.durable, Some(Durable { stage: Stage::Held(_), .. })))

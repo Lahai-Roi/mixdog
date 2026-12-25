@@ -17,7 +17,7 @@ import { t } from './i18n';
 import { getSessionTabMode } from './session-tab-mode';
 import { draftHasName, submittedDraftRoute } from './draft-pane-prefs-store';
 import type { ResolvedDraftPrefs } from './use-draft-pane-preferences';
-import { sendDraftWithWorktreeIntent } from './worktree-branch-model';
+import { sendDraftWithWorktreeIntent } from './worktree-draft-bridge';
 
 const MAX_CACHED_SUBMIT_ENTRIES = 32;
 

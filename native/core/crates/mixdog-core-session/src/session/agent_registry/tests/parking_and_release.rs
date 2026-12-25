@@ -260,6 +260,181 @@ async fn a_cancelled_jobs_close_reaches_the_turn_it_names_and_no_other() {
     eventually_on!(&[&handle.cell.stepped], || idle(handle).then_some(())).await;
 }
 
+/// A cancelled job drops what agents queued behind the turn it submitted, but not what a person typed there: that stays in the
+/// queue, held as a user Stop holds it whatever its priority, and no turn runs it until that person sends it.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_jobs_close_keeps_what_a_person_typed_behind_its_turn() {
+    use crate::eventually_on;
+    use crate::session::seams::RunOutcome;
+    use crate::session::tests::request;
+    use crate::session::tests::settled_idle;
+    use crate::session::tests::turn;
+    use mixdog_agent::agent_tool::host::Sessions;
+    use mixdog_core_api::ThreadHandle;
+
+    let world = park_world().await;
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = starts.clone();
+    world._srig.set_script(Arc::new(move |run| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            run.cancel.cancelled().await;
+            RunOutcome::Interrupted
+        })
+    }));
+    let (sessions, handle) = (&world.sessions, &world.loaded);
+    turn(handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || handle.cell.run.load().is_some().then_some(())).await;
+    let running = handle.cell.run.load_full().expect("the turn runs").turn.as_str().to_owned();
+    // Two a person typed (one to run after the task), and one an agent sent.
+    turn(handle, "typed", "op-2").await;
+    let later = json!({ "threadId": handle.id, "opId": "op-3", "input": { "prompt": "typed for later", "options": { "priority": "later" } } });
+    handle.request(request("turn/start", later, "op-3")).await.expect("queued");
+    let mut sent = request(
+        "turn/start",
+        json!({ "threadId": handle.id, "opId": "op-4", "input": { "prompt": "from an agent", "options": { "priority": "later" } } }),
+        "op-4",
+    );
+    sent.ctx = mixdog_core_api::call::CallContext::internal("test");
+    handle.request(sent).await.expect("queued");
+    eventually_on!(&[&handle.cell.stepped], || (handle.cell.queue.load().len() == 3).then_some(())).await;
+
+    assert!(sessions.close_turn(handle.id.as_str(), &running, "agent-task-cancel").await);
+    eventually_on!(&[&handle.cell.stepped], || settled_idle(handle).then_some(())).await;
+    let left: Vec<(Value, Value, Value)> = handle
+        .cell
+        .queue
+        .load()
+        .iter()
+        .map(|queued| (queued.entry["message"].clone(), queued.entry["heldByStop"].clone(), queued.entry["priority"].clone()))
+        .collect();
+    let held = |text: &str| (json!(text), json!(true), json!("later"));
+    assert_eq!(left, [held("typed"), held("typed for later")]);
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "no turn runs what was held");
+}
+
+/// What is left once the task of a follow-up that runs on a worker is cancelled, by itself or with the task of the agent `boss`
+/// that sent it (`with_sender`), while a follow-up of `other` and what a person typed wait behind it: the worker's queue, the turns
+/// it started, how often its shells were cancelled, and what each sender was told.
+async fn after_a_cancelled_follow_up(with_sender: bool) -> (Vec<(Value, Value)>, usize, usize, Vec<(String, String)>) {
+    use crate::eventually_on;
+    use crate::session::seams::RunOutcome;
+    use crate::session::tests::request;
+    use crate::session::tests::settled_idle;
+    use crate::session::tests::turn;
+    use mixdog_agent::agent_tool::board::{CancelNotice, JobBoard, JobMeta, JobOwner, NewJob};
+    use mixdog_agent::agent_tool::flow::seams::TurnResult;
+    use mixdog_agent::agent_tool::flow::worker_turns::{QueuedFollowup, WorkerTurns};
+    use mixdog_agent::agent_tool::host::Sessions;
+    use mixdog_core_api::ThreadHandle;
+
+    struct Still;
+    impl mixdog_agent::env::Clock for Still {
+        fn now_ms(&self) -> i64 {
+            NOW
+        }
+    }
+    #[derive(Default)]
+    struct Told(Mutex<Vec<(String, String)>>);
+    #[async_trait::async_trait]
+    impl mixdog_tools::exec::TaskNotifier for Told {
+        async fn finished(&self, owner: &ThreadId, _: &str, _: &str, _: &str, text: String) -> bool {
+            self.0.lock().unwrap().push((owner.as_str().to_owned(), text));
+            true
+        }
+    }
+
+    let ParkWorld { _srig: srig, registry, loaded: handle, sessions, directory, shells, .. } = park_world().await;
+    let sessions: Arc<dyn Sessions> = Arc::new(sessions);
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_ends = Arc::new(tokio::sync::Notify::new());
+    let (count, ends) = (starts.clone(), first_ends.clone());
+    srig.set_script(Arc::new(move |run| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let ends = ends.clone();
+        Box::pin(async move {
+            tokio::select! {
+                () = run.cancel.cancelled() => RunOutcome::Interrupted,
+                () = ends.notified() => RunOutcome::Completed(Box::new(TurnResult { content: "done".into(), iterations: 1, ..Default::default() })),
+            }
+        })
+    }));
+    let told = Arc::new(Told::default());
+    let board = JobBoard::new(Arc::new(Still), Some(told.clone()), None);
+    let turns = WorkerTurns::new(directory, registry.clone(), registry, Arc::new(Still), Arc::new(|| {}));
+    let send = async |sender: &str| {
+        let watch = turns.watch_queued(
+            handle.id.as_str(),
+            QueuedFollowup {
+                board: board.clone(),
+                owner: JobOwner { caller_session_id: Some(sender.to_owned()), ..JobOwner::default() },
+                hop: 0,
+                meta: JobMeta { session_id: Some(handle.id.as_str().to_owned()), ..JobMeta::default() },
+                identity: Map::new(),
+                canonical: true,
+                agent: "worker".into(),
+                queued_task_id: None,
+                lease: None,
+                submission: Some(format!("sub-{sender}")),
+                sessions: Some(Arc::downgrade(&sessions)),
+            },
+        );
+        let op = format!("op-{sender}");
+        let input = json!({ "prompt": format!("from {sender}"), "options": { "clientSubmissionId": format!("sub-{sender}") } });
+        let mut queued = request("turn/start", json!({ "threadId": handle.id, "opId": op, "input": input }), &op);
+        queued.ctx = mixdog_core_api::call::CallContext::internal("test");
+        handle.request(queued).await.expect("queued");
+        watch.commit();
+    };
+
+    turn(&handle, "work", "op-1").await;
+    eventually_on!(&[&handle.cell.stepped], || handle.cell.run.load().is_some().then_some(())).await;
+    send("boss").await;
+    first_ends.notify_one();
+    let row = || board.list_jobs(&lead("boss")).first().map(|job| job.task_id.clone());
+    eventually_on!(&[&handle.cell.stepped], || (starts.load(Ordering::SeqCst) == 2 && row().is_some()).then_some(())).await;
+    send("other").await;
+    turn(&handle, "typed", "op-2").await;
+    eventually_on!(&[&handle.cell.stepped], || (handle.cell.queue.load().len() == 2).then_some(())).await;
+
+    if with_sender {
+        // At work before the turn's start by the sessions' own clock.
+        let meta = JobMeta { session_id: Some("boss".into()), ..JobMeta::default() };
+        let sender = board.register(NewJob { operation: "spawn".into(), meta, started_at_ms: Some(1), ..NewJob::default() }).expect("registered");
+        board.cancel_below(&sender, "agent-task-cancel");
+    } else {
+        board.cancel(&row().expect("listed"), "user cancelled", CancelNotice::Default);
+    }
+    eventually_on!(&[&handle.cell.stepped], || (settled_idle(&handle) && handle.cell.queue.load().len() == 1).then_some(())).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let left = handle.cell.queue.load().iter().map(|queued| (queued.entry["message"].clone(), queued.entry["heldByStop"].clone())).collect();
+    let told = told.0.lock().unwrap().clone();
+    let shells = shells.0.lock().unwrap().len();
+    (left, starts.load(Ordering::SeqCst), shells, told)
+}
+
+/// The cancellation of a running follow-up's task is that of any agent job: what a person typed behind it is held, and what an agent
+/// sent is dropped and its sender told so.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_follow_up_holds_typed_text_and_reports_the_messages_it_drops() {
+    let (left, starts, shells, told) = after_a_cancelled_follow_up(false).await;
+    assert_eq!(left, [(json!("typed"), json!(true))]);
+    assert_eq!((starts, shells), (2, 1), "no turn runs what waited, and the turn's shells are cancelled");
+    let to_other: Vec<&String> = told.iter().filter(|(owner, _)| owner == "other").map(|(_, text)| text).collect();
+    assert!(matches!(&to_other[..], [text] if text.contains("<status>cancelled</status>") && text.contains("not run")), "{told:?}");
+}
+
+/// A follow-up cancelled with the agent that sent it leaves nothing that wakes that agent: what waits behind it is not run, and
+/// nobody is told.
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_cancelled_with_its_sender_runs_nothing_behind_it_and_wakes_nobody() {
+    let (left, starts, _, told) = after_a_cancelled_follow_up(true).await;
+    assert_eq!((left, starts), (vec![(json!("typed"), json!(true))], 2));
+    assert!(told.is_empty(), "{told:?}");
+}
+
 /// `sessionGone`: only a record proven absent is gone, never a loaded session. Neither the index nor the store knows the
 /// session; one the index lists, and a loaded one, are not gone.
 #[tokio::test(start_paused = true)]

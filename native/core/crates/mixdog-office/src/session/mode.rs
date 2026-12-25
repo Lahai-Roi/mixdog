@@ -14,7 +14,7 @@ use mixdog_office_com::{CallOptions, OfficeCom};
 use mixdog_rt::CancellationToken;
 use serde_json::Value;
 
-use super::{Backend, Mode};
+use super::{Backend, Mode, Session};
 
 /// The Microsoft Office host as open and create see it: whether it can run here, which applications are installed, and
 /// the opening of a session in it (`microsoftOfficeComSupported`, `detectMicrosoftOffice`, `openMicrosoftOfficeSession`).
@@ -45,6 +45,12 @@ impl OfficeHost for OfficeCom {
 pub struct Selected {
     pub mode: Mode,
     pub backend: Backend,
+}
+
+impl Selected {
+    pub(crate) fn is_of(self, session: &Session) -> bool {
+        (session.mode, session.backend) == (self.mode, self.backend)
+    }
 }
 
 const PORTABLE_OOXML: Selected = Selected { mode: Mode::Portable, backend: Backend::MixdogOoxml };

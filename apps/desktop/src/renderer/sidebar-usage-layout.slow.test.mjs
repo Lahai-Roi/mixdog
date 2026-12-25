@@ -46,6 +46,7 @@ async function openUsagePopup(t, rows) {
     outfile: 'sidebar-usage-layout.js',
     format: 'iife',
     jsx: 'automatic',
+    loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
     define: { 'process.env.NODE_ENV': '"production"' },
   });
   return openPage(t, bundle, '.sidebar-usage-meter > em');
@@ -125,9 +126,9 @@ async function openRail(t, rows) {
     outfile: 'activity-rail-layout.js',
     format: 'iife',
     jsx: 'automatic',
-    // The rail's module graph reaches the changelog text, Monaco's codicon font
-    // and the editor workers, none of which the rail draws.
-    loader: { '.md': 'text', '.ttf': 'dataurl' },
+    // The rail's module graph reaches the changelog text, the codicon and KaTeX
+    // fonts and the editor workers, none of which the rail draws.
+    loader: { '.md': 'text', '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
     plugins: [
       {
         name: 'worker-stub',
@@ -221,7 +222,7 @@ test('the pinned rail stack is as tall as the room budget, and each bar paints e
   for (const slot of slots) assert.deepEqual(slot, { height: 44, icon: 25, middle: 24.5, centred: 0, meter: 37 });
   // The marks wear the gear's resting ink.
   const inks = await page.evaluate(() =>
-    ['.sidebar-usage-toggle svg[data-provider-icon]', '.sidebar-settings-button .codicon'].map((selector) => {
+    ['.sidebar-usage-toggle svg[data-provider-icon]', '.sidebar-settings-button svg'].map((selector) => {
       const style = getComputedStyle(document.querySelector(selector));
       return [style.color, style.opacity];
     })

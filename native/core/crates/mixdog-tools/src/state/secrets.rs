@@ -13,6 +13,11 @@ use serde_json::Value;
 pub trait ComputerSecretHost: Send + Sync {
     /// One helper command, run to its reply; `Err` is the helper's error text.
     async fn execute(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String>;
+    /// `execute` for a command the secret fill makes itself: its `type` puts the secret into a field, which is hidden from then on, and
+    /// its `find` alone reads that field as it is. Nothing a caller hands in runs here.
+    async fn execute_fill(&self, command: Map<String, Value>) -> Result<Map<String, Value>, String> {
+        self.execute(command).await
+    }
     /// A secret field may now hold focus: captures are withheld until focus moves.
     fn arm_focus(&self);
 }

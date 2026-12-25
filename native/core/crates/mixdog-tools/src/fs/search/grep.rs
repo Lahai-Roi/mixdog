@@ -149,6 +149,102 @@ fn pattern_list(requested: &[String]) -> (Vec<String>, String) {
     (list, format!("[capped at {CAP} of {total} patterns]\n"))
 }
 
+/// `pattern` for files in either Unicode form: each stretch of literal text with a second spelling (`한`, `é`: one character, or
+/// its parts as macOS writes them) matches both. A character class keeps the form it has, and a pattern whose text may be a comment
+/// or a name (`(?x)`, `(?#…)`, `\Q…\E`, `\k<…>`) stands as it is.
+fn either_form(pattern: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    static OPAQUE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\(\?(?:[a-zA-Z]*x|#)|\\[Qkg]").expect("a fixed pattern"));
+    if pattern.is_ascii() {
+        return pattern.to_owned();
+    }
+    let composed: String = pattern.nfc().collect();
+    if OPAQUE.is_match(&composed) {
+        return composed;
+    }
+    let flush = |literal: &mut String, out: &mut String| {
+        // ASCII has one spelling, and may belong to the escape before it (`\x41`, `\pL`).
+        let (ascii, text) = literal.split_at(literal.find(|c: char| !c.is_ascii()).unwrap_or(literal.len()));
+        let parts: String = text.nfd().collect();
+        out.push_str(ascii);
+        if parts == text {
+            out.push_str(text);
+        } else {
+            let _ = write!(out, "(?:{text}|{parts})");
+        }
+        literal.clear();
+    };
+    let chars: Vec<char> = composed.chars().collect();
+    let (mut out, mut literal) = (String::new(), String::new());
+    let mut at = 0;
+    while at < chars.len() {
+        let len = operator_len(&chars[at..]);
+        if len == 0 {
+            literal.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        // A quantifier repeats the character before it alone.
+        if matches!(chars[at], '*' | '+' | '?' | '{')
+            && let Some(repeated) = literal.pop()
+        {
+            flush(&mut literal, &mut out);
+            literal.push(repeated);
+        }
+        flush(&mut literal, &mut out);
+        out.extend(&chars[at..at + len]);
+        at += len;
+    }
+    flush(&mut literal, &mut out);
+    out
+}
+
+/// The length of the regex operator `rest` starts with, 0 for a literal character: an escape, a character class, what opens a
+/// group, a reference to a named one, a counted repetition, or one character.
+fn operator_len(rest: &[char]) -> usize {
+    let through = |from: usize, close: &[char]| rest.iter().skip(from).position(|c| close.contains(c)).map_or(rest.len(), |at| from + at + 1);
+    match rest[0] {
+        '\\' if matches!(rest.get(1), Some('p' | 'P' | 'x' | 'u' | 'U')) && rest.get(2) == Some(&'{') => through(3, &['}']),
+        '\\' => rest.len().min(2),
+        '[' => class_len(rest),
+        '(' if matches!(rest.get(1..4), Some(['?', 'P', '=' | '>'])) => through(4, &[')']),
+        '(' if rest.get(1) == Some(&'?') => through(2, &[':', ')', '>', '=', '!']),
+        // Any other brace is text. The engines differ on `{ 2 }` and `{,2}`: taken for a count, they stay as written.
+        '{' => match rest[1..].iter().position(|c| !(c.is_ascii_digit() || *c == ',' || c.is_whitespace())) {
+            Some(at) if at > 0 && rest[at + 1] == '}' => at + 2,
+            _ => 0,
+        },
+        '(' | ')' | '|' | '.' | '^' | '$' | '*' | '+' | '?' => 1,
+        _ => 0,
+    }
+}
+
+/// The length of the character class `rest` starts with, the classes in it included.
+fn class_len(rest: &[char]) -> usize {
+    let (mut depth, mut at) = (0usize, 0usize);
+    while at < rest.len() {
+        match rest[at] {
+            '\\' => at += 1,
+            '[' => {
+                depth += 1;
+                at += usize::from(rest.get(at + 1) == Some(&'^'));
+                // A `]` in the first place is a member.
+                at += usize::from(rest.get(at + 1) == Some(&']'));
+            }
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    rest.len()
+}
+
 /// ripgrep's `-e p1 -e p2 …`: one regex, a line kept when any pattern matches it.
 fn combined_regex(patterns: &[String]) -> String {
     patterns.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
@@ -199,6 +295,8 @@ struct Scanned {
     timed_out: bool,
     scan_errors: usize,
     binary_skipped: usize,
+    /// The files not in UTF-8, which a pattern beyond ASCII was looked for in ([`SearchMatch`]).
+    not_utf8: Vec<String>,
     binary_matched: Option<String>,
     error: String,
     single_file: bool,
@@ -216,6 +314,7 @@ impl Scanned {
             timed_out: false,
             scan_errors: 0,
             binary_skipped: 0,
+            not_utf8: Vec::new(),
             binary_matched: None,
             error,
             single_file: false,
@@ -455,6 +554,8 @@ struct Collected {
     /// Files the roots' scans could not read.
     scan_errors: usize,
     binary_skipped: usize,
+    /// As [`Scanned::not_utf8`].
+    not_utf8: Vec<String>,
     binary_matched: Vec<String>,
     errors: Vec<String>,
     single: bool,
@@ -464,6 +565,29 @@ struct Collected {
 impl Collected {
     fn had_any_hits(&self) -> bool {
         !self.all.is_empty() || self.retained.is_some_and(|r| r.skipped > 0)
+    }
+
+    /// What the scan went over without searching it, or without searching all of it.
+    fn unsearched_note(&self) -> String {
+        const NAMED: usize = 3;
+        let mut note = String::new();
+        if self.binary_skipped > 0 {
+            let _ = write!(note, "\n[{} binary file(s) skipped; text:true searches them]", self.binary_skipped);
+        }
+        if !self.not_utf8.is_empty() {
+            let (named, more) = self.not_utf8.split_at(self.not_utf8.len().min(NAMED));
+            let _ = write!(
+                note,
+                "\n[{} file(s) not valid UTF-8; non-ASCII text in another encoding was not searched there: {}",
+                self.not_utf8.len(),
+                named.join(", ")
+            );
+            if !more.is_empty() {
+                let _ = write!(note, " and {} more", more.len());
+            }
+            note.push(']');
+        }
+        note
     }
 }
 
@@ -1450,6 +1574,7 @@ mod count_rows {
             timed_out: false,
             scan_errors: 0,
             binary_skipped: 0,
+            not_utf8: Vec::new(),
             binary_matched: Vec::new(),
             errors: Vec::new(),
             single: false,
@@ -1496,25 +1621,36 @@ impl GrepTool {
 
     /// Notes the numbered rows `text`, the answer to a call of model response `response`, shows of each file.
     async fn note_rows(&self, ctx: &ToolContext, args: &JsonValue, text: &str, response: u64) {
+        use futures::stream::StreamExt;
+        const STAT_CONCURRENCY: usize = 12;
         let Some(views) = self.state.as_deref().map(super::super::read_state::ReadState::views).filter(|views| views.enabled()) else { return };
         let scopes = arg_strings(args, "path");
         let only = if let [one] = scopes.as_slice() { Some(one.as_str()) } else { None };
         // A listing row `path:line:text` whose text holds `:digits:` reads as a row of a longer path too: where a file
         // of that longer name exists, the row names no file for sure.
+        let candidates: Vec<&str> = text.split('\n').flat_map(longer_paths).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let mut others = std::collections::HashSet::new();
-        for (asked, longer) in text.split('\n').flat_map(longer_paths).collect::<std::collections::BTreeSet<_>>().into_iter().enumerate() {
-            let exists = match resolve_path(&ctx.cwd, longer) {
-                Ok(abs) if asked < LONGER_PATHS_ASKED => ctx.files.stat(ctx.io.interactive, abs).await.is_ok(),
-                Ok(_) => true,
-                Err(_) => false,
-            };
-            if exists {
-                others.insert(longer);
+        let mut to_stat = Vec::new();
+        for (asked, longer) in candidates.iter().copied().enumerate() {
+            match resolve_path(&ctx.cwd, longer) {
+                Ok(abs) if asked < LONGER_PATHS_ASKED => to_stat.push((asked, abs)),
+                Ok(_) => {
+                    others.insert(longer);
+                }
+                Err(_) => {}
             }
         }
-        for (label, rows) in shown_rows(text, only, &others) {
-            views.note_search_rows(ctx, &label, rows, response).await;
+        if !to_stat.is_empty() {
+            let mut checked = futures::stream::iter(to_stat)
+                .map(|(asked, abs)| async move { (asked, ctx.files.stat(ctx.io.interactive, abs).await.is_ok()) })
+                .buffered(STAT_CONCURRENCY);
+            while let Some((asked, exists)) = checked.next().await {
+                if exists {
+                    others.insert(candidates[asked]);
+                }
+            }
         }
+        views.note_search_rows_batch(ctx, shown_rows(text, only, &others), response).await;
     }
 }
 
@@ -1588,6 +1724,40 @@ fn shown_rows(text: &str, only: Option<&str>, others: &std::collections::HashSet
         }
     }
     out
+}
+
+#[cfg(test)]
+mod unicode_forms {
+    use unicode_normalization::UnicodeNormalization;
+
+    use super::either_form;
+
+    /// Literal text stands for both of its spellings, its last character alone where a quantifier follows; classes, escapes, group
+    /// names and patterns that may hold a comment stay as written.
+    #[test]
+    fn a_pattern_stands_for_both_spellings_of_its_literal_text() {
+        let both = |text: &str| format!("(?:{text}|{})", text.nfd().collect::<String>());
+        for (pattern, expected) in [
+            ("needle.*[a]?", "needle.*[a]?".to_owned()),
+            ("한글", both("한글")),
+            ("a 한|é+", format!("a {}|{}+", both("한"), both("é"))),
+            (r"\x41한\pL글a", format!(r"\x41{}\pL{}", both("한"), both("글a"))),
+            ("한글{2,}", format!("{}{}{{2,}}", both("한"), both("글"))),
+            ("[]한가-힣[^é]]글", format!("[]한가-힣[^é]]{}", both("글"))),
+            (r"\p{Hangul}(?P<이름>한)\[한", format!(r"\p{{Hangul}}(?P<이름>{})\[{}", both("한"), both("한"))),
+            (r"(?P<이름>한)(?P=이름)(?P>이름)글", format!(r"(?P<이름>{})(?P=이름)(?P>이름){}", both("한"), both("글"))),
+            // A brace that counts nothing is text.
+            (r#"{"이름": "값"}"#, format!(r#"{{"{}"#, both(r#"이름": "값"}"#))),
+            ("fn foo() { // 한글", format!("fn foo() {{ // {}", both("한글"))),
+            (r#"{"이름":"#, format!(r#"{{"{}"#, both(r#"이름":"#))),
+            ("한글{2}", format!("{}{}{{2}}", both("한"), both("글"))),
+            ("한글{,3}", format!("{}{}{{,3}}", both("한"), both("글"))),
+            ("(?x)한 # 글", "(?x)한 # 글".to_owned()),
+        ] {
+            assert_eq!(either_form(pattern), expected);
+            assert_eq!(either_form(&pattern.nfd().collect::<String>()), expected, "{pattern}, given as its parts");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1755,7 +1925,7 @@ fn scan_request(
     let deadlines = SearchDeadlines::within(ctx, budget_ms);
     let request = SearchRequest {
         root,
-        pattern: pattern.to_owned(),
+        pattern: either_form(pattern),
         regex: true,
         // `-i` (`caseInsensitive` of grep-request.mjs, ripgrep's `-i`).
         case_sensitive: args.get("-i") != Some(&JsonValue::Bool(true)),
@@ -1803,6 +1973,7 @@ impl GrepTool {
         let mut retainer = if mode == Mode::Content { bare_fit.map(BareRetainer::new) } else { None };
         let mut summaries = std::collections::HashMap::<AbsPath, u64>::new();
         let mut binary_skipped = std::collections::HashSet::<AbsPath>::new();
+        let mut not_utf8 = Vec::new();
         let mut errors = 0usize;
         let mut bad_pattern = None;
         let mut timed_out = false;
@@ -1831,6 +2002,7 @@ impl GrepTool {
                 Ok(SearchMatch { path, line: 0, column: 0, count: 0, .. }) => {
                     binary_skipped.insert(path);
                 }
+                Ok(SearchMatch { path, line: 0, column: 1, count: 0, .. }) => not_utf8.push(intern_file(path).1.as_str().to_owned()),
                 Ok(SearchMatch { path, line, text, count, .. }) => {
                     if mode == Mode::Content {
                         if let Some(retainer) = &mut retainer {
@@ -1963,6 +2135,7 @@ impl GrepTool {
             timed_out,
             scan_errors: errors,
             binary_skipped: binary_skipped.len(),
+            not_utf8,
             binary_matched: None,
             error: String::new(),
             single_file,
@@ -1985,7 +2158,10 @@ impl Tool for GrepTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let output = with_broad_times(self.respond(ctx, args.clone())).await?;
+        let mut output = with_broad_times(self.respond(ctx, args.clone())).await?;
+        if let Some(ToolPart::Text(text)) = output.parts.first_mut() {
+            self.tell_ignored(ctx, &args, text).await;
+        }
         // An answer past the inline limit reaches the model as a preview, which shows none of its rows for sure; a list
         // of files or of counts shows no row of any file. The limit is the conversation's pinned one (capped at the batch
         // message budget), and any answer offloaded later in the batch is withheld via `ResultReuse::results_cut`.
@@ -2013,6 +2189,27 @@ enum AnswerOutcome {
 }
 
 impl GrepTool {
+    /// Says in a miss that the ignored files were left out, unless every path is a file, which is searched whatever the ignore
+    /// rules say.
+    async fn tell_ignored(&self, ctx: &ToolContext, args: &JsonValue, text: &mut String) {
+        let first = text.lines().next().unwrap_or_default();
+        let at = first.len();
+        if arg_bool(args, "include_noise") || (first != no_matches(true) && first != no_matches(false)) {
+            return;
+        }
+        let mut args = promote_legacy_args(args.clone(), true);
+        if guard_scope_args(&mut args).is_err() {
+            return;
+        }
+        let paths = arg_strings(&args, "path");
+        let mut only_files = !paths.is_empty();
+        for raw in &paths {
+            only_files = only_files && self.names_a_file(ctx, raw).await;
+        }
+        if !only_files {
+            text.insert_str(at, &format!(" [{IGNORED_HINT}]"));
+        }
+    }
     /// The answer within Node's context budget (`GREP_OUTPUT_MAX_BYTES` characters), then capped as
     /// executeBuiltinTool caps it (builtin.mjs `_budgetBuiltinOutput`: `capLineOrientedToolOutput` at
     /// `GREP_OUTPUT_MAX_BYTES` bytes with `_grepBudgetFooter`).
@@ -2560,11 +2757,7 @@ impl GrepTool {
         let shape = Shape { mode, single: collected.single && !fanout, fanout, complete: collected.complete, totals };
         let streamed = window.stream_bound(mode).is_some();
         let partial = if collected.complete { String::new() } else { partial_warning(collected.timed_out, collected.scan_errors, streamed) };
-        let binary_note = if collected.binary_skipped > 0 {
-            format!("\n[{} binary file(s) skipped; text:true searches them]", collected.binary_skipped)
-        } else {
-            String::new()
-        };
+        let binary_note = collected.unsearched_note();
         let files = if mode == Mode::Files { Some(file_rows(ctx, &collected.all, &window, shape, Some(cap)).await?) } else { None };
         let counts = if mode == Mode::Count { Some(count_rows(&collected.all, &window, Some(cap))) } else { None };
         let (after_hits, has_more) = match collected.retained {
@@ -2628,11 +2821,7 @@ impl GrepTool {
         let shape = Shape { mode, single: collected.single && !fanout, fanout, complete: collected.complete, totals };
         let streamed = window.stream_bound(mode).is_some();
         let partial = if collected.complete { String::new() } else { partial_warning(collected.timed_out, collected.scan_errors, streamed) };
-        let binary_note = if collected.binary_skipped > 0 {
-            format!("\n[{} binary file(s) skipped; text:true searches them]", collected.binary_skipped)
-        } else {
-            String::new()
-        };
+        let binary_note = collected.unsearched_note();
         let files = if mode == Mode::Files { Some(file_rows(ctx, &collected.all, &window, shape, fit).await?) } else { None };
         let counts = if mode == Mode::Count { Some(count_rows(&collected.all, &window, fit)) } else { None };
         let (after_hits, has_more) = match collected.retained {
@@ -2791,6 +2980,7 @@ impl GrepTool {
                         timed_out: false,
                         scan_errors: 0,
                         binary_skipped: 0,
+                        not_utf8: Vec::new(),
                         binary_matched: Vec::new(),
                         errors: Vec::new(),
                         single: is_file,
@@ -2892,7 +3082,7 @@ impl GrepTool {
         }
         // `new RegExp(p, request.caseInsensitive ? 'i' : '')`, `caseInsensitive` being `args['-i'] === true`.
         let flags = if args.get("-i") == Some(&JsonValue::Bool(true)) { "i" } else { "" };
-        let Ok(regexes) = patterns.iter().map(|p| mixdog_js::JsRegex::new(p, flags)).collect::<Result<Vec<_>, _>>() else {
+        let Ok(regexes) = patterns.iter().map(|p| mixdog_js::JsRegex::new(&either_form(p), flags)).collect::<Result<Vec<_>, _>>() else {
             return Ok(CombinedPatterns::Declined { skip_prefilter: false });
         };
         let window = Window::of(args, Mode::Content);
@@ -2907,7 +3097,7 @@ impl GrepTool {
         else {
             return Ok(CombinedPatterns::Declined { skip_prefilter: false });
         };
-        if !found.errors.is_empty() || found.single || found.binary_skipped > 0 || !found.binary_matched.is_empty() {
+        if !found.errors.is_empty() || found.single || found.binary_skipped > 0 || !found.binary_matched.is_empty() || !found.not_utf8.is_empty() {
             return Ok(CombinedPatterns::Declined { skip_prefilter: true });
         }
         // `runCombinedFanout`: a partial scan (its deadline cut it, or a file could not be read) keeps the lines it found
@@ -2984,7 +3174,13 @@ impl GrepTool {
         else {
             return Ok(false);
         };
-        Ok(found.complete && found.errors.is_empty() && !found.single && found.all.is_empty() && found.binary_skipped == 0 && found.binary_matched.is_empty())
+        Ok(found.complete
+            && found.errors.is_empty()
+            && !found.single
+            && found.all.is_empty()
+            && found.binary_skipped == 0
+            && found.binary_matched.is_empty()
+            && found.not_utf8.is_empty())
     }
 
     /// Whether `raw` names an existing file (a missing path or a stat failure is left to the scan to answer).
@@ -3021,6 +3217,7 @@ impl GrepTool {
         let mut timed_out = false;
         let mut scan_errors = 0;
         let mut binary_skipped = 0usize;
+        let mut not_utf8 = Vec::new();
         let mut binary_matched = Vec::new();
         for raw in &roots {
             let left = bound.map(|n| n.saturating_sub(all.len()));
@@ -3043,6 +3240,7 @@ impl GrepTool {
             timed_out |= scanned.timed_out;
             scan_errors += scanned.scan_errors;
             binary_skipped += scanned.binary_skipped;
+            not_utf8.extend(scanned.not_utf8);
             if let Some(matched) = scanned.binary_matched {
                 binary_matched.push(matched);
             }
@@ -3063,7 +3261,7 @@ impl GrepTool {
         if retained.is_none() {
             sort_hits(&mut all, mode);
         }
-        Ok(Collected { all, retained, complete, timed_out, scan_errors, binary_skipped, binary_matched, errors, single, all_bad })
+        Ok(Collected { all, retained, complete, timed_out, scan_errors, binary_skipped, not_utf8, binary_matched, errors, single, all_bad })
     }
 
     /// grep-path-fanout.mjs `runCombinedPathFanout`: one scan over every path, attributed back to each path's section,
@@ -3229,6 +3427,7 @@ impl GrepTool {
                             && s.error.is_empty()
                             && s.hits.len() <= cap
                             && s.binary_skipped == 0
+                            && s.not_utf8.is_empty()
                             && s.binary_matched.is_none() =>
                     {
                         Ok(s)

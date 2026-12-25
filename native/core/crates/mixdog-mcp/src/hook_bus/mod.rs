@@ -387,9 +387,8 @@ impl HookBus {
             };
             let mut guard = InflightGuard { state: Arc::clone(&self.state), key: key.clone(), armed: true };
             let (data_dir, cwd_owned, env_owned) = (self.data_dir.clone(), key.cwd.clone(), key.env_file.clone());
-            let sources_for_fast = Arc::clone(&sources);
             let previous_for_fast = previous.clone();
-            let fast = hooks_io::run(move || config::load_config_fast(&sources_for_fast, &data_dir, &cwd_owned, env_owned.as_deref(), previous_for_fast)).await;
+            let fast = hooks_io::run(move || config::load_config_fast(&sources, &data_dir, &cwd_owned, env_owned.as_deref(), previous_for_fast)).await;
             let loaded = match fast {
                 Ok(FastLoad::Ready(loaded)) => Ok(loaded),
                 Ok(FastLoad::NeedsRecovery(_)) => {
@@ -398,14 +397,10 @@ impl HookBus {
                         .maintenance
                         .submit(&CancellationToken::new(), move |lane| config::load_config(lane, &data_dir, &cwd_rec, env_rec.as_deref(), previous))
                         .map_err(|_| "the hooks configuration could not be read: the maintenance lane is full".to_owned());
-                    let recovered = match job {
+                    match job {
                         Ok(job) => job.await.map_err(|e| format!("the hooks configuration could not be read: {e:?}")),
                         Err(error) => Err(error),
-                    };
-                    if recovered.is_ok() {
-                        sources.lock().unwrap_or_else(|e| e.into_inner()).clear_registry();
                     }
-                    recovered
                 }
                 Err(error) => Err(error),
             };
@@ -1082,6 +1077,240 @@ mod payload_tests {
         std::fs::write(&config_path, json!({"trustedProjects": [proj_b.to_string_lossy()]}).to_string()).unwrap();
         let revoked_load = bus.load(&proj_a).await.unwrap();
         assert!(revoked_load.config.events["PreToolUse"][0].handlers[0].untrusted);
+    }
+
+    /// A guard stays on while its file does not read, damaged or refused by the system, in the folder it was loaded for and in
+    /// one no call was made in before, and is announced as such. Removing the file, or fixing it, takes effect.
+    #[tokio::test]
+    async fn a_guard_stays_on_while_its_hooks_file_does_not_read() {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_path = dir.path().join("hooks.json");
+        let guard = |reason: &str| json!({"toolBefore": [{"tool": "shell", "action": "deny", "reason": reason}]}).to_string();
+        std::fs::write(&hooks_path, guard("v1")).unwrap();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let bus = HookBus::new(
+            dir.path().to_path_buf(),
+            tokens.maintenance_io,
+            Arc::new(NoProcesses),
+            None,
+            None,
+            Some(Arc::clone(&observer) as Arc<dyn HookObserver>),
+        );
+        let (common, args) = (HookCommon::default(), json!({"command": "echo hi"}));
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let denied = |cwd: PathBuf| {
+            let (bus, common, args) = (&bus, &common, &args);
+            async move {
+                let call = ToolCall { session_id: "s1", call_id: "c1", name: "shell", args, cwd: &cwd, common };
+                bus.before_tool(&call).await.and_then(|outcome| outcome.reason)
+            }
+        };
+        assert_eq!(denied(dir.path().to_path_buf()).await.as_deref(), Some("v1"));
+
+        // What it last held is newer than its backup.
+        std::fs::write(dir.path().join("hooks.json.bak"), guard("v0")).unwrap();
+        std::fs::write(&hooks_path, "{ half writ").unwrap();
+        assert_eq!(denied(dir.path().to_path_buf()).await.as_deref(), Some("v1"));
+        assert_eq!(denied(other.clone()).await.as_deref(), Some("v1"));
+        let told = |observer: &RecordingObserver| {
+            let events = observer.0.lock().unwrap();
+            events.iter().any(|(event, payload)| event == "hook:error" && payload["error"].as_str().is_some_and(|e| e.contains("stays in force")))
+        };
+        assert!(told(&observer));
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), "{ half writ", "neither set aside nor replaced");
+
+        // A folder in the file's place is refused by the system, as a locked file is.
+        std::fs::remove_file(&hooks_path).unwrap();
+        std::fs::create_dir(&hooks_path).unwrap();
+        assert_eq!(denied(dir.path().to_path_buf()).await.as_deref(), Some("v1"));
+        std::fs::remove_dir(&hooks_path).unwrap();
+        assert_eq!(denied(dir.path().to_path_buf()).await, None, "the user removed the file");
+
+        std::fs::write(&hooks_path, guard("v2")).unwrap();
+        assert_eq!(denied(dir.path().to_path_buf()).await.as_deref(), Some("v2"));
+    }
+
+    /// The bus of `data` with the texts of its `hook:error`s, and the reason it denies `shell` for.
+    struct Announced {
+        bus: Arc<HookBus>,
+        observer: Arc<RecordingObserver>,
+        data: PathBuf,
+    }
+
+    impl Announced {
+        fn new(data: &Path) -> Self {
+            let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+            let told = Some(Arc::clone(&observer) as Arc<dyn HookObserver>);
+            let bus = HookBus::new(data.to_path_buf(), mixdog_rt::testing::tokens().maintenance_io, Arc::new(NoProcesses), None, None, told);
+            Self { bus, observer, data: data.to_path_buf() }
+        }
+
+        async fn denied(&self) -> Option<String> {
+            let (common, args) = (HookCommon::default(), json!({"command": "echo hi"}));
+            let call = ToolCall { session_id: "s1", call_id: "c1", name: "shell", args: &args, cwd: &self.data, common: &common };
+            self.bus.before_tool(&call).await.and_then(|outcome| outcome.reason)
+        }
+
+        fn told(&self, text: &str) -> bool {
+            let events = self.observer.0.lock().unwrap();
+            events.iter().any(|(event, payload)| event == "hook:error" && payload["error"].as_str().is_some_and(|error| error.contains(text)))
+        }
+    }
+
+    /// A rules file found damaged before it was ever read is restored from its last good copy, which may lack what was changed
+    /// since: that is told.
+    #[tokio::test]
+    async fn a_damaged_hooks_file_restored_from_its_backup_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = json!({"toolBefore": [{"tool": "shell", "action": "deny", "reason": "saved"}]}).to_string();
+        std::fs::write(dir.path().join("hooks.json"), "{ half writ").unwrap();
+        std::fs::write(dir.path().join("hooks.json.bak"), &guard).unwrap();
+        let at = Announced::new(dir.path());
+        assert_eq!(at.denied().await.as_deref(), Some("saved"));
+        assert!(at.told("its backup is used"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("hooks.json")).unwrap(), guard);
+    }
+
+    /// Emptying the hooks file takes its rules out, whatever its backup holds. A file emptied a moment ago is what an editor
+    /// leaves before it writes: its rules stay until then.
+    #[tokio::test]
+    async fn an_emptied_hooks_file_has_no_rules_unless_it_is_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_path = dir.path().join("hooks.json");
+        let guard = json!({"toolBefore": [{"tool": "shell", "action": "deny", "reason": "on"}]}).to_string();
+        std::fs::write(&hooks_path, &guard).unwrap();
+        std::fs::write(dir.path().join("hooks.json.bak"), &guard).unwrap();
+        let at = Announced::new(dir.path());
+        assert_eq!(at.denied().await.as_deref(), Some("on"));
+
+        std::fs::write(&hooks_path, "").unwrap();
+        assert_eq!(at.denied().await.as_deref(), Some("on"));
+
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+        for emptied in ["", "\u{feff}\r\n"] {
+            std::fs::write(&hooks_path, emptied).unwrap();
+            std::fs::File::options().write(true).open(&hooks_path).unwrap().set_modified(earlier).unwrap();
+            assert_eq!(at.denied().await, None, "{emptied:?}");
+        }
+        assert!(at.told("the file is empty"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("hooks.json.bak")).unwrap(), guard);
+    }
+
+    /// A plugin and a project with a prompt hook each, the plugin registered and the project trusted.
+    struct Guarded {
+        dir: tempfile::TempDir,
+        registry: PathBuf,
+        trust: PathBuf,
+        project: PathBuf,
+        registered: String,
+        trusted: String,
+    }
+
+    /// Of each hook asked before a tool: whether it is the plugin's, and whether it is kept from running for want of trust.
+    type Guards = Vec<(bool, bool)>;
+
+    impl Guarded {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (data, plugin, project) = (dir.path().join("data"), dir.path().join("plug"), dir.path().join("project"));
+            for folder in [data.join("plugins"), plugin.join("hooks"), project.join(".mixdog")] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let guard = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "prompt", "prompt": "allow"}]}]}}).to_string();
+            std::fs::write(plugin.join("hooks").join("hooks.json"), &guard).unwrap();
+            std::fs::write(project.join(".mixdog").join("hooks.json"), &guard).unwrap();
+            let registered = json!({"plugins": [{"id": "p", "root": plugin.to_string_lossy()}]}).to_string();
+            let trusted = json!({"trustedProjects": [project.to_string_lossy()]}).to_string();
+            let (registry, trust) = (data.join("plugins").join("registry.json"), data.join("config.json"));
+            std::fs::write(&registry, &registered).unwrap();
+            std::fs::write(&trust, &trusted).unwrap();
+            Self { dir, registry, trust, project, registered, trusted }
+        }
+
+        fn data(&self) -> PathBuf {
+            self.dir.path().join("data")
+        }
+
+        fn bus(&self) -> Arc<HookBus> {
+            HookBus::new(self.data(), mixdog_rt::testing::tokens().maintenance_io, Arc::new(NoProcesses), None, None, None)
+        }
+
+        /// What `bus` runs in the project, and the files it told of.
+        async fn on(&self, bus: &HookBus) -> (Guards, Vec<(PathBuf, config::FileProblem)>) {
+            let config = bus.load(&self.project).await.unwrap().config;
+            let handlers = config.events.get("PreToolUse").into_iter().flatten().flat_map(|group| &group.handlers);
+            (handlers.map(|handler| (handler.plugin_root.is_some(), handler.untrusted)).collect(), config.problems.clone())
+        }
+    }
+
+    /// The guards of a plugin stay on while the registry that names it is locked or damaged, although its older backup does not
+    /// name it, which is told once; the registry is left to the plugin store. One damaged before it was ever read is read from its
+    /// backup, which is told too.
+    #[tokio::test]
+    async fn a_plugins_guard_stays_on_while_the_registry_does_not_read() {
+        use self::config::FileProblem;
+
+        let (project, both): (Guards, Guards) = (vec![(false, false)], vec![(false, false), (true, false)]);
+        let at = Guarded::new();
+        let backup = at.registry.with_extension("json.bak");
+        std::fs::write(&backup, json!({"plugins": []}).to_string()).unwrap();
+        let bus = at.bus();
+        assert_eq!(at.on(&bus).await, (both.clone(), Vec::new()));
+
+        let kept = |problems: &[(PathBuf, FileProblem)]| matches!(problems, [(path, FileProblem::Kept(_))] if *path == at.registry);
+        // A folder in the file's place is refused by the system, as a locked file is.
+        std::fs::remove_file(&at.registry).unwrap();
+        std::fs::create_dir(&at.registry).unwrap();
+        let (guards, problems) = at.on(&bus).await;
+        assert!(guards == both && kept(&problems), "{guards:?} {problems:?}");
+        let again = [bus.load(&at.project).await.unwrap().config, bus.load(&at.project).await.unwrap().config];
+        assert!(Arc::ptr_eq(&again[0], &again[1]), "loaded and told once, not at every call");
+
+        std::fs::remove_dir(&at.registry).unwrap();
+        std::fs::write(&at.registry, "{ half writ").unwrap();
+        let (guards, problems) = at.on(&bus).await;
+        assert!(guards == both && kept(&problems), "{guards:?} {problems:?}");
+        assert_eq!(std::fs::read_to_string(&at.registry).unwrap(), "{ half writ", "neither set aside nor replaced");
+
+        std::fs::remove_file(&at.registry).unwrap();
+        assert_eq!(at.on(&bus).await, (project.clone(), Vec::new()), "the registry was removed");
+
+        for (backup, expected) in [(true, &both), (false, &project)] {
+            let at = Guarded::new();
+            if backup {
+                std::fs::write(at.registry.with_extension("json.bak"), &at.registered).unwrap();
+            }
+            std::fs::write(&at.registry, "{ half writ").unwrap();
+            let (guards, problems) = at.on(&at.bus()).await;
+            assert!(guards == *expected && matches!(&problems[..], [(_, FileProblem::Partial(_))]), "{backup}: {guards:?} {problems:?}");
+        }
+    }
+
+    /// Trust lets a project's commands run: it counts only while the file that gives it reads, behind a byte order mark as well,
+    /// which Windows PowerShell writes. Before, trust taken back in such a file stayed.
+    #[tokio::test]
+    async fn a_project_is_trusted_only_by_a_file_that_reads() {
+        use self::config::FileProblem;
+
+        let (trusted, untrusted): (Guards, Guards) = (vec![(false, false), (true, false)], vec![(false, true), (true, false)]);
+        let at = Guarded::new();
+        let bus = at.bus();
+        assert_eq!(at.on(&bus).await, (trusted.clone(), Vec::new()));
+
+        std::fs::write(&at.trust, format!("\u{feff}{}", json!({"trustedProjects": []}))).unwrap();
+        assert_eq!(at.on(&bus).await, (untrusted.clone(), Vec::new()), "the trust was taken back");
+        std::fs::write(&at.trust, format!("\u{feff}{}", at.trusted)).unwrap();
+        assert_eq!(at.on(&bus).await, (trusted, Vec::new()));
+
+        std::fs::write(&at.trust, "{ half writ").unwrap();
+        let (guards, problems) = at.on(&bus).await;
+        assert_eq!(guards, untrusted);
+        assert!(matches!(&problems[..], [(path, FileProblem::Partial(shown))] if *path == at.trust && shown.contains("trusted")), "{problems:?}");
+        let status = config::inspect_config(&at.data(), &at.project, None, None).loaded.ok().unwrap().config;
+        assert_eq!(status.problems, problems, "the status says what the bus runs");
+        assert!(status.events["PreToolUse"][0].handlers[0].untrusted);
     }
 
     #[tokio::test]

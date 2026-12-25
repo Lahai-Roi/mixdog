@@ -110,6 +110,15 @@ export function recoverBrowserRef(
   return { reason: `${matches.length} exact semantic matches are ambiguous` };
 }
 
+const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'spinbutton', 'slider']);
+
+/** Whether a click may follow what a ref named onto a new element of the same name: a field is only entered by a click, and a link is
+ *  matched by where it leads as well. Any other control acts, and the one named the same now may be another item's. */
+export function clickMayFollow(entry: { role: string; href: string }): boolean {
+  if (entry.role === 'link') return Boolean(entry.href) && !/^javascript:|#$/i.test(entry.href);
+  return FIELD_ROLES.has(entry.role);
+}
+
 export function isBrowserStaleRefError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /\b(?:stale|detached)\b|no node with given id|could not find node|node[^\n]*not found|cannot find context with specified id/i.test(

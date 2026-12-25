@@ -16,7 +16,8 @@ use mixdog_acp::mcp_bridge::SUBCOMMAND;
 use mixdog_acp::mcp_bridge::TOKEN_ENV;
 
 /// A message written to the bridge's stdin reaches the session's listener as that session's own request (its path and
-/// its bearer token), and the listener's answer is the line the bridge writes back.
+/// its bearer token), and the listener's answer is the line the bridge writes back. The folder it was started in, the
+/// session's, can be removed while it runs.
 #[test]
 fn the_bridge_subcommand_passes_a_message_to_the_sessions_listener_and_writes_back_its_answer() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
@@ -46,8 +47,10 @@ fn the_bridge_subcommand_passes_a_message_to_the_sessions_listener_and_writes_ba
             .expect("the answer");
     });
 
+    let folder = tempfile::tempdir().expect("the session's folder");
     let mut bridge = Command::new(mixdog_testkit::bin_exe!("mixdogd"))
         .arg(SUBCOMMAND)
+        .current_dir(folder.path())
         .env(PORT_ENV, port.to_string())
         .env(TOKEN_ENV, "the-session-token")
         .stdin(Stdio::piped())
@@ -65,6 +68,7 @@ fn the_bridge_subcommand_passes_a_message_to_the_sessions_listener_and_writes_ba
     let mut answer = String::new();
     BufReader::new(bridge.stdout.take().expect("stdout")).read_line(&mut answer).expect("the answer's line");
     assert_eq!(answer.trim_end(), r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#);
+    std::fs::remove_dir(folder.path()).expect("the folder is free");
     // The agent closes the bridge's stdin when its session ends: the bridge ends with it.
     drop(stdin);
     assert!(bridge.wait().expect("the bridge's exit").success());

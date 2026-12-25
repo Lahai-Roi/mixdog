@@ -129,6 +129,7 @@ function ComposerHarness({
   expose({
     draft,
     draftRef,
+    setDraft,
     textarea,
     historyNavigation,
     transitioningRef,
@@ -1170,6 +1171,112 @@ test('remote browser image removed after Send while its original uploads is neit
     await setImmediate();
   });
   assert.equal(submitted.length, 1, 'removing the sole chip aborts the empty send');
+  assert.equal(harness.current.attachmentError, '');
+});
+
+test('a message edited while its original uploads is not sent, and its composer keeps it once', async (t) => {
+  const { stageGates, invokeCapability } = installPhoneBrowserImages(t);
+  const submitted = [];
+  const harness = await mountComposer(t, {
+    draft: 'look at this',
+    api: { invokeCapability },
+    submit: async (content) => {
+      submitted.push(content);
+      return true;
+    },
+  });
+  const sendWhileUploading = async (gate, change) => {
+    let sending;
+    await act(async () => {
+      sending = harness.current.send();
+      await setImmediate();
+    });
+    await act(async () => {
+      change();
+      await setImmediate();
+    });
+    await act(async () => {
+      gate.reject(new Error('relay refused the original'));
+      await sending;
+    });
+  };
+  const paste = { id: 40, name: 'notes.txt', kind: 'text', mimeType: 'text/plain', data: 'first', token: '[notes]' };
+
+  await harness.attach([new File(['original-1'], 'one.jpg', { type: 'image/jpeg' })]);
+  await sendWhileUploading(stageGates[0], () => harness.current.setDraft('look at this, and that'));
+  assert.deepEqual(submitted, [], 'the words typed on are no message yet');
+  assert.equal(harness.current.draft, 'look at this, and that');
+  assert.equal(harness.current.attachments.length, 1);
+
+  await act(async () => harness.current.clearAttachments());
+  await act(async () => {
+    harness.current.setDraft('see [notes]');
+    harness.current.replaceAttachments([paste]);
+  });
+  await harness.attach([new File(['original-2'], 'two.jpg', { type: 'image/jpeg' })]);
+  await sendWhileUploading(stageGates[1], () =>
+    harness.current.replaceAttachments(
+      harness.current.attachments.map((chip) => (chip.id === paste.id ? { ...chip, data: 'second' } : chip))
+    )
+  );
+  assert.deepEqual(submitted, [], 'a paste edited meanwhile is never left out of its message');
+  assert.equal(harness.current.draft, 'see [notes]');
+  assert.deepEqual(
+    harness.current.attachments.map(({ name }) => name),
+    ['notes.txt', 'two.jpg']
+  );
+
+  await act(async () => harness.current.send());
+  assert.equal(submitted.length, 1, 'the next press sends what the editor shows');
+  assert.equal(harness.current.draft, '');
+});
+
+test('a chip removed while its message works out its digests stays out of the message', async (t) => {
+  const submitted = [];
+  const harness = await mountComposer(t, {
+    draft: 'keep this text',
+    recoveryScope: 'digest-removal',
+    submit: async (content, options) => {
+      submitted.push({ content, options });
+      return true;
+    },
+  });
+  const chip = (id, name) => {
+    const digest = Promise.withResolvers();
+    const data = Buffer.from(name).toString('base64');
+    const contentDigest = { of: data, sha256: digest.promise };
+    return { digest, chip: { id, name, kind: 'image', mimeType: 'image/png', data, token: '', contentDigest } };
+  };
+  const sendThenRemove = async (chips, removed) => {
+    await act(async () => harness.current.replaceAttachments(chips.map((entry) => entry.chip)));
+    let sending;
+    await act(async () => {
+      sending = harness.current.send();
+      await setImmediate();
+    });
+    await act(async () => {
+      harness.current.removeAttachment(harness.current.attachments.find(({ id }) => id === removed));
+    });
+    await act(async () => {
+      for (const { digest, chip } of chips) digest.resolve(`digest of ${chip.name}`);
+      await sending;
+    });
+  };
+
+  await sendThenRemove([chip(1, 'kept.png'), chip(2, 'removed.png')], 2);
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(
+    Object.values(submitted[0].options.pastedImages).map(({ filename }) => filename),
+    ['kept.png']
+  );
+  assert.deepEqual(
+    submitted[0].content.map((part) => part.pasteId ?? part.text),
+    ['keep this text', 1],
+    'nor in the content'
+  );
+
+  await sendThenRemove([chip(3, 'only.png')], 3);
+  assert.equal(submitted.length, 1, 'its only content removed: nothing is sent');
   assert.equal(harness.current.attachmentError, '');
 });
 

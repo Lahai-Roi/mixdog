@@ -295,6 +295,39 @@ const PAGE = `
     if (step.startsWith('accounts-')) flushSync(() => tellBrowser({ sessionId: 'sess', id, opened: true, inView: true }));
     if (step === 'accounts-by-hand') flushSync(() => [...document.querySelectorAll('.approval-account input')].at(-1).click());
   };
+  // A tool or outbound card with a lasting allow: its reach and the narrower one are drawn over the buttons.
+  window.__renderLasting = async ({ approval, language }) => {
+    i18next.addResourceBundle('de', 'translation', german);
+    i18next.addResourceBundle('ko', 'translation', korean);
+    await i18next.changeLanguage(language);
+    flushSync(() => root.render(h('section', { className: 'conversation', style: { display: 'flex', flexDirection: 'column', width: '100%', height: '100vh', position: 'relative' } },
+      h('div', { className: 'transcript-shell', style: { flex: '1 1 0', minHeight: 0 } }),
+      h(ComposerDock, {
+        sessionId: 'sess', reviewSessionId: 'sess', goalSubmissionId: '', showProjectSelector: false,
+        reviewItems: [], reviewActive: true, reviewBusy: false, reviewCwd: '',
+        approval: h(ApprovalCard, { key: [approval.id, language].join(), approval, hostSessionId: 'sess', resolve: async () => true }),
+        children: h('form', { className: 'composer', style: { height: '96px' } }),
+      }))));
+  };
+  window.__lastingMeasure = () => {
+    const box = (node) => {
+      const { left, right, top, bottom, height } = node.getBoundingClientRect();
+      return { left, right, top, bottom, height };
+    };
+    const prompt = document.querySelector('.approval-prompt');
+    const reach = prompt.querySelector('.approval-reach');
+    const island = document.querySelector('.composer-island');
+    return {
+      card: box(prompt),
+      islandScrolls: island.scrollHeight > island.clientHeight + 1,
+      reach: box(reach),
+      clipped: [reach, ...reach.children].some((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== 'inline'),
+      text: reach.firstElementChild.textContent,
+      narrower: [...reach.querySelectorAll('button')].map(box),
+      actions: box(prompt.querySelector('.approval-actions')),
+      buttons: [...prompt.querySelectorAll('.approval-buttons > .approval-button')].map(box),
+    };
+  };
   window.__signInMeasure = () => {
     const box = (node) => {
       const { left, right, top, bottom, width, height } = node.getBoundingClientRect();
@@ -541,7 +574,7 @@ async function page(_t, { phone = false } = {}) {
 
 const near = (a, b) => Math.abs(a - b) <= 0.75;
 const idle = (tab) => tab.evaluate(() => window.__idle());
-// The card answers keys once its settle window (KEY_SETTLE_MS, approval-prompt.tsx) is over: a minute on the
+// The card answers keys and clicks once its settle window (SETTLE_MS, approval-prompt.tsx) is over: a minute on the
 // page's clock is past it, whatever its length.
 const keysOpen = (tab) => tab.evaluate(() => window.__advanceClock(60_000));
 
@@ -747,9 +780,12 @@ test('a click-only allow (payment, delete, unconfirmed receiver, outside file) i
         const r = node.getBoundingClientRect();
         return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
       }, label);
+      // The click before this one settles the card again.
+      await keysOpen(tab);
       await tab.mouse.click(box.x, box.y);
     }
     assert.deepEqual(await tab.evaluate(() => window.__pressed), allows, `${scenario}: a click allows`);
+    await keysOpen(tab);
     // An assistive-tech activation (a click with detail 0 and no key before it) allows.
     await tab.evaluate(() => {
       window.__pressed = [];
@@ -1046,6 +1082,92 @@ test('a card that docks while the user types takes none of their keys; it answer
     }),
     { shown: true, value: draft }
   );
+});
+
+const LASTING_CARDS = [
+  {
+    id: 'mail',
+    name: 'mcp__gmail__send_email',
+    kind: 'outbound',
+    agentId: 'secretary',
+    remember: ['once', 'session', 'agent'],
+    grantAction: 'email',
+    args: {
+      to: 'kim@example.com',
+      bcc: 'boss@example.com',
+      subject: 'Release',
+      body: 'Hello',
+      attachments: ['C:/plans/q3.pdf'],
+    },
+    outbound: {
+      category: 'email',
+      target: 'kim@example.com',
+      account: 'me@example.com',
+      payload: 'Hello',
+      editable: ['body', 'subject'],
+      details: { to: 'kim@example.com', bcc: 'boss@example.com', subject: 'Release' },
+    },
+  },
+  {
+    id: 'tool',
+    name: 'mcp__files__write_file',
+    kind: 'approval',
+    remember: ['once', 'session', 'always'],
+    args: {
+      path: 'C:/work/notes/2026/release-notes.md',
+      content: '# Release\n\n- one\n- two\n- three',
+      overwrite: true,
+    },
+    reason: 'Writes outside the project',
+  },
+];
+
+test('how far a lasting allow reaches and the narrower one stand whole between the plate and the buttons, a finger high on a phone', async (t) => {
+  for (const [phone, sizes] of [
+    [
+      false,
+      [
+        [1160, 740],
+        [320, 640],
+      ],
+    ],
+    [
+      true,
+      [
+        [390, 844],
+        [360, 640],
+        [360, 400],
+      ],
+    ],
+  ]) {
+    const tab = await page(t, { phone });
+    for (const [width, height] of sizes) {
+      await tab.setViewport({ width, height });
+      for (const language of ['en', 'de', 'ko']) {
+        for (const approval of LASTING_CARDS) {
+          await tab.evaluate((scene) => window.__renderLasting(scene), { approval, language });
+          await idle(tab);
+          const m = await tab.evaluate(() => window.__lastingMeasure());
+          if (process.env.APPROVAL_SHOTS)
+            await tab.screenshot({
+              path: `${process.env.APPROVAL_SHOTS}/lasting-${approval.id}-${width}x${height}-${language}.png`,
+            });
+          const at = `${approval.id} ${width}×${height} ${language} ${JSON.stringify(m)}`;
+          assert.ok(
+            m.reach.left >= m.card.left && m.reach.right <= m.card.right && !m.clipped,
+            `${at}: nothing is cut`
+          );
+          assert.equal(m.narrower.length, 1, at);
+          assert.ok(m.narrower[0].height >= (phone ? 40 : 24), `${at}: the narrower allow can be hit`);
+          assert.ok(m.islandScrolls || m.reach.bottom <= m.actions.top, `${at}: above the buttons`);
+          assert.ok(
+            m.buttons.every((button) => button.bottom <= height),
+            `${at}: the buttons stay in view`
+          );
+        }
+      }
+    }
+  }
 });
 
 const SITES = [

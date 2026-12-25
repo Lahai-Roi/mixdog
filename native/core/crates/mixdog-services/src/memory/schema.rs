@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS meta (
   key    TEXT PRIMARY KEY,
   value  JSONB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS forgotten_sessions (
+  session_id TEXT PRIMARY KEY
+);
 ";
 
 /// An active pool is keyed by (project, agent, element). Archived rows are

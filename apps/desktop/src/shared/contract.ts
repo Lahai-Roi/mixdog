@@ -250,6 +250,13 @@ export interface DesktopAgentMemoryEntry {
   summary: string;
 }
 
+export interface DesktopSessionDeleteOptions {
+  /** Delete only while the session is archived and nothing of it is at work: the core judges it and holds a restore off until the delete is done. */
+  ifArchived?: boolean;
+  /** Delete only while the session is the chat of a deleted bot; one whose bot was restored stays. */
+  ifRetired?: boolean;
+}
+
 /** A preview a paired device must download whole before it shows: its bytes as they arrive, and the user's stop. */
 export interface PreviewDownloadOptions {
   onProgress?(received: number, total: number): void;
@@ -471,7 +478,8 @@ export interface DesktopApi {
     expectedContent: string,
     accessToken?: string
   ): Promise<DesktopEditorBackup>;
-  deleteEditorBackup?(projectPath: string, relPath: string, accessToken?: string): Promise<void>;
+  /** Deletes this device's draft, or with `offeredAt` the one of another device that was offered (its `updatedAt`). */
+  deleteEditorBackup?(projectPath: string, relPath: string, accessToken?: string, offeredAt?: number): Promise<void>;
   statProjectFile?(
     projectPath: string,
     relPath: string,
@@ -613,7 +621,7 @@ export interface DesktopApi {
    *  workspace) by changing its working folder. Refused while its turn runs
    *  or while it works in a managed worktree. */
   setSessionProject?(sessionId: string, projectPath: string): Promise<void>;
-  deleteSession(sessionId: string): Promise<SessionSnapshot>;
+  deleteSession(sessionId: string, options?: DesktopSessionDeleteOptions): Promise<SessionSnapshot>;
   /** /inherit — copy this conversation into a NEW session id that runs on the
    *  supplied (currently selected) model. The source session is left as it is,
    *  so both transcripts continue from the same point. */
@@ -890,7 +898,7 @@ export interface DesktopApi {
     id: string | null,
     cwd?: string | null,
     shell?: string | null,
-    size?: { cols: number; rows: number } | null
+    size?: { cols?: number; rows?: number; opener?: string } | null
   ): Promise<{
     id: string;
     replay: string;

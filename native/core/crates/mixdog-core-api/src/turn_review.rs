@@ -246,6 +246,12 @@ pub struct UndoPreviewFile {
     /// preserving the current disk bytes for rollback and reapply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_restorable: bool,
+    /// Something other than the agent's file tools changed it (a command, another program or the user; the record cannot tell which).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_tools: bool,
+    /// The file tools changed it, and their record does not account for the whole change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_with_tool_edit: bool,
 }
 
 /// Read-only preview classification of one checkpoint.
@@ -565,7 +571,7 @@ pub enum RecoveryExcludedReason {
 impl RecoveryExcludedReason {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::OverSizeLimit => "exceeded 2 MiB raw file limit",
+            Self::OverSizeLimit => "exceeded 10 MiB raw file limit",
             Self::IgnoredRuleChanged => "ignore rule changed during turn",
             Self::Unreadable => "file was unreadable during capture",
             Self::ScanFailed => "snapshot scan failed",
@@ -617,7 +623,7 @@ impl NotCoveredScope {
     pub const fn description(self) -> &'static str {
         match self {
             Self::IgnoredFiles => "ignored files",
-            Self::UntrackedOverLimit => "untracked files over 2 MiB",
+            Self::UntrackedOverLimit => "untracked files over 10 MiB",
             Self::NonGitFolders => "folders that are not Git repositories",
             Self::NestedRepositoriesAndSubmodules => "contents of nested repositories and submodules",
             Self::SpecialFilesAndMetadataOnlyContents => "special files, hard-link topology, ACLs/alternate streams (contents only)",

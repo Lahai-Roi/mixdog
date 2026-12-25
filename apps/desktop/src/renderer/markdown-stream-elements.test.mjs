@@ -143,6 +143,27 @@ function difference(left, right, at = 'root') {
   return null;
 }
 
+test('a tight list that turns loose keeps the elements of its nested lists and code blocks', async (t) => {
+  const { root, document } = installTestDom(t, { rootId: 'root' });
+  const components = markdownComponents(NoCopy);
+  const held = new WeakMap();
+  const show = (text) =>
+    act(async () => root.render(markdownElements(parseMarkdownToHast(text), components, 'unit', held)));
+  const tight = '- a\n  - nested\n  1. counted\n  ```js\n  one();\n  ```\n  ```sh\n  two\n  ```\n- b';
+  await show(tight);
+  const parts = () => ['li ul', 'li ol', 'li pre'].flatMap((name) => [...document.querySelectorAll(name)]);
+  const before = parts();
+  assert.equal(before.length, 4, 'a nested list of each kind and two code blocks');
+  assert.equal(document.querySelectorAll('li > p').length, 0);
+  await show(`${tight}\n\n- c`);
+  assert.ok(document.querySelectorAll('li > p').length > 0, 'the list turned loose');
+  assert.deepEqual(
+    parts().map((element, at) => element === before[at]),
+    [true, true, true, true],
+    'none of them was mounted again'
+  );
+});
+
 test('a held element is told its key and its code block its place as if made now, whatever changes before it', () => {
   const components = markdownComponents(NoCopy);
   const item = (body) => parseMarkdownToHast(body).children[0].children.find((node) => node.type === 'element');

@@ -3,7 +3,8 @@
 //! The order is the contract. The trust gate runs before anything is read for editing; the working copy exists before anything is
 //! written; the journal says `applying` before the backend touches the document; the backup the batch falls back to is staged before
 //! the backend runs. A backend that fails, or a batch that changed nothing, puts the target back from the backup and the transaction
-//! back to `active`; the backup and the scratch folders are removed whatever happens.
+//! back to `active`; what another program saved there meanwhile stays. The scratch folders are removed whatever happens, the backup
+//! unless the target was not put back: the error names it then.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,8 +12,10 @@ use std::time::Duration;
 use mixdog_fsio::WriteProof;
 use mixdog_js::{js_to_lowercase, slice_utf16, to_number, utf16_len, value_to_string};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::{fingerprint, put_back, replace_file, with_sentence, written_during};
 use mixdog_office_design::templates::inspect::create_pptx_slide_selection;
 use mixdog_office_pdf::batch::apply_batch as apply_pdf_batch;
+use mixdog_office_pdf::edit_document::MadeFiles;
 use mixdog_office_quality::trust::assert_office_mutation_allowed;
 use mixdog_ooxml::opc::provenance_citation;
 use mixdog_ooxml::portable::apply_portable_ooxml_batch;
@@ -23,7 +26,7 @@ use super::prepare::{Prepared, prepare_batch_operations, with_shared_chart_defau
 use super::{BatchContext, BatchHost};
 use crate::inline_audit::inline_office_audit;
 use crate::session::registry::lock;
-use crate::session::working_copy::materialize_working_copy;
+use crate::session::working_copy::{holds_own_file, materialize_working_copy};
 use crate::session::{Backend, Mode, SessionHandle};
 use crate::snapshot::{ComHost, trust_for_mutation};
 use crate::tabular::{self, Format};
@@ -189,18 +192,46 @@ async fn stage_batch_backup<P: WriteProof, H: ComHost, B>(
     Ok(())
 }
 
-/// Puts the target back from the backup after a failed batch (a failure of the restore itself is left unsaid).
-async fn restore_batch_target<P: WriteProof, H: ComHost, B>(cx: &BatchContext<'_, P, H, B>, facts: &Facts, target: &str, plan: &SafetyPlan) {
+/// Puts the target back from the backup after a failed batch, or says why it could not. `written` is what the batch wrote there, for
+/// Microsoft Office what was on disk before it.
+async fn restore_batch_target<P: WriteProof, H: ComHost, B>(
+    cx: &BatchContext<'_, P, H, B>,
+    facts: &Facts,
+    target: &str,
+    plan: &SafetyPlan,
+    written: Option<&str>,
+) -> Result<(), String> {
     if plan.backup.is_empty() {
-        return;
+        return Ok(());
     }
     if plan.empty_deck_replacement {
         let request = vec![("action", json!("replace_presentation_from_source")), ("source", json!(plan.backup)), ("checkpoint", json!(plan.backup))];
-        let _ = microsoft_call(cx, facts, target, request, COPY_TIMEOUT).await;
-    } else {
-        remove_quietly(cx.lane(), target);
-        let _ = mixdog_fsio::rename(cx.lane(), &plan.backup, target);
+        let answer = microsoft_call(cx, facts, target, request, COPY_TIMEOUT).await;
+        return if answered(&answer) {
+            Ok(())
+        } else {
+            let reason = failure(&answer, "Microsoft Office did not answer");
+            Err(format!("The document could not be put back ({reason}): {target} may hold part of this batch, and {} holds it as it was before.", plan.backup))
+        };
     }
+    if facts.microsoft_office() {
+        // The Office host takes its own document back. Nothing is lost while Office still holds the file, or the file is what it was.
+        let lane = cx.lane();
+        let settled = fingerprint(lane, Path::new(target)).as_deref() == written || held_by_a_program(lane, target);
+        return if settled {
+            Ok(())
+        } else {
+            Err(format!("Microsoft Office no longer holds {target}, which has changed during this batch; {} holds it as it was before.", plan.backup))
+        };
+    }
+    put_back(cx.lane(), Path::new(&plan.backup), Path::new(target), written).map(drop)
+}
+
+/// Whether a program has the file open so that nobody else may write it, as Office has its document.
+fn held_by_a_program<P: WriteProof>(lane: &P, path: &str) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let opened = mixdog_fsio::File::options().write(true).open(lane, path);
+    opened.is_err_and(|error| cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 /// `microsoftBatch(session, args, target, operations)`: the batch on the Office host.
@@ -717,6 +748,31 @@ mod tests {
             batch_safety_plan(&facts(Backend::MicrosoftOfficeCom, "docx", Mode::Background, false, 0), "C:/w/a.docx", &[json!({ "op": "append_text" })]);
         assert!(office.backup.is_empty());
     }
+
+    #[test]
+    fn a_failed_batch_leaves_what_another_program_saved_after_its_write() {
+        use mixdog_fsio::Unlaned;
+        let dir = tempfile::tempdir().expect("dir");
+        let (target, backup) = (dir.path().join("a.csv"), dir.path().join("a.csv.backup"));
+        let save = |path: &Path, text: &str| mixdog_fsio::write(&Unlaned, path, text).expect("write");
+        let read = || mixdog_fsio::read_to_string(&Unlaned, &target).expect("read");
+        let operations = [json!({ "op": "set_cell", "cell": "A1", "value": "half a batch" })];
+        for users in [None, Some("saved by the user meanwhile")] {
+            save(&target, "before");
+            save(&backup, "before");
+            let (failed, written) = written_during(&target, || {
+                tabular::apply_batch(&Unlaned, &mixdog_office_base::write_note::NoWriteNote, &target, Format::Csv, &operations)?;
+                if let Some(users) = users {
+                    save(&target, users);
+                }
+                Err::<(), String>("the backend failed".to_owned())
+            });
+            assert_eq!(failed, Err("the backend failed".to_owned()));
+            assert_eq!(put_back(&Unlaned, &backup, &target, written.as_deref()).is_err(), users.is_some());
+            assert_eq!(read(), users.unwrap_or("before"));
+        }
+    }
+
     #[test]
     fn an_import_into_a_background_office_deck_is_checkpointed_by_a_saved_copy() {
         let imports = [json!({ "op": "import_slides", "path": "C:/t/t.pptx", "after": 0, "slides": [1, 2] })];
@@ -729,6 +785,7 @@ mod tests {
         let other_kind = [json!({ "op": "import_slides", "path": "C:/t/t.potx", "after": 0 })];
         assert!(!batch_safety_plan(&facts(Backend::MicrosoftOfficeCom, "pptx", Mode::Background, true, 0), "C:/w/d.pptx", &other_kind).empty_deck_replacement);
     }
+
     #[test]
     fn a_portable_new_deck_seeds_itself_from_the_template_it_imports() {
         let imports = [json!({ "op": "import_slides", "path": "C:/t/t.pptx" })];
@@ -770,7 +827,8 @@ fn batch_safety_plan(facts: &Facts, target: &str, operations: &[Value]) -> Safet
     SafetyPlan { empty_deck_replacement, portable_template_seed, needs_com_checkpoint, backup, replacement_source }
 }
 /// Runs the operations on the session's backend and returns the raw results with what the Office host reports about the save and its
-/// undo units.
+/// undo units. The files a PDF batch made beside the document go to `made`, the fingerprint of what the batch itself last wrote to the
+/// document to `written`, also when it fails.
 async fn run_batch_backend<P: WriteProof, H: ComHost, B: BatchHost>(
     cx: &BatchContext<'_, P, H, B>,
     facts: &Facts,
@@ -778,26 +836,42 @@ async fn run_batch_backend<P: WriteProof, H: ComHost, B: BatchHost>(
     target: &str,
     operations: &[Value],
     plan: &SafetyPlan,
+    made: &mut MadeFiles,
+    written: &mut Option<String>,
 ) -> Result<Outcome, String> {
     if facts.microsoft_office() {
         return run_microsoft_batch(cx, facts, args, target, operations, plan).await;
     }
-    let snapshot = &cx.inspect.snapshot;
-    let lane = cx.lane();
     let path = Path::new(target);
-    let results = if facts.format == "pdf" {
+    let (results, wrote) = written_during(path, || run_portable_backend(cx, facts, path, operations, plan, made));
+    *written = wrote;
+    Ok(Outcome { results: Value::Array(results?), saved: Some(json!(true)), undo_units: 0, background_isolation: facts.background_isolation.clone() })
+}
+/// The operations on a document no Office holds.
+fn run_portable_backend<P: WriteProof, H: ComHost, B: BatchHost>(
+    cx: &BatchContext<'_, P, H, B>,
+    facts: &Facts,
+    path: &Path,
+    operations: &[Value],
+    plan: &SafetyPlan,
+    made: &mut MadeFiles,
+) -> Result<Vec<Value>, String> {
+    let (lane, note) = (cx.lane(), cx.note);
+    if facts.format == "pdf" {
         let content = cx.host.pdf_operations(&facts.data_dir, facts.signal.clone());
-        apply_pdf_batch(lane, cx.note, path, operations, &content).map_err(|error| error.to_string())?
-    } else if let Some(delimited) = Format::from_name(&facts.format) {
-        tabular::apply_batch(lane, cx.note, path, delimited, operations)?
-    } else {
-        if !plan.portable_template_seed.is_empty() {
-            mixdog_fsio::copy(lane, &plan.portable_template_seed, target).map_err(|error| error.to_string())?;
-            clear_portable_presentation_slides(lane, cx.note, path)?;
-        }
-        apply_portable_ooxml_batch(lane, cx.note, snapshot.measurer, path, &facts.format, operations)?
-    };
-    Ok(Outcome { results: Value::Array(results), saved: Some(json!(true)), undo_units: 0, background_isolation: facts.background_isolation.clone() })
+        let (rows, files) = apply_pdf_batch(lane, note, path, operations, &content).map_err(|error| error.to_string())?;
+        *made = files;
+        return Ok(rows);
+    }
+    if let Some(delimited) = Format::from_name(&facts.format) {
+        return tabular::apply_batch(lane, note, path, delimited, operations);
+    }
+    if !plan.portable_template_seed.is_empty() {
+        note.note_write(path);
+        mixdog_fsio::read(lane, &plan.portable_template_seed).and_then(|seed| replace_file(lane, path, &seed)).map_err(|error| error.to_string())?;
+        clear_portable_presentation_slides(lane, note, path)?;
+    }
+    apply_portable_ooxml_batch(lane, note, cx.inspect.snapshot.measurer, path, &facts.format, operations)
 }
 /// `applyBatch(session, args)`: the batch of `args.operations` applied to the session's document, all together or not at all.
 pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
@@ -815,12 +889,19 @@ pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
     let target = facts.target.clone();
     let operations = prepared.operations.clone();
     let plan = batch_safety_plan(&facts, &target, &operations);
+    let own_file = holds_own_file(cx.lane(), handle);
+    let on_disk = if facts.microsoft_office() { fingerprint(cx.lane(), Path::new(&target)) } else { None };
     let staged = stage_batch_backup(cx, &facts, &target, &operations, &plan).await;
     if let Err(error) = staged {
         return Err(TransactionError::Failed(error));
     }
+    let mut made = MadeFiles::default();
+    let mut written = None;
     let attempt = async {
-        let outcome = run_batch_backend(cx, &facts, args, &target, &operations, &plan).await?;
+        let outcome = run_batch_backend(cx, &facts, args, &target, &operations, &plan, &mut made, &mut written).await?;
+        if facts.microsoft_office() && outcome.saved == Some(json!(true)) {
+            written = fingerprint(cx.lane(), Path::new(&target));
+        }
         commit_batch(
             cx,
             handle,
@@ -831,14 +912,32 @@ pub async fn apply_batch<P: WriteProof, H: ComHost, B: BatchHost>(
         .await
     }
     .await;
-    if attempt.is_err() {
-        restore_batch_target(cx, &facts, &target, &plan).await;
-        if has_transaction {
-            update_transaction(handle, |transaction| transaction.phase = crate::session::TransactionPhase::Active);
-            let _ = persist_office_transaction(&cx.transactions(), handle, None);
+    let mut backup_stays = false;
+    let attempt = match attempt {
+        Ok(result) => {
+            if own_file && written.is_some() {
+                lock(handle).written = written;
+            }
+            Ok(result)
         }
+        Err(error) => {
+            let error = format!("{error}{}", made.take_back(cx.lane()));
+            let before = if facts.microsoft_office() { on_disk.as_deref() } else { written.as_deref() };
+            let restored = restore_batch_target(cx, &facts, &target, &plan, before).await;
+            if has_transaction {
+                update_transaction(handle, |transaction| transaction.phase = crate::session::TransactionPhase::Active);
+                let _ = persist_office_transaction(&cx.transactions(), handle, None);
+            }
+            backup_stays = restored.is_err();
+            Err(match restored {
+                Ok(()) => error,
+                Err(told) => with_sentence(&error, &told),
+            })
+        }
+    };
+    if !backup_stays {
+        remove_quietly(cx.lane(), &plan.backup);
     }
-    remove_quietly(cx.lane(), &plan.backup);
     remove_quietly(cx.lane(), &plan.replacement_source);
     for directory in &prepared.scratch {
         let _ = mixdog_fsio::remove_dir_all(cx.lane(), directory);

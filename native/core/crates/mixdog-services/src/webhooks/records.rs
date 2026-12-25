@@ -13,6 +13,7 @@ use mixdog_store::state::{CoreState, StateTx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::deliveries::named_by_content_only;
 use super::handler::{Claim, Endpoint, WebhookStore};
 use crate::scheduler::{Clock, model::PAUSE_AFTER_FAILURES};
 
@@ -45,8 +46,17 @@ pub struct EndpointRecord {
     pub last_skipped_at: Option<Ts>,
     pub consecutive_failures: u32,
     pub result_delivery: Option<Value>,
+    pub waiting: Option<WaitingEvent>,
     pub created_at: Option<Ts>,
     pub updated_at: Option<Ts>,
+}
+
+/// The accepted delivery that runs after the endpoint's present run: its id, its label and its event `{body, headers}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaitingEvent {
+    pub id: String,
+    pub label: String,
+    pub event: Value,
 }
 
 impl Default for EndpointRecord {
@@ -70,6 +80,7 @@ impl Default for EndpointRecord {
             last_skipped_at: None,
             consecutive_failures: 0,
             result_delivery: None,
+            waiting: None,
             created_at: None,
             updated_at: None,
         }
@@ -121,6 +132,11 @@ pub trait EndpointRecords: WebhookStore {
     /// the endpoint off (the receiver refuses a disabled endpoint).
     async fn mark_run(&self, name: &str, outcome: RunStamp, at: Ts) -> Result<(), String>;
     async fn record_delivery(&self, name: &str, run_id: &str, entry: Option<Value>) -> Result<(), String>;
+    /// Keeps `event` to run after the endpoint's present run, over a restart too. Only the last one waits: the id of the
+    /// delivery it takes the place of.
+    async fn set_waiting(&self, name: &str, waiting: WaitingEvent) -> Result<Option<String>, String>;
+    /// Ends the wait of delivery `id` and answers the event stored for it; None when another one took its place.
+    async fn take_waiting(&self, name: &str, id: &str) -> Result<Option<WaitingEvent>, String>;
     /// Drops the endpoint and its delivery log together.
     async fn delete(&self, name: &str) -> Result<bool, String>;
 }
@@ -141,6 +157,9 @@ struct DeliveryRow {
     payload_preview: String,
     created_at: Ts,
     updated_at: Ts,
+    /// The core that handles or last settled the delivery ([`StateWebhookStore::core`]).
+    #[serde(default)]
+    core: Option<String>,
 }
 
 pub(crate) fn endpoint_key(name: &str) -> String {
@@ -205,6 +224,7 @@ pub(crate) fn legacy_delivery(text: &str) -> Result<LegacyDelivery, String> {
         payload_preview: columns.get("payload_preview").and_then(Value::as_str).unwrap_or_default().to_owned(),
         created_at: stamp("created_at")?,
         updated_at: stamp("updated_at")?,
+        core: None,
     };
     Ok(LegacyDelivery { endpoint: endpoint.to_owned(), key: delivery_key(endpoint, id), row })
 }
@@ -227,11 +247,13 @@ pub(crate) fn write_delivery_if_absent(tx: &StateTx<'_>, delivery: &LegacyDelive
 pub struct StateWebhookStore {
     state: CoreState,
     clock: Arc<dyn Clock>,
+    /// This opening of the store: a delivery of another one was handled by a core that is gone.
+    core: String,
 }
 
 impl StateWebhookStore {
     pub fn new(state: CoreState, clock: Arc<dyn Clock>) -> Self {
-        Self { state, clock }
+        Self { state, clock, core: uuid::Uuid::new_v4().to_string() }
     }
 
     /// The reserved file and whether its publication has been acknowledged.
@@ -341,6 +363,7 @@ impl WebhookStore for StateWebhookStore {
 
     async fn claim_delivery(&self, endpoint: &str, delivery_id: &str, claim: Claim<'_>) -> Result<bool, String> {
         let key = delivery_key(endpoint, delivery_id);
+        let repeatable = named_by_content_only(delivery_id);
         let mut row = DeliveryRow {
             status: claim.status.to_string(),
             retryable: false,
@@ -352,17 +375,22 @@ impl WebhookStore for StateWebhookStore {
             payload_preview: claim.payload_preview,
             created_at: self.clock.now(),
             updated_at: self.clock.now(),
+            core: Some(self.core.clone()),
         };
         self.state
             .write(move |tx| {
                 if let Some(text) = tx.meta(&key)? {
                     let earlier: DeliveryRow = parse("webhook delivery", &text)?;
-                    if !earlier.retryable {
-                        return Ok(false);
+                    if earlier.retryable {
+                        row.rule_handoff = earlier.rule_handoff;
+                        row.retryable = earlier.rule_handoff;
+                        row.queue_file = earlier.queue_file;
+                    } else {
+                        let handled = matches!(earlier.status.as_str(), "done" | "skipped" | "failed" | "self-comment-skip") || earlier.core != row.core;
+                        if !(repeatable && handled) {
+                            return Ok(false);
+                        }
                     }
-                    row.rule_handoff = earlier.rule_handoff;
-                    row.retryable = earlier.rule_handoff;
-                    row.queue_file = earlier.queue_file;
                 }
                 tx.put_meta(&key, &encode(&row)?)?;
                 Ok(true)
@@ -396,7 +424,7 @@ impl WebhookStore for StateWebhookStore {
 
     async fn update_delivery_status(&self, endpoint: &str, delivery_id: &str, status: &str, error: Option<&str>) -> Result<(), String> {
         let key = delivery_key(endpoint, delivery_id);
-        let (status, error, now) = (status.to_string(), error.map(str::to_string), self.clock.now());
+        let (status, error, now, core) = (status.to_string(), error.map(str::to_string), self.clock.now(), self.core.clone());
         self.state
             .write(move |tx| {
                 let Some(text) = tx.meta(&key)? else { return Ok(()) };
@@ -410,6 +438,7 @@ impl WebhookStore for StateWebhookStore {
                 }
                 row.error = error.or(row.error);
                 row.updated_at = now;
+                row.core = Some(core);
                 tx.put_meta(&key, &encode(&row)?)
             })
             .await
@@ -453,6 +482,7 @@ impl EndpointRecords for StateWebhookStore {
                     last_failed_at: kept.last_failed_at,
                     last_skipped_at: kept.last_skipped_at,
                     result_delivery: kept.result_delivery,
+                    waiting: kept.waiting,
                     created_at: existing.and_then(|e| e.created_at).or(Some(now)),
                     updated_at: Some(now),
                     ..def
@@ -530,6 +560,17 @@ impl EndpointRecords for StateWebhookStore {
         .map(drop)
     }
 
+    async fn set_waiting(&self, name: &str, waiting: WaitingEvent) -> Result<Option<String>, String> {
+        let id = waiting.id.clone();
+        let replaced = self.edit(name, move |e| e.waiting.replace(waiting)).await?.flatten();
+        Ok(replaced.map(|earlier| earlier.id).filter(|earlier| *earlier != id))
+    }
+
+    async fn take_waiting(&self, name: &str, id: &str) -> Result<Option<WaitingEvent>, String> {
+        let id = id.to_owned();
+        Ok(self.edit(name, move |e| e.waiting.take_if(|waiting| waiting.id == id)).await?.flatten())
+    }
+
     async fn delete(&self, name: &str) -> Result<bool, String> {
         let name = name.to_owned();
         self.state
@@ -551,8 +592,12 @@ mod tests {
     use crate::scheduler::SystemClock;
 
     async fn open(dir: &std::path::Path) -> StateWebhookStore {
+        open_at(dir, Arc::new(SystemClock))
+    }
+
+    fn open_at(dir: &std::path::Path, clock: Arc<dyn Clock>) -> StateWebhookStore {
         let (state, _) = CoreState::open(tokens().sqlite_writer_thread, tokens().interactive_io, &dir.join("core.sqlite")).unwrap();
-        StateWebhookStore::new(state, Arc::new(SystemClock))
+        StateWebhookStore::new(state, clock)
     }
 
     fn def(name: &str) -> EndpointRecord {
@@ -628,6 +673,74 @@ mod tests {
         assert!(store.claim_delivery("gh", "d1", claim(None)).await.unwrap(), "a failed handoff can retry");
         assert_eq!(store.delivery_row("gh", "d1").await, Some(("received".to_string(), None)));
         assert!(!store.claim_delivery("gh", "d1", claim(None)).await.unwrap(), "and is then a duplicate itself");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_without_a_senders_id_is_a_duplicate_only_while_its_delivery_is_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.upsert(&def("ci")).await.unwrap();
+        let id = super::super::deliveries::content_delivery_id(b"{\"event\":\"deploy\"}");
+        assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap());
+        for status in ["received", "pending", "processing"] {
+            store.update_delivery_status("ci", &id, status, None).await.unwrap();
+            assert!(!store.claim_delivery("ci", &id, claim(None)).await.unwrap(), "{status}: the sender's retry");
+        }
+        for status in ["done", "skipped", "failed"] {
+            store.update_delivery_status("ci", &id, status, None).await.unwrap();
+            assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap(), "{status}: a new event with the same body");
+        }
+        // A rule's queued event is not handed the earlier one's queue file.
+        store.reserve_rule_file("ci", &id, "f.json").await.unwrap();
+        store.record_queued_rule("ci", &id, "f.json").await.unwrap();
+        assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap());
+        assert_eq!(store.rule_file("ci", &id).await.unwrap(), None);
+        assert!(!store.claim_delivery("ci", &id, claim(None)).await.unwrap());
+        drop(store);
+        let store = open(dir.path()).await;
+        assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap(), "the core that handled it is gone");
+    }
+
+    /// Whether a delivery is still being handled does not depend on the wall clock, which may have been set back since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clock_set_back_neither_repeats_a_handled_body_nor_keeps_one_of_a_core_that_is_gone() {
+        struct SetClock(std::sync::Mutex<Ts>);
+        impl Clock for SetClock {
+            fn now(&self) -> Ts {
+                *self.0.lock().unwrap()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(SetClock(std::sync::Mutex::new("2025-01-01T12:00:00Z".parse().unwrap())));
+        let back = |hours| *clock.0.lock().unwrap() -= chrono::Duration::hours(hours);
+        let id = super::super::deliveries::content_delivery_id(b"{}");
+
+        let store = open_at(dir.path(), clock.clone());
+        store.upsert(&def("ci")).await.unwrap();
+        back(1);
+        assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap());
+        assert!(!store.claim_delivery("ci", &id, claim(None)).await.unwrap(), "this core still handles it");
+        drop(store);
+        back(1);
+        let store = open_at(dir.path(), clock.clone());
+        assert!(store.claim_delivery("ci", &id, claim(None)).await.unwrap(), "the core that handled it is gone");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_last_waiting_delivery_is_kept_and_it_survives_a_restart_and_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.upsert(&def("gh")).await.unwrap();
+        let waiting = |id: &str| WaitingEvent { id: id.into(), label: "push".into(), event: json!({"body": {"n": id}, "headers": {}}) };
+        assert_eq!(store.set_waiting("gh", waiting("d1")).await.unwrap(), None);
+        assert_eq!(store.set_waiting("gh", waiting("d2")).await.unwrap().as_deref(), Some("d1"));
+        assert_eq!(store.set_waiting("gh", waiting("d2")).await.unwrap(), None);
+        assert_eq!(store.take_waiting("gh", "d1").await.unwrap(), None);
+        drop(store);
+        let store = open(dir.path()).await;
+        assert_eq!(store.upsert(&def("gh")).await.unwrap().waiting, Some(waiting("d2")));
+        assert_eq!(store.take_waiting("gh", "d2").await.unwrap(), Some(waiting("d2")));
+        assert_eq!(store.take_waiting("gh", "d2").await.unwrap(), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

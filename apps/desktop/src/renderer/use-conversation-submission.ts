@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { nextComposerSubmissionId, sendingPromptsFor } from './composer-draft';
+import {
+  nextComposerSubmissionId,
+  sendingPromptsFor,
+  subscribeComposerSettled,
+  unsentPromptsFor,
+} from './composer-draft';
 import { useConversationPaneComposerActions } from './conversation-pane-composer-actions';
 import type { ConversationProps } from './conversation-pane-props';
 import { promptWaitsBehindActiveTurn, type PendingPromptItem } from './conversation-prompt-items';
@@ -112,6 +117,14 @@ function useHeldSlashCommands(busy: boolean, transcriptSessionKey: string) {
     ]);
   }, []);
   return { heldCommands, holdSlashCommand };
+}
+
+/** `current` with the "Not sent" messages kept for the session, and none that was sent or taken back since. */
+function withUnsentPrompts(current: PendingPromptItem[], unsent: PendingPromptItem[]): PendingPromptItem[] {
+  const kept = new Set(unsent.map((prompt) => String(prompt.id)));
+  const shown = current.filter((item) => item.steer !== 'failed' || kept.has(String(item.id)));
+  const missing = unsent.filter((prompt) => !shown.some((item) => String(item.id) === String(prompt.id)));
+  return missing.length || shown.length !== current.length ? [...shown, ...missing] : current;
 }
 
 /** The composer's pane-local actions and the optimistic prompts they submit. */
@@ -227,6 +240,13 @@ export function useConversationSubmission(
     return () => {
       watching = false;
     };
+  }, [shownSessionId]);
+  useEffect(() => {
+    if (!shownSessionId) return;
+    const showUnsent = () =>
+      setOptimisticPrompts((current) => withUnsentPrompts(current, unsentPromptsFor(shownSessionId)));
+    showUnsent();
+    return subscribeComposerSettled(showUnsent);
   }, [shownSessionId]);
   const actions = useConversationComposerActions({
     acceptSnapshotContextRef,

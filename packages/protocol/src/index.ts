@@ -1679,7 +1679,7 @@ export type DocumentPreviewParams = { root: string, rel: string, options?: JsonV
  * Shared by core-api and the wire. The error's text is never here: it is the error's own
  * `message`, as Node's `error.message`.
  */
-export type DomainErrorDetail = { "type": "worktreeBusyJobs", reason: string, outcome?: string, admission?: string, sessions?: Array<string>, entryId?: string, kept?: string, workers?: number, jobs?: number, shellJobs?: number, starting?: number, sessionId?: string, } | { "type": "worktreeDirty", reason?: string, operation?: string, count?: number, files?: DirtyFiles, paths?: Array<string>, maxFiles?: number, maxBytes?: number, head?: string, baseCommit?: string, recoveryRef?: string, restored?: boolean, cause?: string, restoreError?: string, entryId?: string, ignored?: Array<string>, } | { "type": "worktreeDirtyChoice", count: number, paths: Array<string>, } | { "type": "worktreeTargetMismatch", target?: string, current?: string, expected?: string, actual?: string, } | { "type": "worktreeUnmerged", commit?: string, entryId?: string, branch?: string, mergeTarget?: string, commits?: number, } | { "type": "worktreeProjectUnknown", projectPath?: string, reason?: string, } | { "type": "worktreeUnsupportedRepo", projectPath?: string, file?: string, line?: number, rel?: string, baseBranch?: string, branch?: string, } | { "type": "worktreePathUnsafe", entryId: string, path: string, reason?: string, links?: Array<string>, count?: number, } | { "type": "worktreeRevisionConflict", entryId?: string, remaining?: Array<RemovalRemnant>, branch?: string, txId?: string, expectedRevision?: number, revision?: number, } | { "type": "worktreeBranchOccupied", branch: string, path?: string,
+export type DomainErrorDetail = { "type": "worktreeBusyJobs", reason: string, outcome?: string, admission?: string, sessions?: Array<string>, entryId?: string, kept?: string, workers?: number, jobs?: number, shellJobs?: number, starting?: number, sessionId?: string, } | { "type": "worktreeDirty", reason?: string, operation?: string, count?: number, files?: DirtyFiles, paths?: Array<string>, maxFiles?: number, maxBytes?: number, head?: string, baseCommit?: string, recoveryRef?: string, restored?: boolean, cause?: string, restoreError?: string, entryId?: string, ignored?: Array<string>, ignoredCount?: number, submodules?: Array<string>, unreadable?: Array<string>, found?: string, } | { "type": "worktreeDirtyChoice", count: number, paths: Array<string>, } | { "type": "worktreeTargetMismatch", target?: string, current?: string, expected?: string, actual?: string, } | { "type": "worktreeUnmerged", commit?: string, entryId?: string, branch?: string, mergeTarget?: string, commits?: number, found?: string, } | { "type": "worktreeProjectUnknown", projectPath?: string, reason?: string, } | { "type": "worktreeUnsupportedRepo", projectPath?: string, file?: string, line?: number, rel?: string, baseBranch?: string, branch?: string, } | { "type": "worktreePathUnsafe", entryId: string, path: string, reason?: string, links?: Array<string>, count?: number, } | { "type": "worktreeRevisionConflict", entryId?: string, remaining?: Array<RemovalRemnant>, branch?: string, txId?: string, expectedRevision?: number, revision?: number, } | { "type": "worktreeBranchOccupied", branch: string, path?: string,
 /**
  * `session` or `external` (today's `kind`).
  */
@@ -1688,12 +1688,16 @@ kind?: string, sessionId?: string, } | { "type": "worktreeMissing", entryId?: st
 /**
  * One tracked download (`browser/downloads.ts` `TrackedBrowserDownload`).
  */
-export type DownloadItem = { id: string, file: string, path: string, url: string, mimeType: string, state: string, received: number, total: number, startedAt: number, completedAt?: number, };
+export type DownloadItem = { id: string, file: string, path: string, url: string, mimeType: string, state: string, received: number, total: number, startedAt: number, completedAt?: number,
+/**
+ * The agent's last action started it, in the page it acted in.
+ */
+fromLastAction?: boolean, };
 
 /**
  * What a paired phone asks to download (`transfer/authorizeRead`).
  */
-export type DownloadSource = { "kind": "file", rel: string, } | { "kind": "sessionFile", path: string, } | { "kind": "mediaAsset", assetId: string, } | { "kind": "link", itemId: string, href: string, } | { "kind": "attachment", attachmentId: string, } | { "kind": "folder", path: string, } | { "kind": "export", input: JsonValue, };
+export type DownloadSource = { "kind": "file", root?: string, rel: string, } | { "kind": "sessionFile", path: string, } | { "kind": "mediaAsset", assetId: string, } | { "kind": "link", itemId: string, href: string, } | { "kind": "attachment", attachmentId: string, } | { "kind": "folder", path: string, } | { "kind": "export", input: JsonValue, };
 
 /**
  * Why the core is winding down (LR §5, SPEC R22). Shared by core-api and the wire.
@@ -4904,7 +4908,11 @@ export type ProjectEnsureDirectoryParams = { opId: OpId, path: string, };
 /**
  * Params of `projectFs/backup/delete`.
  */
-export type ProjectFsBackupDeleteParams = { opId: OpId, sourcePath: string, };
+export type ProjectFsBackupDeleteParams = { opId: OpId, sourcePath: string,
+/**
+ * Another device's draft the read offered, by its `updatedAt`: that one is deleted, not the caller's.
+ */
+updatedAt?: number, };
 
 /**
  * Params of `projectFs/backup/read`.
@@ -5325,7 +5333,11 @@ export type ProxyCacheTier = "tier3" | "env";
  * What the remote runtime asks of the PC's providers (`ModelProxyProvider`,
  * `quota-reading.mjs:93`, `loadModelProxyProviderConfig`).
  */
-export type ProxyCall = { "method": "send", provider: string, request: ProxyRequest, } | { "method": "sessionSend", provider: string, request: ProxyRequest, } | { "method": "listModels", provider: string, refresh: boolean, } | { "method": "quotaUsable", provider: string, model: string, } | { "method": "resolveWireRoute", provider: string, model: string, context: ProxyRouteContext, } | { "method": "providerConfig" };
+export type ProxyCall = { "method": "send", provider: string, request: ProxyRequest, } | { "method": "sessionSend", provider: string, request: ProxyRequest, } | { "method": "listModels", provider: string, refresh: boolean, } | { "method": "quotaUsable", provider: string, model: string,
+/**
+ * The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.
+ */
+account?: string | null, } | { "method": "resolveWireRoute", provider: string, model: string, context: ProxyRouteContext, } | { "method": "providerConfig" };
 
 /**
  * Why a session's transcript cannot be reused on the route asked (`cache_tail::Cold`).
@@ -7060,7 +7072,15 @@ export type ThreadDeleteParams = { threadId: ThreadId, opId: OpId,
 /**
  * Today's `deleteSessionIfIdle` expectation (e.g. `{lastUsedAt}`); not idle → the reply `{deleted: false, reason}`, never an error.
  */
-ifIdle?: JsonValue, };
+ifIdle?: JsonValue,
+/**
+ * Delete only while the thread is archived and nothing of it is at work; otherwise it stays and the reply is `{deleted: false, reason}`.
+ */
+ifArchived?: boolean,
+/**
+ * Delete only while the thread is the chat of a deleted bot; one whose bot was restored stays and the call fails with `SESSION_BOT_RESTORED`.
+ */
+ifRetired?: boolean, };
 
 export type ThreadFinalAnswerReadParams = { threadId: ThreadId, startedAt: number, };
 
@@ -8494,7 +8514,15 @@ export type UndoStoppedWork = { runningTurn?: UndoStoppedWorkItem, agentTasks: A
 
 export type UndoStoppedWorkItem = { id: string, label: string, };
 
-export type UndoTurnFile = { path: string, oldPath?: string, state: UndoFileState, reason?: UndoFileReason, forceRestorable?: boolean, };
+export type UndoTurnFile = { path: string, oldPath?: string, state: UndoFileState, reason?: UndoFileReason, forceRestorable?: boolean,
+/**
+ * Something other than the agent's file tools changed it (a command, another program or the user; the record cannot tell which).
+ */
+outsideTools?: boolean,
+/**
+ * The file tools changed it, and their record does not account for the whole change.
+ */
+mixedWithToolEdit?: boolean, };
 
 export type UndoTurnFiles = { turnId: TurnId,
 /**

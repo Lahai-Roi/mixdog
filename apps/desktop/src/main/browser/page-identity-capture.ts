@@ -10,10 +10,12 @@ import {
   probeImageSizeOffThread,
 } from '../capture-image-worker';
 import type { DesktopBrowserPageIdentity } from '../../shared/contract';
+import { APPROVAL_RULES } from './approval-inspect';
 import { fetchDeclaredFavicon, looksLikeSvg, siteIconOfIco } from './favicon-fetch';
 import { guestTearingDown } from './guest-teardown';
 import type { BrowserPageIdentityPatch } from './page-identity';
 import { fetchPagePreviewMarkup, PREVIEW_IMAGE_MAX_BYTES } from './page-preview';
+import { CARD_FIELD, FIELD_WORDS } from './remote-field';
 
 /** 2x of the 104×66 card thumbnail. */
 const PAGE_THUMBNAIL_SIZE = { width: 208, height: 132 } as const;
@@ -26,19 +28,47 @@ const CAPTURE_TIMEOUT_MS = 4000;
 const FIELDS_TIMEOUT_MS = 1000;
 
 /** What a document's fields hold: 2 a password, 1 other typed text, 0 neither. */
-const TYPED_FIELDS = `(() => {
+export const TYPED_FIELDS = `(() => {
   const untyped = new Set(['hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file', 'range', 'color']);
   const roots = [document];
   let typed = 0;
   for (const root of roots) {
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-      if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) continue;
-      if (element.type === 'password' && element.value) return 2;
-      if (!untyped.has(element.type) && element.value !== element.defaultValue) typed = 1;
+    for (const field of root.querySelectorAll('input, textarea')) {
+      if (field instanceof HTMLInputElement && field.type === 'password' && field.value) return 2;
+      if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && !untyped.has(field.type) && field.value !== field.defaultValue) typed = 1;
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.shadowRoot) roots.push(node.shadowRoot);
     }
   }
   return typed;
+})()`;
+
+/** Whether any input in the document (or an open shadow root) holds a password, a code or a card's number: 2 yes, 0 no.
+ *  One that shows it is told by its `autocomplete`, or by a name the approval card masks. */
+export const PASSWORD_FIELDS = `(() => {
+  const named = new RegExp(${JSON.stringify(APPROVAL_RULES.sensitiveFieldName)}, 'i');
+  const shown = new Set(['text', 'tel', 'number', 'search', 'month', 'select-one']);
+  const secret = (field) => {
+    if (field.type === 'password') return true;
+    if (!shown.has(field.type)) return false;
+    const kinds = (field.getAttribute('autocomplete') ?? '').toLowerCase().split(/\\s+/);
+    if (kinds.some((kind) => /^(?:(?:current|new)-password|one-time-code)$/.test(kind) || ${CARD_FIELD}.test(kind))) return true;
+    return field.type !== 'select-one' && named.test((${FIELD_WORDS})(field));
+  };
+  const roots = [document];
+  for (const root of roots) {
+    for (const field of root.querySelectorAll('input, select')) {
+      const filled = field instanceof HTMLSelectElement ? field.selectedIndex > 0 : field instanceof HTMLInputElement && field.value;
+      if (filled && secret(field)) return 2;
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.shadowRoot) roots.push(node.shadowRoot);
+    }
+  }
+  return 0;
 })()`;
 
 /** An icon as it is stored, by what its bytes are, whatever they were served
@@ -98,7 +128,7 @@ export async function readBrowserFavicon(
 /** `TYPED_FIELDS` over the page and its frames; null when one of them cannot be
  *  read, as a frame that runs no script. Read through the frames: the page's
  *  own script calls wait for a load that may never stop. */
-async function typedFields(guest: WebContents): Promise<number | null> {
+async function inspectFields(guest: WebContents, script: string): Promise<number | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), FIELDS_TIMEOUT_MS);
@@ -106,7 +136,7 @@ async function typedFields(guest: WebContents): Promise<number | null> {
   const page = guest.mainFrame;
   const read = async (frame: WebFrameMain): Promise<number | null> => {
     try {
-      const found = await Promise.race([frame.executeJavaScript(TYPED_FIELDS), late]);
+      const found = await Promise.race([frame.executeJavaScript(script), late]);
       if (typeof found === 'number') return found;
     } catch {
       // Told below from a frame that went away.
@@ -119,12 +149,12 @@ async function typedFields(guest: WebContents): Promise<number | null> {
 
 /** Whether anything is typed into the page; true when it cannot be told. */
 export async function browserPageTyped(guest: WebContents): Promise<boolean> {
-  return (await typedFields(guest)) !== 0;
+  return (await inspectFields(guest, TYPED_FIELDS)) !== 0;
 }
 
 /** Whether a password is filled in on the page, or cannot be ruled out. */
 async function mayHoldPassword(guest: WebContents): Promise<boolean> {
-  const fields = await typedFields(guest);
+  const fields = await inspectFields(guest, PASSWORD_FIELDS);
   return fields === null || fields === 2;
 }
 

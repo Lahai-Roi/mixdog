@@ -5,11 +5,10 @@ import type { IslandAgentRow } from './agent-activity-model';
 import { clearableAgents } from './session-jobs';
 import { type JobRow, shellFinishedLabel } from './background-jobs-model';
 import { agentStateWords } from './agent-row-meta';
+import { AgentGroupList, AgentsSummary } from './island-agent-list';
 import {
-  AgentGroupList,
   agentsHeadMark,
   agentsInProgress,
-  AgentsSummary,
   dismissShellRows,
   jobsTabMark,
   ShellJobItem,

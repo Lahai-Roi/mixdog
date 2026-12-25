@@ -203,6 +203,11 @@ impl Lifecycle {
         self.status.load_full()
     }
 
+    /// Asked of the core now ([`super::ports::CorePort::terminal_programs`]); no part of the snapshot.
+    pub fn terminal_programs(&self) -> Option<Vec<String>> {
+        self.ports.core.terminal_programs()
+    }
+
     /// `CoreHandle::lifecycle()`: admission reads it.
     pub fn state(&self) -> watch::Receiver<CoreState> {
         self.state_tx.subscribe()

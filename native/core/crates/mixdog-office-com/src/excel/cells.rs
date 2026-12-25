@@ -149,6 +149,22 @@ pub(super) fn items_of(value: &Com) -> Result<Vec<Com>> {
     }
 }
 
+/// The sheets of a workbook's collection `sheets`, by name.
+pub(crate) fn sheets_by_name(sheets: &Com) -> Result<Vec<(String, Com)>> {
+    items_of(sheets)?.into_iter().map(|sheet| Ok((string_of(&sheet.member("Name")?), sheet))).collect()
+}
+
+/// The sheet a `Copy` has just added to `sheets`: the one with a name that is not `known`. Its place does not tell it, since Excel puts
+/// a copy after a hidden sheet somewhere else.
+pub(crate) fn copied_sheet(sheets: &Com, known: &[String]) -> Result<(String, Com)> {
+    let mut added = sheets_by_name(sheets)?;
+    added.retain(|(name, _)| !known.contains(name));
+    match (added.pop(), added.is_empty()) {
+        (Some(copy), true) => Ok(copy),
+        _ => Err(Error::host("the copy cannot be told from the other sheets")),
+    }
+}
+
 /// `try { ... } catch { }`: the answer, or nothing when it failed.
 pub(super) fn attempt<T>(body: impl FnOnce() -> Result<T>) -> Option<T> {
     body().ok()

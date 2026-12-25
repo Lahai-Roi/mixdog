@@ -8,6 +8,7 @@ import {
   NATIVE_NETWORK_CHANGE_EVENT,
   REMOTE_WAKE_EVENT,
   type RelaySocket,
+  answeringSocket,
   bootInstalledPhone,
   conformanceOptions,
   doc,
@@ -19,8 +20,16 @@ import {
   readyRelaySocket,
   refusedSocket,
   resetPage,
+  settleTurns,
   windowListeners,
 } from './phone-boot-fixtures.ts';
+import {
+  currentRemoteConnectionState,
+  isRemoteDesktopOffline,
+  isRemoteUnanswered,
+  remoteRetryAvailable,
+  retryRemoteConnection,
+} from '../../desktop/src/renderer/remote-connection-state.ts';
 
 const until = async (ready: () => boolean): Promise<void> => {
   while (!ready()) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -639,6 +648,289 @@ test('call-deadline wakeProbe does not reset offline backoff while user, foregro
     boot.resetPairing();
     resetPage();
   }
+});
+
+test('Retry with the PC away redials at once, and taps while that dial runs start no other', async () => {
+  resetPage();
+  const { bootPhone } = await import('./phone-boot.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const dials: RelaySocket[] = [];
+  // The relay parks the first dial (its PC has no live leg); the next one gets no answer yet.
+  const gone = { resync: 'desktop-gone' };
+  const parked = answeringSocket(dials, [gone]);
+  const unanswered = answeringSocket(dials, []);
+  const boot = bootPhone(makeCtx(identity), {
+    version: '1.0.0',
+    createSocket: () => (dials.length === 0 ? parked() : unanswered()),
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  void boot.start().catch(() => undefined);
+  try {
+    await until(() => dials.length === 1 && isRemoteDesktopOffline());
+    await settleTurns();
+    assert.equal(dials.length, 1, 'the parked socket waits for the PC');
+    retryRemoteConnection();
+    await until(() => dials.length === 2);
+    await settleTurns();
+    assert.equal(remoteRetryAvailable(), false);
+    retryRemoteConnection();
+    retryRemoteConnection();
+    await settleTurns();
+    assert.equal(dials.length, 2, 'the dial under way is not restarted');
+    dials[1]?.onmessage?.({ data: JSON.stringify(gone) });
+    await until(isRemoteDesktopOffline);
+    assert.equal(remoteRetryAvailable(), true, 'the relay answered: Retry is offered again');
+  } finally {
+    boot.resetPairing();
+    resetPage();
+  }
+});
+
+// The relay runs on the PC itself: with the PC off nobody says "offline".
+const SILENT_PC: Record<string, (ws: RelaySocket) => void> = {
+  'refused dial': (ws) => queueMicrotask(() => ws.onclose?.({ code: 1006, reason: '' })),
+  'hanging dial': () => {},
+  'failed name lookup': (ws) =>
+    queueMicrotask(() => {
+      ws.onerror?.();
+      ws.onclose?.({ code: 1006, reason: '' });
+    }),
+};
+for (const [kind, end] of Object.entries(SILENT_PC)) {
+  for (const manual of [true, false]) {
+    test(`a ${kind} tells the PC out of reach, and its return is ${manual ? 'taken by one Retry' : 'found without a tap'}`, async (t) => {
+      resetPage();
+      const { bootPhone } = await import('./phone-boot.ts');
+      const identity = await generateRelayE2EEServerIdentity();
+      let pcUp = false;
+      let dials = 0;
+      const boot = bootPhone(makeCtx(identity), {
+        version: conformanceOptions.clientInfo.version,
+        createSocket: () => {
+          dials += 1;
+          const far = readyRelaySocket(identity);
+          if (pcUp) far.start();
+          else end(far.ws);
+          return far.ws;
+        },
+        suspendApplies: () => false,
+        visualizePanels: () => [],
+        random: () => 0.5,
+        updateRequired() {},
+      });
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+      const pass = async (ms: number): Promise<void> => {
+        t.mock.timers.tick(ms);
+        await settleTurns(3);
+      };
+      void boot.start().catch(() => undefined);
+      try {
+        await pass(0);
+        if (kind === 'hanging dial') {
+          await pass(11_900);
+          assert.equal(isRemoteUnanswered(), false, 'a dial that only takes long is no failure yet');
+          await pass(200);
+        }
+        assert.equal(isRemoteUnanswered(), true);
+        assert.equal(isRemoteDesktopOffline(), false, 'nobody said so');
+        for (let i = 0; i < 30; i += 1) await pass(1_000);
+        assert.equal(isRemoteUnanswered(), true, 'the word stands through the redials');
+        assert.equal(remoteRetryAvailable(), true, 'also while an automatic dial hangs');
+        pcUp = true;
+        const before = dials;
+        if (manual) {
+          retryRemoteConnection();
+          retryRemoteConnection();
+          await settleTurns(3);
+          retryRemoteConnection();
+        } else for (let i = 0; i < 30 && dials === before; i += 1) await pass(1_000);
+        // The handshake's cryptography runs in real time.
+        for (let i = 0; i < 2_000 && currentRemoteConnectionState() !== 'connected'; i += 1) await pass(1);
+        assert.equal(dials, before + 1, 'one dial brings it back');
+        assert.equal(currentRemoteConnectionState(), 'connected');
+        assert.equal(isRemoteUnanswered(), false);
+        assert.equal(remoteRetryAvailable(), false);
+      } finally {
+        boot.resetPairing();
+        resetPage();
+      }
+    });
+  }
+}
+
+/** A phone that registers first, on the real registration request; `answer` decides each request. */
+async function bootRegistering(
+  t: import('node:test').TestContext,
+  answer: (n: number, signal: AbortSignal | null | undefined) => Promise<Response>,
+  createSocket: (identity: Awaited<ReturnType<typeof generateRelayE2EEServerIdentity>>, n: number) => RelaySocket
+) {
+  resetPage();
+  page.navigator = { userAgent: '' };
+  page.location = { origin: 'https://relay.invalid', pathname: '/d/dev/', hash: '', search: '' };
+  const { bootPhone } = await import('./phone-boot.ts');
+  const { installRemotePairing } = await import('../../desktop/src/renderer/remote-shim-pairing.ts');
+  const identity = await generateRelayE2EEServerIdentity();
+  const registering = makeCtx(identity);
+  registering.clientRegistered = false;
+  installRemotePairing(registering);
+  const ctx = makeCtx(identity);
+  ctx.ensureClientRegistration = registering.ensureClientRegistration;
+  const count = { requests: 0, open: 0, most: 0, dials: 0 };
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    count.requests += 1;
+    count.open += 1;
+    count.most = Math.max(count.most, count.open);
+    try {
+      return await answer(count.requests, init?.signal);
+    } finally {
+      count.open -= 1;
+    }
+  }) as typeof fetch;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const pass = async (ms: number): Promise<void> => {
+    t.mock.timers.tick(ms);
+    await settleTurns(3);
+  };
+  const boot = bootPhone(ctx, {
+    version: conformanceOptions.clientInfo.version,
+    createSocket: () => {
+      count.dials += 1;
+      return createSocket(identity, count.dials);
+    },
+    suspendApplies: () => false,
+    visualizePanels: () => [],
+    random: () => 0.5,
+    updateRequired() {},
+  });
+  t.after(() => {
+    boot.resetPairing();
+    globalThis.fetch = original;
+    resetPage();
+  });
+  void boot.start().catch(() => undefined);
+  await pass(0);
+  const connected = async (): Promise<boolean> => {
+    for (let i = 0; i < 2_000 && currentRemoteConnectionState() !== 'connected'; i += 1) await pass(1);
+    return currentRemoteConnectionState() === 'connected';
+  };
+  return { count, pass, connected };
+}
+const hangs = (signal: AbortSignal | null | undefined): Promise<Response> =>
+  new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+const registered = (): Promise<Response> => Promise.resolve(new Response('{}', { status: 200 }));
+const answering = (identity: Awaited<ReturnType<typeof generateRelayE2EEServerIdentity>>): RelaySocket => {
+  const far = readyRelaySocket(identity);
+  far.start();
+  return far.ws;
+};
+
+test('a registration nobody answers fails in the time of a dial, and Retry replaces the one under way', async (t) => {
+  let pcUp = false;
+  const phone = await bootRegistering(t, (_n, signal) => (pcUp ? registered() : hangs(signal)), answering);
+  await phone.pass(11_900);
+  assert.equal(isRemoteUnanswered(), false);
+  await phone.pass(200);
+  assert.equal(isRemoteUnanswered(), true);
+  await phone.pass(200);
+  await phone.pass(0);
+  assert.equal(phone.count.requests, 2, 'the automatic one goes on');
+  retryRemoteConnection();
+  retryRemoteConnection();
+  await settleTurns(3);
+  assert.equal(phone.count.requests, 3);
+  assert.equal(remoteRetryAvailable(), false);
+  await phone.pass(12_100);
+  assert.equal(remoteRetryAvailable(), true, 'that one failed too');
+  pcUp = true;
+  retryRemoteConnection();
+  await settleTurns(3);
+  assert.equal(await phone.connected(), true);
+  assert.deepEqual([phone.count.requests, phone.count.most, phone.count.dials], [4, 1, 1]);
+});
+
+test('a registration on a slow link that answers gets through, after being told as unanswered', async (t) => {
+  const slow = (signal: AbortSignal | null | undefined): Promise<Response> =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(new Response('{}', { status: 200 })), 20_000);
+      signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      });
+    });
+  const phone = await bootRegistering(t, (_n, signal) => slow(signal), answering);
+  await phone.pass(12_000);
+  assert.equal(isRemoteUnanswered(), true);
+  for (let i = 0; i < 22; i += 1) await phone.pass(1_000);
+  assert.equal(await phone.connected(), true);
+  assert.deepEqual([phone.count.requests, phone.count.most, phone.count.dials], [2, 1, 1]);
+});
+
+test('with the PC away for long, Retry comes back in the time of a dial and the PC is found without a tap', async (t) => {
+  let pcUp = false;
+  const phone = await bootRegistering(t, (_n, signal) => (pcUp ? registered() : hangs(signal)), answering);
+  for (let i = 0; i < 300; i += 1) await phone.pass(1_000);
+  const before = phone.count.requests;
+  retryRemoteConnection();
+  await settleTurns(3);
+  assert.equal(phone.count.requests, before + 1);
+  assert.equal(remoteRetryAvailable(), false);
+  await phone.pass(12_000);
+  assert.equal(remoteRetryAvailable(), true);
+  pcUp = true;
+  for (let i = 0; i < 66 && !phone.count.dials; i += 1) await phone.pass(1_000);
+  assert.equal(await phone.connected(), true);
+  assert.deepEqual([phone.count.most, phone.count.dials], [1, 1]);
+});
+
+test('a network change replaces the registration under way at once; coming into focus does not', async (t) => {
+  const phone = await bootRegistering(t, (n, signal) => (n > 1 ? registered() : hangs(signal)), answering);
+  emit(windowListeners, 'focus');
+  await settleTurns(3);
+  assert.equal(phone.count.requests, 1);
+  emit(windowListeners, NATIVE_NETWORK_CHANGE_EVENT);
+  await settleTurns(3);
+  assert.equal(await phone.connected(), true);
+  assert.deepEqual([phone.count.requests, phone.count.most, phone.count.dials], [2, 1, 1]);
+});
+
+test("Caddy's 502 ends the Retry that met it", async (t) => {
+  const phone = await bootRegistering(
+    t,
+    (n, signal) => (n === 2 ? hangs(signal) : Promise.resolve(new Response('', { status: 502 }))),
+    answering
+  );
+  assert.equal(isRemoteUnanswered(), true);
+  assert.equal(remoteRetryAvailable(), true);
+  await phone.pass(200);
+  await phone.pass(0);
+  assert.equal(phone.count.requests, 2);
+  retryRemoteConnection();
+  await settleTurns(3);
+  assert.equal(phone.count.requests, 3);
+  assert.equal(remoteRetryAvailable(), true);
+});
+
+test('a dial that gets through and then ends before the app is up ends its Retry', async (t) => {
+  const closers: Array<() => void> = [];
+  const phone = await bootRegistering(t, registered, (identity, n) => {
+    if (n === 1) return refusedSocket();
+    const far = readyRelaySocket(identity);
+    far.holdCore();
+    far.start();
+    void far.asked('initialize').then(() => closers.push(() => far.ws.onclose?.({ code: 1006, reason: '' })));
+    return far.ws;
+  });
+  await phone.pass(0);
+  retryRemoteConnection();
+  for (let i = 0; i < 2_000 && !closers.length; i += 1) await phone.pass(1);
+  assert.equal(remoteRetryAvailable(), false);
+  closers[0]?.();
+  await settleTurns(3);
+  assert.equal(remoteRetryAvailable(), true);
 });
 
 test('NATIVE_NETWORK_CHANGE_EVENT recycles the socket once, and online probes a ready socket', async () => {

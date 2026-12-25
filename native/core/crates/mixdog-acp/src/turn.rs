@@ -58,6 +58,7 @@ use crate::runs::ShownImage;
 use crate::session::AgentSession;
 use crate::session::Background;
 use crate::session::ContextUse;
+use crate::session::LateAnswer;
 use crate::surface::CallMark;
 use crate::surface::TurnSurface;
 use crate::surface::TurnUsage;
@@ -92,6 +93,8 @@ pub enum Ask {
     Prompt(Vec<Value>),
     /// Nothing: the agent began a reply on its own, and the turn shows what has arrived of it.
     Reply,
+    /// Nothing: the agent finished its answer to a prompt after the turn had stopped waiting for the rollover's cancel.
+    Answered(LateAnswer),
 }
 
 /// A completed Mixdog tool call whose result was committed locally, then withheld from the agent with a compaction
@@ -112,8 +115,9 @@ pub enum TurnEnd {
         stop_reason: Option<String>,
         tool_calls: u64,
     },
-    /// The agent's context reached Mixdog's compaction trigger mid-turn at a quiet point; the old prompt was cancelled
-    /// and answered or its session retired so the caller can compact Mixdog's transcript and continue on a fresh session.
+    /// The agent's context reached Mixdog's compaction trigger mid-turn at a quiet point; the old prompt was cancelled so the
+    /// caller can compact Mixdog's transcript and continue on a fresh session. An agent that left the cancel unanswered past
+    /// its grace still holds that prompt in its session.
     CompactNeeded {
         due: crate::runs::Due,
         effective_window: u64,
@@ -177,13 +181,16 @@ enum MidTurnCompact {
     /// Quiet point reached: `session/cancel` was sent and the loop is observing updates until the agent answers the prompt.
     Cancelling { due: crate::runs::Due, effective_window: u64 },
     /// `session/cancel` was already sent, then a live `usage_update` below the trigger arrived before the prompt closed
-    /// (before Mixdog's rollover began): continue in the same already-compacted session.
-    Withdrawn,
+    /// (before Mixdog's rollover began): continue in the same already-compacted session once the agent closes the prompt.
+    Withdrawn { due: crate::runs::Due, effective_window: u64 },
 }
 
+#[derive(Default)]
 struct CancelWait {
     grace: Duration,
     deadline: Option<tokio::time::Instant>,
+    /// How many of the messages that had arrived as the grace passed the turn has yet to read; set as it passes.
+    unread: Option<usize>,
 }
 
 impl CancelWait {
@@ -293,6 +300,10 @@ struct Reply<'a> {
     mid_turn_disabled: bool,
     /// Completed Mixdog tool results committed locally and withheld with a compaction refusal.
     withheld_tool_results: Vec<WithheldToolResult>,
+    /// The agent was refused something only because the turn was to go on in a fresh session.
+    refused_for_rollover: bool,
+    /// The parameters of the updates with what the agent said since its prompt was cancelled for a rollover or a send-now.
+    after_cancel: Vec<Value>,
     /// The cost the agent reported in `usage_update` during this turn.
     cost: Option<UsdTicks>,
     /// The agent's text held back while it may be its notice of a failure of its own: the prompt's end tells whether it
@@ -304,7 +315,7 @@ struct Reply<'a> {
     pending_user_input_tasks: Vec<String>,
     /// Cancelled when `turn::run` exits on any path so armed HTTP steer writers are signalled to finish or abort.
     turn_end: CancellationToken,
-    /// How long the agent has to answer the rollover's or send-now's `session/cancel` before its session is retired.
+    /// How long the agent has to answer the rollover's or send-now's `session/cancel` before the turn goes on without it.
     cancel_wait: CancelWait,
 }
 
@@ -359,12 +370,14 @@ impl<'a> Reply<'a> {
             saw_live_usage: false,
             mid_turn_disabled: false,
             withheld_tool_results: Vec::new(),
+            refused_for_rollover: false,
+            after_cancel: Vec::new(),
             cost: None,
             held: None,
             draft: Draft::default(),
             pending_user_input_tasks: Vec::new(),
             turn_end: CancellationToken::new(),
-            cancel_wait: CancelWait { grace: crate::agents::CANCEL_CLOSE_GRACE, deadline: None },
+            cancel_wait: CancelWait { grace: crate::agents::CANCEL_CLOSE_GRACE, ..CancelWait::default() },
         }
     }
 }
@@ -379,7 +392,8 @@ enum TextClose {
 enum Ended {
     /// The agent closed the prompt, or what had arrived of a reply it began on its own is shown (`None`).
     Agent(Option<Result<Value, RpcError>>),
-    /// Mid-turn compaction triggered before the agent could start another round; the agent's answer of the cancel.
+    /// Mid-turn compaction triggered before the agent could start another round; the agent's answer of the cancel, null for
+    /// one that left it unanswered past its grace.
     Compact(crate::runs::Due, u64, Value),
     /// Mid-turn cancel was sent, then a below-trigger `usage_update` withdrew the rollover before the prompt closed.
     CompactionWithdrawn(Value),

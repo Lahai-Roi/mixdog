@@ -1,7 +1,7 @@
 // The Bots page's work-session groups: a Lead's group with its pool rows and sub-agent tree, the live rows' status marks and the session-group bookkeeping that keeps them from shuffling (AgentActivityPane.tsx composes the page).
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type React from 'react';
-import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { type ScmContextMenuState, contextMenuRowProps } from './ScmContextMenu';
 import type { DesktopAgentPoolRow, DesktopSessionSummary } from '../shared/contract';
 import {
@@ -272,19 +272,63 @@ export function AgentChatStatus({
 
 const AGENT_TREE_KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
-export function AgentActivityTree({
-  group,
-  label,
-  groupExpanded,
-  expandedSessionIds,
-  onSetExpanded,
-  unreadSessionIds,
-  onExpandGroup,
-  onCollapseGroup,
-  onPrefetchSession,
-  onOpenLeadSession,
-  onOpenSession,
-}: {
+export function sameActivityTreeNodes(
+  left: readonly AgentActivityNode[] | undefined,
+  right: readonly AgentActivityNode[] | undefined
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    if (
+      a.sessionId !== b.sessionId ||
+      a.agent !== b.agent ||
+      a.depth !== b.depth ||
+      a.posInSet !== b.posInSet ||
+      a.setSize !== b.setSize ||
+      !sameActivityTreeNodes(a.children, b.children)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameAgentRefs(left: readonly DesktopAgentPoolRow[], right: readonly DesktopAgentPoolRow[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sameNodeSetMembership(
+  left: ReadonlySet<string> | undefined,
+  right: ReadonlySet<string> | undefined,
+  nodes: readonly AgentActivityNode[]
+): boolean {
+  if (left === right) return true;
+  for (const node of nodes) {
+    if (Boolean(left?.has(node.sessionId)) !== Boolean(right?.has(node.sessionId))) return false;
+    if (node.children.length > 0 && !sameNodeSetMembership(left, right, node.children)) return false;
+  }
+  return true;
+}
+
+function sameGroupSetMembership(
+  left: ReadonlySet<string> | undefined,
+  right: ReadonlySet<string> | undefined,
+  ownerId: string,
+  nodes: readonly AgentActivityNode[]
+): boolean {
+  if (left === right) return true;
+  if (Boolean(left?.has(ownerId)) !== Boolean(right?.has(ownerId))) return false;
+  return sameNodeSetMembership(left, right, nodes);
+}
+
+interface AgentActivityTreeProps {
   group: { ownerId: string; nodes: readonly AgentActivityNode[]; session?: Pick<DesktopSessionSummary, 'provider'> };
   label: string;
   groupExpanded: boolean;
@@ -296,7 +340,39 @@ export function AgentActivityTree({
   onPrefetchSession?(sessionId: string): void;
   onOpenLeadSession?(sessionId: string): void;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
-}): React.ReactElement {
+}
+
+function sameAgentActivityTreeProps(prev: AgentActivityTreeProps, next: AgentActivityTreeProps): boolean {
+  return (
+    prev.label === next.label &&
+    prev.groupExpanded === next.groupExpanded &&
+    prev.group.ownerId === next.group.ownerId &&
+    prev.group.session?.provider === next.group.session?.provider &&
+    prev.onSetExpanded === next.onSetExpanded &&
+    prev.onExpandGroup === next.onExpandGroup &&
+    prev.onCollapseGroup === next.onCollapseGroup &&
+    prev.onPrefetchSession === next.onPrefetchSession &&
+    prev.onOpenLeadSession === next.onOpenLeadSession &&
+    prev.onOpenSession === next.onOpenSession &&
+    sameActivityTreeNodes(prev.group.nodes, next.group.nodes) &&
+    sameGroupSetMembership(prev.expandedSessionIds, next.expandedSessionIds, next.group.ownerId, next.group.nodes) &&
+    sameGroupSetMembership(prev.unreadSessionIds, next.unreadSessionIds, next.group.ownerId, next.group.nodes)
+  );
+}
+
+export const AgentActivityTree = memo(function AgentActivityTree({
+  group,
+  label,
+  groupExpanded,
+  expandedSessionIds,
+  onSetExpanded,
+  unreadSessionIds,
+  onExpandGroup,
+  onCollapseGroup,
+  onPrefetchSession,
+  onOpenLeadSession,
+  onOpenSession,
+}: AgentActivityTreeProps): React.ReactElement {
   const treeRef = useRef<HTMLDivElement | null>(null);
   const [focusedSessionId, setFocusedSessionId] = useState('');
   const descendantCount = useMemo(
@@ -402,7 +478,7 @@ export function AgentActivityTree({
       ))}
     </div>
   );
-}
+}, sameAgentActivityTreeProps);
 
 /** The pool is pushed (section `agentPool`): the surface only starts listening. */
 export function useAgentPoolCadence(poolStore: ReturnType<typeof agentPoolStore>): void {
@@ -466,20 +542,7 @@ export function expandedAgentActivityIds(
   );
 }
 
-/** One Lead session's group: its bold title with a collapse chevron and the
- *  group's own menu (the `…`, right-click, Menu/Shift+F10 and a touch
- *  long-press), over the Lead row and one row per child agent. */
-export function AgentActivityGroup({
-  group,
-  expandedSessionIds,
-  unreadSessionIds,
-  setSessionExpanded,
-  hideGroup,
-  onOpenMenu,
-  onPrefetchSession,
-  onOpenLeadSession,
-  onOpenSession,
-}: {
+interface AgentActivityGroupProps {
   group: AgentActivitySessionGroup;
   expandedSessionIds: ReadonlySet<string>;
   unreadSessionIds?: ReadonlySet<string>;
@@ -489,13 +552,51 @@ export function AgentActivityGroup({
   onPrefetchSession?(sessionId: string): void;
   onOpenLeadSession?(sessionId: string): void;
   onOpenSession?(sessionId: string, title: string, ownerSessionId: string): void;
-}): React.ReactElement {
+}
+
+function sameAgentActivityGroupProps(prev: AgentActivityGroupProps, next: AgentActivityGroupProps): boolean {
+  return (
+    prev.group.ownerId === next.group.ownerId &&
+    sessionDisplayTitle(prev.group.session, '') === sessionDisplayTitle(next.group.session, '') &&
+    prev.group.session.provider === next.group.session.provider &&
+    prev.setSessionExpanded === next.setSessionExpanded &&
+    prev.hideGroup === next.hideGroup &&
+    prev.onOpenMenu === next.onOpenMenu &&
+    prev.onPrefetchSession === next.onPrefetchSession &&
+    prev.onOpenLeadSession === next.onOpenLeadSession &&
+    prev.onOpenSession === next.onOpenSession &&
+    sameAgentRefs(prev.group.agents, next.group.agents) &&
+    sameActivityTreeNodes(prev.group.nodes, next.group.nodes) &&
+    sameGroupSetMembership(prev.expandedSessionIds, next.expandedSessionIds, next.group.ownerId, next.group.nodes) &&
+    sameGroupSetMembership(prev.unreadSessionIds, next.unreadSessionIds, next.group.ownerId, next.group.nodes)
+  );
+}
+
+/** One Lead session's group: its bold title with a collapse chevron and the
+ *  group's own menu (the `…`, right-click, Menu/Shift+F10 and a touch
+ *  long-press), over the Lead row and one row per child agent. */
+export const AgentActivityGroup = memo(function AgentActivityGroup({
+  group,
+  expandedSessionIds,
+  unreadSessionIds,
+  setSessionExpanded,
+  hideGroup,
+  onOpenMenu,
+  onPrefetchSession,
+  onOpenLeadSession,
+  onOpenSession,
+}: AgentActivityGroupProps): React.ReactElement {
   const title = sessionDisplayTitle(group.session, t('Untitled session'));
   const expanded = expandedSessionIds.has(group.ownerId);
   // Any agent of the group still working — the Lead or a descendant — makes
   // the session name shimmer, so a folded group still reads as live.
   const working = group.agents.some((agent) => desktopAgentActivityState(agent) === 'running');
-  const setGroupCollapsed = (collapsed: boolean): void => setSessionExpanded(group.ownerId, !collapsed);
+  const setGroupCollapsed = useCallback(
+    (collapsed: boolean): void => setSessionExpanded(group.ownerId, !collapsed),
+    [group.ownerId, setSessionExpanded]
+  );
+  const expandGroup = useCallback(() => setGroupCollapsed(false), [setGroupCollapsed]);
+  const collapseGroup = useCallback(() => setGroupCollapsed(true), [setGroupCollapsed]);
   const label = t('Actions for {{title}}', { title });
   const items = [
     { id: 'hide-agent-group', label: t('Hide this group'), onSelect: () => hideGroup(group.ownerId) },
@@ -534,12 +635,12 @@ export function AgentActivityGroup({
         expandedSessionIds={expandedSessionIds}
         onSetExpanded={setSessionExpanded}
         unreadSessionIds={unreadSessionIds}
-        onExpandGroup={() => setGroupCollapsed(false)}
-        onCollapseGroup={() => setGroupCollapsed(true)}
+        onExpandGroup={expandGroup}
+        onCollapseGroup={collapseGroup}
         onPrefetchSession={onPrefetchSession}
         onOpenLeadSession={onOpenLeadSession}
         onOpenSession={onOpenSession}
       />
     </section>
   );
-}
+}, sameAgentActivityGroupProps);

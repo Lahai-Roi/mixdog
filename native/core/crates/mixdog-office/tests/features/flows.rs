@@ -1,5 +1,6 @@
 //! Whole call sequences over delimited files through the Office tool.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -326,4 +327,35 @@ fn pdf_plain_query_finds_text_beyond_100kb_and_layout_honors_max_chars() {
     assert_eq!(matched_pages.len(), 1, "pdf-layout search must list page sizes only for matched pages: {searched_layout}");
     assert_eq!(matched_pages[0]["page"], json!(page_count));
     office.call(json!({ "action": "close", "session": session }));
+}
+
+#[test]
+fn the_files_of_a_pdf_batch_that_fails_at_the_end_go_again_and_the_batch_can_be_repeated() {
+    let office = Harness::new();
+    let blocks = json!([{ "type": "paragraph", "text": "One" }, { "type": "pagebreak" }, { "type": "paragraph", "text": "Two" }]);
+    office.call(json!({ "action": "create", "path": "pages.pdf", "blocks": blocks }));
+    let session = session_of(&office.call(json!({ "action": "open", "path": "pages.pdf" })));
+    let part = json!({ "op": "extract_pages", "pages": [1], "output": "part.pdf" });
+    let nothing = json!({ "op": "move_page", "page": 1, "index": 1 });
+    let failed = office.call(json!({ "action": "batch", "session": session, "operations": [part, nothing] }));
+    assert!(failed["error"].as_str().is_some_and(|error| error.contains("no change for: move_page")), "{failed}");
+    assert!(!office.docs.join("part.pdf").exists());
+    let again = office.call(json!({ "action": "batch", "session": session, "operations": [part] }));
+    assert_eq!(again["ok"], true, "{again}");
+    assert!(office.docs.join("part.pdf").exists());
+}
+
+#[test]
+fn a_pdf_query_writes_over_no_file_in_its_output_folder() {
+    let office = Harness::new();
+    let table = json!({ "type": "table", "grid": true, "rows": [["Item", "Count"], ["Apples", "3"], ["Pears", "5"]] });
+    office.call(json!({ "action": "create", "path": "table.pdf", "blocks": [table] }));
+    let session = session_of(&office.call(json!({ "action": "open", "path": "table.pdf" })));
+    let query = json!({ "action": "query", "session": session, "queryKind": "pdf-tables", "output": "tables" });
+    let written = office.call(query.clone());
+    let file = PathBuf::from(written["tables"][0]["path"].as_str().unwrap_or_else(|| panic!("{written}")));
+    mixdog_fsio::write(&mixdog_fsio::Unlaned, &file, b"mine").expect("write");
+    let refused = office.call(query);
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("output already exists and is not written over")), "{refused}");
+    assert_eq!(mixdog_fsio::read(&mixdog_fsio::Unlaned, &file).expect("read"), b"mine");
 }

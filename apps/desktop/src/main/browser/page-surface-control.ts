@@ -290,6 +290,7 @@ export function createPageSurfaceControl(host: BrowserPageSurfaceHost, state: Pa
     // Navigation and a blocked page dialog must not trap the user on that tab.
     signal?.throwIfAborted();
     if (isSessionTabControl(input)) return controlSessionTab(host.tabs, sessionId, input);
+    if (input.type === 'download') return host.downloads?.act(sessionId, input.downloadId, input.act);
     // An address the person entered is theirs to open, even into a panel
     // that just lost its last page.
     const guest = await host.ensureGuest(sessionId, { reveal: false, user: input.type === 'navigate' });

@@ -9,6 +9,7 @@ import {
 } from './session-diff-model';
 import { RendererLruCache } from './renderer-lru-cache';
 import { registerIdleReclaim } from './idle-reclaim';
+import { registerSessionRelease } from './session-release-registry';
 import { catalogStorageScope } from './catalog-storage-scope';
 import { estimateRetainedChars } from './renderer-value-weight';
 
@@ -212,6 +213,8 @@ export function releaseSessionDiff(sessionId: string): void {
   answeredSignals.delete(id);
   revisions.delete(id);
 }
+
+registerSessionRelease(releaseSessionDiff);
 
 async function parsedDelivery(value: SessionDiffResult): Promise<SessionDiffResult> {
   await parseSessionDiff(value);

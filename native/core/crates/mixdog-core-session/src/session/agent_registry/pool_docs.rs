@@ -75,12 +75,12 @@ impl AgentRegistry {
                 }
                 // A session's map is its Lead row unless the registry reads it as a worker row (`lead_row.rs`).
                 if views.reads_worker(id) {
-                    if shown.is_none_or(|shown| shown.child(map)) {
+                    if shown.is_none_or(|shown| shown.child(&map)) {
                         tags.insert(clean(map.get("tag")));
-                        workers.push(stored(map));
+                        workers.push(stored(&map));
                     }
-                } else if !state.lead_rows.contains_key(&session) && shown.is_none_or(|shown| shown.lead(map)) {
-                    leads.push(stored(map));
+                } else if !state.lead_rows.contains_key(&session) && shown.is_none_or(|shown| shown.lead(&map)) {
+                    leads.push(stored(&map));
                 }
             }
         }

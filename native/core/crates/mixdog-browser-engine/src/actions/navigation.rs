@@ -55,21 +55,28 @@ fn wire_mail_link(link: &MailLink) -> Option<BrowserMailLink> {
     Some(BrowserMailLink { url: link.url.clone(), expires_at: link.read_at? + MAIL_LINK_WINDOW_MS })
 }
 
-/// `navigate`: to `url`, or, with `reload: true`, the same document again. Exactly one of the two.
-pub async fn navigate(call: &NavigateCall<'_>, command: &Value, policy: &UrlPolicy, now_ms: i64) -> Result<NavigateOutcome, ActionError> {
+/// What a `navigate` asks the host for: the kind of move, the address the URL rules admit and the mail link it came from. An error is
+/// what the command is refused with before anything is sent.
+pub fn admitted(command: &Value, policy: &UrlPolicy, now_ms: i64) -> Result<(BrowserNavigateKind, Option<String>, Option<BrowserMailLink>), ActionError> {
     let url = string_arg(command, "url");
     if command.get("reload") == Some(&Value::Bool(true)) {
         if !url.is_empty() {
             return Err(ActionError::failed("navigate accepts url or reload=true, not both"));
         }
-        return moved(call, BrowserNavigateKind::Reload, None, None).await;
+        return Ok((BrowserNavigateKind::Reload, None, None));
     }
     if url.is_empty() {
         return Err(ActionError::failed("navigate requires url or reload=true"));
     }
     let link = mail_link_of(command);
-    let admitted = normalize_agent_url(&url, policy, link.as_ref(), now_ms).map_err(|refusal| ActionError::failed(refusal.reason))?;
-    moved(call, BrowserNavigateKind::Url, Some(admitted), link.as_ref().and_then(wire_mail_link)).await
+    let address = normalize_agent_url(&url, policy, link.as_ref(), now_ms).map_err(|refusal| ActionError::failed(refusal.reason))?;
+    Ok((BrowserNavigateKind::Url, Some(address), link.as_ref().and_then(wire_mail_link)))
+}
+
+/// `navigate`: to `url`, or, with `reload: true`, the same document again. Exactly one of the two.
+pub async fn navigate(call: &NavigateCall<'_>, command: &Value, policy: &UrlPolicy, now_ms: i64) -> Result<NavigateOutcome, ActionError> {
+    let (kind, url, mail_link) = admitted(command, policy, now_ms)?;
+    moved(call, kind, url, mail_link).await
 }
 
 /// `back`: one step back in the page's history. Only the backward step is a gesture: a forward move is a `navigate` to the URL the

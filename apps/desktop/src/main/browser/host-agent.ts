@@ -10,7 +10,7 @@ import {
 import { type BrowserAutoSignInDeps, createBrowserAutoSignIn, httpsOrigin } from './auto-sign-in';
 import { createBrowserAgentBridge } from './agent-bridge';
 import type { CoreRequest } from './bridge-forward';
-import { type BrowserCommand, COMMAND_TIMEOUT_MS, READ_ONLY_ACTIONS } from './host-types';
+import { type BrowserCommand, COMMAND_TIMEOUT_MS, DOWNLOAD_STARTING_ACTIONS, READ_ONLY_ACTIONS } from './host-types';
 import { ownBotOfSession } from './approval-requester';
 import { beginEdit, browserDocumentId, browserLoadId } from './host-state';
 import { createBrowserCommandQueue } from './command-queue';
@@ -379,7 +379,7 @@ const vaultSignInHooks: VaultSignInHooks = {
  *  block, a denied action or an operator confirm applies), and a block or
  *  denial throws and hands the sign-in to the user. */
 export function browserAutoSignInDeps(
-  base: Pick<BrowserHostFoundation, 'profileImporter' | 'documents' | 'state' | 'approvals' | 'sessions'>,
+  base: Pick<BrowserHostFoundation, 'profileImporter' | 'documents' | 'state' | 'approvals' | 'sessions' | 'leave'>,
   tools: Pick<Toolkit, 'credentialFill' | 'input'>,
   enabled: () => boolean,
   accounts: VaultAccounts = vaultAccounts,
@@ -396,7 +396,11 @@ export function browserAutoSignInDeps(
       asAgentEdit(base.state.for(guest), () =>
         tools.credentialFill.fillCredentialInGuest(guest, credential, signal, '', step === 'username', document)
       ),
-    submit: (guest, signal, beforeDispatch) => tools.input.pressKey(guest, 'enter', signal, beforeDispatch),
+    submit: (guest, signal, beforeDispatch) =>
+      tools.input.pressKey(guest, 'enter', signal, () => {
+        beforeDispatch?.();
+        agentHasPage(base, guest);
+      }),
     // The asking session is the page's owner: the bot and its policy are read
     // from it (approval-dialog.ts ownBotOfSession), so it is never left blank.
     approveSubmit: (guest, signal) => {
@@ -627,6 +631,39 @@ const NO_COMPUTER_HOST: SavedLoginWorkerPort = {
   },
 };
 
+/** What the page does from here on answers the agent: a window it opens is the agent's (popup-focus), and so is a veto to leave. */
+function agentHasPage(base: Pick<BrowserHostFoundation, 'state' | 'leave'>, guest: WebContents): void {
+  base.leave.agentActs(guest);
+  base.state.for(guest).actor = 'agent';
+}
+
+/** Both lanes ask this right before an agent command runs. Looking at a page leaves it whose it was; what can start a download
+ *  makes the page, and what it then opens or downloads, the agent's. A step belongs to the action of its sequence, which looks when all of
+ *  its steps do. */
+export function noteAgentAction(
+  base: Pick<BrowserHostFoundation, 'state' | 'leave'> & {
+    partition: { downloadLedger: Pick<BrowserHostFoundation['partition']['downloadLedger'], 'agentActs'> };
+  },
+  guest: WebContents,
+  action: string,
+  command: { internalStep?: unknown; steps?: unknown }
+): void {
+  const steps: Array<{ action?: unknown }> = Array.isArray(command.steps) ? command.steps : [];
+  const acts = (name: unknown) =>
+    DOWNLOAD_STARTING_ACTIONS.has(
+      String(name ?? '')
+        .trim()
+        .toLowerCase()
+    );
+  if (
+    command.internalStep === true ||
+    !(action === 'sequence' ? steps.some((step) => acts(step?.action)) : acts(action))
+  )
+    return;
+  agentHasPage(base, guest);
+  base.partition.downloadLedger.agentActs(guest, base.state.agentActs(guest));
+}
+
 export function createBrowserHostAgent(options: {
   /** This desktop's host id (host/claim): the secret fill answers with it. */
   hostId: string;
@@ -672,7 +709,7 @@ export function createBrowserHostAgent(options: {
   const autoSignIn = createBrowserAutoSignIn(
     browserAutoSignInDeps(base, tools, autoSignInEnabled, undefined, undefined, options.onDiagnostic)
   );
-  const { state, cdp, sessions, leave, commandChains, pendingReads } = base;
+  const { state, cdp, sessions, commandChains, pendingReads } = base;
   const services = createBrowserActionServices(
     {
       documents: base.documents,
@@ -712,9 +749,10 @@ export function createBrowserHostAgent(options: {
     base.linkedSignIns.forgetSession(sessionId);
   });
   const linkedSignIn: NonNullable<Parameters<typeof createBrowserCommandRunner>[0]['linkedSignIn']> = {
-    // An input's own attributes, read through the snapshot's ref (no eval).
-    beforeAction: (guest, action, command, signal) =>
-      base.linkedSignIns.beforeAction(
+    beforeAction: (guest, action, command, signal) => {
+      noteAgentAction(base, guest, action, command);
+      // An input's own attributes, read through the snapshot's ref (no eval).
+      return base.linkedSignIns.beforeAction(
         guest,
         action,
         command,
@@ -730,13 +768,11 @@ export function createBrowserHostAgent(options: {
           return read.handled ? read.value : null;
         },
         signal
-      ),
+      );
+    },
     replyLine: base.linkedSignIns.replyLine,
   };
   const drivePage = (guest: WebContents): (() => void) => {
-    leave.agentActs(guest);
-    // A window the page opens from here on is the agent's (popup-focus).
-    state.for(guest).actor = 'agent';
     const releaseDomains = cdp.drive(guest);
     const releasePower = base.display.power.drive(guest);
     return () => {

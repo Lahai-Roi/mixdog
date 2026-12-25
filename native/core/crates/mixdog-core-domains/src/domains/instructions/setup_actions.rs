@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use mixdog_core_api::CoreError;
 use mixdog_core_config::config::harness::is_custom_system_rule_id;
 use mixdog_core_config::harness;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_ports::ports::setup_actions::SetupActions;
 use mixdog_core_ports::ports::setup_actions::SetupCall;
 use mixdog_fsio::ReadProof;
@@ -40,7 +41,7 @@ pub trait InstructionCalls: Send + Sync {
 #[async_trait]
 pub trait PresetPins: Send + Sync {
     /// `None` for a conversation pinned to none; an error when its record cannot be read.
-    async fn pinned_preset(&self, thread: &ThreadId) -> Result<Option<String>, String>;
+    async fn pinned_preset(&self, thread: &ThreadId) -> Result<Option<PresetPin>, String>;
 }
 
 pub struct HarnessTextSetup<C, P> {
@@ -51,8 +52,10 @@ pub struct HarnessTextSetup<C, P> {
 /// What the asking conversation composes in place of the global texts.
 enum Pin {
     Nothing,
-    /// The pinned preset's `harness` item, with its blocks.
+    /// The pinned preset as the conversation has it ([`presets::pinned_item`]), with its blocks.
     Preset(Value),
+    /// The pinned preset, by id, cannot be read any more: the conversation keeps the prompt it has.
+    Kept(String),
     /// The pin could not be read, and why.
     Unseen(String),
 }
@@ -71,9 +74,16 @@ fn preset_block(group: &str, id: &str) -> Option<String> {
 }
 
 impl Pin {
-    /// A pin to the preset of a `harness` item: one that cannot be used has no blocks and lays nothing over the texts.
-    fn of(item: Value) -> Self {
-        if item["blocks"].as_array().is_some_and(|blocks| !blocks.is_empty()) { Self::Preset(item) } else { Self::Nothing }
+    /// The pin whose preset [`presets::pinned_item`] answered as `item`: one that cannot be used has no blocks and lays
+    /// nothing over the texts.
+    fn of(pin: &PresetPin, item: Value) -> Self {
+        if item["blocks"].as_array().is_some_and(|blocks| !blocks.is_empty()) {
+            Self::Preset(item)
+        } else if item["problem"].is_string() && pin.revision.is_some() {
+            Self::Kept(pin.preset.clone())
+        } else {
+            Self::Nothing
+        }
     }
 
     /// The enabled block of the preset itself or of its base that stands for the text.
@@ -90,6 +100,7 @@ impl Pin {
         match self {
             Self::Nothing => false,
             Self::Unseen(_) => true,
+            Self::Kept(_) => !(group == "shared" && is_custom_system_rule_id(id)),
             Self::Preset(_) => match self.own_block(group, id) {
                 Some(block) => block["source"] == "preset",
                 // The prompt reads the persona and the user's own rules from the global files whether or not the preset lists them.
@@ -102,6 +113,11 @@ impl Pin {
     fn boundary(&self, what: &str) -> String {
         match self {
             Self::Nothing => String::new(),
+            Self::Kept(preset) => {
+                format!(
+                    "This conversation keeps the rules it has: its harness preset \"{preset}\" can no longer be read, so the global {what} does not reach it. A new conversation runs on the preset in use."
+                )
+            }
             Self::Unseen(why) => {
                 format!(
                     "The harness preset this conversation runs on could not be read ({why}), so whether it uses {what} is unknown. Try again, or see {PRESET_EDITOR}."
@@ -110,7 +126,11 @@ impl Pin {
             Self::Preset(preset) => {
                 let label = preset["label"].as_str().unwrap_or_default();
                 let id = preset["id"].as_str().unwrap_or_default();
-                let place = if preset["readOnly"] == true {
+                let place = if preset["archived"] == true {
+                    return format!(
+                        "This conversation keeps the rules of the archived harness preset \"{label}\" ({id}), which do not use the global {what}. A new conversation runs on the preset in use."
+                    );
+                } else if preset["readOnly"] == true {
                     format!("\"{label}\" is shipped and read-only: clone it in {PRESET_EDITOR}, edit the clone and activate it for new conversations.")
                 } else {
                     format!("Change the preset itself in {PRESET_EDITOR}.")
@@ -125,10 +145,11 @@ impl Pin {
     }
 }
 
-/// Refuses the global text `group`/`id` for a conversation pinned to `preset` when the preset, as it is on the disk now,
-/// takes the text's place. A preset that is gone lays nothing over it.
-pub(super) fn assert_global<P: ReadProof>(lane: &P, paths: &InstructionPaths, preset: &str, group: &str, id: &str) -> Result<(), CoreError> {
-    let pin = presets::get(lane, paths, "harness", preset).map_or(Pin::Nothing, Pin::of);
+/// Refuses the global text `group`/`id` for a conversation of `pin` ([`PresetPin::to_id`]) when its preset, as it is on the
+/// disk now, takes the text's place.
+pub(super) fn assert_global<P: ReadProof>(lane: &P, paths: &InstructionPaths, pin: &str, group: &str, id: &str) -> Result<(), CoreError> {
+    let pin = PresetPin::from_id(pin).unwrap_or_else(|| PresetPin::new(pin));
+    let pin = Pin::of(&pin, presets::pinned_item(&presets::Disk(lane), paths, &pin));
     if pin.replaces(group, id) { Err(bad_argument(pin.refusal(group, id))) } else { Ok(()) }
 }
 
@@ -167,24 +188,21 @@ impl<C: InstructionCalls, P: PresetPins> HarnessTextSetup<C, P> {
     }
 
     /// The preset `thread` is pinned to, `None` for none and for `mixdog`.
-    async fn pinned(&self, thread: &ThreadId) -> Result<Option<String>, String> {
-        Ok(self.pins.pinned_preset(thread).await?.filter(|preset| preset != harness::MIXDOG))
+    async fn pinned(&self, thread: &ThreadId) -> Result<Option<PresetPin>, String> {
+        Ok(self.pins.pinned_preset(thread).await?.filter(|pin| pin.preset != harness::MIXDOG))
     }
 
-    /// The preset laid over the global texts for `thread`. One that is gone or cannot be used lays nothing over them, as
-    /// in the prompt composition.
+    /// The preset laid over the global texts for `thread`, resolved as the prompt composition resolves it. One that cannot
+    /// be used lays nothing over them.
     async fn pin(&self, thread: &ThreadId) -> Pin {
-        let preset = match self.pinned(thread).await {
-            Ok(Some(preset)) => preset,
+        let pin = match self.pinned(thread).await {
+            Ok(Some(pin)) => pin,
             Ok(None) => return Pin::Nothing,
             Err(why) => return Pin::Unseen(why),
         };
-        match self.instructions.call("instructions/getInstructionFile", json!({ "group": "harness", "id": preset })).await {
-            Ok(item) => Pin::of(item),
-            Err(error) => match self.instructions.call("instructions/listInstructionFiles", json!({ "group": "harness" })).await {
-                Ok(Value::Array(presets)) if !presets.iter().any(|listed| listed["id"] == preset.as_str()) => Pin::Nothing,
-                _ => Pin::Unseen(format!("preset \"{preset}\": {error}")),
-            },
+        match self.instructions.call("instructions/getInstructionFile", json!({ "group": "harness", "id": pin.to_id() })).await {
+            Ok(item) => Pin::of(&pin, item),
+            Err(error) => Pin::Unseen(format!("preset \"{}\": {error}", pin.preset)),
         }
     }
 
@@ -239,9 +257,8 @@ impl<C: InstructionCalls, P: PresetPins> HarnessTextSetup<C, P> {
             return Ok(state);
         };
         let mut own = json!({ "group": group, "id": id, "label": state["label"], "presetId": preset["id"], "note": note });
-        if let (Some(preset), Some(block)) = (preset["id"].as_str(), pin.own_block(group, id).and_then(|block| block["id"].as_str())) {
-            let rule = self.call("instructions/getInstructionFile", json!({ "group": "rule", "id": format!("{preset}/{block}") })).await?;
-            own["body"] = rule["body"].clone();
+        if let Some(block) = pin.own_block(group, id) {
+            own["body"] = block["body"].clone();
         }
         Ok(own)
     }
@@ -255,7 +272,7 @@ impl<C: InstructionCalls, P: PresetPins> HarnessTextSetup<C, P> {
         if preset_block(group, id).is_some() {
             match self.pinned(thread).await {
                 Ok(None) => {}
-                Ok(Some(preset)) => input["pinnedPreset"] = json!(preset),
+                Ok(Some(pin)) => input["pinnedPreset"] = json!(pin.to_id()),
                 Err(why) => return Err(failed(Pin::Unseen(why).refusal(group, id))),
             }
         }

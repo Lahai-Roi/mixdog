@@ -263,6 +263,15 @@ impl Pool {
         self.auto = Some(policy != Policy::Manual);
     }
 
+    /// The roster a route pinned to account `id` sees: that account alone, held by hand; empty when the roster no longer
+    /// has it.
+    pub fn pinned(mut self, id: &str) -> Self {
+        self.accounts.retain(|row| row.id == id);
+        self.selected_id = Some(id.to_owned());
+        self.set_policy(Policy::Manual);
+        self
+    }
+
     pub fn uses_credits(&self) -> bool {
         self.use_credits == Some(true)
     }

@@ -34,7 +34,7 @@ import { createNativePush } from './lib/native-push.mjs';
 import { createWebPushRegistry, createWebPushSender, loadOrCreateVapidKeys } from './lib/web-push.mjs';
 import { webPushSubscriptionsFrame } from './lib/web-push-legs.mjs';
 import { handleWebPushRequest, isWebPushRequest } from './lib/web-push-http.mjs';
-import { DeviceStore, readDeviceCredentials } from './lib/device-store.mjs';
+import { DeviceStore, parseAllowedPcs, readDeviceCredentials } from './lib/device-store.mjs';
 import { createIceService } from './lib/ice-legs.mjs';
 import { turnConfigFromEnv } from './lib/turn-credentials.mjs';
 import {
@@ -59,6 +59,7 @@ import {
   browserSocketOriginAllowed,
   clientIp,
   desktopLegOpen,
+  noteProxiedCaller,
   phoneClientCapacityAvailable,
   requestUrl,
 } from './lib/relay-http.mjs';
@@ -183,9 +184,10 @@ function createRelayState({
   ingressReservationBytes,
   ingressWindowBytes,
   maxPayloadBytes,
+  allowedPcs,
 }) {
   return {
-    store: new DeviceStore(resolve(dataDir)),
+    store: new DeviceStore(resolve(dataDir), { allowedPcs }),
     // deviceId -> { socket, clients: Map<clientId, phoneSocket> }
     liveDesktops: new Map(),
     // hook deviceId -> { socket, pending: Map<requestId, {response, timer}> }
@@ -193,7 +195,7 @@ function createRelayState({
     // claimId -> pending approval for a container that has no credential yet.
     claims: new Map(),
     // 6-digit pairing codes and the one-time tickets they mint (memory only).
-    pairCodes: new PairCodes(),
+    pairCodes: new PairCodes({ sharedGuessLimit: allowedPcs === null }),
     presenceLimiter: createPresenceLimiter(),
     // Abuse guards for the unauthenticated surfaces: public webhook ingress,
     // trust-on-first-use device registration, and pairing-token probing.
@@ -234,6 +236,7 @@ function createRelayState({
 function guardUpgrades(server, relay) {
   server.on('upgrade', (request, rawSocket, head) => {
     try {
+      if (relay.trustLocalProxy) noteProxiedCaller(request);
       handleUpgrade(relay, request, rawSocket, head);
     } catch (error) {
       console.error('[relay] websocket upgrade failed:', error?.message || error);
@@ -298,6 +301,11 @@ export async function startRelay({
   // Called with { deviceId, clientId, hold } when a paired phone connects
   // while its desktop leg is down. Never awaited; failures are swallowed.
   onDesktopWake = null,
+  // A Set of the PC ids that may register (parseAllowedPcs), or null for any.
+  allowedPcs = null,
+  // A reverse proxy on this machine names the real caller in X-Forwarded-For.
+  // Off by default: without such a proxy the header is the caller's own claim.
+  trustLocalProxy = false,
 } = {}) {
   const feedback = await createFeedbackService({
     dataDir: resolve(dataDir),
@@ -317,7 +325,9 @@ export async function startRelay({
     ingressReservationBytes,
     ingressWindowBytes,
     maxPayloadBytes,
+    allowedPcs,
   });
+  relay.trustLocalProxy = trustLocalProxy;
   relay.feedback = feedback;
   relay.handshakeStallMs = handshakeStallMs;
   relay.livenessProbeMs = livenessProbeMs;
@@ -522,6 +532,7 @@ function routeRequest(relay, request, response) {
 function guardedHttpHandler(relay) {
   return (request, response) => {
     try {
+      if (relay.trustLocalProxy) noteProxiedCaller(request);
       routeRequest(relay, request, response);
     } catch (error) {
       console.error('[relay] request failed:', error?.message || error);
@@ -972,6 +983,8 @@ if (invokedDirectly) {
     nativePushEnv: process.env,
     turnEnv: process.env,
     offlineGraceMs: graceMs > 0 && Number.isSafeInteger(graceMs) ? graceMs : undefined,
+    allowedPcs: parseAllowedPcs(process.env.ALLOWED_PC_IDS),
+    trustLocalProxy: process.env.TRUST_LOCAL_PROXY === '1',
   })
     .then((relay) => {
       const scheme = tlsCert && tlsKey ? 'https' : 'http';

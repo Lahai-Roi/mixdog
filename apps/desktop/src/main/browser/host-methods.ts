@@ -228,7 +228,8 @@ export function createBrowserSessionRelease(options: {
 export function createBrowserHostLifecycleMethods(options: {
   bridge: ReturnType<typeof createBrowserAgentBridge>;
   remoteTabs: Presentation['remoteTabs'];
-  userReclaimTimer: NodeJS.Timeout;
+  userReclaimTimer?: NodeJS.Timeout;
+  stopUserReclaim?: () => void;
   stopFollowingScale: () => void;
   presentationReads: Presentation['presentationReads'];
   stopSessionAutosave: () => void;
@@ -256,7 +257,8 @@ export function createBrowserHostLifecycleMethods(options: {
       if (disposed) return;
       disposed = true;
       options.remoteTabs.dispose();
-      clearInterval(options.userReclaimTimer);
+      if (options.userReclaimTimer) clearInterval(options.userReclaimTimer);
+      options.stopUserReclaim?.();
       options.stopFollowingScale();
       options.presentationReads.dispose();
       options.stopSessionAutosave();

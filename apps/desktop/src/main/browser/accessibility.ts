@@ -297,7 +297,7 @@ export function buildAccessibilitySnapshot(options: {
       const sensitive = axProperty(node, 'protected') === true || target.passwordInputs?.has(backendNodeId) === true;
       const value = sensitive ? '' : compactAxText(String(node.value?.value ?? ''), 480, 120);
       const filled = sensitive && String(node.value?.value ?? '') !== '';
-      const href = String(axProperty(node, 'url') || '').slice(0, 240);
+      const href = String(axProperty(node, 'url') || '');
       const states = axStates(node);
       states.push(...fileInputStates(target.fileInputs?.get(backendNodeId)));
       unfilteredElements += 1;

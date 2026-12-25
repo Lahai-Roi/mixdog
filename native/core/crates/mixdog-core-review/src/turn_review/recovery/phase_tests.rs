@@ -141,6 +141,15 @@ fn tool_check_end_state_reads_the_live_file_with_no_size_limit() {
     assert_eq!(end(Some(&LiveInspectMeta::SharingViolation("s".to_owned()))), unavailable);
 }
 
+/// The two texts are another crate's, which cannot see the limit they name.
+#[test]
+fn the_size_limit_undo_texts_name_is_the_one_files_are_kept_under() {
+    let limit = format!("{} MiB", super::RECOVERY_MAX_FILE_BYTES / (1024 * 1024));
+    for text in [RecoveryExcludedReason::OverSizeLimit.label(), mixdog_core_api::turn_review::NotCoveredScope::UntrackedOverLimit.description()] {
+        assert!(text.contains(&limit), "{text}");
+    }
+}
+
 // ── Intent journal rows ─────────────────────────────────────────────────────
 
 fn entry(rel: &str) -> RecoveryPathEntry {
@@ -314,6 +323,8 @@ async fn a_crash_after_the_journal_leaves_every_planned_row_and_an_untouched_wor
     assert_eq!(b.expected_after.as_ref().map(|b| b.sha256.clone()), Some(sha256_hex(b"b-orig\n")));
     assert!(!b.reapply_absent);
     assert!(b.stage_name.is_some() && b.disp_name.is_none(), "{b:?}");
+    assert!(a.aside_name().is_some(), "{a:?}");
+    assert_eq!(b.aside_name(), None, "a new file moves no version aside");
 
     assert_eq!(turn.read("a.txt").as_deref(), Some(b"a-shell\n".as_slice()));
     assert_eq!(turn.read("b.txt"), None);

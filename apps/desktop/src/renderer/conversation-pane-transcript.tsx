@@ -1,20 +1,85 @@
-import { type ReactNode, useCallback, useMemo, useRef } from 'react';
-import { undoCutOf, useMessageUndo } from './message-undo';
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import { getPromptRail, subscribePromptRail } from './prompt-rail-preference';
+import { TOUCH_POINTER_QUERY, useMediaBand } from './use-responsive-shell-bands';
+import { undoCutOf, useMessageUndo } from './message-undo-context';
 import { roomIdOfSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-room.mjs';
 import { useAgentRoom } from './agent-room-store';
 import { MarkdownMentionNamesContext } from './markdown-mentions';
 import { allowSelectedTextDragStart, JumpToLatestButton } from './conversation-support';
 import { t } from './i18n';
 import { ImageCheckStatus } from './ImageRefusalActions';
-import { MessageUndoMarker } from './MessageUndoBand';
+import { LazyMessageUndoMarker as MessageUndoMarker } from './message-undo-lazy';
 import {
   MarkdownOpenFileContext,
   MarkdownOpenFolderContext,
   MarkdownProjectContext,
   MarkdownSessionContext,
 } from './MarkdownLink';
-import { PromptNav } from './prompt-nav';
-import { ReplySelectionMenu } from './ReplySelectionMenu';
+import type { PromptNav as PromptNavComponent } from './prompt-nav';
+import type { ReplySelectionMenu as ReplySelectionMenuComponent } from './ReplySelectionMenu';
+
+const replySelectionMenuModule = deferredModule(() => import('./ReplySelectionMenu'));
+
+function LazyReplySelectionMenu(props: ComponentProps<typeof ReplySelectionMenuComponent>) {
+  const [activated, setActivated] = useState(false);
+  useEffect(() => {
+    if (activated) return undefined;
+    const check = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+      const node = props.viewport.current;
+      if (!node) return;
+      const range = sel.getRangeAt(0);
+      const start = range.startContainer;
+      if (node.contains(start instanceof Element ? start : start.parentElement)) {
+        setActivated(true);
+      }
+    };
+    document.addEventListener('selectionchange', check);
+    document.addEventListener('pointerup', check, true);
+    return () => {
+      document.removeEventListener('selectionchange', check);
+      document.removeEventListener('pointerup', check, true);
+    };
+  }, [activated, props.viewport]);
+  const mod = useDeferredModule(replySelectionMenuModule, { retry: true, load: activated });
+  if (!mod) return null;
+  const Component = mod.ReplySelectionMenu;
+  return <Component {...props} />;
+}
+
+const promptNavModule = deferredModule(() => import('./prompt-nav'));
+
+function LazyPromptNav(props: ComponentProps<typeof PromptNavComponent>) {
+  const enabled = useSyncExternalStore(subscribePromptRail, getPromptRail, () => true);
+  const touch = useMediaBand(TOUCH_POINTER_QUERY);
+  const [keyTriggered, setKeyTriggered] = useState(false);
+  const needsNav = (enabled && !touch) || keyTriggered;
+  useEffect(() => {
+    if (needsNav) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        setKeyTriggered(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [needsNav]);
+  const mod = useDeferredModule(promptNavModule, { retry: true, load: needsNav });
+  if (!mod) return null;
+  const Component = mod.PromptNav;
+  return <Component {...props} />;
+}
 import type { TranscriptRowModel } from './transcript-rows';
 import { useScrollProgress } from './scroll-progress';
 import { TranscriptList } from './TranscriptList';
@@ -25,8 +90,8 @@ import {
   TurnChangesContext,
   TurnRowsContext,
   type TurnChangesSurface,
-} from './TurnChangesCard';
-import { TrailingTurnKeyContext, trailingOpenTurnKey } from './transcript-visualize-card';
+} from './turn-changes-context';
+import { TrailingTurnKeyContext, trailingOpenTurnKey } from './trailing-turn-key';
 import type { ConversationTimeline } from './use-conversation-timeline';
 import type { ConversationTranscriptSource } from './use-conversation-transcript-source';
 import type { ConversationViewport } from './use-conversation-viewport';
@@ -352,10 +417,15 @@ export function ConversationTranscript({
         </div>
       </div>
       {!draftMode && routeSessionId && (
-        <ReplySelectionMenu key={routeSessionId} viewport={viewport} sessionId={routeSessionId} sideChat={!agentMode} />
+        <LazyReplySelectionMenu
+          key={routeSessionId}
+          viewport={viewport}
+          sessionId={routeSessionId}
+          sideChat={!agentMode}
+        />
       )}
       {revealed && (
-        <PromptNav
+        <LazyPromptNav
           rows={timeline.transcriptRows}
           viewport={viewport}
           sessionKey={sessionKey}

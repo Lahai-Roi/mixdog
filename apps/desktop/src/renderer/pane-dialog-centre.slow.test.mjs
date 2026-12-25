@@ -10,6 +10,17 @@ import { freshPage } from './test-support/shared-chrome.mjs';
 const resolveDir = fileURLToPath(new URL('.', import.meta.url));
 const loader = { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.svg': 'dataurl' };
 
+const workerStub = {
+  name: 'worker-stub',
+  setup(builder) {
+    builder.onResolve({ filter: /\?worker$/ }, (args) => ({ path: args.path, namespace: 'worker-stub' }));
+    builder.onLoad({ filter: /.*/, namespace: 'worker-stub' }, () => ({
+      contents: 'export default class {};',
+      loader: 'js',
+    }));
+  },
+};
+
 const HARNESS = `
   import { flushSync } from 'react-dom';
   import { createRoot } from 'react-dom/client';
@@ -86,6 +97,7 @@ async function openPage(t) {
       jsx: 'automatic',
       define: { 'process.env.NODE_ENV': '"production"', 'import.meta.url': '"http://localhost/renderer/"' },
       loader,
+      plugins: [workerStub],
     }),
     build({
       stdin: {

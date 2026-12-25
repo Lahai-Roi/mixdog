@@ -23,6 +23,7 @@ use mixdog_core_config::harness::Layout;
 use mixdog_core_config::harness::Loaded;
 use mixdog_core_config::harness::MIXDOG;
 use mixdog_core_config::harness::PRESET_FILE;
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_config::harness::RULE_DIRS;
 use mixdog_core_config::harness::RULES_DIR;
 use mixdog_core_config::harness::Staged;
@@ -78,6 +79,16 @@ impl<P: ReadProof> HarnessFiles for Disk<'_, P> {
     }
 
     fn names(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        self.list_entries(dir, false)
+    }
+
+    fn dirs(&self, dir: &Path) -> Result<Option<Vec<String>>, String> {
+        self.list_entries(dir, true)
+    }
+}
+
+impl<P: ReadProof> Disk<'_, P> {
+    fn list_entries(&self, dir: &Path, skip_files: bool) -> Result<Option<Vec<String>>, String> {
         let unlistable = |error: std::io::Error| format!("{} cannot be listed: {error}", dir.display());
         let entries = match mixdog_fsio::read_dir(self.0, dir) {
             Ok(entries) => entries,
@@ -86,7 +97,11 @@ impl<P: ReadProof> HarnessFiles for Disk<'_, P> {
         };
         let mut names = Vec::new();
         for entry in entries {
-            if let Ok(name) = entry.map_err(unlistable)?.file_name().into_string() {
+            let entry = entry.map_err(unlistable)?;
+            if skip_files && entry.file_type(self.0).map_err(unlistable)?.is_file() {
+                continue;
+            }
+            if let Ok(name) = entry.file_name().into_string() {
                 names.push(name);
             }
         }
@@ -215,6 +230,9 @@ fn preset_item(files: &dyn HarnessFiles, paths: &InstructionPaths, active: &harn
             item.insert("inertKeys".into(), json!(top.map(|top| harness::inert_keys(&top.raw)).unwrap_or_default()));
             item.insert("revision".into(), json!(harness::preset_revision(id, raw.as_deref(), problem)));
             item.insert("contentRevision".into(), json!(loaded.content_revision));
+            if !loaded.unknown_disabled.is_empty() {
+                item.insert("unknownDisabled".into(), json!(loaded.unknown_disabled));
+            }
         }
         Err(_) => {
             item.insert("base".into(), Value::Null);
@@ -282,21 +300,56 @@ fn rule_state(files: &dyn HarnessFiles, paths: &InstructionPaths, rule_id: &str)
     Ok(Value::Object(state))
 }
 
-/// `getInstructionFile` of a `harness` or `rule` id.
-pub(super) fn get<P: ReadProof>(lane: &P, paths: &InstructionPaths, group: &str, id: &str) -> Result<Value, CoreError> {
-    let files = Disk(lane);
-    if group == "rule" { rule_state(&files, paths, id) } else { harness_state(&files, paths, id) }
+/// The preset of `pin` as its conversation has it, in place or in the archive: its blocks with their texts, or the
+/// `problem` that leaves it none.
+pub(super) fn pinned_item(files: &dyn HarnessFiles, paths: &InstructionPaths, pin: &PresetPin) -> Value {
+    let loaded = match harness::load_pinned(files, &layout(paths), pin) {
+        Ok(loaded) => loaded,
+        Err(failure) => return json!({ "group": "harness", "id": pin.preset, "problem": failure.problem, "diagnostics": failure.diagnostics, "blocks": [] }),
+    };
+    let mut blocks = blocks_of(files, &loaded);
+    for (item, block) in blocks.iter_mut().zip(&loaded.blocks) {
+        item["body"] = json!(text_of(files.read(&block.path)).unwrap_or_default());
+    }
+    json!({
+        "group": "harness",
+        "id": pin.preset,
+        "label": loaded.top().map_or(pin.preset.as_str(), |top| top.preset.label.as_str()),
+        "readOnly": harness::is_shipped(&pin.preset),
+        "archived": loaded.top().is_some_and(|top| top.dir.starts_with(harness::archive_root(&paths.data_dir))),
+        "blocks": blocks,
+    })
 }
 
-/// The `harness` items of `listInstructionFiles`: the active choice, the shipped presets, then the user's by id.
+/// `getInstructionFile` of a `harness` or `rule` id, and of a conversation's pin ([`PresetPin::to_id`]) as a `harness` one.
+pub(super) fn get<P: ReadProof>(lane: &P, paths: &InstructionPaths, group: &str, id: &str) -> Result<Value, CoreError> {
+    let files = Disk(lane);
+    if group == "rule" {
+        return rule_state(&files, paths, id);
+    }
+    match PresetPin::from_id(id) {
+        Some(pin) => Ok(pinned_item(&files, paths, &pin)),
+        None => harness_state(&files, paths, id),
+    }
+}
+
+/// The `harness` items of `listInstructionFiles`: the active choice with the archived ids no new preset may take, the
+/// shipped presets, then the user's by id.
 pub(super) fn list<P: ReadProof>(lane: &P, paths: &InstructionPaths) -> Vec<Value> {
     let files = Disk(lane);
     let active = harness::read_active(&files, &paths.data_dir);
-    let mut items = vec![active_item_of(&active)];
+    let mut choice = active_item_of(&active);
+    choice["archivedIds"] = json!(archived_ids(&files, paths).unwrap_or_default());
+    let mut items = vec![choice];
     for id in harness::SHIPPED_PRESETS.iter().map(|id| (*id).to_owned()).chain(harness::user_preset_ids(&files, &paths.data_dir)) {
         items.push(preset_item(&files, paths, &active, &id, false));
     }
     items
+}
+
+/// The ids of archived presets: conversations still run on them, so none is given to another preset.
+fn archived_ids(files: &dyn HarnessFiles, paths: &InstructionPaths) -> Result<BTreeSet<String>, String> {
+    Ok(harness::archived_presets(files, &paths.data_dir)?.into_iter().map(|state| state.id).collect())
 }
 
 /// What `resetInstructionFile` answers: a whole user preset is in the archive then, so it is answered as archived and
@@ -366,6 +419,11 @@ fn forget_moved(root: &Path, entries: &mut Vec<Value>, path: &Path) {
 }
 
 impl PendingArchive {
+    /// The archive of the settings import `op` in `folder`, holding `entries`.
+    pub(super) fn of_import(data_dir: &Path, folder: &Path, op: &str, entries: Vec<Value>) -> Self {
+        Self { root: data_dir.to_owned(), folder: Some(folder.to_owned()), op: op.to_owned(), kind: "settings-import", entries }
+    }
+
     pub(super) fn untake(&mut self, lane: &InLane<DurabilityIo>, moved: &Path, path: &Path) -> Result<(), CoreError> {
         mixdog_fsio::rename(lane, moved, path).map_err(|error| io_error("restoring", path, &error))?;
         forget_moved(&self.root, &mut self.entries, path);
@@ -421,7 +479,7 @@ impl<'l> Archive<'l> {
         if let Some(folder) = &self.folder {
             return Ok(folder.clone());
         }
-        let stem = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ"), self.label);
+        let stem = format!("{}-{}", chrono::Utc::now().format(harness::ARCHIVE_STAMP), self.label);
         let folder = reserve(self.lane, &self.archive, &stem)?;
         self.folder = Some(folder.clone());
         Ok(folder)
@@ -451,6 +509,11 @@ impl<'l> Archive<'l> {
         Ok((target, relative.to_string_lossy().replace('\\', "/")))
     }
 
+    /// Where `take_to` moves `path`.
+    pub(super) fn place_of(&mut self, path: &Path) -> Result<PathBuf, CoreError> {
+        self.target(path).map(|(target, _)| target)
+    }
+
     /// Moves `path` here when it exists.
     fn take(&mut self, path: &Path) -> Result<(), CoreError> {
         self.take_to(path).map(|_| ())
@@ -465,13 +528,6 @@ impl<'l> Archive<'l> {
         mixdog_fsio::rename(self.lane, path, &target).map_err(|error| io_error("archiving", path, &error))?;
         self.entries.push(json!({ "path": relative, "action": "moved" }));
         Ok(Some(target))
-    }
-
-    /// Puts what `take_to` moved back at `path`, and forgets that it was moved.
-    pub(super) fn untake(&mut self, moved: &Path, path: &Path) -> Result<(), CoreError> {
-        mixdog_fsio::rename(self.lane, moved, path).map_err(|error| io_error("restoring", path, &error))?;
-        forget_moved(&self.root, &mut self.entries, path);
-        Ok(())
     }
 
     /// Copies the file at `path` here when there is one; the file itself stays until it is replaced.
@@ -537,6 +593,14 @@ pub(super) fn sync_lkg(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, pa
         }
     }
     Ok(())
+}
+
+/// Refuses a change that makes `rules.disabled` name a block the preset does not hold; the ids that named none before
+/// (an update took their rules away) stand in no one's way.
+fn refuse_new_unknown(before: &[String], after: &Loaded) -> Result<(), CoreError> {
+    let lost: Vec<String> =
+        after.unknown_disabled.iter().filter(|id| !before.contains(id)).map(|id| format!("rules.disabled: \"{id}\" names no block")).collect();
+    if lost.is_empty() { Ok(()) } else { Err(refused(INVARIANT, lost.join("; "))) }
 }
 
 fn invariant(failure: &Failure) -> CoreError {
@@ -699,6 +763,9 @@ fn ensure_usable(files: &dyn HarnessFiles, paths: &InstructionPaths, target: &st
 /// A new user preset from `cloneFrom`: its files are taken from the source as it validated, the new preset is validated
 /// as it will stand, written to a staging folder of its own and published by renaming that folder.
 fn clone_preset(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &InstructionPaths, id: &str, input: &Value, op: &str) -> Result<(), CoreError> {
+    if harness::is_device_name(id) {
+        return Err(bad_argument(format!("\"{id}\" is a name Windows reserves")));
+    }
     let source = js_string(&input["cloneFrom"]);
     if !harness::valid_preset_id(&source) {
         return Err(bad_argument(format!("\"{source}\" is not a preset id")));
@@ -710,6 +777,9 @@ fn clone_preset(lane: &InLane<DurabilityIo>, files: &dyn HarnessFiles, paths: &I
     exclusive(paths, || {
         if harness::user_preset_dir(files, &paths.data_dir, id).is_some() || mixdog_fsio::exists(lane, &dir).unwrap_or(true) {
             return Err(coded(DOMAIN, CONFLICT, format!("{CONFLICT}: preset \"{id}\" already exists")));
+        }
+        if archived_ids(files, paths).map_err(|error| failed(DOMAIN, error))?.contains(id) {
+            return Err(coded(DOMAIN, CONFLICT, format!("{CONFLICT}: preset id \"{id}\" belongs to an archived preset")));
         }
         let loaded = harness::load(files, &layout(paths), &source).map_err(|failure| unusable(&source, &failure))?;
         if let Some(failure) = &loaded.fallback {
@@ -811,7 +881,8 @@ fn patch_preset(
         let bytes = harness::preset_bytes(&raw);
         let mut staged = Staged::over(files);
         staged.files.insert(file.clone(), bytes.clone());
-        harness::load_user(&staged, &layout(paths), id, &dir, None).map_err(|failure| invariant(&failure))?;
+        let next = harness::load_user(&staged, &layout(paths), id, &dir, None).map_err(|failure| invariant(&failure))?;
+        refuse_new_unknown(inherited.as_ref().map(|loaded| loaded.unknown_disabled.as_slice()).unwrap_or_default(), &next)?;
         let mut archive = Archive::new(lane, &paths.data_dir, op, "save-harness");
         archive.keep(&file)?;
         put(lane, &file, &bytes)?;
@@ -910,10 +981,13 @@ fn reset_rule(
         let target = own_rules.join(&name);
         // A preset that loads clean must still load once the copy is gone (a user-only block may be listed in rules.disabled);
         // an invalid one is the recovery case and is not refused.
-        if harness::load(files, &layout(paths), preset).is_ok_and(|loaded| loaded.fallback.is_none()) {
+        if let Ok(loaded) = harness::load(files, &layout(paths), preset)
+            && loaded.fallback.is_none()
+        {
             let mut staged = Staged::over(files);
             staged.hidden.insert(target.clone());
-            harness::load_user(&staged, &layout(paths), preset, &dir, None).map_err(|failure| invariant(&failure))?;
+            let next = harness::load_user(&staged, &layout(paths), preset, &dir, None).map_err(|failure| invariant(&failure))?;
+            refuse_new_unknown(&loaded.unknown_disabled, &next)?;
         }
         let mut archive = Archive::new(lane, &paths.data_dir, op, "reset-rule");
         archive.take(&target)?;

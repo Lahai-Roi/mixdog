@@ -84,7 +84,7 @@ struct Unused;
 
 #[async_trait]
 impl QuotaProbe for Unused {
-    async fn usable(&self, _: &str, _: &str) -> Result<bool, String> {
+    async fn usable(&self, _: &str, _: &str, _: Option<&str>) -> Result<bool, mixdog_ai::service::oauth_usage::Unread> {
         unreachable!("no case asks for quota")
     }
 }

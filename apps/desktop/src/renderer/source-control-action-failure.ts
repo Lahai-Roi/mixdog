@@ -1,10 +1,13 @@
-// `opOutcomeUnknown` (packages/protocol-client): the connection was lost and the core's record of the op cannot be read, so the action may have run.
-import { isOutcomeUnknown } from '../shared/outcome-unknown';
+import { isNotApplied, isOutcomeUnknown } from '../shared/outcome-unknown';
 import { t } from './i18n';
+
+/** The connection was lost before the action's answer came, so it may have run. The core's git service (mixdog-scm) keeps no op records:
+ *  its "not applied" says only that it knows nothing of the op. */
+export const gitActionMayHaveRun = (reason: unknown): boolean => isOutcomeUnknown(reason) || isNotApplied(reason);
 
 /** The text the dock shows for a failed Git action. */
 export function gitActionFailureText(reason: unknown): string {
-  if (isOutcomeUnknown(reason))
+  if (gitActionMayHaveRun(reason))
     return t(
       'Connection was lost before this Git action was confirmed, so it may have run. Check the repository status before trying it again.'
     );

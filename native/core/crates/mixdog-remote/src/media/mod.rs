@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::clients::table::Revocation;
-use crypto::{MEDIA_SCHEME, MEDIA_SEGMENT_BYTES, MediaWindowMeta, encrypt_media_meta, encrypt_media_segment};
+use crypto::{MEDIA_SCHEME, MEDIA_SEGMENT_BYTES, MediaCipher, MediaWindowMeta};
 use range::{DOWNLOAD_WINDOW_MAX_BYTES, MEDIA_WINDOW_MAX_BYTES, parse_range, window};
 
 /// Socket backlog that pauses the read; a phone that stalls stops the pump within a few frames.
@@ -299,8 +299,9 @@ pub async fn serve_media_window(sources: &dyn MediaSources, media: &MediaRequest
         return;
     }
     out.head(200).await;
+    let cipher = MediaCipher::new(&key);
     let meta = MediaWindowMeta { size, mime: source.mime(), start, end, version: source.version() };
-    out.chunk(encrypt_media_meta(&key, &media.asset_id, &media.variant, &meta)).await;
+    out.chunk(cipher.encrypt_meta(&media.asset_id, &media.variant, &meta)).await;
     let mut offset = start;
     while i128::from(offset) <= end {
         out.ready().await;
@@ -325,7 +326,7 @@ pub async fn serve_media_window(sources: &dyn MediaSources, media: &MediaRequest
         if out.aborted() {
             return;
         }
-        out.chunk(encrypt_media_segment(&key, &media.asset_id, &media.variant, offset, size, &bytes)).await;
+        out.chunk(cipher.encrypt_segment(&media.asset_id, &media.variant, offset, size, &bytes)).await;
         offset += segment;
     }
     out.end().await;
@@ -980,5 +981,101 @@ mod tests {
             self.release();
             self.ended_without_room(running).await;
         }
+    }
+
+    /// L3: encrypting a multi-segment media window builds the AES-256-GCM key schedule once, not once per 64 KiB segment.
+    #[tokio::test]
+    async fn serve_media_window_reuses_one_aes_key_schedule_across_all_segments() {
+        struct BufferSource(Vec<u8>);
+        #[async_trait]
+        impl ByteSource for BufferSource {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn mime(&self) -> String {
+                "application/octet-stream".into()
+            }
+            async fn read(&mut self, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
+                let start = offset as usize;
+                let end = start + length;
+                Ok(self.0[start..end].to_vec())
+            }
+        }
+        struct SingleSource(Vec<u8>);
+        #[async_trait]
+        impl MediaSources for SingleSource {
+            async fn gallery(&self, _id: &str, _variant: &str) -> Result<Option<Box<dyn ByteSource>>, SourceFailure> {
+                Ok(Some(Box::new(BufferSource(self.0.clone()))))
+            }
+            async fn download(&self, _id: &str, _device: &str) -> Option<Box<dyn ByteSource>> {
+                None
+            }
+        }
+        #[derive(Default)]
+        struct CollectOut {
+            status: u16,
+            frames: Vec<Vec<u8>>,
+            ended: bool,
+        }
+        #[async_trait]
+        impl MediaOutput for CollectOut {
+            fn aborted(&self) -> bool {
+                false
+            }
+            async fn ready(&mut self) {}
+            fn permit(&mut self, _permit: Permit) {}
+            async fn head(&mut self, status: u16) {
+                self.status = status;
+            }
+            async fn chunk(&mut self, frame: Vec<u8>) {
+                self.frames.push(frame);
+            }
+            async fn end(&mut self) {
+                self.ended = true;
+            }
+            async fn error(&mut self) {}
+        }
+
+        // 10 full 64 KiB segments = 640 KiB -> 1 meta frame + 10 data frames.
+        let payload: Vec<u8> = (0..(10 * MEDIA_SEGMENT_BYTES as usize)).map(|i| (i % 251) as u8).collect();
+        let sources = SingleSource(payload.clone());
+        let key = [0x42u8; 32];
+        let request = MediaRequest {
+            id: "r-l3".into(),
+            asset_id: "asset-l3".into(),
+            variant: "original".into(),
+            method: "GET".into(),
+            range: "bytes=0-".into(),
+            sid: String::new(),
+            enc: MEDIA_SCHEME.into(),
+        };
+        let session = MediaSession { media_key: Some(key), device: Some("phone".into()), revocation: Revocation::default() };
+        let mut out = CollectOut::default();
+
+        let before = crypto::key_schedules_built();
+        serve_media_window(&sources, &request, &session, &mut out).await;
+        let built = crypto::key_schedules_built() - before;
+
+        assert_eq!(out.status, 200);
+        assert!(out.ended);
+        assert_eq!(out.frames.len(), 11, "1 meta + 10 segments");
+        assert_eq!(built, 1, "key schedule built once for all 11 frames (was 11 before L3)");
+
+        // Verify wire format decrypts identically with MediaCipher.
+        let cipher = MediaCipher::new(&key);
+        let mut reader = crypto::MediaFrameReader::default();
+        let mut bodies = Vec::new();
+        for frame in &out.frames {
+            bodies.extend(reader.push(frame).expect("valid frame"));
+        }
+        assert_eq!(bodies.len(), 11);
+        let meta = cipher.decrypt_meta("asset-l3", "original", 0, &bodies[0]).expect("meta decrypts");
+        assert_eq!(meta.size, payload.len() as u64);
+        let mut recovered = Vec::with_capacity(payload.len());
+        for (i, body) in bodies[1..].iter().enumerate() {
+            let offset = i as u64 * MEDIA_SEGMENT_BYTES;
+            recovered.extend(cipher.decrypt_segment("asset-l3", "original", offset, payload.len() as u64, body).expect("segment decrypts"));
+        }
+        assert_eq!(recovered, payload);
     }
 }

@@ -9,9 +9,11 @@ use mixdog_core_api::Reply;
 use mixdog_core_api::ThreadHandle;
 use mixdog_core_api::call::CallContext;
 use mixdog_core_api::call::CoreRequest;
+use mixdog_core_api::domain::image_overlay::ImageOverlay;
 use mixdog_core_api::ids::Method;
 use mixdog_core_api::ids::ThreadId;
 use mixdog_core_ports::ports::route::has_session;
+use mixdog_rt::CancellationToken;
 use mixdog_store::offload_sources;
 use serde_json::Map;
 use serde_json::Value;
@@ -39,10 +41,25 @@ struct Plan {
     compacted: bool,
 }
 
+/// The completed turns of a conversation as a copy of it takes them, and the image choices made for them (`None`: they cannot be
+/// read).
+pub(super) struct Completed {
+    pub rows: Vec<Value>,
+    pub images: Option<ImageOverlay>,
+}
+
+/// What an heir takes: its source's completed turns fitted to it, and its header fields naming that source.
+struct Fitted {
+    carried: Completed,
+    set: Map<String, Value>,
+    compacted: bool,
+}
+
+/// `read` is cancelled once the source's rows are read: what the source takes from then on changes nothing of the carry.
 pub(super) enum CarryMode {
-    Existing { compact: bool },
-    New { compact: bool },
-    Recovery { rows: Vec<Value> },
+    Existing { compact: bool, read: CancellationToken },
+    New { compact: bool, read: CancellationToken },
+    Recovery { completed: Completed },
 }
 
 /// The heir's route (`inheritanceRouteTarget`): only a route naming a provider and a model has one.
@@ -258,7 +275,20 @@ impl SessionDirectory {
         seen: u64,
     ) -> Result<(usize, bool), Carry> {
         let existing = matches!(mode, CarryMode::Existing { .. });
-        let (carried, set, compacted) = self.fit_rows(source, handle, snapshot, mode).await.map_err(|error| Carry { error, appended: false })?;
+        let unwritten = |error| Carry { error, appended: false };
+        let Fitted { carried, mut set, compacted } = self.fit_rows(source, handle, snapshot, mode).await.map_err(unwritten)?;
+        let Completed { rows: carried, images } = carried;
+        // Ahead of the rows: the first message sent from them goes out as the choices leave them. An existing heir may refuse them,
+        // and then keeps the choices it has.
+        let carry = if existing {
+            super::image_choices::giving(self.deps(), &handle.id, images, &carried).await.map_err(unwritten)?
+        } else {
+            super::image_choices::give(self.deps(), &source.id, &handle.id, images, &carried).await.map_err(unwritten)?;
+            None
+        };
+        if let Some(carry) = &carry {
+            set.insert(super::image_choices::CARRY.into(), json!(carry));
+        }
         let ctx = CallContext::internal(if existing { "inheritance" } else { "inheritance-durable" });
         let count = carried.len();
         let params = json!({
@@ -268,23 +298,25 @@ impl SessionDirectory {
             "conversationRows": seen,
         });
         match handle.request(CoreRequest { method: Method("thread/inheritedRows/append"), params, op: None, ctx }).await {
-            Ok(_) => Ok((count, compacted)),
-            Err(CoreError::BarrierFailed { .. }) if existing => Ok((count, compacted)),
+            Ok(_) => {}
+            Err(CoreError::BarrierFailed { .. }) if existing => {}
             // The heir's refusal comes before anything of the commit is written.
-            Err(error) if matches!(&error, CoreError::DomainError { domain, .. } if &**domain == "inheritance") => Err(Carry { error, appended: false }),
-            Err(error) => Err(Carry { error, appended: true }),
+            Err(error) if matches!(&error, CoreError::DomainError { domain, .. } if &**domain == "inheritance") => {
+                if let Some(carry) = carry {
+                    super::image_choices::not_given(self.deps(), &handle.id, carry).await;
+                }
+                return Err(Carry { error, appended: false });
+            }
+            Err(error) => return Err(Carry { error, appended: true }),
         }
+        if carry.is_some() {
+            super::image_choices::settle(self.deps(), &handle.id).await;
+        }
+        Ok((count, compacted))
     }
 
-    /// The source's rows fitted to the heir, the last one holding the inheritance boundary, and the heir's header
-    /// fields naming its source; nothing is written.
-    async fn fit_rows(
-        &self,
-        source: &SessionHandle,
-        handle: &SessionHandle,
-        snapshot: &ForkSource,
-        mode: CarryMode,
-    ) -> Result<(Vec<Value>, Map<String, Value>, bool), CoreError> {
+    /// The source's rows fitted to the heir, the last one holding the inheritance boundary; nothing is written.
+    async fn fit_rows(&self, source: &SessionHandle, handle: &SessionHandle, snapshot: &ForkSource, mode: CarryMode) -> Result<Fitted, CoreError> {
         let heir = &handle.id;
         let held = handle.cell.header.load_full();
         let target = InheritTarget {
@@ -301,11 +333,12 @@ impl SessionDirectory {
         if clean(held.get("title")).is_empty() && !source_title.is_empty() {
             set.insert("title".into(), json!(source_title));
         }
-        let compact = match mode {
-            CarryMode::Recovery { rows } => return Ok((rows, set, false)),
-            CarryMode::Existing { compact } | CarryMode::New { compact } => compact,
+        let (compact, read) = match mode {
+            CarryMode::Recovery { completed } => return Ok(Fitted { carried: completed, set, compacted: false }),
+            CarryMode::Existing { compact, read } | CarryMode::New { compact, read } => (compact, read),
         };
-        let source_rows = source.completed_history(snapshot).await?;
+        let Completed { rows: source_rows, images } = source.completed_history(snapshot).await?;
+        read.cancel();
         let source_system = system_rows(&source_rows);
         let heir_system = system_rows(&self.rows_of(heir.as_str()).await?);
         let system_differs = !source_system.is_empty() && !heir_system.is_empty() && source_system != heir_system;
@@ -319,7 +352,7 @@ impl SessionDirectory {
             "at": self.deps().clock.now_ms(),
         });
         attach_boundary(&mut carried, boundary);
-        Ok((carried, set, compacted))
+        Ok(Fitted { carried: Completed { rows: carried, images }, set, compacted })
     }
 
     /// `carryConversation` up to the point anything is written: the source's conversation (or the compactor's, when

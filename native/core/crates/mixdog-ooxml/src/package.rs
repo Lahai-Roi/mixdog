@@ -8,6 +8,7 @@ use std::path::Path;
 use mixdog_fsio::{ReadProof, WriteProof};
 use mixdog_js::js_to_lowercase;
 use mixdog_js::uv_error::error_code;
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_office_base::write_note::WriteNote;
 
 use crate::blank::{FILE_KIND_FAMILIES, blank_parts, kind_family, package_of};
@@ -100,11 +101,12 @@ pub fn package_buffer(package: &Package) -> Result<Vec<u8>, String> {
     package.generate()
 }
 
-/// `savePackage(zip, path)`: the package written to `path`, after the note of the write.
+/// `savePackage(zip, path)`: the package written to `path`, after the note of the write; a write that fails leaves the document as
+/// it was.
 pub fn save_package<P: WriteProof>(proof: &P, note: &dyn WriteNote, package: &Package, path: &Path) -> Result<(), String> {
     let bytes = package_buffer(package)?;
     note.note_write(path);
-    mixdog_fsio::write(proof, path, bytes).map_err(|error| os_message(&error, "open", path))
+    replace_file(proof, path, &bytes).map_err(|error| os_message(&error, "open", path))
 }
 
 /// `portableCreateSupported(fileKind)`.

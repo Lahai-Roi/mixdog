@@ -9,7 +9,6 @@ mod browser_media;
 #[cfg(test)]
 mod browser_media_tests;
 pub mod computer;
-mod computer_abort;
 mod computer_act;
 mod computer_app_owned;
 pub mod computer_authority;

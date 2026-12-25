@@ -115,10 +115,15 @@ impl ImageRecoveryService {
             ImageRecoveryAction::UndoNewBranch => Some((Action::UndoNewBranch, self.history(thread).await?)),
         };
         let changed = change.is_some();
+        // The choices stand as the conversation does before one is made or shown.
+        let (current, kept) = super::image_choices::follow(self.directory.deps(), thread, &mixdog_rt::CancellationToken::new()).await?;
+        if changed && !kept {
+            return Err(failed("session", overlay_message(OverlayError::Io(String::new()))));
+        }
         let (dir, session) = (self.data_dir.clone(), thread.as_str().to_owned());
         let overlay = mixdog_core_base::support::on_lane_wait(self.directory.deps().lanes.io, &mixdog_rt::CancellationToken::new(), move |_| match change {
             Some((action, history)) => apply(&dir, &session, &history, action),
-            None => super::image_overlay_store::load(&dir, &session),
+            None => current,
         })
         .await
         .map_err(|_| failed("session", "The image choice could not be applied. Try again."))?;

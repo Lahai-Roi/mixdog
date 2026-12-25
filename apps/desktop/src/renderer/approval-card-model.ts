@@ -3,10 +3,11 @@
 // (ApprovalCard.tsx renders them).
 import type { ToolApprovalDecision } from '../shared/contract';
 import { connectorById } from '../shared/core-src/runtime/shared/connector-catalog.mjs';
-import { loginSiteLabel } from '../shared/login-site';
 import { approveClickDecision, permissionAllowDecision, permissionChoices } from '../shared/approval-enter-rule';
 import type { Approval } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
+import { actionLabel, signInRequest, toolActionNoun } from './approval-record-label';
+export { actionLabel, toolActionNoun };
 import { asRecord, textOf } from './text-format';
 
 function approvalText(value: unknown, preferredKey: string): string {
@@ -64,20 +65,57 @@ function savedLoginSwitchCard(approval: Approval, kind: string): { text: string;
   };
 }
 
+type NamedArg = readonly [name: string, text: string];
+
+const argText = (value: unknown): string =>
+  Array.isArray(value) && value.every((item) => item === null || typeof item !== 'object')
+    ? value.join(', ')
+    : textOf(value).trim();
+
+/** Every argument the card does not say already, by its own name. */
+function otherArgs(args: unknown, said: (name: string, text: string) => boolean): NamedArg[] {
+  return Object.entries(asRecord(args) ?? {})
+    .map(([name, value]): NamedArg => [name, argText(value)])
+    .filter(([name, text]) => text !== '' && !said(name, text));
+}
+
 // The one argument that says what the call does, shown on its own the way a
-// command approval shows the command; anything else falls back to the JSON.
+// command approval shows the command, the others by name below it; anything
+// else falls back to the JSON.
 const PRIMARY_ARG_KEYS = ['command', 'cmd', 'script', 'patch', 'file_path', 'path', 'url', 'query', 'pattern'];
 
-function approvalDetail(args: unknown, reason: string): string {
+function approvalDetail(args: unknown, reason: string): { detail: string; rest: NamedArg[] } {
   const record = asRecord(args);
   const key = PRIMARY_ARG_KEYS.find((name) => typeof record?.[name] === 'string' && String(record[name]).trim());
-  if (key) return String(record?.[key]).trim();
   // An external agent's call carries its title, which is already the card's sentence.
-  if (record && typeof record.title === 'string' && record.title.trim() === reason) {
-    const { title: _shown, ...rest } = record;
-    return Object.keys(rest).length ? textOf(rest).trim() : '';
+  const titled = typeof record?.title === 'string' && record.title.trim() === reason;
+  if (key) {
+    return {
+      detail: String(record?.[key]).trim(),
+      rest: otherArgs(record, (name) => name === key || (titled && name === 'title')),
+    };
   }
-  return textOf(args).trim();
+  if (record && titled) {
+    const { title: _shown, ...rest } = record;
+    return { detail: Object.keys(rest).length ? textOf(rest).trim() : '', rest: [] };
+  }
+  return { detail: textOf(args).trim(), rest: [] };
+}
+
+const REPOSITORY_ARGS = ['owner', 'repo', 'issue_number', 'pull_number', 'number'];
+
+/** What an outbound card says of its call: its rows' texts, the parts its `o/r#7` target is made of and, for a trash card,
+ *  the emails behind the ids. Every other argument is listed. */
+function outboundRest(args: unknown, action: string, target: string, shown: readonly string[]): NamedArg[] {
+  const said = new Set([target, ...shown].map((text) => text.trim().toLowerCase()));
+  const parts = [target.split('#')[0], ...target.split(/[/#]/)];
+  return otherArgs(
+    args,
+    (name, text) =>
+      said.has(text.toLowerCase()) ||
+      (REPOSITORY_ARGS.includes(name) && parts.includes(text)) ||
+      (action === 'trash' && name === 'ids')
+  );
 }
 
 /** When a secret card lapses (its own expiry); undefined when unknown. A
@@ -95,34 +133,6 @@ export function approvalChainLabel(chain: unknown): string {
     : [];
   const label = (part: string) => (part === 'Lead' ? t('Lead') : part);
   return parts.length > 1 ? parts.map(label).join(' › ') : '';
-}
-
-/** The action kind's name: the card title and the remember row's "<agent>의 <action>". */
-export function actionLabel(action: string): string {
-  const labels: Record<string, string> = {
-    comment: t('Post a comment'),
-    review: t('Post a review'),
-    message: t('Send a message'),
-    email: t('Send an email'),
-    publish: t('Publish a post'),
-    form: t('Send a form'),
-    payment: t('Confirm payment'),
-    delete: t('Confirm permanent delete'),
-    trash: t('Move to Trash'),
-    browser_submit: t('Submit a form in the browser'),
-    browser_post: t('Click a send or post button in the browser'),
-    browser_upload: t('Upload files in the browser'),
-  };
-  return labels[action] || t('Tool approval required');
-}
-
-/** What a built-in tool does, in a few words ("Run a command"); '' for any other tool. */
-export function toolActionNoun(name: string): string {
-  const tool = name.toLowerCase();
-  if (['shell', 'bash', 'powershell', 'exec', 'run_command'].includes(tool)) return t('Run a command');
-  if (['edit', 'write', 'multi_edit', 'apply_patch', 'patch', 'notebook_edit'].includes(tool)) return t('Edit files');
-  if (['web_fetch', 'web_search', 'fetch', 'http'].includes(tool)) return t('Network request');
-  return '';
 }
 
 /** A connector tool as the card names it: `send (gmail)` for `mcp__gmail__send`. */
@@ -159,9 +169,9 @@ export function actionQuestion(action: string): string {
   return questions[action] || actionLabel(action);
 }
 
-/** What the scope line says "Always allow" changes. */
+/** What "Always allow" changes on a browser card. */
 export function alwaysAllowScope(agent: string, action: string): string {
-  return t("With Always allow, {{agent}}'s {{action}} won't ask again", { agent, action });
+  return t("{{agent}}'s {{action}} won't ask again, on any site and in any conversation", { agent, action });
 }
 
 /** What the scope line says "Always allow on this site" changes on a browser submit/post card. */
@@ -287,62 +297,6 @@ export type CardRow = {
   disabled?: boolean;
 };
 
-/** What a browser secret's bound field is: every one is a step of a sign-in (handoff.rs `SIGN_IN_FORMS`). */
-const SIGN_IN_FORMS = ['login', 'password', 'new-password', 'otp'];
-
-const plainWord = (text: string) =>
-  text
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, '');
-
-/** The site's own name as its page's title carries it: the part that reads as the host does, or what stands beside
- *  "Log in" in a two-part title. The host otherwise: any other title may name the page, not the site. */
-function signInSiteName(url: string, pageTitle: string): string {
-  const site = loginSiteLabel(url);
-  const parts = pageTitle
-    .split(/\s+[-–—|·•:»]+\s+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const host = plainWord(site.split('.')[0]);
-  const own = parts.find((part) => plainWord(part) === host);
-  if (own) return own;
-  const signIn = ['Log in', 'Login', 'Sign in', t('Log in'), t('Sign in')].map(plainWord);
-  const others = parts.filter((part) => !signIn.includes(plainWord(part)));
-  return parts.length === 2 && others.length === 1 ? others[0] : site;
-}
-
-/** The sign-in a request asks for, or null: a browser takeover made for one, or a browser secret whose page is known. */
-function signInRequest(kind: string, request: Record<string, unknown> | null) {
-  const text = (key: string) => (typeof request?.[key] === 'string' ? String(request[key]).trim() : '');
-  const secret = kind === 'secret';
-  if (secret ? text('surface') === 'computer' || !SIGN_IN_FORMS.includes(text('form')) : text('purpose') !== 'login') {
-    return null;
-  }
-  const url = text('url') || text('origin');
-  let host: string;
-  try {
-    host = new URL(url).host;
-  } catch {
-    return null;
-  }
-  const site = signInSiteName(url, text('pageTitle'));
-  let title = t('Sign in to {{site}}', { site });
-  if (secret && text('form') === 'otp') title = t('Enter the {{site}} verification code', { site });
-  if (secret && text('form') === 'new-password') title = t('Set a new password for {{site}}', { site });
-  return {
-    /** The page's own host, whatever its title calls the site. */
-    host,
-    site,
-    title,
-    tab: text('tab'),
-    /** The user already chose to open the page (the secret card this takeover follows). */
-    opened: request?.opened === true,
-    /** The core can go on from this secret card as a takeover of its page (one that cannot names neither). */
-    handsOver: secret && Boolean(text('url') || text('tab')),
-  };
-}
-
 /** Everything a request kind shows, derived from the request alone. */
 export function approvalCardModel(approval: Approval) {
   const kind = String(approval.kind || 'approval');
@@ -395,6 +349,19 @@ export function approvalCardModel(approval: Approval) {
     if (noun) title = t('Approval: {{action}}', { action: noun });
   }
   const signIn = signInRequest(kind, kind === 'secret' ? secret : takeover);
+  const payload = String(outbound?.payload || '');
+  let call: ReturnType<typeof approvalDetail> = { detail: '', rest: [] };
+  if (outbound) {
+    // The amount of a payment or a delete stands without its account.
+    const account = ['payment', 'delete'].includes(action) ? '' : String(outbound.account || '');
+    const shown = [payload, account, ...Object.values(details)];
+    // A shell command's outbound ask (a `gh` write) is approved as the command it runs, shown read-only like any command.
+    call = {
+      detail: (details.command ?? '').trim(),
+      rest: outboundRest(approval.args, action, String(outbound.target || ''), shown),
+    };
+  } else if (switchCard) call = { detail: switchCard.detail, rest: [] };
+  else if (!office && kind === 'approval') call = approvalDetail(approval.args, text);
   return {
     kind,
     action,
@@ -422,18 +389,15 @@ export function approvalCardModel(approval: Approval) {
     agentLabel,
     /** The external agent offers no single-call option: approval is always lasting. */
     lastingOnly: kind === 'approval' && approval.lastingOnly === true,
-    // A shell command's outbound ask (a `gh` write) is approved as the command it runs, shown read-only like any command.
-    detail: outbound
-      ? (details.command ?? '').trim()
-      : office || kind !== 'approval'
-        ? ''
-        : (switchCard?.detail ?? approvalDetail(approval.args, text)),
+    detail: call.detail,
+    /** The arguments the card does not say otherwise, by name. */
+    rest: call.rest,
     // A secret's site is its title; its target is never repeated under it.
     target: String(outbound?.target || ''),
     account: String(outbound?.account || ''),
     /** The connector account a connector tool call runs as (top-level `account`). */
     requestAccount: outbound?.account ? '' : String(approval.account || ''),
-    payload: String(outbound?.payload || ''),
+    payload,
     editable: Array.isArray(outbound?.editable) ? outbound.editable.map(String) : [],
     details,
     remember: Array.isArray(approval.remember) && approval.remember.includes('agent'),
@@ -566,7 +530,16 @@ export function approvalCardRows(
         ? [{ label: t('Allow'), decision: { ...approveClickDecision(), scope: 'needs_approval' } }]
         : []),
       ...(choices.includes('auto')
-        ? [{ label: t('Always allow'), decision: { ...approveClickDecision(), scope: 'auto' } }]
+        ? [
+            {
+              label: t('Always allow'),
+              desc: agentAllowToolScope(
+                agentName,
+                connectorToolLabel(`mcp__${model.connector?.server}__${model.connector?.tool}`)
+              ),
+              decision: { ...approveClickDecision(), scope: 'auto' },
+            },
+          ]
         : []),
       deny,
     ];

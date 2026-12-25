@@ -27,6 +27,8 @@ pub const PDF_INTAKE_TIMEOUT_MS: f64 = 60_000.0;
 /// `PDF_TEXT_LAYER_MIN_CHARS`: a page carries a text layer when its text holds this many non-white-space characters. A
 /// scan often keeps a stamped page number or a few stray glyphs; those alone do not make its content readable as text.
 const PDF_TEXT_LAYER_MIN_CHARS: usize = 16;
+/// The character a glyph reads as when neither the file nor its font says what it is.
+const UNREADABLE: char = '\u{fffd}';
 /// What follows the text a byte budget cut short.
 const TRUNCATION_SUFFIX: &str = "\n\n... [PDF text truncated to the prompt input budget]";
 
@@ -298,11 +300,24 @@ fn content_text(content: &TextContent) -> String {
     page_body_text(content.items.iter().zip(&texts).map(|(item, text)| Run { text, transform: item.transform, width: item.width, has_eol: item.has_eol }))
 }
 
+/// The visible UTF-16 units of `text` that can be read, and the unreadable glyphs in it.
+fn readable_units(text: &str) -> (usize, usize) {
+    let unreadable = text.chars().filter(|c| *c == UNREADABLE).count();
+    let units: usize = text.chars().filter(|c| *c != UNREADABLE && !mixdog_js::is_js_space(*c)).map(char::len_utf16).sum();
+    (units, unreadable)
+}
+
+/// Whether most of a page's text cannot be read, so the page has to be looked at. An OCR layer over such a page holds
+/// about as many characters as the page has glyphs, and ends that.
+pub fn is_mostly_unreadable(text: &str) -> bool {
+    let (readable, unreadable) = readable_units(text);
+    unreadable > readable * 2
+}
+
 /// `pageHasTextLayer`: whether one page's extracted text is a real text layer. The count is of UTF-16 units, as `length` of
 /// the white-space-free string is.
 pub fn page_has_text_layer(text: &str) -> bool {
-    let units: usize = text.chars().filter(|c| !mixdog_js::is_js_space(*c)).map(char::len_utf16).sum();
-    units >= PDF_TEXT_LAYER_MIN_CHARS
+    readable_units(text).0 >= PDF_TEXT_LAYER_MIN_CHARS && !is_mostly_unreadable(text)
 }
 
 /// The deadline and the caller's cancel check of one inspection.
@@ -399,7 +414,9 @@ fn page_text(document: &Document, fonts: &FontLoader, number: u64, watch: &Watch
     let index = usize::try_from(number - 1).map_err(|_| InspectError::InvalidPage)?;
     let page = document.page(index).map_err(|error| watch.map(error))?;
     let content = page.text_content(document, fonts).map_err(|error| watch.map(error))?;
-    Ok(content_text(&content))
+    let text = content_text(&content);
+    let (readable, unreadable) = readable_units(&text);
+    Ok(if readable == 0 && unreadable > 0 { String::new() } else { text })
 }
 
 /// `end` moved forward to a char boundary of `text`: up to three bytes past the cut keep the complete scalar there.
@@ -634,6 +651,10 @@ mod tests {
         assert!(!page_has_text_layer(""));
         // Astral characters count as two UTF-16 units each.
         assert!(page_has_text_layer(&"😀".repeat(8)));
+        // Glyphs nobody can read are no text, and a readable page number does not make up for them.
+        assert!(!page_has_text_layer(&"\u{fffd}".repeat(40)));
+        assert!(!page_has_text_layer(&format!("Confidential, page 3 {}", "\u{fffd}".repeat(400))));
+        assert!(page_has_text_layer(&format!("A paragraph with one odd glyph {}", "\u{fffd}")));
     }
 
     #[test]

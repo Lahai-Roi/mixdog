@@ -1,6 +1,6 @@
 import { readSessionNotice, type SessionNotice, type SessionNoticeCode } from '../shared/session-notice';
 import { t } from './i18n';
-import { modelDisplayName } from './provider-display';
+import { modelDisplayName, providerDisplayName } from './provider-display';
 
 function localizedRouteReason(reason: string | undefined): string {
   switch (reason) {
@@ -140,6 +140,12 @@ export function sessionNoticeText(notice: SessionNotice): string | null {
       return t('{{agent}} stopped early.', { agent });
     case 'quota-turn-unresumable':
       return t('This turn cannot be resumed automatically. Send a new message to continue.');
+    case 'quota-resume-sign-in': {
+      const signIn = t('Your {{name}} sign-in has expired or was refused. Sign in again under Settings → Providers.', {
+        name: providerDisplayName(params.provider),
+      });
+      return `${signIn} ${t('This turn cannot be resumed automatically. Send a new message to continue.')}`;
+    }
     case 'compact-nothing-to-compact':
       return t('Nothing to compact.');
     case 'compact-already-scheduled':
@@ -200,12 +206,17 @@ export function sessionNoticeText(notice: SessionNotice): string | null {
             model,
           });
     }
-    case 'route-switched':
-      return t('{{from}} {{reason}} — switched to {{to}}.', {
+    case 'route-switched': {
+      const route = {
         from: params.from || '',
         reason: localizedRouteReason(params.reason),
         to: params.to || '',
-      });
+      };
+      // Nothing tells when a plan or a balance changes, so the conversation does not go back by itself.
+      return params.reason === 'billing' || params.reason === 'entitlement'
+        ? t('{{from}} {{reason}} — switched to {{to}}. Pick {{from}} again to go back to it.', route)
+        : t('{{from}} {{reason}} — switched to {{to}}.', route);
+    }
     case 'route-recovered':
       return t('{{to}} is available again — switched back from {{from}}.', {
         from: params.from || '',
@@ -323,9 +334,16 @@ export function sessionNoticeText(notice: SessionNotice): string | null {
             { failures }
           );
     }
+    case 'history-row-unreadable':
+      return t('This part of the conversation could not be read.');
+    case 'history-tail-unreadable':
+      return t(
+        'The rest of this conversation could not be read because its file is damaged. The file was left as it is. When you send a message, the damaged part is set aside if it can be, and the conversation goes on from here.'
+      );
+    case 'recovery-left-out':
+      return t('Restoring the unfinished answer kept stopping the app, so it was set aside and is not shown here.');
   }
 }
-
 export function modelSwitchLabel(to: string, from?: string): string {
   return from
     ? t('[{{agent}}] Response model changed: {{from}} → {{to}}', { agent: 'Lead', from, to })

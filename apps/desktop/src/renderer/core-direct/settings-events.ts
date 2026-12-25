@@ -86,11 +86,13 @@ export function createSettingsEvents(ctx: DirectContext) {
     });
   };
   const remoteClaims: SettingsApi['subscribeRemoteClientClaim'] = (listener) => {
+    // A claim is told again when what its prompt says of it changes.
+    const told = (claim: Record<string, unknown>) => `${claim.approvalUnconfirmed === true}:${claim.claimId}`;
     let known = new Set<string>();
     return followRemote('claims', (value, first) => {
       const claims = Array.isArray(value) ? value.map(record) : [];
-      const fresh = claims.filter((claim) => typeof claim.claimId === 'string' && !known.has(claim.claimId));
-      known = new Set(claims.map((claim) => String(claim.claimId)));
+      const fresh = claims.filter((claim) => typeof claim.claimId === 'string' && !known.has(told(claim)));
+      known = new Set(claims.map(told));
       if (!first) for (const claim of fresh) listener(claim as never);
     });
   };

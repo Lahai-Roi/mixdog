@@ -500,16 +500,12 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
         }
         SystemPlacement::InputItems => {}
     }
-    let fallback_memo = SchemaMemo::default();
     let mut excluded = Vec::new();
     let custom = profile.input.custom_tools;
-    let accepted = inputs.schemas.unwrap_or(&fallback_memo).accepted_wire_tools_except(
-        &request.tools,
-        Rule::OpenAi,
-        &profile.tool_label,
-        &mut |exclusion| excluded.push(exclusion),
-        &|tool| custom && is_freeform(tool),
-    );
+    let schemas: &SchemaMemo = inputs.schemas.unwrap_or(SchemaMemo::shared());
+    let accepted = schemas.accepted_wire_tools_except(&request.tools, Rule::OpenAi, &profile.tool_label, &mut |exclusion| excluded.push(exclusion), &|tool| {
+        custom && is_freeform(tool)
+    });
     let summary = profile.reasoning.as_ref().is_some_and(|spec| spec.summary);
     let persistent = profile.reasoning.as_ref().is_some_and(|spec| spec.persistent);
     let mut reasoning = match (inputs.effort, profile.reasoning.as_ref()) {
@@ -626,10 +622,8 @@ pub fn known_tool_names(
     tool_label: &str,
     schemas: Option<&SchemaMemo>,
 ) -> std::collections::HashSet<String> {
-    let fallback_memo = SchemaMemo::default();
-    let accepted = schemas
-        .unwrap_or(&fallback_memo)
-        .accepted_wire_tools_except(&request.tools, Rule::OpenAi, tool_label, &mut |_| {}, &|tool| custom_tools && is_freeform(tool));
+    let schemas: &SchemaMemo = schemas.unwrap_or(SchemaMemo::shared());
+    let accepted = schemas.accepted_wire_tools_except(&request.tools, Rule::OpenAi, tool_label, &mut |_| {}, &|tool| custom_tools && is_freeform(tool));
     let mut tools: Vec<Value> = crate::providers::hosted::responses_tools(&request.options);
     tools.extend(declare_tools(lowering, custom_tools, &accepted));
     crate::providers::leak::tool_names_from_values(&tools, crate::providers::leak::ToolNames::Named)

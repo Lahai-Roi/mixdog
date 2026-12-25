@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use crate::session::failure_record::{Route, log_failure, task_failure_text};
+use crate::session::failure_record::{Route, TURN_INTERRUPTED, log_failure, task_failure_text};
 use async_trait::async_trait;
 use mixdog_agent::agent_tool::flow::handoff::handoff_content;
 use mixdog_agent::agent_tool::flow::seams::AssistantText;
@@ -357,7 +357,7 @@ mod tests {
             self.0.lock().unwrap().push(format!("start {}", start.turn_id.len() > 0));
         }
         fn turn_settled(&self, outcome: mixdog_agent::agent_tool::flow::seams::TurnOutcome) {
-            let result = outcome.result.map(|r| format!("{}/{}", r.content, r.iterations)).unwrap_or_default();
+            let result = outcome.result.map(|r| format!("{}/{}", r.content, r.iterations)).or(outcome.error).unwrap_or_default();
             self.0.lock().unwrap().push(format!("settled {} {result}", outcome.done));
         }
     }
@@ -926,6 +926,37 @@ mod tests {
         eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
         assert_eq!(heard.0.lock().unwrap().len(), 2, "no longer observed");
         assert!(directory.observe_session_turns("sess_elsewhere", heard).is_none());
+    }
+
+    /// The observer hears why a turn that did not finish ended, as the caller of an agent's own turn does.
+    #[tokio::test(start_paused = true)]
+    async fn an_observer_hears_why_a_turn_failed() {
+        use crate::eventually_on;
+        use crate::session::RunOutcome;
+        use crate::session::tests::idle;
+        use crate::session::tests::start_thread;
+        use crate::session::tests::turn;
+
+        let rig = crate::session::testing::Rig::new();
+        rig.set_script(Arc::new(|run| {
+            Box::pin(async move {
+                if run.input_body["content"].to_string().contains("stop") {
+                    return RunOutcome::Interrupted;
+                }
+                RunOutcome::Failed(mixdog_protocol::TurnError { message: "provider down".into(), data: json!({}), provider_error: None })
+            })
+        }));
+        let directory = Arc::new(SessionDirectory::new(rig.deps()));
+        let handle = start_thread(&directory).await;
+        for (prompt, reason) in [("go", "provider down"), ("stop", TURN_INTERRUPTED)] {
+            let heard = Arc::new(Heard::default());
+            let stop = directory.observe_session_turns(handle.id.as_str(), heard.clone()).expect("hosted here");
+            turn(&handle, prompt, &format!("op-{prompt}")).await;
+            eventually_on!(&[&handle.cell.stepped], || (heard.0.lock().unwrap().len() == 2).then_some(())).await;
+            assert_eq!(*heard.0.lock().unwrap(), ["start true".to_owned(), format!("settled false {reason}")]);
+            eventually_on!(&[&handle.cell.stepped], || idle(&handle).then_some(())).await;
+            stop();
+        }
     }
 
     /// A worker's row takes its turn's final status while the session still holds the run: a pool listing that reads the
@@ -2224,7 +2255,7 @@ impl SessionTurns {
                 log_failure("agent-task-error", request.session_id.as_str(), &op.to_string(), &error, &route);
                 Err(TurnError::new(marks.redact_text(&thread, &task_failure_text(&error, &route))))
             }
-            Ok(RunOutcome::Interrupted) => Err(TurnError::new("The turn was interrupted")),
+            Ok(RunOutcome::Interrupted) => Err(TurnError::new(TURN_INTERRUPTED)),
             Err(_) => Err(TurnError::new(format!("agent session {} closed during its turn", request.session_id))),
         }
     }

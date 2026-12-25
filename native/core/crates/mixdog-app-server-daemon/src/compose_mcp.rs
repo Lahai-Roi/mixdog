@@ -205,6 +205,9 @@ impl ExtensionHost for LateExtensionHost {
     async fn reconnect_all_mcp_and_announce(&self) -> Value {
         self.get().reconnect_all_mcp_and_announce().await
     }
+    async fn restart_mcp_and_announce(&self, only: Option<&str>, cut: bool) -> Value {
+        self.get().restart_mcp_and_announce(only, cut).await
+    }
     async fn schedule_mcp_toggle(&self, name: &str, enabled: bool) -> Value {
         self.get().schedule_mcp_toggle(name, enabled).await
     }
@@ -216,6 +219,9 @@ impl ExtensionHost for LateExtensionHost {
     }
     async fn connect_configured_mcp(&self, only: &str, enabled: bool) -> Value {
         self.get().connect_configured_mcp(only, enabled).await
+    }
+    async fn hold_plugin_servers(&self, plugin: &str) -> Box<dyn Send> {
+        self.get().hold_plugin_servers(plugin).await
     }
     fn invalidate_skills(&self) {
         self.get().invalidate_skills();

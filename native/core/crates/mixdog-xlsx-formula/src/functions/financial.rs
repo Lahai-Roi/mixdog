@@ -126,6 +126,7 @@ fn ensure_date(v: &V) -> f64 {
         V::Text(s) => date_parse(s),
         V::Utf16(units) => mixdog_js::time::date_parse_utf16(units),
         V::Array(_) | V::Error(_) => mixdog_js::time::date_parse_utf16(&to_js_utf16(v)),
+        V::Null => f64::NAN,
         _ => {
             let t = to_js_number(v);
             if t.is_finite() && t.abs() <= 8.64e15 { t.trunc() } else { f64::NAN }
@@ -386,16 +387,17 @@ fn ispmt(a: &[V]) -> Result<V, Failure> {
     num(p[3] * p[0] * (p[1] / p[2] - 1.0))
 }
 fn mirr(a: &[V]) -> Result<V, Failure> {
-    let values = value_error!(numbers(&[arg(a, 0)]));
+    let defined: Vec<_> = flatten(&[arg(a, 0)]).into_iter().filter(is_defined).collect();
+    let values = value_error!(numbers(&[V::Array(defined)]));
     let rates = value_error!(nums(&[arg(a, 1), arg(a, 2)]));
-    let mut payments = Vec::new();
-    let mut incomes = Vec::new();
-    let n = values.len() as f64;
-    for value in values {
-        if value < 0.0 { payments.push(V::Number(value)) } else { incomes.push(V::Number(value)) }
+    if !values.iter().any(|v| *v > 0.0) || !values.iter().any(|v| *v < 0.0) {
+        return error(E::Div0);
     }
-    let numerator = m::mul(-internal("NPV", &[V::Number(rates[1]), V::Array(incomes)])?, m::pow(m::add(1.0, rates[1]), n - 1.0));
-    let denominator = m::mul(internal("NPV", &[V::Number(rates[0]), V::Array(payments)])?, m::add(1.0, rates[0]));
+    let n = values.len() as f64;
+    // Each part is discounted with its flows at their place among all of them: a 0 stands for a flow of the other part.
+    let part = |income: bool| V::Array(values.iter().map(|v| V::Number(if (*v > 0.0) == income { *v } else { 0.0 })).collect());
+    let numerator = m::mul(-internal("NPV", &[V::Number(rates[1]), part(true)])?, m::pow(m::add(1.0, rates[1]), n));
+    let denominator = m::mul(internal("NPV", &[V::Number(rates[0]), part(false)])?, m::add(1.0, rates[0]));
     num(m::pow(numerator / denominator, 1.0 / (n - 1.0)) - 1.0)
 }
 fn nper(a: &[V]) -> Result<V, Failure> {
@@ -410,7 +412,8 @@ fn nper(a: &[V]) -> Result<V, Failure> {
     })
 }
 fn npv(a: &[V]) -> Result<V, Failure> {
-    let p = match numbers(a) {
+    let flows = flatten(a.get(1..).unwrap_or_default()).into_iter().filter(is_defined).collect();
+    let p = match numbers(&[arg(a, 0), V::Array(flows)]) {
         Ok(p) => p,
         Err(e) => return error(e),
     };

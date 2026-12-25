@@ -159,22 +159,47 @@ test('fill respects readonly, disabled and disabled fieldset in AX and fallback 
   }
 });
 
-test('download wait pins newest file rather than an older completed download', async () => {
-  const entries = [
-    { id: 'new', file: 'new', path: 'new', url: '', total: 1, mimeType: 'text/plain', state: 'in_progress' },
-    { id: 'old', file: 'old', path: 'old', url: '', total: 1, mimeType: 'text/plain', state: 'completed' },
-  ];
-  let polls = 0;
-  const downloads = createBrowserDownloads({
-    downloads: () => entries,
-    pause: async () => {
-      polls++;
-      entries[0].state = 'completed';
-    },
-    attachMaxBytes: 1,
+test("a wait takes the download the agent's last action started, never another one", async () => {
+  const at = (id, state, fromLastAction) => ({
+    ...{ id, file: `${id}.csv`, path: id, url: '', total: 1, mimeType: 'text/csv', state, fromLastAction },
   });
-  await downloads.listDownloads('s', { wait: true });
-  assert.equal(polls, 1);
+  const wait = (entries, poll, command) =>
+    createBrowserDownloads({
+      downloads: () => entries,
+      pause: async () => poll(entries),
+      attachMaxBytes: 1,
+    }).listDownloads('s', { wait: true, timeoutMs: 500, ...command });
+
+  let polls = 0;
+  await wait([at('old', 'completed')], (entries) => {
+    polls += 1;
+    if (polls === 1) entries.unshift(at('new', 'in_progress', true));
+    else entries[0].state = 'completed';
+  });
+  assert.equal(polls, 2, 'the export had not begun when the wait started');
+
+  polls = 0;
+  await wait([at('theirs', 'completed'), at('new', 'in_progress', true), at('old', 'completed')], (entries) => {
+    polls += 1;
+    entries[1].state = 'completed';
+  });
+  assert.equal(polls, 1, 'a file of the person that ended first is not it');
+
+  await wait([at('new', 'completed', true)], () => assert.fail('already there'));
+
+  for (const state of ['completed', 'in_progress']) {
+    for (const command of [{}, { attach: true }]) {
+      const finishing = async (entries) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        entries[0].state = 'completed';
+      };
+      await assert.rejects(
+        wait([at('old', state)], finishing, command),
+        /no download started within 500ms .* old old\.csv \(completed\), was not started by the last action/
+      );
+    }
+  }
+  await wait([at('old', 'completed')], () => assert.fail('already there'), { downloadId: 'old' });
 });
 
 test('document traversal includes open shadow roots and uses child target contexts', async () => {

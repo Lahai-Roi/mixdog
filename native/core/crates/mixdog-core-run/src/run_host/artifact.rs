@@ -462,4 +462,8 @@ impl ArtifactStore for ToolResultArtifacts {
     async fn preview(&self, content: &str) -> Option<Artifact> {
         self.session_ok.then(|| self.describe(content).1)
     }
+
+    fn is_uniform_content_addressed(&self) -> bool {
+        true
+    }
 }

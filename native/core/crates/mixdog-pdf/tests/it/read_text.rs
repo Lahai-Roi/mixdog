@@ -3,6 +3,9 @@
 //! an item, where an item sits under the text and current matrices, the order of the items, and right-to-left text.
 
 use mixdog_pdf::document::{Document, OpenOptions};
+use mixdog_pdf::fontfile::cff::{CffProperties, CharsetEntry, read_cff_font};
+use mixdog_pdf::fontfile::truetype::TrueTypeFont;
+use mixdog_pdf::inspect::{Detail, InspectOptions, inspect_pdf_buffer};
 use mixdog_pdf::text::{TextContent, font_loader};
 
 use crate::read_support::{FONT_RESOURCES, one_page, stream};
@@ -167,4 +170,174 @@ fn text_of_an_embedded_truetype_program_is_read_through_its_character_map() {
     let text = extract("BT /F1 10 Tf 20 100 Td (HI) Tj ET", CUSTOM, &extra);
     assert_eq!(strings(&text), vec!["HI"]);
     assert!(near(text.items[0].width, (722.0 + 278.0) * 10.0 / 1000.0), "{}", text.items[0].width);
+}
+
+/// The objects of a two-byte font over an embedded program: `entries` go into the CID font's dictionary.
+fn embedded_cid_font(kind: &str, file: &str, file_dict: &str, program: &[u8], entries: &str) -> Vec<(u32, Vec<u8>)> {
+    vec![
+        (6, b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Embedded /Encoding /Identity-H /DescendantFonts [7 0 R] >>".to_vec()),
+        (
+            7,
+            format!(
+                "<< /Type /Font /Subtype /{kind} /BaseFont /AAAAAA+Embedded /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) \
+                 /Supplement 0 >> /FontDescriptor 8 0 R /DW 500 {entries} >>"
+            )
+            .into_bytes(),
+        ),
+        (
+            8,
+            format!(
+                "<< /Type /FontDescriptor /FontName /AAAAAA+Embedded /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 900 \
+                 /Descent -200 /CapHeight 700 /StemV 80 /{file} 9 0 R >>"
+            )
+            .into_bytes(),
+        ),
+        (9, stream(file_dict, program)),
+    ]
+}
+
+fn liberation() -> Vec<u8> {
+    std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/standard_fonts/LiberationSans-Regular.ttf")).expect("the tracked font")
+}
+
+fn glyphs_of(program: &[u8], text: &str) -> Vec<u16> {
+    let cmap = TrueTypeFont::parse(program, "Liberation").expect("parses").read_cmap_table(false, true).expect("cmap");
+    let glyph = |c: char| cmap.mappings.iter().find(|mapping| mapping.char_code == i64::from(u32::from(c))).expect("a glyph").glyph_id;
+    text.chars().map(|c| glyph(c) as u16).collect()
+}
+
+/// The program without the tables that lead from a glyph back to a character.
+fn without_characters(program: Vec<u8>) -> Vec<u8> {
+    without_tables(program, &[b"cmap", b"post"])
+}
+
+/// The program without `tags`: they are changed.
+fn without_tables(mut program: Vec<u8>, tags: &[&[u8; 4]]) -> Vec<u8> {
+    let tables = usize::from(u16::from_be_bytes([program[4], program[5]]));
+    for entry in program[12..12 + tables * 16].chunks_exact_mut(16) {
+        if tags.iter().any(|tag| entry[..4] == tag[..]) {
+            entry[0] = b'x';
+        }
+    }
+    program
+}
+
+fn show(codes: &[u16]) -> String {
+    let hex: String = codes.iter().map(|code| format!("{code:04X}")).collect();
+    format!("BT /F1 10 Tf 20 100 Td <{hex}> Tj ET")
+}
+
+const SENTENCE: &str = "Readable-sentence";
+
+#[test]
+fn glyph_ids_without_a_map_are_read_through_the_embedded_program() {
+    let program = liberation();
+    let font = embedded_cid_font("CIDFontType2", "FontFile2", "", &program, "/CIDToGIDMap /Identity");
+    let text = extract(&show(&glyphs_of(&program, SENTENCE)), CUSTOM, &font);
+    assert_eq!(strings(&text), vec![SENTENCE]);
+}
+
+#[test]
+fn glyph_names_of_an_embedded_cff_program_give_the_characters() {
+    let program = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/standard_fonts/FoxitSerif.pfb")).expect("the tracked font");
+    let cff = read_cff_font(&program, &mut CffProperties::default()).expect("a CFF program");
+    let glyph = |name: &str| {
+        let wanted = CharsetEntry::Name(Some(name.to_owned()));
+        cff.charset.charset.iter().position(|entry| *entry == wanted).expect("a glyph") as u16
+    };
+    let font = embedded_cid_font("CIDFontType0", "FontFile3", "/Subtype /CIDFontType0C", &program, "");
+    let text = extract(&show(&[glyph("H"), glyph("i"), glyph("germandbls")]), CUSTOM, &font);
+    assert_eq!(strings(&text), vec!["Hi\u{df}"]);
+}
+
+#[test]
+fn glyph_ids_of_a_program_that_knows_other_characters_are_no_text_layer() {
+    let codes = glyphs_of(&liberation(), SENTENCE);
+    let program = without_tables(knowing_only_b(liberation()), &[b"post"]);
+    let font = embedded_cid_font("CIDFontType2", "FontFile2", "", &program, "/CIDToGIDMap /Identity");
+    let page = one_page(&show(&codes), CUSTOM, &font);
+    let counts = inspect_pdf_buffer(&page, &InspectOptions { measure_text: true, ..InspectOptions::default() }).expect("counts").detail;
+    assert_eq!(counts, Detail::Counts { text_pages: 0, text_chars: 0 });
+    let Detail::Text { text, pages, .. } = inspect_pdf_buffer(&page, &InspectOptions { extract_text: true, ..InspectOptions::default() }).expect("text").detail
+    else {
+        panic!("a text");
+    };
+    assert_eq!(text, "--- Page 1 ---\n(no extractable text on this page)");
+    assert!(!pages[0].has_text_layer);
+}
+
+#[test]
+fn codes_that_are_the_characters_themselves_stay_readable() {
+    // The writer chose the characters as CIDs and leads them to the glyphs with a map of its own.
+    let program = liberation();
+    let codes: Vec<u16> = SENTENCE.encode_utf16().collect();
+    let mut map = vec![0u8; 256];
+    for (code, glyph) in codes.iter().zip(glyphs_of(&program, SENTENCE)) {
+        map[usize::from(*code) * 2..][..2].copy_from_slice(&glyph.to_be_bytes());
+    }
+    for program in [program.clone(), without_characters(program)] {
+        let mut font = embedded_cid_font("CIDFontType2", "FontFile2", "", &program, "/CIDToGIDMap 10 0 R");
+        font.push((10, stream("", &map)));
+        assert_eq!(strings(&extract(&show(&codes), CUSTOM, &font)), vec![SENTENCE]);
+    }
+}
+
+#[test]
+fn the_map_of_the_file_wins_over_the_embedded_program() {
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def \
+        1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange \
+        endcmap CMapName currentdict /CMap defineresource pop end end";
+    let codes: Vec<u16> = SENTENCE.encode_utf16().collect();
+    let mut font = embedded_cid_font("CIDFontType2", "FontFile2", "", &without_characters(liberation()), "/CIDToGIDMap /Identity");
+    font[0].1 = b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Embedded /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 10 0 R >>".to_vec();
+    font.push((10, stream("", cmap.as_bytes())));
+    assert_eq!(strings(&extract(&show(&codes), CUSTOM, &font)), vec![SENTENCE]);
+}
+
+/// Where the table `tag` of an sfnt program is.
+fn table_at(program: &[u8], tag: &[u8]) -> usize {
+    let tables = usize::from(u16::from_be_bytes([program[4], program[5]]));
+    let entry = program[12..12 + tables * 16].chunks_exact(16).find(|entry| &entry[..4] == tag).expect("the table");
+    u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize
+}
+
+/// The program with a character map of A, B and C, in which only B has a glyph.
+fn knowing_only_b(mut program: Vec<u8>) -> Vec<u8> {
+    let words = [0, 1, 3, 1, 0, 12, 6, 16, 0, 0x41, 3, 0, glyphs_of(&program, "B")[0], 0];
+    let cmap: Vec<u8> = words.iter().flat_map(|word: &u16| word.to_be_bytes()).collect();
+    let at = table_at(&program, b"cmap");
+    program[at..at + cmap.len()].copy_from_slice(&cmap);
+    program
+}
+
+#[test]
+fn the_glyph_of_missing_characters_reads_as_none_of_them() {
+    let glyph = glyphs_of(&liberation(), "B")[0];
+    let font = embedded_cid_font("CIDFontType2", "FontFile2", "", &knowing_only_b(liberation()), "/CIDToGIDMap /Identity");
+    assert_eq!(strings(&extract(&show(&[0, glyph]), CUSTOM, &font)), vec!["\u{fffd}B"]);
+}
+
+#[test]
+fn codes_of_a_program_that_knows_no_characters_are_read_as_characters() {
+    // Something is drawn under every number, the control characters and the space included.
+    let font = embedded_cid_font("CIDFontType2", "FontFile2", "", &without_characters(liberation()), "/CIDToGIDMap /Identity");
+    let codes: Vec<u16> = SENTENCE.encode_utf16().collect();
+    assert_eq!(strings(&extract(&show(&codes), CUSTOM, &font)), vec![SENTENCE]);
+    assert_eq!(strings(&extract(&show(&[0x48, 0x11, 0x49]), CUSTOM, &font)), vec!["H\u{fffd}I"]);
+}
+
+#[test]
+fn a_code_the_map_of_the_file_leaves_out_is_read_through_the_embedded_program() {
+    let program = liberation();
+    let codes = glyphs_of(&program, SENTENCE);
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <{:04X}> <0058> endbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+        codes[0]
+    );
+    let mut font = embedded_cid_font("CIDFontType2", "FontFile2", "", &program, "/CIDToGIDMap /Identity");
+    font[0].1 = b"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Embedded /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 10 0 R >>".to_vec();
+    font.push((10, stream("", cmap.as_bytes())));
+    assert_eq!(strings(&extract(&show(&codes), CUSTOM, &font)), vec![SENTENCE.replacen('R', "X", 1)]);
 }

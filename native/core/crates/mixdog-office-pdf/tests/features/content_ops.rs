@@ -35,7 +35,7 @@ fn words(path: &std::path::Path) -> String {
 }
 
 fn run(path: &std::path::Path, operations: &[Value]) -> Result<Vec<Value>, String> {
-    apply_batch(&Unlaned, &NoWriteNote, path, operations, &content()).map_err(|error| error.to_string())
+    apply_batch(&Unlaned, &NoWriteNote, path, operations, &content()).map(|(rows, _)| rows).map_err(|error| error.to_string())
 }
 
 #[test]

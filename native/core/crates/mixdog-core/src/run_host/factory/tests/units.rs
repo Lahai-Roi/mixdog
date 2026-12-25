@@ -41,8 +41,15 @@ fn a_stalled_turns_open_calls_each_get_one_result() {
     .into_iter()
     .map(Arc::new)
     .collect();
-    let early = [AgentMessage::tool_text("early", "settled", ToolKind::Normal)];
+    let mut settled = AgentMessage::tool_text("early", "settled", ToolKind::Normal);
+    settled.tool_meta = Some(json!({ "code": "task-completion", "executionId": "job-1", "status": "completed" }));
+    let early = [settled];
     let results = stalled_results(&turn, &early);
+    assert_eq!(
+        mixdog_store::completion_receipts::tool_receipt(&row_of(&results[0])),
+        Some(mixdog_store::completion_receipts::queue_id("job-1", "")),
+        "a background result the call had read is received"
+    );
     let told: Vec<(Option<&str>, String, Option<ToolKind>)> = results.iter().map(|r| (r.tool_call_id(), r.text(), r.tool_kind)).collect();
     assert_eq!(
         told,

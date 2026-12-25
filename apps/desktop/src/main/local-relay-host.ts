@@ -21,6 +21,10 @@ const PROCESS_START_TOLERANCE_MS = 5_000;
 const OS_START_TOLERANCE_MS = 1_500;
 const STOP_CONFIRM_POLL_MS = 40;
 const STOP_CONFIRM_TIMEOUT_MS = 400;
+/** A relay that ends sooner than this after its start, and again after one more start, would go on so (a bad certificate, a taken
+ *  port): it is not started a third time. */
+const RESTART_MIN_UPTIME_MS = 10_000;
+
 export function parseDotEnv(raw: string): Record<string, string> {
   const map: Record<string, string> = {};
   for (const lineRaw of raw.split(/\r?\n/u)) {
@@ -602,6 +606,8 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
   let managedOsStartedAt: number | undefined;
   let managedServerEntry: string | undefined;
   let spawnedChild: ChildProcess | null = null;
+  /** The relay before this one ended early and was started again. */
+  let endedEarly = false;
 
   async function verifyRelayOutcome(target: LocalRelayVerifyTarget): Promise<RelayVerifyOutcome> {
     if (!rawVerify) {
@@ -652,7 +658,7 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
     void writeStateSerialized(cfg.dataDir, { pid: null, port: cfg.port }).catch(() => undefined);
   }
 
-  return {
+  const host: LocalRelayHost = {
     start() {
       const startStopGen = stopGeneration;
       return enqueueOp(async () => {
@@ -747,8 +753,18 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
               clearExitedChild(child, cfg);
             }
           });
-          child.on?.('exit', () => {
+          child.on?.('exit', (code, signal) => {
+            const ours = spawnedChild === child;
             clearExitedChild(child, cfg);
+            if (!ours || startStopGen !== stopGeneration) return;
+            const early = Date.now() - startedAt < RESTART_MIN_UPTIME_MS;
+            if (early && endedEarly) {
+              endedEarly = false;
+              return;
+            }
+            endedEarly = early;
+            log(`local relay pid ${child.pid} ended (${signal ?? code}); starting it again`);
+            void host.start();
           });
           child.unref?.();
           if (managedPid) {
@@ -791,6 +807,7 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
 
     stop(options = {}) {
       stopGeneration += 1;
+      endedEarly = false;
       if (options.preserve) {
         return enqueueOp(async () => {});
       }
@@ -917,4 +934,5 @@ export function createLocalRelayHost(deps: LocalRelayHostDeps = {}): LocalRelayH
       });
     },
   };
+  return host;
 }

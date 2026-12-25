@@ -2,33 +2,46 @@
 //! handoff replacing the conversation when a pass drops enough of it to need
 //! one.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::blob_reads::{BlobReads, with_blobs};
+use super::blob_reads::BlobReads;
 use async_trait::async_trait;
 use mixdog_core_api::domain::provider::Usage;
 use mixdog_protocol::ProviderId;
-use mixdog_protocol::message_class::user_text::UserText;
 
+use super::conversation::BeforeReadability;
+use super::conversation::BeforeReplaceable;
+use super::conversation::DropsDecision;
 use super::conversation::Replaceable;
 use super::conversation::conversation_summary_input;
 use super::conversation::replaceable;
+use super::conversation::replaceable_live;
 use super::dropped::Redactor;
-use super::dropped::dropped_summary;
+use super::dropped::dropped_summary_async;
+use super::estimate::LazyCostMemo;
 use super::estimate::MediaMeter;
 use super::estimate::MessageMeter;
+use super::estimate::tokens_exceed;
+use super::execution_tail::Bound;
 use super::execution_tail::MessageRows;
 use super::execution_tail::TailContext;
 use super::file_restore::FileRestorer;
+use super::fresh::AnalyticalEval;
+use super::fresh::AnalyticalSuccess;
 use super::fresh::AttachmentSeam;
+use super::fresh::CompactParams;
 use super::fresh::FreshContext;
 use super::fresh::FreshError;
 use super::fresh::FreshOptions;
 use super::fresh::PlannedFresh;
+use super::fresh::PreviewFileRestore;
 use super::fresh::antigravity_fresh_replay_limit;
-use super::fresh::fresh_context_compact_messages_with_skills;
-use super::fresh::fresh_context_compact_messages_with_skills_and_room;
+use super::fresh::evaluate_fresh_analytical;
+use super::fresh::fresh_context_compact_with_index;
+use super::fresh::preview_file_restore_totals;
 use super::fresh::projected_fresh_replay_bytes;
+use super::live::{LiveView, SourceIndex, sanitized_cow};
 use super::skills::CurrentSkills;
 use super::summary_run::ForkSource;
 use super::summary_run::Generated;
@@ -87,6 +100,11 @@ pub trait HandoffSource: Send + Sync {
     /// Whether a pass that drops this much of the conversation needs a summary. Asked only of a conversation that holds
     /// something to summarize.
     fn triggered(&self, dropped_tokens: u64) -> bool;
+
+    /// Whether [`Self::triggered`] is monotonically non-decreasing in `dropped_tokens`.
+    fn is_monotone(&self) -> bool {
+        false
+    }
 
     /// Cancel-safe. Called only when [`triggered`](Self::triggered). Each billed summary request is entered in `spent`
     /// as it is answered.
@@ -255,6 +273,17 @@ fn enforces_acp_handoff_room_floor(request: &CompactRequest<'_>) -> bool {
     request.active_turn || matches!(request.trigger, CompactTrigger::AutoClear | CompactTrigger::CacheExpired)
 }
 
+struct PassView<'a> {
+    base: &'a [AgentMessage],
+    index: &'a SourceIndex,
+    history: &'a LazyCostMemo<'a>,
+}
+
+enum AnalyticalPlan {
+    Proven(bool, Result<AnalyticalSuccess, (FreshError, bool)>),
+    NeedsExact,
+}
+
 impl FreshCompactor {
     /// A session's compactor, sized by the policy the settings resolve to with `auto` forced
     /// on, because a manual or auto-clear compaction needs the same numbers while automatic
@@ -271,11 +300,7 @@ impl FreshCompactor {
         if after == before {
             return Ok((0, None));
         }
-        let (before, after) = (before.to_vec(), after.to_vec());
-        let (rows, redactor) = (Arc::clone(&self.parts.rows), Arc::clone(&self.parts.redactor));
-        with_blobs(&*self.parts.blobs, move |blobs| dropped_summary(&before, &after, &*rows, &*redactor, &mut UserText::new(blobs)))
-            .await
-            .map_err(|unavailable| CompactError::Failed(unavailable.to_string()))
+        dropped_summary_async(before, after, &self.parts.rows, &self.parts.redactor, &*self.parts.blobs).await
     }
 
     fn options(&self, request: &CompactRequest<'_>, handoff_text: String, preview: bool, preview_summary: bool) -> FreshOptions {
@@ -304,20 +329,23 @@ impl FreshCompactor {
         &self,
         ctx: &FreshContext<'_>,
         request: &CompactRequest<'_>,
+        base: &[AgentMessage],
+        index: &SourceIndex,
         summarize: bool,
         handoff_text: String,
         handoff_room: Option<usize>,
     ) -> Result<PlannedFresh, FreshError> {
-        fresh_context_compact_messages_with_skills_and_room(
-            ctx,
-            request.messages,
-            request.budget_tokens,
-            &self.options(request, handoff_text, true, summarize),
-            self.parts.skills.as_deref(),
-            self.parts.file_restore.as_deref(),
-            handoff_room,
-        )
-        .await
+        let mut history = LazyCostMemo::new(ctx.tail.meter, base);
+        let opts = self.options(request, handoff_text, true, summarize);
+        let params = CompactParams {
+            messages: request.messages,
+            budget_tokens: request.budget_tokens,
+            opts: &opts,
+            resolver: self.parts.skills.as_deref(),
+            file_restorer: self.parts.file_restore.as_deref(),
+            min_handoff_room_bytes: handoff_room,
+        };
+        fresh_context_compact_with_index(ctx, base, index, &mut history, &params).await
     }
 
     /// Whether `planned` no longer holds so much of `before` that a summary has to stand in for it; with `before` unread the
@@ -340,16 +368,23 @@ impl FreshCompactor {
     /// holds of the conversation, so whatever a step takes counts (the tail, unbound reasoning, a byte limit): beside a
     /// summary, which the dialogue moves into, or by rules alone, which can cut more tool rounds. Below the threshold an ACP
     /// conversation is still promoted when only a summarized rebuild fits the byte limit.
-    async fn plan_preview(&self, request: &CompactRequest<'_>, meter: &MessageMeter<'_>) -> (bool, Result<PlannedFresh, FreshError>) {
+    async fn plan_preview(
+        &self,
+        request: &CompactRequest<'_>,
+        meter: &MessageMeter<'_>,
+        base: &[AgentMessage],
+        index: &SourceIndex,
+    ) -> (bool, Result<PlannedFresh, FreshError>) {
         let ctx = self.parts.context(meter, true);
-        let by_rules = || self.preview(&ctx, request, false, String::new(), None);
+        let by_rules = || self.preview(&ctx, request, base, index, false, String::new(), None);
         let Some(source) = self.summary.as_deref() else { return (false, by_rules().await) };
-        let before = replaceable(&ctx, request.messages).await.ok();
+        let live = LiveView::new(base, index);
+        let before = replaceable_live(&ctx, &live).await.ok();
         if before.as_ref().is_some_and(|before| !before.readable) {
             return (false, by_rules().await);
         }
         let byte_limited = antigravity_fresh_replay_limit(meter.replay_owner.as_str()).is_some();
-        let summarized = self.preview(&ctx, request, true, String::new(), None).await;
+        let summarized = self.preview(&ctx, request, base, index, true, String::new(), None).await;
         if !Self::drops_enough(&ctx, source, before.as_ref(), &summarized, false).await {
             let ruled = by_rules().await;
             // A live or restored session can send just the suffix. Only the wire can tell us it needs a full replay.
@@ -364,7 +399,119 @@ impl FreshCompactor {
             return (true, summarized);
         }
         let handoff_room = if enforces_acp_handoff_room_floor(request) { source.acp_handoff_room_floor() } else { None };
-        (true, self.preview(&ctx, request, true, source.minimum_handoff_text().unwrap_or_default(), handoff_room).await)
+        (true, self.preview(&ctx, request, base, index, true, source.minimum_handoff_text().unwrap_or_default(), handoff_room).await)
+    }
+
+    async fn eval_analytical(
+        &self,
+        ctx: &FreshContext<'_>,
+        request: &CompactRequest<'_>,
+        pass: &PassView<'_>,
+        spec: (bool, String, Option<usize>),
+    ) -> AnalyticalEval {
+        let (summarize, handoff_text, handoff_room) = spec;
+        let opts = self.options(request, handoff_text, true, summarize);
+        let params = CompactParams {
+            messages: request.messages,
+            budget_tokens: request.budget_tokens,
+            opts: &opts,
+            resolver: self.parts.skills.as_deref(),
+            file_restorer: self.parts.file_restore.as_deref(),
+            min_handoff_room_bytes: handoff_room,
+        };
+        evaluate_fresh_analytical(ctx, pass.base, pass.index, pass.history, &params).await
+    }
+
+    async fn drops_enough_analytical(
+        ctx: &FreshContext<'_>,
+        source: &dyn HandoffSource,
+        live: &LiveView<'_>,
+        before: &mut BeforeReplaceable,
+        outcome: &Result<AnalyticalSuccess, (FreshError, bool)>,
+        keeps_summary: bool,
+    ) -> DropsDecision {
+        match outcome {
+            Err(_) => {
+                if before.check_store_err_for_failed_preview(ctx, live).await {
+                    DropsDecision::Yes
+                } else {
+                    DropsDecision::No
+                }
+            }
+            Ok(res) => {
+                let Ok(after_max) = replaceable(ctx, &res.finalized).await else {
+                    return DropsDecision::Yes;
+                };
+                let kept_max = after_max.conversation + if keeps_summary { after_max.summary } else { 0 };
+                let kept_min = if let Some(fin_min) = res.finalized_min.as_deref() {
+                    let Ok(after_min) = replaceable(ctx, fin_min).await else {
+                        return DropsDecision::Yes;
+                    };
+                    after_min.conversation + if keeps_summary { after_min.summary } else { 0 }
+                } else if keeps_summary {
+                    kept_max.saturating_sub(res.summary_cost.max.saturating_sub(res.summary_cost.min))
+                } else {
+                    kept_max
+                };
+                before.drops_enough(ctx, live, source, Bound { min: kept_min, max: kept_max }).await
+            }
+        }
+    }
+
+    /// Zero-throwaway backward analytical equivalent of [`Self::plan_preview`]: returns
+    /// `AnalyticalPlan::Proven` whenever every budget, replay, and trigger boundary is proven
+    /// outside derived archive/header bounds without materialising a throwaway layout or archive.
+    async fn plan_analytical(&self, ctx: &FreshContext<'_>, request: &CompactRequest<'_>, pass: &PassView<'_>) -> AnalyticalPlan {
+        let Some(source) = self.summary.as_deref() else {
+            return match self.eval_analytical(ctx, request, pass, (false, String::new(), None)).await {
+                AnalyticalEval::Ready(res) => AnalyticalPlan::Proven(false, res),
+                AnalyticalEval::NeedsExact => AnalyticalPlan::NeedsExact,
+            };
+        };
+        let live = LiveView::new(pass.base, pass.index);
+        let mut before = BeforeReplaceable::new(ctx.tail.meter, &live);
+        if before.check_readable(ctx, &live).await == BeforeReadability::Unreadable {
+            return match self.eval_analytical(ctx, request, pass, (false, String::new(), None)).await {
+                AnalyticalEval::Ready(res) => AnalyticalPlan::Proven(false, res),
+                AnalyticalEval::NeedsExact => AnalyticalPlan::NeedsExact,
+            };
+        }
+        let byte_limited = antigravity_fresh_replay_limit(ctx.tail.meter.replay_owner.as_str()).is_some();
+        let summarized = match self.eval_analytical(ctx, request, pass, (true, String::new(), None)).await {
+            AnalyticalEval::Ready(res) => res,
+            AnalyticalEval::NeedsExact => return AnalyticalPlan::NeedsExact,
+        };
+        match Self::drops_enough_analytical(ctx, source, &live, &mut before, &summarized, false).await {
+            DropsDecision::TightMargin => return AnalyticalPlan::NeedsExact,
+            DropsDecision::Yes => {}
+            DropsDecision::No => {
+                let ruled = match self.eval_analytical(ctx, request, pass, (false, String::new(), None)).await {
+                    AnalyticalEval::Ready(res) => res,
+                    AnalyticalEval::NeedsExact => return AnalyticalPlan::NeedsExact,
+                };
+                let speculative = request.active_turn && request.require_reduction && request.trigger != CompactTrigger::Reactive;
+                let promoted = byte_limited && !speculative && matches!(ruled, Err((FreshError::LatestTurnExceeds(_), _)));
+                if !promoted {
+                    match Self::drops_enough_analytical(ctx, source, &live, &mut before, &ruled, true).await {
+                        DropsDecision::TightMargin => return AnalyticalPlan::NeedsExact,
+                        DropsDecision::Yes => {}
+                        DropsDecision::No => {
+                            let chosen = if ruled.is_err() && summarized.is_err() { summarized } else { ruled };
+                            return AnalyticalPlan::Proven(false, chosen);
+                        }
+                    }
+                }
+            }
+        }
+        if !byte_limited {
+            return AnalyticalPlan::Proven(true, summarized);
+        }
+        let handoff_room = if enforces_acp_handoff_room_floor(request) { source.acp_handoff_room_floor() } else { None };
+        let spec = (true, source.minimum_handoff_text().unwrap_or_default(), handoff_room);
+        match self.eval_analytical(ctx, request, pass, spec).await {
+            AnalyticalEval::Ready(res) => AnalyticalPlan::Proven(true, res),
+            AnalyticalEval::NeedsExact => AnalyticalPlan::NeedsExact,
+        }
     }
 
     async fn prepare_checked(&self, messages: &[AgentMessage]) -> bool {
@@ -415,18 +562,96 @@ impl Compactor for FreshCompactor {
 
     async fn reduces_checked(&self, request: &CompactRequest<'_>) -> Result<bool, ()> {
         let prepared = self.prepare_checked(request.messages).await;
+        if request.budget_tokens == 0 {
+            return Err(());
+        }
         let meter = self.parts.replay_meter(&request.trigger);
         let max_replay_bytes = antigravity_fresh_replay_limit(meter.replay_owner.as_str());
-        let (summary_triggered, outcome) = self.plan_preview(request, &meter).await;
+        let ctx = self.parts.context(&meter, true);
+        let base = sanitized_cow(request.messages);
+        let index = SourceIndex::build(&base);
+        let mut history = LazyCostMemo::new(&meter, &base);
+        let base_is_raw = matches!(base, Cow::Borrowed(_));
+        let analytical = {
+            let pass = PassView { base: &base, index: &index, history: &history };
+            self.plan_analytical(&ctx, request, &pass).await
+        };
+        if let AnalyticalPlan::Proven(summary_triggered, outcome) = analytical {
+            match outcome {
+                Ok(res) => {
+                    let reserve = if summary_triggered {
+                        Bound {
+                            min: SUMMARY_OUTPUT_TOKENS.saturating_sub(res.summary_body_tokens.max),
+                            max: SUMMARY_OUTPUT_TOKENS.saturating_sub(res.summary_body_tokens.min),
+                        }
+                    } else {
+                        Bound::exact(0)
+                    };
+                    let after_no_file = if summary_triggered { res.mandatory_cost.add(res.summary_with_reserve) } else { res.final_tokens };
+                    let before_exceeds = |history: &mut LazyCostMemo<'_>, threshold: u64| -> bool {
+                        if base_is_raw { history.base_tokens_exceed(threshold) } else { tokens_exceed(&meter, request.messages, threshold) }
+                    };
+                    let upper_budget = res.budget.max.saturating_add(reserve.max);
+                    let token_reduces_opt = if before_exceeds(&mut history, upper_budget) {
+                        Some(true)
+                    } else if !before_exceeds(&mut history, after_no_file.min) {
+                        Some(false)
+                    } else {
+                        let preview_handoff = if summary_triggered && max_replay_bytes.is_some() {
+                            self.summary.as_deref().and_then(HandoffSource::minimum_handoff_text).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let opts = self.options(request, preview_handoff, true, summary_triggered);
+                        let params = CompactParams {
+                            messages: request.messages,
+                            budget_tokens: request.budget_tokens,
+                            opts: &opts,
+                            resolver: self.parts.skills.as_deref(),
+                            file_restorer: self.parts.file_restore.as_deref(),
+                            min_handoff_room_bytes: None,
+                        };
+                        let after_bound = match preview_file_restore_totals(&ctx, &base, &index, &mut history, &res, &params).await {
+                            PreviewFileRestore::Unchanged => Some(after_no_file),
+                            PreviewFileRestore::Added(tokens) => Some(Bound::exact(tokens).add(reserve)),
+                            PreviewFileRestore::NeedsExact => None,
+                        };
+                        after_bound.and_then(|bound| {
+                            if before_exceeds(&mut history, bound.max) {
+                                Some(true)
+                            } else if !before_exceeds(&mut history, bound.min) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(token_reduces) = token_reduces_opt {
+                        let reduces = token_reduces
+                            || max_replay_bytes.is_some_and(|limit| {
+                                res.final_bytes.is_some_and(|b| b.max <= limit) && projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
+                            });
+                        if !reduces && !prepared {
+                            return Err(());
+                        }
+                        return Ok(reduces);
+                    }
+                }
+                Err((FreshError::LatestTurnExceeds(_), _)) if prepared => return Ok(false),
+                Err(_) => return Err(()),
+            }
+        }
+        let (summary_triggered, outcome) = self.plan_preview(request, &meter, &base, &index).await;
         match outcome {
             Ok(planned) => {
                 let reserve = if summary_triggered { SUMMARY_OUTPUT_TOKENS.saturating_sub(planned.summary_body_tokens) } else { 0 };
                 let after = meter.compact_messages(&planned.result.messages) + reserve;
-                let token_reduces = after < meter.compact_messages(request.messages);
-                let byte_reduces = max_replay_bytes.is_some_and(|limit| {
-                    projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
-                        && projected_fresh_replay_bytes(&planned.result.messages, request.tail_reminder) <= limit
-                });
+                let token_reduces = if base_is_raw { history.base_tokens_exceed(after) } else { tokens_exceed(&meter, request.messages, after) };
+                let byte_reduces = !token_reduces
+                    && max_replay_bytes.is_some_and(|limit| {
+                        projected_fresh_replay_bytes(&planned.result.messages, request.tail_reminder) <= limit
+                            && projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
+                    });
                 let reduces = token_reduces || byte_reduces;
                 if !reduces && !prepared {
                     return Err(());
@@ -450,14 +675,32 @@ impl Compactor for FreshCompactor {
 
     async fn compact(&self, request: CompactRequest<'_>) -> Result<CompactOutput, CompactError> {
         self.prepare(request.messages).await;
+        if request.budget_tokens == 0 {
+            return Err(CompactError::Failed("compact: budgetTokens must be > 0".to_owned()));
+        }
         let started = tokio::time::Instant::now();
         let meter = self.parts.replay_meter(&request.trigger);
         let max_replay_bytes = antigravity_fresh_replay_limit(meter.replay_owner.as_str());
         let copy = matches!(request.trigger, CompactTrigger::Heir(_));
+        let base = sanitized_cow(request.messages);
+        let index = SourceIndex::build(&base);
+        let base_is_raw = matches!(base, Cow::Borrowed(_));
         let should_summarize = if self.summary.is_some() {
-            let (summarize, preview) = self.plan_preview(&request, &meter).await;
-            preview.map_err(failure)?;
-            summarize
+            let preview_ctx = self.parts.context(&meter, true);
+            let preview_history = LazyCostMemo::new(&meter, &base);
+            let analytical = {
+                let pass = PassView { base: &base, index: &index, history: &preview_history };
+                self.plan_analytical(&preview_ctx, &request, &pass).await
+            };
+            match analytical {
+                AnalyticalPlan::Proven(summarize, Ok(_)) => summarize,
+                AnalyticalPlan::Proven(_, Err((err, false))) => return Err(failure(err)),
+                AnalyticalPlan::Proven(_, Err((_, true))) | AnalyticalPlan::NeedsExact => {
+                    let (summarize, preview) = self.plan_preview(&request, &meter, &base, &index).await;
+                    preview.map_err(failure)?;
+                    summarize
+                }
+            }
         } else {
             false
         };
@@ -475,18 +718,18 @@ impl Compactor for FreshCompactor {
             summary_route = handoff.route;
         }
         let ctx = self.parts.context(&meter, false);
+        let mut history = LazyCostMemo::new(&meter, &base);
         let options = self.options(&request, handoff_text, false, false);
-        let result = match fresh_context_compact_messages_with_skills(
-            &ctx,
-            request.messages,
-            request.budget_tokens,
-            &options,
-            self.parts.skills.as_deref(),
-            self.parts.file_restore.as_deref(),
-        )
-        .await
-        {
-            Ok(result) => result,
+        let params = CompactParams {
+            messages: request.messages,
+            budget_tokens: request.budget_tokens,
+            opts: &options,
+            resolver: self.parts.skills.as_deref(),
+            file_restorer: self.parts.file_restore.as_deref(),
+            min_handoff_room_bytes: None,
+        };
+        let result = match fresh_context_compact_with_index(&ctx, &base, &index, &mut history, &params).await {
+            Ok(planned) => planned.result,
             Err(FreshError::HandoffReplayOverflow { message, available_room_bytes }) => {
                 if !copy && let Some(summary) = self.summary.as_ref() {
                     summary.record_acp_handoff_overflow(available_room_bytes);
@@ -497,12 +740,15 @@ impl Compactor for FreshCompactor {
         };
         // A generated summary can differ from its prediction: an automatic
         // result is never equal-sized or larger than the original.
-        let reduces = !request.require_reduction
-            || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages)
-            || max_replay_bytes.is_some_and(|limit| {
-                projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
-                    && projected_fresh_replay_bytes(&result.messages, request.tail_reminder) <= limit
-            });
+        let reduces = !request.require_reduction || {
+            let after_tokens = history.cost(&result.messages);
+            let token_reduces = if base_is_raw { history.base_tokens_exceed(after_tokens) } else { tokens_exceed(&meter, request.messages, after_tokens) };
+            token_reduces
+                || max_replay_bytes.is_some_and(|limit| {
+                    projected_fresh_replay_bytes(&result.messages, request.tail_reminder) <= limit
+                        && projected_fresh_replay_bytes(request.messages, request.tail_reminder) > limit
+                })
+        };
         let pipeline_ms = elapsed_ms(started);
         let (messages, dropped_count, dropped, skipped) = if reduces {
             let (dropped_count, dropped) = self.dropped_by(request.messages, &result.messages).await?;
@@ -582,7 +828,7 @@ impl Compactor for FreshCompactor {
         )
         .await
         .map_err(failure)?;
-        let reduces = !request.require_reduction || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages);
+        let reduces = !request.require_reduction || tokens_exceed(&meter, request.messages, meter.compact_messages(&result.messages));
         let pipeline_ms = elapsed_ms(started);
         if !reduces {
             return Ok(CompactOutput {
@@ -703,6 +949,10 @@ impl HandoffSource for PlannedHandoff {
         ((dropped_tokens as f64 * self.calibration()).ceil() as u64).max(1) >= self.threshold()
     }
 
+    fn is_monotone(&self) -> bool {
+        true
+    }
+
     async fn handoff(&self, messages: &[AgentMessage], budget_tokens: u64, spent: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
         let (step, generated) = self.summarize_logged(messages, budget_tokens, spent).await?;
         Ok(handoff_of(step, generated))
@@ -799,5 +1049,667 @@ impl PlannedHandoff {
             spent,
         };
         summarize_on_plan_with_trim_plan(&cx, &route_plan, input.trim_plan.as_ref()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use mixdog_core_api::domain::provider::{ContentPart, ToolCall};
+    use mixdog_protocol::message_class::user_text::{Blobs, ReadError};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::compact::blob_reads::{StoreUnavailable, StoreWork};
+    use crate::compact::estimate::PartMeter;
+    use crate::message::ToolKind;
+    use crate::offload::Artifact;
+
+    struct NoMedia;
+    impl MediaMeter for NoMedia {
+        fn part(&self, _: &ContentPart) -> PartMeter {
+            PartMeter { text: String::new(), tokens: 0 }
+        }
+    }
+
+    struct Rows;
+    impl MessageRows for Rows {
+        fn row(&self, message: &AgentMessage) -> Value {
+            crate::message_row::row_of(message)
+        }
+    }
+
+    struct SwitchableRedactor {
+        redact_beta: AtomicBool,
+    }
+
+    impl Redactor for SwitchableRedactor {
+        fn redact(&self, mut rows: Vec<Value>) -> Vec<Value> {
+            let token = if self.redact_beta.load(Ordering::Relaxed) { "SECRET_BETA" } else { "SECRET_ALPHA" };
+            for row in &mut rows {
+                if let Some(Value::String(s)) = row.get_mut("content")
+                    && s.contains(token)
+                {
+                    *s = s.replace(token, "[redacted]");
+                }
+            }
+            rows
+        }
+    }
+
+    struct SwitchableArchive {
+        fail: AtomicBool,
+        persisted: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ArtifactStore for SwitchableArchive {
+        async fn persist(&self, content: &str) -> Option<Artifact> {
+            if self.fail.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.persisted.lock().unwrap().push(content.to_owned());
+            Some(Artifact {
+                display_path: "mem/archive.jsonl".into(),
+                path: "mem/archive.jsonl".into(),
+                lines: content.lines().count().max(1),
+                sha256: "0".repeat(64),
+            })
+        }
+
+        async fn preview(&self, content: &str) -> Option<Artifact> {
+            if self.fail.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(Artifact {
+                display_path: "mem/archive.jsonl".into(),
+                path: "mem/archive.jsonl".into(),
+                lines: content.lines().count().max(1),
+                sha256: "0".repeat(64),
+            })
+        }
+    }
+
+    struct NoAttachments;
+    #[async_trait]
+    impl AttachmentSeam for NoAttachments {
+        async fn reference_media(&self, message: &AgentMessage) -> AgentMessage {
+            message.clone()
+        }
+        fn has_referencable_media(&self, _: &AgentMessage) -> bool {
+            false
+        }
+        fn attachment_tokens(&self, _: &AgentMessage) -> u64 {
+            0
+        }
+    }
+
+    struct EmptyBlobs;
+    impl Blobs for EmptyBlobs {
+        fn text_within(&self, _: &str, _: u64) -> Result<Option<String>, ReadError> {
+            Ok(None)
+        }
+    }
+    #[async_trait]
+    impl BlobReads for EmptyBlobs {
+        async fn read_with(&self, work: StoreWork) -> Result<(), StoreUnavailable> {
+            work(self);
+            Ok(())
+        }
+    }
+
+    struct MutableHandoff {
+        room_floor: Mutex<Option<usize>>,
+    }
+
+    #[async_trait]
+    impl HandoffSource for MutableHandoff {
+        fn triggered(&self, dropped_tokens: u64) -> bool {
+            dropped_tokens >= 100
+        }
+        async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+            Ok(Handoff { text: minimum_valid_schema_summary(), usage: None, input_excludes_cache: false, summary_ms: 0.0, route: None })
+        }
+        fn minimum_handoff_text(&self) -> Option<String> {
+            Some(minimum_valid_schema_summary())
+        }
+        fn acp_handoff_room_floor(&self) -> Option<usize> {
+            *self.room_floor.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_never_carries_stale_state_across_mutated_redactor_store_or_inputs() {
+        let redactor = Arc::new(SwitchableRedactor { redact_beta: AtomicBool::new(false) });
+        let archive = Arc::new(SwitchableArchive { fail: AtomicBool::new(false), persisted: Mutex::new(Vec::new()) });
+        let handoff = Arc::new(MutableHandoff { room_floor: Mutex::new(None) });
+        let compactor = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: Arc::new(NoMedia),
+                replay_owner: ProviderId::from("openai"),
+                rows: Arc::new(Rows),
+                archive: archive.clone(),
+                attachments: Arc::new(NoAttachments),
+                redactor: redactor.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(handoff.clone()),
+            config: CompactorConfig {
+                reserve_tokens: 1_000,
+                max_budget_tokens: 100_000,
+                context_window: 100_000,
+                handoff_token_cap: None,
+                relaxed_continuation: false,
+            },
+        };
+
+        let mut messages = vec![AgentMessage::user("sys")];
+        messages[0].message.role = mixdog_core_api::domain::provider::Role::System;
+        for i in 0..45 {
+            let mut u = AgentMessage::user(format!("turn {i} SECRET_ALPHA SECRET_BETA {}", "detail ".repeat(140)));
+            u.typed = true;
+            u.message_id = Some(format!("u-{i}"));
+            messages.push(u);
+            let cid = format!("c-{i}");
+            let mut a = AgentMessage::assistant("checking", vec![ToolCall { id: cid.clone(), name: "read".into(), arguments: json!({}), native_type: None }]);
+            a.message_id = Some(format!("a-{i}"));
+            messages.push(a);
+            let mut t = AgentMessage::tool_text(cid, "body ".repeat(260), ToolKind::Normal);
+            t.message_id = Some(format!("t-{i}"));
+            messages.push(t);
+        }
+        let mut latest = AgentMessage::user("final prompt");
+        latest.typed = true;
+        latest.message_id = Some("u-last".into());
+        messages.push(latest);
+
+        fn req(msgs: &[AgentMessage], budget: u64, trigger: CompactTrigger) -> CompactRequest<'_> {
+            CompactRequest {
+                messages: msgs,
+                budget_tokens: budget,
+                trigger,
+                require_reduction: true,
+                reference_latest_attachments: false,
+                active_turn: true,
+                latest_user_prefix: "",
+                tail_reminder: None,
+                spent: None,
+            }
+        }
+
+        // 1. Decision succeeds under initial redactor rules (SECRET_ALPHA).
+        assert_eq!(compactor.reduces_checked(&req(&messages, 10_000, CompactTrigger::Auto)).await, Ok(true));
+
+        // 2. Redactor rules switch mid-session before compact() runs; persisted archive MUST use the new rule (SECRET_BETA).
+        redactor.redact_beta.store(true, Ordering::Relaxed);
+        let out = compactor.compact(req(&messages, 10_000, CompactTrigger::Auto)).await.expect("compact succeeds");
+        assert!(!out.skipped);
+        let archived = archive.persisted.lock().unwrap().join("\n");
+        assert!(!archived.contains("SECRET_BETA"), "new redactor rule must be applied to archive");
+        assert!(archived.contains("SECRET_ALPHA"), "old redactor rule must not linger");
+
+        // 3. Budget mutates to 0 after a positive decision: pass must reject immediately.
+        assert!(compactor.compact(req(&messages, 0, CompactTrigger::Auto)).await.is_err());
+
+        // 4. Archive store begins failing after a positive decision: pass must fail cleanly.
+        archive.fail.store(true, Ordering::Relaxed);
+        assert!(compactor.compact(req(&messages, 10_000, CompactTrigger::Auto)).await.is_err());
+
+        // 5. Room floor mutates on ACP heir trigger after decision: pass must reject when room is below floor.
+        archive.fail.store(false, Ordering::Relaxed);
+        *handoff.room_floor.lock().unwrap() = Some(200_000);
+        assert_eq!(compactor.reduces_checked(&req(&messages, 10_000, CompactTrigger::Heir(ProviderId::from("acp-antigravity")))).await, Ok(false));
+        assert!(compactor.compact(req(&messages, 10_000, CompactTrigger::Heir(ProviderId::from("acp-antigravity")))).await.is_err());
+
+        // 6. Messages shrink after a positive decision: pass skips rather than acting on the prior decision.
+        *handoff.room_floor.lock().unwrap() = None;
+        let tiny = vec![messages[0].clone(), messages.last().unwrap().clone()];
+        let skipped = compactor.compact(req(&tiny, 10_000, CompactTrigger::Auto)).await.expect("tiny compact succeeds");
+        assert!(skipped.skipped);
+    }
+
+    struct DynamicSeams {
+        redactor_armed: AtomicBool,
+        redact_calls: std::sync::atomic::AtomicUsize,
+        rows_flipped: AtomicBool,
+        attachments_v2: AtomicBool,
+        media_tokens: std::sync::atomic::AtomicU64,
+        archive_fail: AtomicBool,
+        fixed_path: AtomicBool,
+        persisted: Mutex<Vec<String>>,
+        previewed: Mutex<Vec<String>>,
+    }
+
+    impl DynamicSeams {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                redactor_armed: AtomicBool::new(false),
+                redact_calls: std::sync::atomic::AtomicUsize::new(0),
+                rows_flipped: AtomicBool::new(false),
+                attachments_v2: AtomicBool::new(false),
+                media_tokens: std::sync::atomic::AtomicU64::new(400),
+                archive_fail: AtomicBool::new(false),
+                fixed_path: AtomicBool::new(false),
+                persisted: Mutex::new(Vec::new()),
+                previewed: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn artifact(&self, content: &str) -> Artifact {
+            use sha2::{Digest, Sha256};
+            if self.fixed_path.load(Ordering::Relaxed) {
+                return Artifact {
+                    display_path: "mem/fixed.jsonl".into(),
+                    path: "mem/fixed.jsonl".into(),
+                    lines: content.lines().count().max(1),
+                    sha256: "0".repeat(64),
+                };
+            }
+            let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+            let path = format!("mem/{}.jsonl", &hash[..16]);
+            Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash }
+        }
+    }
+
+    impl MediaMeter for DynamicSeams {
+        fn part(&self, _: &ContentPart) -> PartMeter {
+            PartMeter { text: String::new(), tokens: self.media_tokens.load(Ordering::Relaxed) }
+        }
+    }
+
+    impl MessageRows for DynamicSeams {
+        fn row(&self, message: &AgentMessage) -> Value {
+            let mut map = serde_json::Map::new();
+            if self.rows_flipped.load(Ordering::Relaxed) {
+                map.insert("content".into(), Value::String(message.text()));
+                map.insert("role".into(), Value::String(format!("{:?}", message.role()).to_lowercase()));
+            } else {
+                map.insert("role".into(), Value::String(format!("{:?}", message.role()).to_lowercase()));
+                map.insert("content".into(), Value::String(message.text()));
+            }
+            Value::Object(map)
+        }
+    }
+
+    impl Redactor for DynamicSeams {
+        fn redact(&self, mut rows: Vec<Value>) -> Vec<Value> {
+            self.redact_calls.fetch_add(1, Ordering::Relaxed);
+            if self.redactor_armed.load(Ordering::Relaxed) {
+                for row in &mut rows {
+                    if let Some(content) = row.get("content").and_then(Value::as_str)
+                        && content.contains("MID_HANDOFF_SECRET")
+                    {
+                        row["content"] = Value::String(content.replace("MID_HANDOFF_SECRET", "[redacted]"));
+                    }
+                }
+            }
+            rows
+        }
+    }
+
+    #[async_trait]
+    impl ArtifactStore for DynamicSeams {
+        async fn persist(&self, content: &str) -> Option<Artifact> {
+            if self.archive_fail.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.persisted.lock().unwrap().push(content.to_owned());
+            Some(self.artifact(content))
+        }
+        async fn preview(&self, content: &str) -> Option<Artifact> {
+            if self.archive_fail.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.previewed.lock().unwrap().push(content.to_owned());
+            Some(self.artifact(content))
+        }
+        fn is_uniform_content_addressed(&self) -> bool {
+            !self.fixed_path.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl AttachmentSeam for DynamicSeams {
+        async fn reference_media(&self, message: &AgentMessage) -> AgentMessage {
+            let mut out = message.clone();
+            let label = if self.attachments_v2.load(Ordering::Relaxed) { "[ref-v2]" } else { "[ref-v1]" };
+            out.message.content = mixdog_core_api::domain::provider::Content::Text(label.into());
+            out
+        }
+        fn has_referencable_media(&self, message: &AgentMessage) -> bool {
+            matches!(&message.message.content, mixdog_core_api::domain::provider::Content::Parts(p) if p.iter().any(|part| matches!(part, ContentPart::Image(_))))
+        }
+        fn attachment_tokens(&self, message: &AgentMessage) -> u64 {
+            if self.has_referencable_media(message) { 1_000 } else { 0 }
+        }
+    }
+
+    struct MutatingHandoff {
+        seams: Arc<DynamicSeams>,
+        fail_archive_on_min: bool,
+    }
+
+    #[async_trait]
+    impl HandoffSource for MutatingHandoff {
+        fn triggered(&self, dropped_tokens: u64) -> bool {
+            dropped_tokens >= 10
+        }
+        fn is_monotone(&self) -> bool {
+            true
+        }
+        fn minimum_handoff_text(&self) -> Option<String> {
+            self.seams.redactor_armed.store(true, Ordering::Relaxed);
+            if self.fail_archive_on_min {
+                self.seams.archive_fail.store(true, Ordering::Relaxed);
+            }
+            Some("## Goal\n- stay fresh".into())
+        }
+        async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+            self.seams.redactor_armed.store(true, Ordering::Relaxed);
+            self.seams.rows_flipped.store(true, Ordering::Relaxed);
+            self.seams.attachments_v2.store(true, Ordering::Relaxed);
+            self.seams.media_tokens.store(1_500, Ordering::Relaxed);
+            Ok(Handoff { text: "## Goal\n- fresh summary".into(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_refuses_stale_redactor_rows_attachments_and_media_across_handoff() {
+        use crate::message::Source;
+        use mixdog_core_api::domain::provider::{Content, ImageSource};
+
+        let seams = DynamicSeams::new();
+        let compactor = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: seams.clone(),
+                replay_owner: ProviderId::from("openai"),
+                rows: seams.clone(),
+                archive: seams.clone(),
+                attachments: seams.clone(),
+                redactor: seams.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(Arc::new(MutatingHandoff { seams: seams.clone(), fail_archive_on_min: false })),
+            config: CompactorConfig {
+                reserve_tokens: 1_000,
+                max_budget_tokens: 20_000,
+                context_window: 20_000,
+                handoff_token_cap: None,
+                relaxed_continuation: false,
+            },
+        };
+
+        let mut img_turn = AgentMessage::user_content(Content::Parts(vec![
+            ContentPart::Text("old image".into(), None),
+            ContentPart::Image(ImageSource::Url("https://example.com/1.png".into())),
+        ]));
+        img_turn.message_id = Some("m1".into());
+        let mut secret_turn = AgentMessage::user(format!("old turn holding MID_HANDOFF_SECRET {}", "detail ".repeat(400)));
+        secret_turn.message_id = Some("m2".into());
+        let mut latest = AgentMessage::user("latest question");
+        latest.message_id = Some("m3".into());
+        let messages = vec![img_turn, secret_turn, latest];
+
+        let req = CompactRequest {
+            messages: &messages,
+            budget_tokens: 8_000,
+            trigger: CompactTrigger::Auto,
+            active_turn: false,
+            reference_latest_attachments: false,
+            require_reduction: true,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        };
+
+        let out = compactor.compact(req).await.expect("compaction succeeds");
+        assert!(!out.skipped);
+        let persisted = seams.persisted.lock().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert!(!persisted[0].contains("MID_HANDOFF_SECRET"), "real archive must redact under post-handoff rules");
+        assert!(persisted[0].contains("[redacted]"));
+        assert!(persisted[0].contains("[ref-v2]"), "real archive must use post-handoff attachment reference");
+        assert!(!persisted[0].contains("[ref-v1]"));
+
+        // Summary header hash must match post-handoff rows (flipped key order + [ref-v2]), not preview rows.
+        let mut expected_live = messages.clone();
+        expected_live[0].message.content = Content::Text("[ref-v2]".into());
+        let expected_header = super::super::fresh::compact_header(&*seams, &expected_live);
+        let summary_msg = out.messages.iter().find(|m| m.source == Some(Source::CompactSummary)).expect("summary present");
+        assert!(summary_msg.text().starts_with(&expected_header), "summary header must reflect post-handoff rows");
+
+        // Post-handoff media token increase (400 -> 1500) must be observed by compact()'s reduction check.
+        let seams_media = DynamicSeams::new();
+        seams_media.media_tokens.store(50, Ordering::Relaxed);
+        let compactor_media = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: seams_media.clone(),
+                replay_owner: ProviderId::from("openai"),
+                rows: seams_media.clone(),
+                archive: seams_media.clone(),
+                attachments: seams_media.clone(),
+                redactor: seams_media.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(Arc::new(MutatingHandoff { seams: seams_media.clone(), fail_archive_on_min: false })),
+            config: CompactorConfig {
+                reserve_tokens: 1_000,
+                max_budget_tokens: 20_000,
+                context_window: 20_000,
+                handoff_token_cap: None,
+                relaxed_continuation: false,
+            },
+        };
+        let short_media_msgs = vec![messages[0].clone(), AgentMessage::user("short"), messages[2].clone()];
+        let out_media = compactor_media
+            .compact(CompactRequest {
+                messages: &short_media_msgs,
+                budget_tokens: 8_000,
+                trigger: CompactTrigger::Auto,
+                active_turn: false,
+                reference_latest_attachments: false,
+                require_reduction: true,
+                latest_user_prefix: "",
+                tail_reminder: None,
+                spent: None,
+            })
+            .await
+            .expect("media-mutating compact succeeds");
+        // With post-handoff media=1500, before_tokens > after_tokens so compact MUST NOT skip (stale 50 would skip).
+        assert!(!out_media.skipped, "compact() must observe post-handoff MediaMeter increase instead of stale pre-handoff tokens");
+    }
+
+    #[tokio::test]
+    async fn antigravity_plan_preview_refuses_stale_redactor_between_rebuilds() {
+        let make_compactor = |seams: Arc<DynamicSeams>, fail_on_min: bool| FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: seams.clone(),
+                replay_owner: ProviderId::from("acp-antigravity"),
+                rows: seams.clone(),
+                archive: seams.clone(),
+                attachments: seams.clone(),
+                redactor: seams.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(Arc::new(MutatingHandoff { seams, fail_archive_on_min: fail_on_min })),
+            config: CompactorConfig {
+                reserve_tokens: 1_000,
+                max_budget_tokens: 20_000,
+                context_window: 20_000,
+                handoff_token_cap: None,
+                relaxed_continuation: false,
+            },
+        };
+
+        let mut old1 = AgentMessage::user(format!("contains MID_HANDOFF_SECRET {}", "context ".repeat(1_200)));
+        old1.message_id = Some("m1".into());
+        let mut old2 = AgentMessage::user(format!("more conversation {}", "history ".repeat(1_200)));
+        old2.message_id = Some("m2".into());
+        let mut latest = AgentMessage::user("latest question");
+        latest.message_id = Some("m3".into());
+        let messages = vec![old1, old2, latest];
+
+        let req = CompactRequest {
+            messages: &messages,
+            budget_tokens: 8_000,
+            trigger: CompactTrigger::Auto,
+            active_turn: false,
+            reference_latest_attachments: false,
+            require_reduction: true,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        };
+
+        // 1. Exact plan_preview fallback (triggered when store is unbounded): both preview rebuilds run freshly.
+        let seams_exact = DynamicSeams::new();
+        seams_exact.fixed_path.store(true, Ordering::Relaxed);
+        let compactor_exact = make_compactor(seams_exact.clone(), false);
+        let reduces = compactor_exact.reduces_checked(&req).await.expect("decision succeeds");
+        assert!(reduces);
+        let full_previews: Vec<String> = seams_exact.previewed.lock().unwrap().iter().filter(|s| s.len() > 16).cloned().collect();
+        assert_eq!(full_previews.len(), 2, "both Antigravity preview rebuilds must preview freshly");
+        assert!(full_previews[0].contains("MID_HANDOFF_SECRET"), "first preview ran before rule change");
+        assert!(!full_previews[1].contains("MID_HANDOFF_SECRET"), "second preview must redact with updated rules");
+        assert!(full_previews[1].contains("[redacted]"));
+
+        // 2. Analytical path with content-addressed store: never leaks unredacted transcript into previews,
+        //    and still re-probes archive store freshly on rebuild 2 (does not carry ProbeArchive across rebuilds).
+        let seams_analytical = DynamicSeams::new();
+        let compactor_analytical = make_compactor(seams_analytical.clone(), false);
+        assert_eq!(compactor_analytical.reduces_checked(&req).await, Ok(true));
+        let analytical_previews = seams_analytical.previewed.lock().unwrap();
+        assert!(analytical_previews.iter().all(|s| !s.contains("MID_HANDOFF_SECRET")), "analytical probes must never serialize transcript");
+        assert_eq!(analytical_previews.len(), 4, "each of the two Antigravity analytical rebuilds probes freshly");
+
+        // 3. If archive store starts failing between rebuild 1 and rebuild 2, rebuild 2 must refuse stale template and fall back cleanly.
+        let seams_fail = DynamicSeams::new();
+        let compactor_fail = make_compactor(seams_fail.clone(), true);
+        let meter = compactor_fail.parts.replay_meter(&req.trigger);
+        let base = sanitized_cow(req.messages);
+        let index = SourceIndex::build(&base);
+        {
+            let ctx = compactor_fail.parts.context(&meter, true);
+            let history = LazyCostMemo::new(&meter, &base);
+            let pass = PassView { base: &base, index: &index, history: &history };
+            assert!(
+                matches!(compactor_fail.plan_analytical(&ctx, &req, &pass).await, AnalyticalPlan::NeedsExact),
+                "rebuild 2 seeing preview None must fall back to exact instead of reusing rebuild 1 or failing"
+            );
+        }
+        let (sum_exact, res_exact) = compactor_fail.plan_preview(&req, &meter, &base, &index).await;
+        assert!(sum_exact);
+        let summary_text = res_exact
+            .expect("exact fallback succeeds")
+            .result
+            .messages
+            .iter()
+            .find(|m| m.source == Some(crate::message::Source::CompactSummary))
+            .unwrap()
+            .text();
+        assert!(!summary_text.contains(super::super::fresh::TRANSCRIPT_POINTER_LEAD));
+    }
+
+    #[tokio::test]
+    async fn before_replaceable_does_not_early_exit_for_non_monotone_handoff_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NonMonotoneHandoff {
+            handoff_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl HandoffSource for NonMonotoneHandoff {
+            fn triggered(&self, dropped_tokens: u64) -> bool {
+                // Non-monotonic: true for small drops (1..=350), false for larger drops (> 350).
+                dropped_tokens > 0 && dropped_tokens <= 350
+            }
+            async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+                self.handoff_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Handoff { text: "## Goal\n- unexpected".into(), usage: None, input_excludes_cache: false, summary_ms: 1.0, route: None })
+            }
+        }
+
+        let seams = DynamicSeams::new();
+        let source = Arc::new(NonMonotoneHandoff { handoff_calls: AtomicUsize::new(0) });
+        assert!(!source.is_monotone(), "custom HandoffSource defaults to non-monotone");
+        let messages = vec![
+            AgentMessage::user("alpha ".repeat(160)),
+            AgentMessage::user("beta ".repeat(160)),
+            AgentMessage::user("gamma ".repeat(160)),
+            AgentMessage::user("delta ".repeat(160)),
+            AgentMessage::user("latest question"),
+        ];
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &*seams, replay_owner: &owner };
+        let ctx = FreshContext { tail: TailContext { meter: &meter, rows: &*seams, archive: &*seams, redactor: &*seams, preview: true }, attachments: &*seams };
+        let base = sanitized_cow(&messages);
+        let index = SourceIndex::build(&base);
+        let live = LiveView::new(&base, &index);
+        let full = replaceable_live(&ctx, &live).await.expect("replaceable");
+        assert!(full.conversation > 600, "full conversation ({}) must exceed 350 so full drop does not trigger", full.conversation);
+
+        // 1. Direct BeforeReplaceable check: must NOT early-exit on the last 1-2 messages (which drop <= 350).
+        let mut before = BeforeReplaceable::new(&meter, &live);
+        assert_eq!(before.check_readable(&ctx, &live).await, BeforeReadability::Readable);
+        let dec = before.drops_enough(&ctx, &live, &*source, Bound::exact(0)).await;
+        assert_eq!(dec, DropsDecision::No, "non-monotone source must evaluate exact full drop, not partial suffix");
+
+        // 2. Non-exact kept bound on a non-monotone source must return TightMargin.
+        let dec_ambig = before.drops_enough(&ctx, &live, &*source, Bound { min: 10, max: 20 }).await;
+        assert_eq!(dec_ambig, DropsDecision::TightMargin);
+
+        // 3. End-to-end FreshCompactor::compact must NOT trigger handoff.
+        let compactor = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: seams.clone(),
+                replay_owner: ProviderId::from("openai"),
+                rows: seams.clone(),
+                archive: seams.clone(),
+                attachments: seams.clone(),
+                redactor: seams.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(source.clone()),
+            config: CompactorConfig {
+                reserve_tokens: 1_000,
+                max_budget_tokens: 20_000,
+                context_window: 20_000,
+                handoff_token_cap: None,
+                relaxed_continuation: false,
+            },
+        };
+        let out = compactor
+            .compact(CompactRequest {
+                messages: &messages,
+                budget_tokens: 8_000,
+                trigger: CompactTrigger::Auto,
+                active_turn: false,
+                reference_latest_attachments: false,
+                require_reduction: false,
+                latest_user_prefix: "",
+                tail_reminder: None,
+                spent: None,
+            })
+            .await
+            .expect("compact succeeds without invoking non-monotone handoff");
+        assert_eq!(source.handoff_calls.load(Ordering::Relaxed), 0, "handoff must not run when full drop > 350");
+        assert!(!out.messages.iter().any(|m| m.source == Some(crate::message::Source::CompactSummary)));
     }
 }

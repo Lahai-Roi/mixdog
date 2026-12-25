@@ -243,7 +243,7 @@ const SNAPSHOT_ELEMENT_SOURCE = `      const tag = (el.tagName || '').toLowerCas
         const sensitive = type === 'password';
         const value = sensitive ? '' : compact(el.value ?? '', 100);
         const filled = sensitive && String(el.value ?? '') !== '';
-        const href = tag === 'a' ? compact(el.href || el.getAttribute('href') || '', 200) : '';
+        const href = tag === 'a' ? compact(el.href || el.getAttribute('href') || '') : '';
         unfilteredElements += 1;
         const match = config.query ? rankMatch(config.query, { name, value, role, href }) : null;
         if ((!config.query || match) && (!config.viewportOnly || inViewport)) {

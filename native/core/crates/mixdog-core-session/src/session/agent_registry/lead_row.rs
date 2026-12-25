@@ -178,7 +178,7 @@ impl AgentRegistry {
     /// (`true`: the row is the index's).
     fn lead_rows_now(st: &State) -> Vec<(String, Row, bool)> {
         let indexed = st.lead_rows.iter().filter_map(|(id, row)| row.clone().map(|row| (id.clone(), row, true)));
-        let migrated = st.maps.iter().filter(|(id, map)| is_lead_map(map) && !st.lead_rows.contains_key(*id)).map(|(id, map)| (id.clone(), map.clone(), false));
+        let migrated = st.maps.iter().filter(|(id, map)| is_lead_map(map) && !st.lead_rows.contains_key(*id)).map(|(id, map)| (id.clone(), map, false));
         indexed.chain(migrated).collect()
     }
 

@@ -876,7 +876,8 @@ const HARNESS = `
       }
       // Measured where it settles, past its opening motion.
       if (menu) await Promise.all(menu.getAnimations({ subtree: true }).map((motion) => motion.finished.catch(() => {})));
-      found.push({ name, row: box(row), menu: menu && box(menu), viewport: innerWidth });
+      // Read again: the model row is another element once its editor has loaded.
+      found.push({ name, row: box(info.querySelector(rowSelector)), menu: menu && box(menu), viewport: innerWidth });
       row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));

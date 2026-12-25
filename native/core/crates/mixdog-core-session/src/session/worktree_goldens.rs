@@ -21,8 +21,7 @@ const DIRTY_CHOICE: &str = r##"{"error":{"code":"WORKTREE_DIRTY_CHOICE","message
 const STALE_REVISION: &str = r##"{"error":{"code":"WORKTREE_REVISION_CONFLICT","message":"The session workspace changed; reload and try again.","details":{"expectedRevision":5,"revision":0}}}"##;
 const TURN_RUNNING: &str =
     r##"{"error":{"code":"WORKTREE_BUSY_JOBS","message":"The session is running a turn; wait for it to finish.","details":{"reason":"turn"}}}"##;
-const DIRTY_WORKTREE_REMOVE: &str =
-    r##"{"error":{"code":"WORKTREE_DIRTY","message":"The worktree has uncommitted changes.","details":{"entryId":"feat","files":["new.txt"],"count":1}}}"##;
+const DIRTY_WORKTREE_REMOVE: &str = r##"{"error":{"code":"WORKTREE_DIRTY","message":"The worktree has uncommitted changes.","details":{"entryId":"feat","files":["new.txt"],"count":1,"found":"<FOUND>"}}}"##;
 const MERGE_CLEANUP_REFUSED: &str = r##"{"merged":true,"cleanup":{"removed":false,"reason":"WORKTREE_BUSY_JOBS","code":"WORKTREE_BUSY_JOBS","message":"Sessions or workers still use an affected folder. Finish or move them before continuing."}}"##;
 const MERGE_CLEANUP_OFF: &str =
     r##"{"merged":true,"cleanup":{"removed":false,"reason":"auto-cleanup-off","message":"Auto cleanup is off; the worktree is kept."}}"##;
@@ -120,7 +119,11 @@ async fn dirty_worktree_removal_text_is_what_the_user_reads() {
     let worktree = worktree_of(&entered);
     std::fs::write(std::path::Path::new(&worktree).join("new.txt"), "wip\n").unwrap();
     let refused = run(&rig, SessionOp::Remove { session_id: None, branch: None, force: false, tx_id: "c2:remove".into() }).await;
-    assert_eq!(recorded(&rig, Some(&worktree), thrown(refused)), expected(DIRTY_WORKTREE_REMOVE), "dirty_worktree_remove");
+    let mut actual = recorded(&rig, Some(&worktree), thrown(refused));
+    // The fingerprint a client sends back to agree to exactly this loss: it covers file times, so only its form is fixed.
+    let found = std::mem::replace(&mut actual["error"]["details"]["found"], json!("<FOUND>"));
+    assert!(found.as_str().is_some_and(|found| found.len() == 32 && found.bytes().all(|byte| byte.is_ascii_hexdigit())), "{found}");
+    assert_eq!(actual, expected(DIRTY_WORKTREE_REMOVE), "dirty_worktree_remove");
 }
 
 async fn merged_cleanup(rig: &Rig) -> Value {

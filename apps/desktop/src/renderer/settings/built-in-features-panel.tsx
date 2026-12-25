@@ -595,7 +595,7 @@ export function BuiltInFeaturesPanel({
     setOfficeDependency,
     settingsFailed,
     gitFailed,
-  } = useDesktopFeatureStatus(api, openId === 'office');
+  } = useDesktopFeatureStatus(api, active && openId === 'office');
   const [action, setAction] = useState<FeatureAction | null>(null);
   // Optimistic toggle state: the switch flips immediately and rolls back if
   // the round trip fails, instead of sitting still until the daemon answers.
@@ -605,13 +605,13 @@ export function BuiltInFeaturesPanel({
   const localProvider = useLocalProviderStatus(toolModules.localProvider);
   const tidy = useTidyEngineStatus(
     api,
-    openId === 'tidy' || action?.id === 'tidy' || record(toolModules.tidy).installed === true,
-    action?.id === 'tidy' && action?.status === 'installing',
-    openId === 'tidy'
+    active && (openId === 'tidy' || action?.id === 'tidy' || record(toolModules.tidy).installed === true),
+    active && action?.id === 'tidy' && action?.status === 'installing',
+    active && openId === 'tidy'
   );
   const autoEffort = useAutoEffortStatus(fallbackModules?.autoEffort);
-  const computerReadiness = useComputerReadiness(api, openId === 'computer');
-  const media = useMediaGeneration(api, openId === 'media' && !serverWindow);
+  const computerReadiness = useComputerReadiness(api, active && openId === 'computer', active);
+  const media = useMediaGeneration(api, active && openId === 'media' && !serverWindow);
   const { voice, setVoiceAnswer, adoptVoiceAnswer } = useVoiceStatus(data.voice);
   const progress = voiceProgress(snapshot);
   // Without progress pushes, observe active installs through the read API;

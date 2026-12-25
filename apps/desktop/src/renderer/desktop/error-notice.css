@@ -36,6 +36,10 @@
 .error-notice[data-severity="action"] .error-notice-summary > svg {
   color: var(--mx-danger);
 }
+/* In the island, where a request's card would be. */
+.composer-island-approval > .error-notice {
+  padding: 12px 16px;
+}
 /* A failed turn's copy sits one step under full ink so it never reads as
    transcript body text. */
 .error-notice.transcript-error-notice {

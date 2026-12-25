@@ -149,6 +149,7 @@ export function getSkinMainTransparency(): number {
 /** Paints the stored skin and tells subscribers it changed. */
 function applyAndAnnounce(): void {
   applyCurrent();
+  followTheme();
   window.dispatchEvent(new window.Event(CHANGE_EVENT));
 }
 
@@ -387,6 +388,7 @@ export function currentSkinTheme(): SkinTheme {
 }
 
 let themeObserver: MutationObserver | null = null;
+let observedRoot: Element | null = null;
 
 /** The moving layer of a skin, or null for a still one. A built-in's loop plays in the desktop app only: a relay browser would download every loop. */
 function skinMotion(id: SkinId): SkinMotion | null {
@@ -445,13 +447,21 @@ let userThemeWindow: Window | null = null;
     or a user theme (its accent) changes. */
 export function applyStoredSkin(): void {
   applyCurrent();
+  followTheme();
+}
+
+/** Repaints on a theme flip or a user theme change. A skin chosen after a start without one follows them too. */
+function followTheme(): void {
   if (userThemeWindow !== window) {
     userThemeWindow = window;
     subscribeUserTheme(applyCurrent);
   }
-  if (themeObserver || typeof MutationObserver === 'undefined') return;
+  const root = document.documentElement;
+  if (observedRoot === root || typeof MutationObserver === 'undefined') return;
+  observedRoot = root;
+  themeObserver?.disconnect();
   themeObserver = new MutationObserver(applyCurrent);
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mixdog-theme'] });
+  themeObserver.observe(root, { attributes: true, attributeFilter: ['data-mixdog-theme'] });
 }
 
 async function loadImage(src: string): Promise<HTMLImageElement> {

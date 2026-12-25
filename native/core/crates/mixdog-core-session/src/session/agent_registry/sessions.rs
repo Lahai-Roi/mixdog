@@ -262,16 +262,21 @@ impl AgentSessions {
 
     /// What a close does to a thread's work ([`crate::session::close::stop_session_work`]), for one turn of it: decided
     /// at the thread's start gate while `turn` is still the run registered there, so the shells cancelled and the
-    /// queued input dropped are the ones that turn left, and the abort names that turn. `false`: the turn had ended,
-    /// and nothing of the thread was touched.
+    /// queued input dropped are the ones that turn left, and the abort names that turn. What a person typed is not the
+    /// task's: it stays in the queue, held as a user Stop holds it. `false`: the turn had ended, and nothing of the
+    /// thread was touched.
     async fn stop_turn_work(&self, thread: &ThreadId, turn: &mixdog_core_api::ids::TurnId, reason: &str) -> bool {
         let Some(handle) = self.directory.handle(thread) else { return false };
         let queued = handle.cell.stop_latches.while_running(thread, turn, || {
             self.shells.cancel_owned(thread);
-            handle.cell.queued.load().iter().cloned().collect::<Vec<String>>()
+            let queue = handle.cell.queue.load();
+            queue.iter().filter(|queued| !crate::session::pending::typed_entry(&queued.entry)).map(|queued| queued.qid.clone()).collect::<Vec<String>>()
         });
         let Some(queued) = queued else { return false };
-        // Before the abort: an aborted turn that settled first would start the next queued entry.
+        // Both before the abort: an aborted turn that settled first would start the next queued entry.
+        if let Err(error) = handle.hold_typed(turn).await {
+            tracing::warn!(thread = %thread, "what a person typed behind a cancelled job's turn may run after it: {error:?}");
+        }
         crate::session::close::drop_queued(&handle, thread, queued, "agent-cancel", "a job's cancel").await;
         crate::session::close::abort_running(&handle, Some(turn), reason, |_| self.registry.set_cancelled(thread.as_str(), true))
     }

@@ -14,7 +14,7 @@ import { OpenSelect } from './OpenSelect';
 import { record } from './record-utils';
 import { subscribeSetupChanges } from './setup-change-refresh';
 import { subscribeHeartbeatSetting } from './settings/capability-data';
-import { CompactSwitch } from './settings/capability-controls';
+import { CompactSwitch, trackSwitchSave } from './settings/capability-controls';
 
 const INTERVAL_LABELS: Record<number, () => string> = {
   30: () => t('30 minutes'),
@@ -112,7 +112,8 @@ export function HeartbeatSwitch({
         if (typeof saved.heartbeat === 'boolean') setEnabled(saved.heartbeat);
       }
     } catch (reason) {
-      if (writes.current === ticket) setError(errorMessageText(reason));
+      if (writes.current !== ticket) return;
+      setError(errorMessageText(reason));
     } finally {
       if (writes.current === ticket) setBusy(false);
     }
@@ -136,7 +137,7 @@ export function HeartbeatSwitch({
           label={title}
           checked={enabled}
           disabled={busy}
-          onChange={(next) => void write('setHeartbeatEnabled', next)}
+          onChange={(next) => void trackSwitchSave(write('setHeartbeatEnabled', next))}
         />
       </div>
       <div className="agent-profile-heartbeat-interval" data-heartbeat-interval="true" data-dim={!enabled || undefined}>

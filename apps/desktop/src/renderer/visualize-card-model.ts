@@ -23,6 +23,7 @@ import {
   flattenedToolActivityItems,
   toolItemDone,
 } from './transcript-tool-core';
+import { registerVisualizeCardBridge } from './visualize-card-bridge';
 
 /** An object, or the JSON text of one (models may send either). */
 function jsonRecord(value: unknown): Record<string, unknown> | null {
@@ -739,3 +740,11 @@ export function visualizeInlineKindLabel(kind: VisualizeInlineKind): string {
     }
   }
 }
+
+registerVisualizeCardBridge({
+  withWorkerOpens,
+  visualizeCardCalls,
+  visualizedTargets,
+  rememberVisualizeTabTitles,
+  visualizeCallTabTitle,
+});

@@ -9,22 +9,24 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mixdog_fsio::{ReadProof, WriteProof};
 use mixdog_js::{json_number, to_number, value_to_string};
 use mixdog_office_base::values::truthy;
+use mixdog_office_base::working_copy::replace_file;
 use mixdog_office_base::write_note::WriteNote;
 use mixdog_ooxml::placeholder_scan::placeholder_text_issues;
-use mixdog_pdf::Obj;
-use mixdog_pdf::inspect::{Detail, InspectError, InspectOptions, PageText, inspect_pdf_buffer};
+use mixdog_pdf::inspect::{Detail, InspectError, InspectOptions, PageText, inspect_pdf_buffer, is_mostly_unreadable};
 use mixdog_pdf::write::{PdfDocument, SaveOptions};
+use mixdog_pdf::{Guard, Obj};
 use serde_json::{Map, Value, json};
 
 use crate::analysis::outline::extract_pdf_outline;
 use crate::analysis::round2;
 use crate::document::{AnalysisError, PdfSource};
-use crate::edit_document::{PDF_ENCRYPTED_HINT, edit_error, js_string, load_pdf, pdf_attachments, read_file};
+use crate::edit_document::{MadeFiles, PDF_ENCRYPTED_HINT, edit_error, js_string, load_pdf, pdf_attachments, read_file, write_sibling};
 use crate::limits::DEFAULT_MAX_OUTLINE_ENTRIES;
 use crate::safety::active_content_issues;
 
@@ -376,7 +378,11 @@ pub fn snapshot_pdf<P: ReadProof>(proof: &P, path: &Path, options: &SnapshotOpti
     let likely_scanned: Vec<Value> = if password_required {
         Vec::new()
     } else {
-        pages.iter().filter(|page| page["text"].as_str().is_some_and(|text| text.contains(NO_TEXT_MARKER))).map(|page| page["index"].clone()).collect()
+        pages
+            .iter()
+            .filter(|page| page["text"].as_str().is_some_and(|text| text.contains(NO_TEXT_MARKER) || is_mostly_unreadable(text)))
+            .map(|page| page["index"].clone())
+            .collect()
     };
     let returned = pages.len();
     let mut result = Map::new();
@@ -572,6 +578,15 @@ pub struct BatchState<'a, P: WriteProof> {
     pub replaced: bool,
     /// Text positions measured for a mark, valid across further marks; any other operation drops them.
     pub measure: Option<Box<dyn Any + Send>>,
+    /// The files the batch made beside the document: they go again when it fails, so the same batch can be run once more.
+    pub made: MadeFiles,
+}
+
+impl<P: WriteProof> BatchState<'_, P> {
+    /// [`write_sibling`] for this batch.
+    pub fn write_sibling(&mut self, target: &str, bytes: &[u8]) -> Result<PathBuf, AnalysisError> {
+        write_sibling(self.proof, self.note, &mut self.made, self.path, target, bytes)
+    }
 }
 
 /// A set of batch operations by name (`CONTENT_OPERATIONS`, `STRUCTURE_OPERATIONS`).
@@ -611,17 +626,31 @@ fn describe_compressions(results: &mut [Value], source_len: usize, bytes_len: us
 }
 
 /// `applyPdfBatch(path, operations, context)`: the operations in order on one document in memory, one save, the file
-/// rewritten in place. Every file written (the document, a split, an extracted attachment) is reported to `note` first.
+/// rewritten in place. Every file written (the document, a split, an extracted attachment) is reported to `note` first. The
+/// files made beside the document come back with the rows, for a caller that fails later; a batch that fails here removes them.
 pub fn apply_pdf_batch<P: WriteProof>(
     proof: &P,
     note: &dyn WriteNote,
     path: &Path,
     operations: &[Value],
     sets: &[&dyn OperationSet<P>],
-) -> Result<Vec<Value>, AnalysisError> {
+    guard: Arc<Guard>,
+) -> Result<(Vec<Value>, MadeFiles), AnalysisError> {
     let source = read_file(proof, path)?;
-    let document = load_pdf(&source, false)?;
-    let mut state = BatchState { proof, note, path, source: &source, document, replaced: false, measure: None };
+    let mut document = load_pdf(&source, false)?;
+    document.set_guard(guard);
+    let mut state = BatchState { proof, note, path, source: &source, document, replaced: false, measure: None, made: MadeFiles::default() };
+    match run_batch(&mut state, operations, sets) {
+        Ok(rows) => Ok((rows, state.made)),
+        Err(mut error) => {
+            error.message.push_str(&state.made.take_back(proof));
+            Err(error)
+        }
+    }
+}
+
+fn run_batch<P: WriteProof>(state: &mut BatchState<'_, P>, operations: &[Value], sets: &[&dyn OperationSet<P>]) -> Result<Vec<Value>, AnalysisError> {
+    let (proof, source) = (state.proof, state.source);
     let mut results: Vec<Value> = Vec::new();
     for operation in operations {
         let op = js_string(operation.get("op"));
@@ -633,24 +662,24 @@ pub fn apply_pdf_batch<P: WriteProof>(
         if !set.keeps_measurement(&op) {
             state.measure = None;
         }
-        results.push(set.run(&mut state, operation)?);
+        results.push(set.run(state, operation)?);
     }
     // A batch that edited nothing leaves the file as it was: the rewrite of an untouched pdf-lib file is byte for byte the file
     // in Node, where this writer's would differ in its compression and its bookkeeping streams. A compression is the exception:
     // its work is the rewrite itself.
     let compression_asked = operations.iter().any(|operation| js_string(operation.get("op")) == "compress");
     let untouched = !state.replaced && !state.document.store().is_dirty() && !compression_asked;
-    let mut bytes = if untouched { source.clone() } else { state.document.save(SaveOptions::default()) };
+    let mut bytes = if untouched { source.to_vec() } else { state.document.save(SaveOptions::default()) };
     // Object streams can cost more than they save on a file that is already compact. When compression was the only
     // thing asked for and the rewrite came back larger, the file it started with is the better answer: keeping it and
     // reporting no change beats reporting growth as a successful compression.
     let compression_only = !operations.is_empty() && operations.iter().all(|operation| js_string(operation.get("op")) == "compress");
     let grew = bytes.len() > source.len();
     if compression_only && grew {
-        bytes = source.clone();
+        bytes = source.to_vec();
     }
-    note.note_write(path);
-    mixdog_fsio::write(proof, path, &bytes).map_err(|error| AnalysisError::plain(error.to_string()))?;
+    state.note.note_write(state.path);
+    replace_file(proof, state.path, &bytes).map_err(|error| AnalysisError::plain(error.to_string()))?;
     describe_compressions(&mut results, source.len(), bytes.len(), compression_only, grew);
     Ok(results)
 }

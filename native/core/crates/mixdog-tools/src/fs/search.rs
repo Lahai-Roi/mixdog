@@ -85,13 +85,35 @@ pub(super) fn root_scan_prunes(root: &AbsPath, posix: bool) -> Vec<AbsPath> {
     ["proc", "sys", "dev"].iter().filter_map(|name| AbsPath::new(root.as_path().join(name))).collect()
 }
 
-/// What a walk collected: the kept files, `complete` (false when the deadline passed first) and
-/// `capped` (a kept file past the cap existed and was dropped).
+/// What a walk collected: the kept entries and how it ended.
 pub(super) struct Walked {
     pub entries: Vec<DirEntry>,
-    pub complete: bool,
+    pub end: WalkEnd,
+}
+
+/// How a walk ended: `timed_out` when a deadline passed before it had read everything, `unread` the folders and files it could
+/// not read, and `capped` when a kept entry past the cap existed and was dropped.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WalkEnd {
+    pub timed_out: bool,
+    pub unread: usize,
     pub capped: bool,
 }
+
+impl WalkEnd {
+    /// Whether everything below the root was read, a cap aside.
+    pub fn complete(self) -> bool {
+        !self.timed_out && self.unread == 0
+    }
+
+    /// What the answer lacks for the entries that could not be read.
+    pub fn unread_text(self) -> Option<String> {
+        (self.unread > 0).then(|| format!("{} folder(s) or file(s) could not be read (permission or I/O error); what they hold is missing", self.unread))
+    }
+}
+
+/// What a miss says of a search that followed the ignore rules.
+const IGNORED_HINT: &str = "ignored files not searched (include_noise:true)";
 
 /// Node's search server refusing a request its full queue cannot take (serve_search/server.rs:370-383), which its client
 /// throws (`NATIVE_SEARCH_ERROR`, native-search-client.mjs:869-871) and the tools answer as their failure: grep's and
@@ -523,12 +545,12 @@ pub(super) async fn broad_listing(
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn walk_kept(ctx: &ToolContext, request: WalkRequest, keep: impl Fn(&DirEntry) -> bool, cap: Option<usize>, budget_ms: u64) -> Result<Walked, ToolError> {
     let mut entries = Vec::new();
-    let (complete, capped) = visit_walk(ctx, request, keep, cap, budget_ms, |entry| {
+    let end = visit_walk(ctx, request, keep, cap, budget_ms, |entry| {
         entries.push(entry);
         true
     })
     .await?;
-    Ok(Walked { entries, complete, capped })
+    Ok(Walked { entries, end })
 }
 
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
@@ -539,7 +561,7 @@ async fn visit_walk(
     cap: Option<usize>,
     budget_ms: u64,
     visit: impl FnMut(DirEntry) -> bool,
-) -> Result<(bool, bool), ToolError> {
+) -> Result<WalkEnd, ToolError> {
     let include_dirs = request.include_dirs;
     // A walk the search server runs answers what it found at its soft deadline, before the client's hard timeout would refuse the
     // search (`softDeadlineMs`, native-search-client.mjs): the served partial. Admission has already spent part of that
@@ -557,7 +579,7 @@ async fn visit_walk_stamped(
     cap: Option<usize>,
     budget_ms: u64,
     visit: impl FnMut(WalkEntry) -> bool,
-) -> Result<(bool, bool), ToolError> {
+) -> Result<WalkEnd, ToolError> {
     let include_dirs = request.include_dirs;
     let soft = request.server.map(|_| SearchDeadlines::within(ctx, budget_ms).soft);
     let mut walk = ctx.files.walk_stamped(ctx.io.maintenance, request);
@@ -565,7 +587,7 @@ async fn visit_walk_stamped(
 }
 
 /// The walk's entries `keep` takes, each handed to `visit` until it declines, `cap` of them are visited or the `soft`
-/// deadline passes: whether the walk was complete, and whether the cap cut it.
+/// deadline passes.
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 async fn visit_entries<E: Send>(
     ctx: &ToolContext,
@@ -574,11 +596,11 @@ async fn visit_entries<E: Send>(
     mut keep: impl FnMut(&E) -> bool,
     cap: Option<usize>,
     mut visit: impl FnMut(E) -> bool,
-) -> Result<(bool, bool), ToolError> {
+) -> Result<WalkEnd, ToolError> {
     let mut kept = 0usize;
     let mut capped = false;
     let mut refused = None;
-    let mut missed_entry = false;
+    let mut unread = 0usize;
     let end = pull_until(ctx, walk, sleep_until_opt(soft), |item| {
         match item {
             Ok(entry) => {
@@ -595,22 +617,22 @@ async fn visit_entries<E: Send>(
                 }
             }
             Err(FsError { kind, .. }) => {
-                missed_entry = true;
+                unread += 1;
                 refused = refused.take().or_else(|| refusal_reason(&kind));
             }
         }
         true
     })
     .await;
-    let complete = match end {
+    let timed_out = match end {
         PullEnd::Cancelled => return Err(cancelled()),
-        PullEnd::Deadline | PullEnd::Timer => false,
-        PullEnd::Exhausted => !missed_entry,
+        PullEnd::Deadline | PullEnd::Timer => true,
+        PullEnd::Exhausted => false,
     };
     if let Some(reason) = refused {
         return Err(refusal(reason));
     }
-    Ok((complete, capped))
+    Ok(WalkEnd { timed_out, unread, capped })
 }
 /// `work`, a broad search whose hard timeout is worded `kind` (`BROAD_REFUSALS`: a file inventory's, a fuzzy search's or a
 /// content search's), run in its turn on the process's one broad-search gate, for the session of the call.

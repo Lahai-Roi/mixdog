@@ -6,8 +6,8 @@
 //!   `publicProviderConfig`): the providers config the daemon's other hosts read, applied to the registry,
 //!   plus the live adapters and each credential's presence; it is also the runner's provider lookup
 //!   (`runtime.provider`), so a call reaches only what this PC's config enables.
-//! - [`PcQuotaProbe`] is `quotaUsable` (host.ts `quotaUsable`): one measurement per provider for 60 s, concurrent
-//!   callers joining it, a failed one never kept; each model is judged against it. The measurement and the
+//! - [`PcQuotaProbe`] is `quotaUsable` (host.ts `quotaUsable`): one measurement per provider for 60 s (one of its own per
+//!   account a route is pinned to), concurrent callers joining it, a failed one never kept; each model is judged against it. The measurement and the
 //!   judgement are `run_host::quota_usage::{measure, serves}`, the same code as `providerQuotaUsable`.
 //! - [`PcWireRouter`] is `resolveWireRoute` (host.ts `execute`): the adapter answers, the server says only
 //!   `agent` and `legacy`.
@@ -34,6 +34,7 @@ use mixdog_ai::registry::providers::OAUTH_PROVIDER_NAMES;
 use mixdog_ai::registry::providers::ProviderBuilder;
 use mixdog_ai::registry::providers::ProviderRegistry;
 use mixdog_ai::service::model_proxy::public_provider_config;
+use mixdog_ai::service::oauth_usage::Unread;
 use mixdog_app_protocol::v2::model_proxy as w;
 use mixdog_core_api::domain::provider as p;
 use mixdog_core_domains::domains::ai_admin::model_proxy::ProviderConfigSource;
@@ -52,8 +53,8 @@ const QUOTA_WINDOW_MS: i64 = 60_000;
 /// `measureProviderQuota` and `quotaMeasurementServesModel`, the two modules host.ts injects.
 #[async_trait]
 pub trait QuotaMeasure: Send + Sync {
-    async fn measure(&self, provider: &str) -> Result<Measured, String>;
-    async fn serves(&self, provider: &str, measured: &Measured, model: &str, now: i64) -> Result<bool, String>;
+    async fn measure(&self, provider: &str, account: Option<&str>) -> Result<Measured, Unread>;
+    async fn serves(&self, provider: &str, measured: &Measured, model: &str, account: Option<&str>, now: i64) -> Result<bool, Unread>;
 }
 
 /// The measurement over the usage service's readings (`quota_usage`).
@@ -61,16 +62,16 @@ pub struct UsageMeasure(pub Arc<dyn QuotaReadings>);
 
 #[async_trait]
 impl QuotaMeasure for UsageMeasure {
-    async fn measure(&self, provider: &str) -> Result<Measured, String> {
-        super::quota_usage::measure(&*self.0, provider).await
+    async fn measure(&self, provider: &str, account: Option<&str>) -> Result<Measured, Unread> {
+        super::quota_usage::measure(&*self.0, provider, account).await
     }
 
-    async fn serves(&self, provider: &str, measured: &Measured, model: &str, now: i64) -> Result<bool, String> {
-        super::quota_usage::serves(&*self.0, provider, measured, model, now).await
+    async fn serves(&self, provider: &str, measured: &Measured, model: &str, account: Option<&str>, now: i64) -> Result<bool, Unread> {
+        super::quota_usage::serves(&*self.0, provider, measured, model, account, now).await
     }
 }
 
-type Flight = Shared<BoxFuture<'static, Result<Arc<Measured>, String>>>;
+type Flight = Shared<BoxFuture<'static, Result<Arc<Measured>, Unread>>>;
 
 struct Slot {
     at: i64,
@@ -80,7 +81,8 @@ struct Slot {
 pub struct PcQuotaProbe {
     measure: Arc<dyn QuotaMeasure>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    slots: Mutex<HashMap<String, Slot>>,
+    /// By provider and the account asked for alone.
+    slots: Mutex<HashMap<(String, Option<String>), Slot>>,
 }
 
 impl PcQuotaProbe {
@@ -91,31 +93,32 @@ impl PcQuotaProbe {
 
 #[async_trait]
 impl QuotaProbe for PcQuotaProbe {
-    async fn usable(&self, provider: &str, model: &str) -> Result<bool, String> {
+    async fn usable(&self, provider: &str, model: &str, account: Option<&str>) -> Result<bool, Unread> {
         // The window check, the join of the measurement in flight and the start of a new one happen under one
         // lock that ends before any await.
+        let key = (provider.to_owned(), account.map(str::to_owned));
         let flight = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             let now = (self.now)();
-            match slots.get(provider).filter(|slot| now - slot.at < QUOTA_WINDOW_MS) {
+            match slots.get(&key).filter(|slot| now - slot.at < QUOTA_WINDOW_MS) {
                 Some(slot) => slot.flight.clone(),
                 None => {
-                    let (measure, name) = (Arc::clone(&self.measure), provider.to_owned());
-                    let flight: Flight = async move { measure.measure(&name).await.map(Arc::new) }.boxed().shared();
-                    slots.insert(provider.to_owned(), Slot { at: now, flight: flight.clone() });
+                    let (measure, (name, pin)) = (Arc::clone(&self.measure), key.clone());
+                    let flight: Flight = async move { measure.measure(&name, pin.as_deref()).await.map(Arc::new) }.boxed().shared();
+                    slots.insert(key.clone(), Slot { at: now, flight: flight.clone() });
                     flight
                 }
             }
         };
         match flight.clone().await {
-            Ok(measured) => self.measure.serves(provider, &measured, model, (self.now)()).await,
-            Err(message) => {
+            Ok(measured) => self.measure.serves(provider, &measured, model, account, (self.now)()).await,
+            Err(unread) => {
                 // A failed measurement is not kept (`measurement.catch(() => delete)`).
                 let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-                if slots.get(provider).is_some_and(|slot| slot.flight.ptr_eq(&flight)) {
-                    slots.remove(provider);
+                if slots.get(&key).is_some_and(|slot| slot.flight.ptr_eq(&flight)) {
+                    slots.remove(&key);
                 }
-                Err(message)
+                Err(unread)
             }
         }
     }
@@ -353,8 +356,8 @@ mod quota_window_tests {
 
     use super::*;
 
-    /// Counts the measurements it is asked for per provider; the first one fails when `fail_first` is set. A model is served when
-    /// its name is `served`.
+    /// Counts the measurements it is asked for per provider and account; the first one fails when `fail_first` is set. A model
+    /// is served when its name is `served`.
     #[derive(Default)]
     struct Counting {
         measured: Mutex<Vec<String>>,
@@ -363,14 +366,14 @@ mod quota_window_tests {
 
     #[async_trait]
     impl QuotaMeasure for Counting {
-        async fn measure(&self, provider: &str) -> Result<Measured, String> {
-            self.measured.lock().unwrap().push(provider.to_owned());
+        async fn measure(&self, provider: &str, account: Option<&str>) -> Result<Measured, Unread> {
+            self.measured.lock().unwrap().push(account.map_or_else(|| provider.to_owned(), |account| format!("{provider}/{account}")));
             if self.fail_first.swap(false, Ordering::SeqCst) {
-                return Err("usage unavailable".into());
+                return Err(Unread::Unreached("usage unavailable".into()));
             }
             Ok(Measured::None)
         }
-        async fn serves(&self, _: &str, _: &Measured, model: &str, _: i64) -> Result<bool, String> {
+        async fn serves(&self, _: &str, _: &Measured, model: &str, _: Option<&str>, _: i64) -> Result<bool, Unread> {
             Ok(model == "served")
         }
     }
@@ -384,13 +387,13 @@ mod quota_window_tests {
     async fn a_providers_quota_is_measured_once_per_minute_and_every_model_is_judged_against_it() {
         let (measure, clock) = (Arc::new(Counting::default()), Arc::new(AtomicI64::new(1_000)));
         let probe = probe(&measure, &clock);
-        assert_eq!(probe.usable("openai", "served").await, Ok(true));
-        assert_eq!(probe.usable("openai", "other").await, Ok(false), "judged on the one measurement, never retained");
+        assert_eq!(probe.usable("openai", "served", None).await, Ok(true));
+        assert_eq!(probe.usable("openai", "other", None).await, Ok(false), "judged on the one measurement, never retained");
         clock.store(1_000 + QUOTA_WINDOW_MS - 1, Ordering::SeqCst);
-        assert_eq!(probe.usable("openai", "served").await, Ok(true));
+        assert_eq!(probe.usable("openai", "served", None).await, Ok(true));
         assert_eq!(measure.measured.lock().unwrap().len(), 1, "one measurement inside the window");
         clock.store(1_000 + QUOTA_WINDOW_MS, Ordering::SeqCst);
-        assert_eq!(probe.usable("openai", "served").await, Ok(true));
+        assert_eq!(probe.usable("openai", "served", None).await, Ok(true));
         assert_eq!(measure.measured.lock().unwrap().len(), 2, "a new one once the window has passed");
     }
 
@@ -398,17 +401,27 @@ mod quota_window_tests {
     async fn each_provider_has_its_own_measurement() {
         let (measure, clock) = (Arc::new(Counting::default()), Arc::new(AtomicI64::new(0)));
         let probe = probe(&measure, &clock);
-        probe.usable("openai", "served").await.unwrap();
-        probe.usable("anthropic", "served").await.unwrap();
-        probe.usable("openai", "served").await.unwrap();
+        probe.usable("openai", "served", None).await.unwrap();
+        probe.usable("anthropic", "served", None).await.unwrap();
+        probe.usable("openai", "served", None).await.unwrap();
         assert_eq!(*measure.measured.lock().unwrap(), vec!["openai".to_owned(), "anthropic".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn an_account_asked_for_alone_has_its_own_measurement() {
+        let (measure, clock) = (Arc::new(Counting::default()), Arc::new(AtomicI64::new(0)));
+        let probe = probe(&measure, &clock);
+        for account in [Some("a"), Some("b"), None, Some("a")] {
+            probe.usable("openai", "served", account).await.unwrap();
+        }
+        assert_eq!(*measure.measured.lock().unwrap(), ["openai/a", "openai/b", "openai"]);
     }
 
     #[tokio::test]
     async fn two_runs_asking_at_once_share_the_measurement_in_flight() {
         let (measure, clock) = (Arc::new(Counting::default()), Arc::new(AtomicI64::new(0)));
         let probe = probe(&measure, &clock);
-        let (a, b) = tokio::join!(probe.usable("openai", "served"), probe.usable("openai", "other"));
+        let (a, b) = tokio::join!(probe.usable("openai", "served", None), probe.usable("openai", "other", None));
         assert_eq!((a, b), (Ok(true), Ok(false)));
         assert_eq!(measure.measured.lock().unwrap().len(), 1);
     }
@@ -418,8 +431,8 @@ mod quota_window_tests {
         let (measure, clock) = (Arc::new(Counting::default()), Arc::new(AtomicI64::new(0)));
         measure.fail_first.store(true, Ordering::SeqCst);
         let probe = probe(&measure, &clock);
-        assert_eq!(probe.usable("openai", "served").await, Err("usage unavailable".to_owned()));
-        assert_eq!(probe.usable("openai", "served").await, Ok(true), "the next ask measures again");
+        assert_eq!(probe.usable("openai", "served", None).await, Err(Unread::Unreached("usage unavailable".to_owned())));
+        assert_eq!(probe.usable("openai", "served", None).await, Ok(true), "the next ask measures again");
         assert_eq!(measure.measured.lock().unwrap().len(), 2);
     }
 }

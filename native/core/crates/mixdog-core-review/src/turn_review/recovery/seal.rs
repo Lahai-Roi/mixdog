@@ -549,7 +549,7 @@ impl Inner {
 
     /// Inspect all candidate paths on disk using a streaming SHA-256 reader (holds ZERO file
     /// bytes in memory). Tool-edited candidates allow up to `TURN_CHANGE_FILE_PATCH_MAX_BYTES`
-    /// so tool-explained files > 2 MiB keep their own tool undo instead of hitting OverSizeLimit.
+    /// so tool-explained files over the recovery limit keep their own tool undo instead of hitting OverSizeLimit.
     async fn inspect_candidates(
         &self,
         root_id: &UndoRootIdentity,
@@ -763,7 +763,7 @@ impl Inner {
         let git_mode = parse_git_mode(diff.and_then(|d| d.old_mode.as_deref()));
 
         // Consult the tool's segments BEFORE rejecting for `OverSizeLimit`, so edit-tool changes to
-        // files > 2 MiB keep the tool's own undo whatever their size.
+        // files over the recovery limit keep the tool's own undo whatever their size.
         let mut baseline = BaselineBlobs::default();
         if let Some(tidx) = path.tool_idx
             && !path.non_size_exclusion()
@@ -903,7 +903,7 @@ impl Inner {
             None => (
                 RecoveryPathState::Excluded {
                     reason: RecoveryExcludedReason::OverSizeLimit,
-                    detail: "start content exceeded 2 MiB limit or was unavailable".to_owned(),
+                    detail: "start content exceeded the size limit or was unavailable".to_owned(),
                 },
                 None,
             ),

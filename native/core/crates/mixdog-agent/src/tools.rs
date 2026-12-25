@@ -141,10 +141,10 @@ pub fn generates_media(name: &str, args: &JsonValue) -> bool {
     name == "media" && args.get("action").and_then(JsonValue::as_str).is_some_and(|action| mixdog_js::js_trim(action).eq_ignore_ascii_case("generate"))
 }
 
-/// Node `path.resolve(cwd, value)`: the path against `cwd`, with `.` and `..` removed and no file system consulted.
+/// Node `path.resolve(cwd, value)` of `value` as the file tools spell it out: the path against `cwd`, with `.` and `..`
+/// removed and no file system consulted.
 pub(crate) fn resolve_lexically(value: &str, cwd: &std::path::Path) -> String {
-    let path = std::path::Path::new(value);
-    let joined = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    let joined = cwd.join(mixdog_tools::fs::expand_path_spelling(value));
     let mut clean = std::path::PathBuf::new();
     for component in joined.components() {
         match component {
@@ -176,6 +176,8 @@ pub(crate) struct Executed {
     /// The executor returned this text rather than throwing (a gate or hook denial): Node's early notice calls such
     /// a settled call a normal result, not an error.
     pub(crate) returned: bool,
+    /// A cancel ended the call before its tool did: it has no result of its own, and a stopped turn closes it as cancelled.
+    pub(crate) cancelled: bool,
     /// Dispatch to settle in ms (Node's `toolEndedAt - toolStartedAt`, the failure log's `tool_ms`); 0 for a
     /// call that did not run.
     pub(crate) tool_ms: i64,
@@ -196,6 +198,7 @@ impl Executed {
             reuse_write: None,
             output: None,
             returned: false,
+            cancelled: false,
             tool_ms: 0,
             execution_intervals: Vec::new(),
         }
@@ -219,11 +222,55 @@ impl Executed {
     pub(crate) fn returned(call_id: &str, text: String) -> Self {
         Self { returned: true, ..Self::error(call_id, text) }
     }
+
+    /// A call the turn's abort ended ([`cancelled_text`]).
+    fn cancelled(call_id: &str, signal: &crate::cancel::Cancel) -> Self {
+        Self { cancelled: true, ..Self::error(call_id, cancelled_text(signal)) }
+    }
 }
 
-fn render_output(parts: Vec<ToolPart>) -> Content {
+#[cfg(test)]
+tokio::task_local! {
+    static RENDER_OUTPUT_CALLS: std::cell::Cell<usize>;
+    static BASE64_ENCODE_CALLS: std::cell::Cell<usize>;
+}
+
+fn text_only_output(parts: &[ToolPart]) -> Option<std::borrow::Cow<'_, str>> {
+    if parts.iter().any(|part| matches!(part, ToolPart::Image { .. } | ToolPart::Document { .. } | ToolPart::File { .. })) {
+        return None;
+    }
+    match parts {
+        [] => Some(std::borrow::Cow::Borrowed("")),
+        [ToolPart::Text(text)] => Some(std::borrow::Cow::Borrowed(text.as_str())),
+        _ => {
+            let mut joined = String::new();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    joined.push('\n');
+                }
+                match part {
+                    ToolPart::Text(text) => joined.push_str(text),
+                    ToolPart::Json(value) => joined.push_str(&value.to_string()),
+                    ToolPart::Image { .. } | ToolPart::Document { .. } | ToolPart::File { .. } => unreachable!(),
+                }
+            }
+            Some(std::borrow::Cow::Owned(joined))
+        }
+    }
+}
+
+fn render_output(mut parts: Vec<ToolPart>) -> Content {
+    #[cfg(test)]
+    let _ = RENDER_OUTPUT_CALLS.try_with(|count| count.set(count.get() + 1));
+    if parts.is_empty() {
+        return Content::Text(String::new().into());
+    }
+    if parts.len() == 1 && matches!(parts[0], ToolPart::Text(_)) {
+        let Some(ToolPart::Text(text)) = parts.pop() else { unreachable!() };
+        return Content::Text(text.into());
+    }
     let mut text_only = true;
-    let mut rendered: Vec<ContentPart> = Vec::new();
+    let mut rendered: Vec<ContentPart> = Vec::with_capacity(parts.len());
     for part in parts {
         match part {
             ToolPart::Text(text) => rendered.push(ContentPart::Text(text, None)),
@@ -232,6 +279,8 @@ fn render_output(parts: Vec<ToolPart>) -> Content {
                 text_only = false;
                 let source = match data {
                     ImageData::Bytes(bytes) => {
+                        #[cfg(test)]
+                        let _ = BASE64_ENCODE_CALLS.try_with(|count| count.set(count.get() + 1));
                         ImageSource::Base64 { data: base64::engine::general_purpose::STANDARD.encode(bytes), mime_type: mime, width, height }
                     }
                     ImageData::Blob(digest) => ImageSource::FileId(digest.as_str().to_owned()),
@@ -240,6 +289,8 @@ fn render_output(parts: Vec<ToolPart>) -> Content {
             }
             ToolPart::Document { mime, data } => {
                 text_only = false;
+                #[cfg(test)]
+                let _ = BASE64_ENCODE_CALLS.try_with(|count| count.set(count.get() + 1));
                 rendered.push(ContentPart::File {
                     source: BinarySource::Base64(base64::engine::general_purpose::STANDARD.encode(data)),
                     mime_type: mime,
@@ -249,6 +300,8 @@ fn render_output(parts: Vec<ToolPart>) -> Content {
             }
             ToolPart::File { mime, data, filename } => {
                 text_only = false;
+                #[cfg(test)]
+                let _ = BASE64_ENCODE_CALLS.try_with(|count| count.set(count.get() + 1));
                 rendered.push(ContentPart::File {
                     source: BinarySource::Base64(base64::engine::general_purpose::STANDARD.encode(data)),
                     mime_type: mime,
@@ -277,6 +330,21 @@ fn result_text_failed(content: &Content, name: &str, explicit_success: bool) -> 
     !explicit_success
         && matches!(content, Content::Text(body)
         if crate::result_kind::classify_result_kind(body, name) == crate::result_kind::ResultKind::Error)
+}
+
+fn parts_text_failed(parts: &mut Vec<ToolPart>, name: &str, explicit_success: bool) -> bool {
+    if explicit_success {
+        return false;
+    }
+    match text_only_output(parts) {
+        None => false,
+        Some(std::borrow::Cow::Borrowed(body)) => crate::result_kind::classify_result_kind(body, name) == crate::result_kind::ResultKind::Error,
+        Some(std::borrow::Cow::Owned(body)) => {
+            let failed = crate::result_kind::classify_result_kind(&body, name) == crate::result_kind::ResultKind::Error;
+            *parts = vec![ToolPart::Text(body)];
+            failed
+        }
+    }
 }
 
 fn denial_for_unapproved(name: &str, detail: &str) -> String {
@@ -1004,7 +1072,7 @@ mod tests {
         let call = stuck_call("edit");
         let first = execute_call(call.clone(), Arc::clone(&env)).await;
         assert!(first.conflict);
-        let group: crate::batch::EditGroup = Arc::new(std::sync::Mutex::new(crate::batch::EditGroupState { total: 2, done: 0, skip: 0 }));
+        let group: crate::batch::EditGroup = Arc::new(std::sync::Mutex::new(crate::batch::EditGroupState { total: 2, ..Default::default() }));
         let executed = crate::batch::retry_in_group(call, env, Some(group), first).await;
         assert!(!executed.failed);
         assert_eq!(*tool.seen.lock().unwrap(), [None, Some(EditOccurrence { expected: 2, skip: 0 })]);
@@ -1043,10 +1111,157 @@ mod tests {
         let call = stuck_call("edit");
         let first = execute_call(call.clone(), Arc::clone(&env)).await;
         assert!(first.conflict);
-        let group: crate::batch::EditGroup = Arc::new(std::sync::Mutex::new(crate::batch::EditGroupState { total: 2, done: 0, skip: 0 }));
+        let group: crate::batch::EditGroup = Arc::new(std::sync::Mutex::new(crate::batch::EditGroupState { total: 2, ..Default::default() }));
         let executed = crate::batch::retry_in_group(call, env, Some(group), first).await;
         assert!(executed.failed);
         assert_eq!(executed.message.text(), "Error: edit failed (fresh rerun)");
+    }
+
+    struct FixedOutputTool {
+        spec: ToolSpec,
+        parts: Vec<ToolPart>,
+        explicit_success: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for FixedOutputTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+        async fn call(&self, _: &ToolContext, _: JsonValue) -> ToolOutcome {
+            Ok(ToolOutput { parts: self.parts.clone(), explicit_success: self.explicit_success, ..ToolOutput::default() })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingReuse(std::sync::Mutex<Vec<(String, bool)>>);
+
+    #[async_trait::async_trait]
+    impl crate::env::ResultReuse for RecordingReuse {
+        async fn lookup(&self, _: &ToolCall, _: &std::path::Path, _: bool) -> Option<crate::env::Reused> {
+            None
+        }
+        async fn after_call(&self, name: &str, _: &JsonValue, _: &std::path::Path, failed: bool) {
+            self.0.lock().unwrap().push((name.to_owned(), failed));
+        }
+    }
+
+    struct NoopHook(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::env::ToolHooks for NoopHook {
+        async fn after_tool(&self, _: &str, _: &GateCall, _: &str) -> Option<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+
+    struct SingleToolResolver(Arc<dyn Tool>);
+
+    impl mixdog_tools::policy::ToolResolver for SingleToolResolver {
+        fn resolve(&self, _: Option<&str>, name: &str) -> Option<Arc<dyn Tool>> {
+            (self.0.spec().name == name).then(|| Arc::clone(&self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_call_with_image_renders_and_encodes_once() {
+        let mut held = stuck_env(None, false, "edit");
+        let reuse = Arc::new(RecordingReuse::default());
+        held.env.reuse = Some(reuse.clone());
+        held.env.tools = ToolSet::new(vec![Arc::new(FixedOutputTool {
+            spec: plain("edit", "edit", true, None).spec().clone(),
+            parts: vec![
+                ToolPart::Text("Error: not text-only".into()),
+                ToolPart::Image { mime: "image/png".into(), data: ImageData::Bytes(vec![1, 2, 3, 4]), width: Some(2), height: Some(2) },
+            ],
+            explicit_success: false,
+        }) as Arc<dyn Tool>]);
+        let (executed, renders, encodes) = RENDER_OUTPUT_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                BASE64_ENCODE_CALLS
+                    .scope(std::cell::Cell::new(0), async {
+                        let executed = execute_call(stuck_call("edit"), Arc::new(held.env)).await;
+                        (executed, RENDER_OUTPUT_CALLS.with(std::cell::Cell::get), BASE64_ENCODE_CALLS.with(std::cell::Cell::get))
+                    })
+                    .await
+            })
+            .await;
+        assert_eq!(renders, 1, "mutating call must render output once, not twice");
+        assert_eq!(encodes, 1, "image bytes must be base64-encoded once, not twice");
+        assert!(!executed.failed);
+        assert_eq!(*reuse.0.lock().unwrap(), vec![("edit".to_owned(), false)]);
+        assert!(matches!(executed.message.message.content, Content::Parts(_)));
+    }
+
+    #[tokio::test]
+    async fn mutating_text_call_classifies_failure_without_second_render() {
+        for (body, explicit_success, expected_failed) in [("Error: disk full", false, true), ("Error: ok", true, false), ("saved", false, false)] {
+            let mut held = stuck_env(None, false, "edit");
+            let reuse = Arc::new(RecordingReuse::default());
+            held.env.reuse = Some(reuse.clone());
+            held.env.tools = ToolSet::new(vec![Arc::new(FixedOutputTool {
+                spec: plain("edit", "edit", true, None).spec().clone(),
+                parts: vec![ToolPart::Text(body.into())],
+                explicit_success,
+            }) as Arc<dyn Tool>]);
+            let (executed, renders) = RENDER_OUTPUT_CALLS
+                .scope(std::cell::Cell::new(0), async {
+                    let executed = execute_call(stuck_call("edit"), Arc::new(held.env)).await;
+                    (executed, RENDER_OUTPUT_CALLS.with(std::cell::Cell::get))
+                })
+                .await;
+            assert_eq!(renders, 1, "mutating text call must render once");
+            assert_eq!(executed.failed, expected_failed);
+            assert_eq!(*reuse.0.lock().unwrap(), vec![("edit".to_owned(), expected_failed)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_image_call_skips_render_and_base64_for_hooks() {
+        let held = stuck_env(None, false, "read");
+        let tool = Arc::new(FixedOutputTool {
+            spec: plain("read", "read", true, None).spec().clone(),
+            parts: vec![ToolPart::Image { mime: "image/png".into(), data: ImageData::Bytes(vec![9, 8, 7]), width: Some(1), height: Some(1) }],
+            explicit_success: false,
+        });
+        let tools = SingleToolResolver(tool as Arc<dyn Tool>);
+        let ctx = ToolContext {
+            call_id: "c1".into(),
+            thread_id: held.env.tool_env.thread_id.clone(),
+            turn_id: held.env.tool_env.turn_id.clone(),
+            tool: "call_tool".into(),
+            cwd: held.env.tool_env.cwd.clone(),
+            surface: held.env.tool_env.surface,
+            cancel: held.env.cancel.child_token(),
+            deadline: None,
+            progress: Arc::clone(&held.env.tool_env.progress),
+            io: held.env.tool_env.io,
+            approvals: Arc::clone(&held.env.tool_env.approvals),
+            files: Arc::clone(&held.env.tool_env.files),
+            processes: Arc::clone(&held.env.tool_env.processes),
+            options: CallOptions::default(),
+            review: held.env.tool_env.review.clone(),
+        };
+        let hook = Arc::new(NoopHook(std::sync::atomic::AtomicUsize::new(0)));
+        for hooks in [None, Some(hook.clone() as Arc<dyn crate::env::ToolHooks>)] {
+            let pipeline =
+                Pipeline { gate: Arc::clone(&held.env.gate), hooks, observer: Arc::clone(&held.env.observer), guards: Arc::clone(&held.env.guards), mcp: None };
+            let (renders, encodes) = RENDER_OUTPUT_CALLS
+                .scope(std::cell::Cell::new(0), async {
+                    BASE64_ENCODE_CALLS
+                        .scope(std::cell::Cell::new(0), async {
+                            let output = run_nested(&pipeline, &tools, None, &ctx, "read", serde_json::json!({})).await.unwrap();
+                            assert_eq!(output.parts.len(), 1);
+                            (RENDER_OUTPUT_CALLS.with(std::cell::Cell::get), BASE64_ENCODE_CALLS.with(std::cell::Cell::get))
+                        })
+                        .await
+                })
+                .await;
+            assert_eq!(renders, 0, "nested image call must not call render_output");
+            assert_eq!(encodes, 0, "nested image call must not base64-encode image");
+        }
+        assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 
@@ -1340,7 +1555,8 @@ pub async fn run_nested(
     };
     match outcome {
         Ok(mut output) => {
-            if let (Some(hooks), Content::Text(visible)) = (&pipeline.hooks, render_output(output.parts.clone()))
+            if let Some(hooks) = &pipeline.hooks
+                && let Some(visible) = text_only_output(&output.parts)
                 && let Some(Some(updated)) = hooked(&ctx.cancel, hooks.after_tool(ctx.call_id.as_str(), &hook_call, &visible)).await
             {
                 output.parts = vec![ToolPart::Text(updated)];
@@ -1370,7 +1586,7 @@ pub fn read_only_io_deadline() -> DeadlineFn {
 /// A reused result as the call's answer: PostToolUse may rewrite it, a failed-looking body is an error, and a scoped hit carries
 /// its source for the wire owner.
 async fn cache_hit_result(env: &Arc<CallEnv>, call: &ToolCall, name: &str, args: &JsonValue, cwd: &std::path::Path, hit: crate::env::Reused) -> Executed {
-    let cancelled = || Executed::error(&call.id, cancelled_text(&env.signal));
+    let cancelled = || Executed::cancelled(&call.id, &env.signal);
     if env.cancel.is_cancelled() {
         return cancelled();
     }
@@ -1481,7 +1697,7 @@ async fn execute_gated(
     let call = call.clone();
     let name = call.name.clone();
     // A call the turn's abort ends settles with the abort's text.
-    let cancelled = || Executed::error(&call.id, cancelled_text(&env.signal));
+    let cancelled = || Executed::cancelled(&call.id, &env.signal);
     let mut refreshed_mcp = env.prepared;
     if !refreshed_mcp
         && needs_mcp_refresh(&name)
@@ -1664,7 +1880,7 @@ async fn execute_gated(
         postprocess_started_at,
         result_completed_at: env.clock.now_ms(),
     };
-    let outcome: ToolOutcome = match waited {
+    let mut outcome: ToolOutcome = match waited {
         Scoped::Done(Ok(outcome)) if past_deadline => graced(outcome, &name, timeout),
         Scoped::Done(Ok(outcome)) => outcome,
         Scoped::Done(Err(_)) if past_deadline => Err(read_only_io_timeout(&name, timeout)),
@@ -1673,9 +1889,9 @@ async fn execute_gated(
     };
     // Invalidate where the write ran, even if the batch is no longer collecting it.
     if let Some(reuse) = mutation {
-        let failed = match &outcome {
+        let failed = match &mut outcome {
             Err(_) => true,
-            Ok(out) => result_text_failed(&render_output(out.parts.clone()), &execution_name, out.explicit_success),
+            Ok(out) => parts_text_failed(&mut out.parts, &execution_name, out.explicit_success),
         };
         reuse.after_call(&execution_name, &target_args_for_hook, execution_cwd.as_path(), failed).await;
     }
@@ -1698,6 +1914,7 @@ async fn execute_gated(
             executed.message.tool_timing = Some(timing(execution_completed_at));
             executed.arg_failure = matches!(error.code, ToolErrorCode::InvalidArgs { .. });
             executed.conflict = matches!(error.code, ToolErrorCode::Conflict { matches } if matches >= 2);
+            executed.cancelled = matches!(error.code, ToolErrorCode::Cancelled);
             executed
         }
     }
@@ -2012,6 +2229,7 @@ async fn completed(
         output: Some(output),
         // The tool's own error text is a result it returned, not a throw (`early_result`).
         returned: failed && !hook_rewrote,
+        cancelled: false,
         tool_ms: 0,
         execution_intervals: Vec::new(),
     }

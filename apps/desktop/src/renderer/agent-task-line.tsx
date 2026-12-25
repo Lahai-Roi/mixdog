@@ -1,47 +1,33 @@
 import { ArrowUpRight, SquareTerminal } from 'lucide-react';
-import {
-  type MutableRefObject,
-  type ReactNode,
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react';
+import { type ReactNode, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
 import type { ToolApprovalDecision } from '../shared/contract';
 import type { Handoff, TerminalTaskStatus } from './agent-chat-place';
 import { collapseHandoffs, taskReportIsQuiet } from './agent-chat-place';
 import { RoomMemberFace, useRoomContacts } from './agent-room-parts';
 import { OPEN_TASK_SESSION_EVENT } from './agent-task-events';
+import {
+  type HandoffQuestionEntry,
+  HandoffQuestionsContext,
+  TaskWaitStateContext,
+  useHandoffTarget,
+} from './handoff-questions-context';
 import { handoffProgressText } from './handoff-progress-text';
-import type { Approval } from './desktop-types';
 import { t } from './i18n';
 import MarkdownBody from './MarkdownBody';
-import { QuestionCard } from './QuestionCard';
+import { LazyQuestionCard as QuestionCard } from './approval-state';
 import { AskUserRecord, formatLocalAskUserResult } from './ask-user-record';
-import { approvalQuestions, type QuestionDraft } from './question-card-logic';
+import { approvalQuestions } from './question-card-logic';
 import { approvalInstanceKey } from './renderer-logic.mjs';
 import { CopyControl } from './transcript-primitives';
 import { announceDisclosureToggle } from './transcript-disclosure-toggle';
 import { HeightSeat } from './transcript-height-motion';
-import { useSessionNeedOfUser } from './session-attention-index';
-import { useSessionTitle } from './session-glance-store';
 import './agent-chat.css';
+
+export { HandoffQuestionsContext, TaskWaitStateContext, useHandoffTarget };
 
 function openTaskSession(sessionId: string) {
   if (sessionId) window.dispatchEvent(new CustomEvent(OPEN_TASK_SESSION_EVENT, { detail: { sessionId } }));
 }
-
-type HandoffQuestionEntry = Approval & { record?: string };
-
-export const HandoffQuestionsContext = createContext<{
-  chatSessionId: string;
-  questions: readonly HandoffQuestionEntry[];
-  agentMode: boolean;
-  relay?: { id: string; draftsRef: MutableRefObject<QuestionDraft[]> } | null;
-} | null>(null);
 
 /** The pending (or else the settled) question `sessionId` asks among `questions`. */
 function handoffQuestionOf(questions: readonly HandoffQuestionEntry[], sessionId: string) {
@@ -125,21 +111,6 @@ function RoomHandoffQuestion({ pending }: { pending: HandoffQuestionEntry }) {
     />
   );
 }
-
-/** The session a line names: another bot's chat by that bot's face and name,
- *  any other session by its current title (`fallback` until the catalog
- *  holds it); and whether it waits for the user's approval now. */
-export function useHandoffTarget(sessionId: string, agentId: string, fallback: string) {
-  const { label } = useRoomContacts(Boolean(agentId));
-  const title = useSessionTitle(sessionId, fallback || t('Session'));
-  const need = useSessionNeedOfUser(sessionId);
-  const member = agentId ? label(agentId) : null;
-  // The wait can be a question for the user, not an approval (as the list says).
-  return { member, name: member?.name ?? title, waiting: need !== '', asking: need === 'question' };
-}
-
-/** State for a visible task-wait row: terminal status once ended, and whether it carries the session's question card. */
-export const TaskWaitStateContext = createContext<{ ended?: TerminalTaskStatus; prompt: boolean }>({ prompt: true });
 
 /** One faint line: the dot (accent while the session works, amber while it
  *  waits for approval, steady once ended), the target and what it was handed,

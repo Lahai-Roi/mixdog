@@ -123,14 +123,20 @@ struct Rendition {
 
 /// The rendition inside the profile's target box. Trimming the edges separately can leave a box the picture does not
 /// fill (`fit: 'inside'` keeps the aspect ratio), so what came out is reported, not what was asked for: the metadata
-/// line and its coordinate scale are read as the truth about this image.
-fn render_rendition<'a>(bytes: &[u8], decoded: &'a Decoded, profile: Profile) -> Result<(Rendition, Option<std::borrow::Cow<'a, Raster>>), ImagingError> {
+/// line and its coordinate scale are read as the truth about this image. `turned` says the pixels no longer are the ones of
+/// `bytes`, which a model would see on their side.
+fn render_rendition<'a>(
+    bytes: &[u8],
+    decoded: &'a Decoded,
+    turned: bool,
+    profile: Profile,
+) -> Result<(Rendition, Option<std::borrow::Cow<'a, Raster>>), ImagingError> {
     let target = target_dimensions(decoded.width, decoded.height, profile);
     let needs_resize = target.width != decoded.width || target.height != decoded.height;
     // A provider takes PNG, JPEG, GIF or WebP: an image in any other format (markup, TIFF, AVIF) is never handed on
     // as it is but as the PNG of its pixels, and the media type names what is written.
     let carried = decoded.format.carried_as();
-    if needs_resize || carried != decoded.format || bytes.len() as u64 > IMAGE_TARGET_RAW_SIZE {
+    if needs_resize || turned || carried != decoded.format || bytes.len() as u64 > IMAGE_TARGET_RAW_SIZE {
         let resized = fit_inside_view(&decoded.raster, target.width, target.height, !target.allow_enlargement);
         let data = encode_in_format(&resized, carried)?;
         return Ok((
@@ -178,8 +184,10 @@ fn fit_to_token_budget(decoded: &Decoded, fitted: Option<std::borrow::Cow<'_, Ra
 }
 
 fn resize_uncached(bytes: &[u8], options: ResizeOptions) -> Result<Resized, ImagingError> {
-    let decoded = decode(bytes, DECODE_PIXEL_LIMIT)?;
-    let (mut rendition, fitted) = render_rendition(bytes, &decoded, options.profile)?;
+    let stored = decode(bytes, DECODE_PIXEL_LIMIT)?;
+    let turned = stored.orientation != 1;
+    let decoded = stored.upright();
+    let (mut rendition, fitted) = render_rendition(bytes, &decoded, turned, options.profile)?;
     if est_tokens_of_bytes(rendition.data.len()) > options.max_tokens {
         fit_to_token_budget(&decoded, fitted, &mut rendition, options.max_tokens);
     }

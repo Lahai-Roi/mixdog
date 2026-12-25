@@ -60,13 +60,13 @@ fn absolute(path: &Path) -> Result<AbsPath, String> {
 
 #[async_trait]
 impl WriteHost for ReviewedWriteHost {
-    async fn atomic_write(&self, path: &Path, content: &[u8], _session_id: Option<&str>, cancel: Option<&CancellationToken>) -> Result<(), String> {
+    async fn atomic_write(&self, path: &Path, expected: &[u8], content: &[u8], cancel: Option<&CancellationToken>) -> Result<(), String> {
         // The first of `atomicWrite`'s abort checks; the file service replaces the file in one
         // job that cannot be cut, so the check before the rename has no counterpart.
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(ABORTED.to_owned());
         }
-        let request = WriteRequest { path: absolute(path)?, content: content.to_vec(), precondition: WritePrecondition::Unconditional };
+        let request = WriteRequest { path: absolute(path)?, content: content.to_vec(), precondition: WritePrecondition::ContentEquals(expected.to_vec()) };
         self.files.write(self.io.durability, request).await.map(|_| ()).map_err(|error| write_failure_message(&error, path))
     }
 
@@ -168,7 +168,7 @@ mod tests {
 
     #[async_trait]
     impl WriteHost for NoWrite {
-        async fn atomic_write(&self, _: &Path, _: &[u8], _: Option<&str>, _: Option<&CancellationToken>) -> Result<(), String> {
+        async fn atomic_write(&self, _: &Path, _: &[u8], _: &[u8], _: Option<&CancellationToken>) -> Result<(), String> {
             Ok(())
         }
         async fn note_written(&self, _: &[PathBuf], _: Option<&str>) {}

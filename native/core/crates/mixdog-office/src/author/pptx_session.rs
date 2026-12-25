@@ -1,12 +1,14 @@
 use std::fmt;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use mixdog_office_author::html_browser::RunError;
+use mixdog_office_base::working_copy::{Earlier, Replace, with_sentence};
 use mixdog_rt::CancellationToken;
 use serde_json::{Value, json};
 
-use super::StageHost;
+use super::{StageHost, changed_meanwhile, keep_to_replace, target_exists};
 use crate::session::registry::lock;
 use crate::session::{Backend, DesignState, Mode, SessionHandle};
 
@@ -29,6 +31,68 @@ impl AuthorError {
 
     pub fn is_abort(&self) -> bool {
         matches!(self, Self::Abort(_))
+    }
+
+    /// The same error with one more sentence.
+    pub(crate) fn with(self, sentence: &str) -> Self {
+        match self {
+            Self::Abort(message) => Self::Abort(with_sentence(&message, sentence)),
+            Self::Failed(message) => Self::Failed(with_sentence(&message, sentence)),
+        }
+    }
+}
+
+/// What a call put at its target: the file that was there, until the call has succeeded, and the fingerprints of it and of the new
+/// one, `None` while none is there.
+#[derive(Debug, Default)]
+pub struct Landing {
+    pub earlier: Option<Earlier>,
+    pub before: Option<String>,
+    pub written: Option<String>,
+    pub sidecars: Vec<LandedSidecar>,
+}
+
+/// A file the call put beside its document.
+#[derive(Debug)]
+pub struct LandedSidecar {
+    pub path: PathBuf,
+    pub earlier: Option<Earlier>,
+    pub written: String,
+}
+
+impl Landing {
+    /// Keeps the file the call is about to replace, while it is the one that may go.
+    pub async fn keep<H: StageHost>(&mut self, host: &H, target: &Path, replace: &Replace) -> Result<(), AuthorError> {
+        if let Some((earlier, before)) = keep_to_replace(host, target, replace).await? {
+            (self.earlier, self.before) = (Some(earlier), before);
+        }
+        Ok(())
+    }
+
+    /// The fingerprint of the file the call may replace: the one it kept, or what it wrote there itself. None when the name has to be free.
+    async fn replaces<H: StageHost>(&self, host: &H, target: &Path) -> Option<String> {
+        self.earlier.as_ref()?;
+        let now = host.fingerprint(target).await;
+        if now.is_some() && now == self.written { now } else { Some(self.before.clone().unwrap_or_default()) }
+    }
+
+    /// The refusal of a target that is not the one the call may replace any more.
+    async fn changed<H: StageHost>(&mut self, host: &H, target: &Path) -> AuthorError {
+        if self.written.is_none()
+            && let Some(earlier) = self.earlier.take()
+        {
+            // Nothing was replaced, so there is nothing to put back.
+            host.let_go(&earlier).await;
+        }
+        changed_meanwhile(target)
+    }
+
+    /// Notes, and answers, whether Office, asked to put the file `staged` in the target's place, did: another file there is not its write.
+    pub async fn look<H: StageHost>(&mut self, host: &H, target: &Path, staged: Option<&str>) -> bool {
+        let now = host.fingerprint(target).await.filter(|now| staged == Some(now.as_str()));
+        let there = now.is_some();
+        self.written = now.filter(|now| self.before.as_ref() != Some(now));
+        there
     }
 }
 
@@ -180,15 +244,29 @@ fn adopt_swapped_document(handle: &SessionHandle, answer: &Value, opened_at: &st
     session.opened_at = opened_at.to_owned();
 }
 
-/// `landStagedDeck(staging, target, signal)`: the staged file is copied over the target and removed. A staged file that is
-/// not there (the host already moved it) or is the target itself has nothing to land.
-pub async fn land_staged_deck<H: StageHost>(host: &H, staging: &Path, target: &Path, signal: Option<&CancellationToken>) -> Result<(), AuthorError> {
+/// `landStagedDeck(staging, target, signal)`: the staged file is moved to the target, over the file `landing` keeps or to a name that
+/// is still free. A staged file that is not there (the host already moved it) or is the target itself has nothing to land.
+pub async fn land_staged_deck<H: StageHost>(
+    host: &H,
+    staging: &Path,
+    target: &Path,
+    landing: &mut Landing,
+    signal: Option<&CancellationToken>,
+) -> Result<(), AuthorError> {
     throw_if_authoring_cancelled(signal, None)?;
     if staging == target || !host.exists(staging).await {
         return Ok(());
     }
     throw_if_authoring_cancelled(signal, None)?;
-    host.copy_file(staging, target).await?;
-    host.remove_file(staging).await;
+    let written = host.fingerprint(staging).await;
+    let over = landing.replaces(host, target).await;
+    if let Err(error) = host.move_file(staging, target, over.as_deref()).await {
+        return Err(match error.kind() {
+            ErrorKind::AlreadyExists if over.is_some() => landing.changed(host, target).await,
+            ErrorKind::AlreadyExists => target_exists(&target.to_string_lossy()),
+            _ => AuthorError::Failed(format!("{}: {error}", target.display())),
+        });
+    }
+    landing.written = written;
     Ok(())
 }

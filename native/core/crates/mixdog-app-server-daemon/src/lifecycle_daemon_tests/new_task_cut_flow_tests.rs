@@ -167,6 +167,7 @@ fn runtime_core(runtime: &tokio::runtime::Runtime, directory: &Arc<SessionDirect
             Arc::new(move || directory.reopen_new_tasks())
         },
         final_barriers: Arc::new(|| {}),
+        terminal_programs: Arc::new(|| Some(Vec::new())),
         release_decision: Arc::new(|_| {}),
         close_data_handles: Arc::new(|_| {}),
         release_started: Arc::new(|_| {}),

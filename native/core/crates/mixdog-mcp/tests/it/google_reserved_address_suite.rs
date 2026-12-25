@@ -2,6 +2,7 @@
 //! URLs are theirs, and how transport, authentication and tool failures are reported.
 
 use async_trait::async_trait;
+use mixdog_mcp::google_mcp::FetchError;
 use mixdog_mcp::google_mcp::GoogleFetch;
 use mixdog_mcp::google_mcp::GoogleReply;
 use mixdog_mcp::google_mcp::GoogleRequest;
@@ -16,7 +17,7 @@ struct NoGoogle;
 
 #[async_trait]
 impl GoogleFetch for NoGoogle {
-    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, String> {
+    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, FetchError> {
         panic!("a request to Google was made: {}", request.url)
     }
 }
@@ -96,8 +97,8 @@ async fn a_failed_google_api_request_returns_a_tool_error() {
 
     #[async_trait]
     impl GoogleFetch for Offline {
-        async fn fetch(&self, _: GoogleRequest) -> Result<GoogleReply, String> {
-            Err("connection lost".to_owned())
+        async fn fetch(&self, _: GoogleRequest) -> Result<GoogleReply, FetchError> {
+            Err(FetchError::Unclear("connection lost".to_owned()))
         }
     }
 
@@ -119,6 +120,50 @@ async fn a_failed_google_api_request_returns_a_tool_error() {
             "result": {"content": [{"type": "text", "text": "connection lost"}], "isError": true}
         }))
     );
+}
+
+/// Every call that sends, creates or changes something, with a request Google never answered, answered with a server failure or
+/// with text that is no answer: it may have been carried out. A refusal and a request that never went out are failures.
+#[tokio::test]
+async fn an_unclear_end_of_a_writing_call_is_not_reported_as_a_failure_and_nothing_is_sent_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scripted {
+        end: fn() -> Result<GoogleReply, FetchError>,
+        sent: AtomicUsize,
+    }
+    #[async_trait]
+    impl GoogleFetch for Scripted {
+        async fn fetch(&self, _: GoogleRequest) -> Result<GoogleReply, FetchError> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            (self.end)()
+        }
+    }
+    let unclear: [fn() -> Result<GoogleReply, FetchError>; 3] = [
+        || Err(FetchError::Unclear("connection lost".into())),
+        || Ok(GoogleReply { status: 503, body: String::new() }),
+        || Ok(GoogleReply { status: 200, body: "{\"id\"".into() }),
+    ];
+    let refused: [fn() -> Result<GoogleReply, FetchError>; 2] =
+        [|| Err(FetchError::NotSent("no route".into())), || Ok(GoogleReply { status: 403, body: r#"{"error":{"message":"Rate limit"}}"#.into() })];
+    for (service, tool, arguments, told) in [
+        ("gmail", "send_email", json!({"to": "a@x.org", "subject": "s", "body": "b"}), "The mail may have been sent. Look in Sent before trying again."),
+        ("calendar", "create_event", json!({"summary": "s", "start": "2026-01-01", "end": "2026-01-02"}), "`create_event` may have taken effect."),
+        ("calendar", "update_event", json!({"eventId": "e", "summary": "s"}), "`update_event` may have taken effect."),
+        ("calendar", "delete_event", json!({"eventId": "e"}), "`delete_event` may have taken effect."),
+        ("drive", "create_file", json!({"name": "n", "content": "c"}), "`create_file` may have taken effect."),
+    ] {
+        let call = json!({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).to_string();
+        for (end, is_unclear) in unclear.iter().map(|end| (end, true)).chain(refused.iter().map(|end| (end, false))) {
+            let google = Scripted { end: *end, sent: AtomicUsize::new(0) };
+            let reply = answer(&Url::parse(&mcp_url(service)).unwrap(), "POST", Some("Bearer t"), call.as_bytes(), &google, NOW_MS).await.unwrap();
+            let result = &reply.body.unwrap()["result"];
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text.starts_with(&format!("[status: outcome-unknown]\n{told}")), is_unclear, "{tool}: {text}");
+            assert_eq!(result["isError"] == true, !is_unclear, "{tool}: {text}");
+            assert_eq!(google.sent.load(Ordering::SeqCst), 1, "{tool}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -148,7 +193,7 @@ async fn malformed_google_collections_are_not_empty_successes() {
     struct Payload(&'static str);
     #[async_trait]
     impl GoogleFetch for Payload {
-        async fn fetch(&self, _: GoogleRequest) -> Result<GoogleReply, String> {
+        async fn fetch(&self, _: GoogleRequest) -> Result<GoogleReply, FetchError> {
             Ok(GoogleReply { status: 200, body: self.0.into() })
         }
     }
@@ -163,5 +208,34 @@ async fn malformed_google_collections_are_not_empty_successes() {
             assert_eq!(body["result"]["isError"] == true, is_error, "{body}");
             assert_eq!(body["result"]["content"][0]["text"] == no_rows, !is_error, "{body}");
         }
+    }
+}
+
+/// Google's own answer to a request that writes is the last one unless it passes the request on (307, 308); a read follows a 302.
+#[tokio::test]
+async fn a_request_that_writes_is_not_followed_to_another_address() {
+    use mixdog_mcp::google_mcp::NetworkFetch;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let read = socket.read(&mut buf).await.unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..read]).into_owned();
+            let head = match line.split(' ').nth(1).unwrap_or_default() {
+                "/found" => "302 Found\r\nlocation: /refused",
+                "/passed-on" => "307 Temporary Redirect\r\nlocation: /refused",
+                _ => "403 Forbidden",
+            };
+            let _ = socket.write_all(format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+        }
+    });
+    let google = NetworkFetch::new().unwrap();
+    for (method, path, status) in [("POST", "/found", 302), ("POST", "/passed-on", 403), ("GET", "/found", 403)] {
+        let body = (method == "POST").then(|| "{}".to_owned());
+        let reply = google.fetch(GoogleRequest { method, url: format!("{base}{path}"), authorization: None, content_type: None, body }).await.unwrap();
+        assert_eq!(reply.status, status, "{method} {path}");
     }
 }

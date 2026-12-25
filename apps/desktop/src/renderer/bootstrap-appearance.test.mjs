@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installTestDom } from './test-support/test-dom.mjs';
+import { waitFor } from './test-support/wait-for.mjs';
 import { THEME_SCHEMA_URL } from './appearance/theme-file';
 
 const noop = () => () => {};
@@ -69,8 +70,7 @@ test('the entry applies the saved fonts and theme before the first render', asyn
   window.localStorage.setItem('mixdog.desktop.user-theme.v1', 'harbor');
 
   await import('./bootstrap.tsx');
-
-  assert.ok(atFirstRender, 'the entry asked React to render');
+  await waitFor(() => atFirstRender);
   assert.equal(atFirstRender.ui, '"Inter",');
   assert.equal(atFirstRender.scale, '0.9');
   assert.match(atFirstRender.themeSheet, /--mx-bg-deep: #0f1720;/);
@@ -130,9 +130,64 @@ test('remote mobile reveal prioritizes Pretendard and loads JetBrains Mono only 
 
   rAFQueue.shift()();
   assert.equal(revealed, true, 'mobile shell reveals when rAF executes');
-  assert.deepEqual(fontLoads, [
-    '400 15px "Pretendard Variable":한글',
-    '400 13px "JetBrains Mono Variable"',
-  ]);
+  assert.deepEqual(fontLoads, ['400 15px "Pretendard Variable":한글', '400 13px "JetBrains Mono Variable"']);
   releaseMono([]);
+});
+
+test('the entry has evaluated before the stored theme it waits for has, then renders in it', async (t) => {
+  const events = [];
+  let applied;
+  for (const [file, exports] of Object.entries(STUBS)) t.mock.module(file, stub(exports));
+  // The theme's chunk imports the entry's in the built app: it is there only once the entry has evaluated.
+  t.mock.module(
+    './appearance/user-theme.ts',
+    stub({
+      applyStoredUserTheme: () => {
+        events.push('theme');
+        return new Promise((resolve) => (applied = resolve));
+      },
+    })
+  );
+  t.mock.module('react-dom/client', stub({ createRoot: () => ({ render: () => events.push('render') }) }));
+  const { window } = installTestDom(t, { actEnvironment: false, expose: ['MutationObserver'] });
+  window.localStorage.setItem('mixdog.desktop.user-theme.v1', 'harbor');
+
+  const entry = import('./bootstrap.tsx?stored-theme').then(() => 'evaluated');
+  await waitFor(() => applied);
+  assert.equal(await Promise.race([entry, new Promise((resolve) => setTimeout(resolve, 50, 'waiting'))]), 'evaluated');
+  assert.deepEqual(events, ['theme'], 'nothing is drawn in the built-in theme first');
+  applied();
+  await waitFor(() => events.length > 1);
+  assert.deepEqual(events, ['theme', 'render']);
+});
+
+test('a start that fails after the entry has evaluated is recovered as a page that could not load, and reported', async (t) => {
+  let recovered = 0;
+  for (const [file, exports] of Object.entries(STUBS)) t.mock.module(file, stub(exports));
+  t.mock.module('./shell-update-state.ts', stub({ recoverShellBootstrap: () => (recovered += 1) }));
+  t.mock.module(
+    'react-dom/client',
+    stub({
+      createRoot: () => {
+        throw new Error('no root');
+      },
+    })
+  );
+  installTestDom(t, {
+    actEnvironment: false,
+    expose: ['MutationObserver'],
+    globals: { navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile' } },
+  });
+  const reported = [];
+  const listeners = process.listeners('unhandledRejection');
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', (error) => reported.push(error.message));
+  t.after(() => {
+    process.removeAllListeners('unhandledRejection');
+    for (const listener of listeners) process.on('unhandledRejection', listener);
+  });
+  await import('./bootstrap.tsx?failed-start');
+  await waitFor(() => reported.length > 0);
+  assert.equal(recovered, 1);
+  assert.deepEqual(reported, ['no root']);
 });

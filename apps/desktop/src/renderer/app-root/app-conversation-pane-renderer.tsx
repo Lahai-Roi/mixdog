@@ -223,6 +223,17 @@ function paneRoutesFor(target: PaneRouteTarget): PaneRoutes {
 }
 
 export function createPaneConversationRenderer(options: PaneConversationRendererOptions) {
+  let sessionsById: Map<string, PaneConversationRendererOptions['sessions'][number]> | null = null;
+  const sessionById = (id: string) => {
+    if (!sessionsById) {
+      sessionsById = new Map();
+      for (const row of options.sessions) {
+        const id = row?.id;
+        if (id && !sessionsById.has(id)) sessionsById.set(id, row);
+      }
+    }
+    return sessionsById.get(id);
+  };
   return function renderPaneConversation(
     paneSelection: NavigationSelection,
     focused: boolean,
@@ -244,7 +255,7 @@ export function createPaneConversationRenderer(options: PaneConversationRenderer
     const paneSessionId = presentedSelection.kind === 'session' ? presentedSelection.id : '';
     const draftKey = presentedSelection.kind === 'new' ? presentedSelection.draftId || 'default' : '';
     const prefs = options.resolvedDraftPrefsFor(draftKey);
-    const sessionRow = paneSessionId ? options.sessions.find((row) => row?.id === paneSessionId) : undefined;
+    const sessionRow = paneSessionId ? sessionById(paneSessionId) : undefined;
     const paneProjectPath = paneSessionId
       ? options.registeredProjectPath(sessionRow?.projectPath || '')
       : prefs.projectPath || '';

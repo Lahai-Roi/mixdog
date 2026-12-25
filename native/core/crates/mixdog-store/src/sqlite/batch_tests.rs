@@ -199,3 +199,80 @@ fn held_projections_are_committed_by_a_drain() {
     let transactions = reconcile_seam::commits(dir.path()).iter().filter(|commit| commit.0 == "serving").count();
     assert_eq!(transactions, 2, "the held projections did not share one transaction");
 }
+
+/// Loads the catalog view as a read does, over the writer's own connection.
+fn load_view(w: &Writer) {
+    let version: i64 = w.conn.pragma_query_value(None, "data_version", |r| r.get(0)).expect("data_version");
+    let view = catalog_view::CatalogState::load_from(&w.conn, version, w.commit_gen).expect("the view");
+    *w.catalog.write().expect("the view's lock") = view;
+}
+
+/// The newest file the loaded view, and the index, name for the session.
+fn newest_file(w: &Writer) -> (u32, u32) {
+    let view = w.catalog.read().expect("the view's lock");
+    assert!(view.loaded, "the view was dropped");
+    let rows = view.sweep_descriptors().expect("the rows");
+    assert_eq!(rows.len(), 1);
+    (rows[0].1, w.conn.query_row("SELECT newest_file_no FROM sessions WHERE id = ?1", [SESSION], |r| r.get(0)).expect("the row"))
+}
+
+/// An item in the second file of the log.
+fn item_in_next_file(ordinal: u64) -> ProjectedFrame {
+    ProjectedFrame { pos: FramePos { ordinal, file_no: 1, offset: ordinal * 10 }, ..item(ordinal) }
+}
+
+/// The frame that opens the log's next file goes in without its row, and the row that follows changes the header alone: the
+/// view names the new file after both.
+#[test]
+fn a_row_written_after_its_cursor_keeps_the_newest_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = writer(&dir, 3);
+    load_view(&w);
+    let mut one = project(&mut w, vec![item_in_next_file(1)], "one");
+    w.append_answered();
+    assert!(one.try_recv().is_err(), "the row did not fit beside the frame");
+    assert_eq!(newest_file(&w), (1, 1), "after the frame");
+    w.append_answered();
+    one.try_recv().expect("the projection is answered").expect("committed");
+    assert_eq!(listed_model(&w), json!("one"));
+    assert_eq!(newest_file(&w), (1, 1), "after the row");
+}
+
+/// As above for a frame past one the index never took, whose cursor is not moved.
+#[test]
+fn a_row_written_after_a_frame_past_a_hole_keeps_the_newest_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = writer(&dir, APPEND_ROWS);
+    load_view(&w);
+    let mut one = project(&mut w, vec![item_in_next_file(5)], "one");
+    w.append_answered();
+    one.try_recv().expect("the projection is answered").expect("committed");
+    assert_eq!(newest_file(&w), (1, 1));
+}
+
+/// A session of the withheld set that a later set leaves out is answered in full again, its cached row and the view included.
+#[test]
+fn a_session_a_later_withheld_set_leaves_out_is_answered_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = writer(&dir, APPEND_ROWS);
+    let withhold = |w: &mut Writer, sessions: Vec<String>| {
+        let (ack, mut answer) = oneshot::channel();
+        w.take(Command::Withhold { sessions, ack });
+        w.append_answered();
+        answer.try_recv().expect("answered").expect("withheld");
+    };
+    let write = |w: &mut Writer, model: &str| {
+        w.take(Command::Upsert { head: Arc::new(head(model)), dirty: DirtyMark::Clear, ack: None });
+        w.append_answered();
+    };
+    let listed = |w: &Writer| w.catalog.read().expect("the view's lock").listed_archived_at_many(&[SESSION.to_owned()], &HashSet::new())[0].is_some();
+    withhold(&mut w, vec![SESSION.to_owned()]);
+    load_view(&w);
+    write(&mut w, "one");
+    assert!(!listed(&w), "withheld");
+    withhold(&mut w, Vec::new());
+    assert!(!w.catalog.read().expect("the view's lock").loaded, "the view of the earlier set is read again");
+    load_view(&w);
+    write(&mut w, "two");
+    assert!(listed(&w), "the row kept from the earlier set was published");
+}

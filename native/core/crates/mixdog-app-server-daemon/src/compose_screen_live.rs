@@ -441,6 +441,10 @@ impl VideoSource for ScreenPage {
         (document, geometry.and_then(|geometry| Geometry::parse(&geometry).ok()))
     }
 
+    fn refused(&self) -> bool {
+        self.viewer.channel_state().iter().any(|message| message["status"]["state"] == "stopped" && message["status"]["reason"] == "user")
+    }
+
     async fn dispatch(&self, control: &Value) -> Result<(), String> {
         self.viewer.dispatch(control.clone()).await
     }

@@ -274,12 +274,14 @@ async fn resolve(deps: &dyn HomeDeps, agent_id: &str) -> Result<String, CoreErro
         let route = route_params(row.get("route").unwrap_or(&Value::Null));
         let mut params = route.clone();
         params.insert("sessionProfile".into(), json!({ "homeAgent": agent_id }));
-        // A bot made again under a deleted one's id owns its thread again.
-        deps.set_retired(&session_id, false).await.map_err(dep)?;
         (route, params)
     };
     // Reopening a contact brings its thread back from the archive.
     deps.set_archived(&session_id, false).await.map_err(dep)?;
+    if agent_id != MIXY_AGENT_ID {
+        // A bot made again under a deleted one's id owns its thread again: marked last, as [`AgentHomeSessions::restore`] does.
+        deps.set_retired(&session_id, false).await.map_err(dep)?;
+    }
     match deps.read_session(&session_id).await {
         Ok(snapshot) => {
             // An existing thread follows its definition's current model and effort from its next
@@ -469,8 +471,10 @@ impl AgentHomeSessions {
         if agent_id == MIXY_AGENT_ID {
             return Ok(());
         }
-        self.deps.set_retired(&session_id, false).await.map_err(dep)?;
-        self.deps.set_archived(&session_id, false).await.map_err(dep)
+        // Out of the archive first: an archived chat whose bot is not marked deleted is one the user archived, which "Delete all
+        // archived" takes.
+        self.deps.set_archived(&session_id, false).await.map_err(dep)?;
+        self.deps.set_retired(&session_id, false).await.map_err(dep)
     }
 
     /// Whether the agent's home thread is among the sessions this host knows.

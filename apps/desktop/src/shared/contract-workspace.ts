@@ -93,6 +93,8 @@ export interface DesktopRemoteClientClaim {
   /** When the request arrived on this desktop (epoch ms). */
   requestedAt?: number;
   expiresAt: number;
+  /** An approval went out and nothing says whether it arrived: the device may have access already, and Deny ends it. */
+  approvalUnconfirmed?: boolean;
 }
 
 /** A saved "Connect to another PC" host on this machine. */
@@ -445,6 +447,8 @@ export interface DesktopEditorBackup {
   content: string;
   expectedContent: string;
   updatedAt: number;
+  /** The draft is another device's (this one has none): offered, never taken as this device's own. */
+  otherDevice?: boolean;
 }
 
 export interface DesktopRendererFailureDiagnostic {

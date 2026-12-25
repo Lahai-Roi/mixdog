@@ -150,6 +150,7 @@ struct Heard {
 struct Inner {
     client: Arc<dyn ProtocolClient>,
     feed: Arc<StoreFeed>,
+    status: watch::Sender<ConnectionState>,
     options: StoreOptions,
     thread: Mutex<Option<String>>,
     published: Mutex<Arc<Value>>,
@@ -160,6 +161,14 @@ struct Inner {
     oauth_flows: Mutex<Vec<(OAuthKind, String)>>,
     submissions: AtomicU64,
     disposed: AtomicBool,
+}
+
+fn connection_state_of(status: ConnectionStatus) -> ConnectionState {
+    match status {
+        ConnectionStatus::Ready { .. } => ConnectionState::Ready,
+        ConnectionStatus::Reconnecting { attempt } => ConnectionState::Reconnecting { attempt },
+        ConnectionStatus::Closed { reason } => ConnectionState::Closed { reason: reason.to_string() },
+    }
 }
 
 /// A poisoned lock still holds consistent data here: every guarded value is replaced whole.
@@ -274,11 +283,9 @@ impl Inner {
     fn on_client_event(&self, event: ClientEvent) {
         match event {
             ClientEvent::Status(status) => {
-                self.emit(StoreEvent::ConnectionStatus(match status {
-                    ConnectionStatus::Ready { .. } => ConnectionState::Ready,
-                    ConnectionStatus::Reconnecting { attempt } => ConnectionState::Reconnecting { attempt },
-                    ConnectionStatus::Closed { reason } => ConnectionState::Closed { reason: reason.to_string() },
-                }));
+                let state = connection_state_of(status);
+                let _ = self.status.send_replace(state.clone());
+                self.emit(StoreEvent::ConnectionStatus(state));
                 self.mark_dirty();
             }
             ClientEvent::ServerRequest(..) | ClientEvent::ServerRequestResolved(_) => self.mark_dirty(),
@@ -353,9 +360,11 @@ impl SessionStore {
 
     /// Opens the session `options` describe on a connected `client` whose thread reducer is `feed`'s.
     pub async fn open(client: Arc<dyn ProtocolClient>, feed: Arc<StoreFeed>, options: StoreOptions) -> Result<Self, StoreError> {
+        let status = watch::channel(connection_state_of(client.status())).0;
         let inner = Arc::new(Inner {
             client,
             feed,
+            status,
             options,
             thread: Mutex::new(None),
             published: Mutex::new(Arc::new(json!({}))),
@@ -464,6 +473,11 @@ impl SessionStore {
         self.inner.options.remote
     }
 
+    /// Whether the connection to the core is currently ready to serve calls.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.inner.client.status(), ConnectionStatus::Ready { .. })
+    }
+
     /// The last published state.
     pub fn state(&self) -> Arc<Value> {
         Arc::clone(&held(&self.inner.published))
@@ -479,6 +493,11 @@ impl SessionStore {
         let events = self.inner.feed.subscribe();
         self.inner.hear_update_notices();
         events
+    }
+
+    /// Watches connection state without registering a `StoreFeed` subscriber or draining update notices.
+    pub fn connection_status(&self) -> watch::Receiver<ConnectionState> {
+        self.inner.status.subscribe()
     }
 
     /// A notice the UI itself shows (`pushNotice`): told to the subscribers as the store's own notices are.

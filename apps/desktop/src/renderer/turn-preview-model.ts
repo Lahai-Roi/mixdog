@@ -1,4 +1,4 @@
-import { type VisualizePaneKind, visualizeKindForPath } from '../shared/visualize';
+import { type VisualizePaneKind, visualizeKindForPath } from '../shared/visualize-light';
 import { carriedFirsts } from './list-carry';
 import { linkedLocalPaths } from './markdown-plugins';
 import { isAbsolutePath } from './session-diff-model';

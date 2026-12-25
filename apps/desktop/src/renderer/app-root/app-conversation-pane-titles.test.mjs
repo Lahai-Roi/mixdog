@@ -177,6 +177,7 @@ test('background session refresh preserves localized fallback and custom tab tit
   };
   const refreshSessions = async () => {};
   const setSessionCatalogReady = () => {};
+  const setSessionListFailed = () => {};
   const subscribeSessionsRemoved = () => () => {};
   const closePaneTab = () => {};
   function Activity({ rows }) {
@@ -185,6 +186,7 @@ test('background session refresh preserves localized fallback and custom tab tit
       setTabs,
       refreshSessions,
       setSessionCatalogReady,
+      setSessionListFailed,
       subscribeSessionsRemoved,
       closePaneTab,
     });

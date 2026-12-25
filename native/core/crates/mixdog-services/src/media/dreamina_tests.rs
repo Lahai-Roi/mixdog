@@ -3197,6 +3197,7 @@ async fn save_failure_preserves_canvas_node_and_partial_bundle_recovers_remainin
     let job_id = started["id"].as_str().unwrap().to_owned();
     let failed = settle_job(&jobs, &job_id).await;
     assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["recoverable"], json!(true), "save failure retaining a charged run must be recoverable: {failed}");
     assert_eq!(failed["assetId"], "id-1", "{failed}");
     assert_eq!(failed["assetIds"], json!(["id-1"]), "{failed}");
     let created_call = cli.call_of("node create");
@@ -3217,6 +3218,7 @@ async fn save_failure_preserves_canvas_node_and_partial_bundle_recovers_remainin
     let restarted_jobs = MediaJobs::new(restarted_store.clone(), DreaminaTestGenerator::new(restarted_dreamina.clone()), Some(4));
     let recovered = settle_job(&restarted_jobs, &job_id).await;
     assert_eq!(recovered["status"], "done", "{recovered}");
+    assert!(recovered.get("recoverable").is_none(), "finished recovery is no longer recoverable: {recovered}");
     let asset_ids = recovered["assetIds"].as_array().unwrap();
     assert_eq!(asset_ids.len(), 2, "all 2 outputs must be reported: {recovered}");
     assert_eq!(asset_ids[0], "id-1", "already-saved output 0 must be reused without duplicate save");
@@ -5233,6 +5235,7 @@ async fn an_unreadable_journal_or_run_record_is_a_recovery_error_never_a_run_tha
     for _ in 0..2 {
         let unread = settle_job(&restart(), &job_id).await;
         assert_eq!(unread["status"], "failed", "{unread}");
+        assert_eq!(unread["recoverable"], json!(true), "unreadable journal retaining a charged run must be recoverable: {unread}");
         assert!(unread["error"].as_str().is_some_and(|error| error.contains("could not be read")), "{unread}");
     }
     let status = dreamina.status().await;
@@ -5253,6 +5256,7 @@ async fn an_unreadable_journal_or_run_record_is_a_recovery_error_never_a_run_tha
     assert!(held.contains("could not be read"), "{held}");
     assert!(runs_of(&inner, &["space", "use"]).is_empty());
     let unread = settle_job(&restart(), &job_id).await;
+    assert_eq!(unread["recoverable"], json!(true), "damaged journal retaining a charged run must be recoverable: {unread}");
     assert!(unread["error"].as_str().is_some_and(|error| error.contains("could not be read")), "{unread}");
     let runs = runs_of(&inner, &["node", "run"]).len();
     let unjournaled = generate_image(&dreamina, json!({ "aspectRatio": "1:1", "resolution": "2K" })).await.unwrap_err();

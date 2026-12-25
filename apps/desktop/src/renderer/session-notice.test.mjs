@@ -465,6 +465,7 @@ test('every shared session notice code renders localized Korean copy with no uni
     'acp-tools-excluded': { agent: 'Antigravity', count: '1', tools: 'browser' },
     'acp-stopped-early': { agent: 'Antigravity', reason: 'max_tokens' },
     'quota-turn-unresumable': {},
+    'quota-resume-sign-in': { provider: 'openai-oauth' },
     'compact-nothing-to-compact': {},
     'compact-already-scheduled': {},
     'compact-scheduled': {},
@@ -511,6 +512,9 @@ test('every shared session notice code renders localized Korean copy with no uni
     'acp-no-working-folder': {},
     'acp-prompt-rebuild-failed': {},
     'heartbeat-breaker-tripped': { kind: 'provider', count: '5' },
+    'history-row-unreadable': {},
+    'history-tail-unreadable': {},
+    'recovery-left-out': {},
   };
   for (const code of SESSION_NOTICE_CODES) {
     const rendered = sessionNoticeText({ code, params: samples[code] });
@@ -519,6 +523,14 @@ test('every shared session notice code renders localized Korean copy with no uni
     assert.match(rendered, /[가-힣]/, `${code} must render Korean text: ${rendered}`);
     assert.doesNotMatch(rendered, /이\(가\)|은\(는\)|을\(를\)/, `${code} particles must resolve: ${rendered}`);
   }
+  const signIn = sessionNoticeText({ code: 'quota-resume-sign-in', params: samples['quota-resume-sign-in'] });
+  assert.match(signIn, /다시 로그인/, 'a resume that ended on a dead sign-in asks for a new one');
+  assert.doesNotMatch(signIn, /openai-oauth/, 'the provider is named, not its id');
+  // A model left over its plan or credits is not returned to by itself; the notice says so.
+  const left = (reason) =>
+    sessionNoticeText({ code: 'route-switched', params: { from: 'Claude 5', to: 'GPT-6', reason } });
+  for (const reason of ['billing', 'entitlement']) assert.match(left(reason), /Claude 5 모델을 직접 선택하세요/);
+  assert.doesNotMatch(left('quota_exhausted'), /직접 선택/);
 });
 
 test('compaction-limit-reached renders localized copy only for no_progress and falls back for other reasons', async (t) => {

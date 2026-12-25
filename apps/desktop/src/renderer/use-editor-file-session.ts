@@ -112,7 +112,7 @@ export function useEditorFileSession({
     onDirtyRef.current(effective);
   }, []);
 
-  const { backupTimer, writeBackupNow, deleteBackup, scheduleBackup } = useEditorBackup({
+  const { backupTimer, writeBackupNow, deleteBackup, discardOffered, scheduleBackup } = useEditorBackup({
     api,
     projectPath,
     relPath,
@@ -390,8 +390,9 @@ export function useEditorFileSession({
 
   const discardPendingBackup = useCallback(() => {
     setRecovery(null);
-    void deleteBackup().catch(() => undefined);
-  }, [deleteBackup]);
+    const removed = recovery?.otherDevice ? discardOffered(recovery.updatedAt) : deleteBackup();
+    void removed.catch(() => undefined);
+  }, [deleteBackup, discardOffered, recovery]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: api is the window bridge, re-read each render and kept as a dependency so a re-installed bridge re-creates this callback.
   const keepEdits = useCallback(async (): Promise<void> => {

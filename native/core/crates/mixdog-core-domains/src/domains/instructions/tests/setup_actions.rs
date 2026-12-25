@@ -4,6 +4,7 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use mixdog_core_config::harness::PresetPin;
 use mixdog_core_ports::ports::setup_actions::SetupActions;
 use mixdog_core_ports::ports::setup_actions::SetupCall;
 use mixdog_protocol::ThreadId;
@@ -37,12 +38,12 @@ impl InstructionCalls for Calls {
 }
 
 /// The pin every conversation answers with.
-struct Pinned(Result<Option<&'static str>, &'static str>);
+struct Pinned(Result<Option<PresetPin>, &'static str>);
 
 #[async_trait]
 impl PresetPins for Pinned {
-    async fn pinned_preset(&self, _: &ThreadId) -> Result<Option<String>, String> {
-        self.0.map(|preset| preset.map(str::to_owned)).map_err(str::to_owned)
+    async fn pinned_preset(&self, _: &ThreadId) -> Result<Option<PresetPin>, String> {
+        self.0.clone().map_err(str::to_owned)
     }
 }
 
@@ -58,10 +59,10 @@ async fn act(setup: &Setup, action: &str, text: Value) -> Result<Value, String> 
 }
 
 fn pinned(rig: &Rig, pin: Result<Option<&'static str>, &'static str>) -> Setup {
-    pinned_with(rig, pin, None)
+    pinned_with(rig, pin.map(|preset| preset.map(PresetPin::new)), None)
 }
 
-fn pinned_with(rig: &Rig, pin: Result<Option<&'static str>, &'static str>, before_save: Option<Box<dyn Fn() + Send + Sync>>) -> Setup {
+fn pinned_with(rig: &Rig, pin: Result<Option<PresetPin>, &'static str>, before_save: Option<Box<dyn Fn() + Send + Sync>>) -> Setup {
     // Setups over one service must not repeat each other's operation ids.
     static SETUPS: AtomicU64 = AtomicU64::new(0);
     let next_op = AtomicU64::new(SETUPS.fetch_add(1, Ordering::SeqCst) * 100);
@@ -158,14 +159,9 @@ async fn a_text_the_pinned_preset_takes_the_place_of_is_refused_and_not_listed()
         let read = act(&setup, "read_harness_text", json!({ "group": group, "id": id })).await.unwrap();
         assert!(read["revision"].is_string() && read.get("note").is_none(), "{text}");
     }
-    for (group, id) in [
-        ("delegation", "none"),
-        ("outputStyle", "common"),
-        ("model", "opus-5-5-language"),
-        ("project", "common"),
-        ("role", "mixy"),
-        ("role", "lead-persona"),
-    ] {
+    for (group, id) in
+        [("delegation", "none"), ("outputStyle", "common"), ("model", "opus-5-5-language"), ("project", "common"), ("role", "mixy"), ("role", "lead-persona")]
+    {
         assert_eq!(save_from(&rig, &setup, group, id, "Mine.").await.unwrap()["modified"], true, "{group}/{id}");
     }
 
@@ -206,6 +202,60 @@ async fn a_user_preset_refuses_only_what_it_holds() {
     save_from(&rig, &setup, "shared", "52-plan", "Broken.").await.unwrap();
 }
 
+/// A conversation whose preset was archived is judged by the preset's own blocks: the texts it takes the place of are
+/// refused and read from the archive, the ones the conversation reads from the global files save as ever. The preset that
+/// has the id now is another one.
+#[tokio::test]
+async fn an_archived_preset_refuses_the_global_texts_it_takes_the_place_of() {
+    let (mut rig, _) = setup_rig().await;
+    rig.save(json!({ "group": "harness", "id": "mine", "cloneFrom": "mixdog" })).await.unwrap();
+    let preset = rig.data.path().join("harness/presets/mine");
+    std::fs::create_dir_all(preset.join("rules/shared")).unwrap();
+    std::fs::write(preset.join("rules/shared/52-plan.md"), "- Archived plan.\n").unwrap();
+    rig.reset("harness", "mine", None).await.unwrap();
+    std::fs::create_dir_all(preset.join("rules/shared")).unwrap();
+    std::fs::write(preset.join("preset.json"), r#"{"schemaVersion":1,"id":"mine","label":"Other","base":"mixdog"}"#).unwrap();
+    std::fs::write(preset.join("rules/shared/54-research.md"), "- Other research.\n").unwrap();
+    let pin = PresetPin { preset: "mine".into(), revision: Some("composed".into()), created_at: Some(1) };
+    let setup = pinned_with(&rig, Ok(Some(pin)), None);
+    let refused = save_from(&rig, &setup, "shared", "52-plan", "Mine.").await.unwrap_err();
+    assert!(refused.contains("archived harness preset \"mine\""), "{refused}");
+    let read = act(&setup, "read_harness_text", json!({ "group": "shared", "id": "52-plan" })).await.unwrap();
+    assert_eq!((read["body"].clone(), read.get("revision")), (json!("- Archived plan."), None), "{read}");
+    for (group, id) in [("shared", "54-research"), ("role", "lead"), ("role", "lead-persona")] {
+        save_from(&rig, &setup, group, id, "Mine.").await.unwrap();
+    }
+}
+
+/// A conversation whose preset can be read nowhere any more, a single file kept in the archive included, keeps the prompt it
+/// has: a global text a preset may take the place of is refused, and what holds is said.
+#[tokio::test]
+async fn a_lost_preset_refuses_the_global_texts() {
+    let (rig, _) = setup_rig().await;
+    let kept = rig.data.path().join("harness/archive/20260101T000000000Z-a");
+    std::fs::create_dir_all(kept.join("presets/mine")).unwrap();
+    std::fs::write(kept.join("presets/mine/preset.json"), r#"{"schemaVersion":1,"id":"mine","label":"Mine","base":"mixdog"}"#).unwrap();
+    std::fs::write(kept.join("meta.json"), r#"{"kind":"save-harness","entries":[{"path":"presets/mine/preset.json","action":"copied"}]}"#).unwrap();
+    let pin = PresetPin { preset: "mine".into(), revision: Some("composed".into()), created_at: Some(1) };
+    let setup = pinned_with(&rig, Ok(Some(pin)), None);
+    let refused = save_from(&rig, &setup, "shared", "52-plan", "Mine.").await.unwrap_err();
+    assert!(refused.contains("\"mine\" can no longer be read"), "{refused}");
+}
+
+/// A composed conversation whose live preset is damaged (invalid, no last good copy) keeps its prompt and refuses edits to
+/// the global texts a preset may replace.
+#[tokio::test]
+async fn a_broken_live_preset_on_a_composed_conversation_refuses_global_texts() {
+    let (rig, _) = setup_rig().await;
+    let preset = rig.data.path().join("harness/presets/mine");
+    std::fs::create_dir_all(&preset).unwrap();
+    std::fs::write(preset.join("preset.json"), "{ not json").unwrap();
+    let pin = PresetPin { preset: "mine".into(), revision: Some("composed".into()), created_at: Some(1) };
+    let setup = pinned_with(&rig, Ok(Some(pin)), None);
+    let refused = save_from(&rig, &setup, "shared", "52-plan", "Mine.").await.unwrap_err();
+    assert!(refused.contains("\"mine\" can no longer be read"), "{refused}");
+}
+
 /// The persona a user preset holds is the conversation's; one it holds switched off leaves the global persona in place.
 #[tokio::test]
 async fn a_presets_own_persona_takes_the_place_of_the_global_one() {
@@ -235,7 +285,7 @@ async fn a_preset_override_saved_before_the_write_refuses_it() {
     std::fs::create_dir_all(preset.join("rules/shared")).unwrap();
     std::fs::write(preset.join("preset.json"), r#"{"schemaVersion":1,"id":"mine","label":"Mine","base":"mixdog"}"#).unwrap();
     let block = preset.join("rules/shared/52-plan.md");
-    let setup = pinned_with(&rig, Ok(Some("mine")), Some(Box::new(move || std::fs::write(&block, "- Preset plan.\n").unwrap())));
+    let setup = pinned_with(&rig, Ok(Some(PresetPin::new("mine"))), Some(Box::new(move || std::fs::write(&block, "- Preset plan.\n").unwrap())));
     let refused = save_from(&rig, &setup, "shared", "52-plan", "Mine.").await.unwrap_err();
     assert!(refused.starts_with("Nothing was saved."), "{refused}");
     assert!(!rig.data.path().join("rules/shared/52-plan.md").exists() && *rig.announced.0.lock().unwrap() == 0);

@@ -2,8 +2,6 @@ import { useCallback, useState, type KeyboardEvent, type MouseEvent } from 'reac
 import type { DesktopLocalPathEntry } from '../shared/contract';
 import { attachmentMenuItems, type AttachmentMenuActions, type AttachmentMenuSource } from './attachment-menu';
 import { showErrorToast } from './desktop-toasts';
-import { startFileDownload } from './file-download-panel';
-import './image-lightbox';
 import { openImageLightbox } from './image-lightbox-host';
 import { isRemoteHostRenderer } from './remote-ui-projection';
 import { t } from './i18n';
@@ -104,6 +102,7 @@ export function desktopAttachmentActions(onOpenFile?: AttachmentOpenFile | null)
     saveStored: async (stored, name) => {
       if (remote) {
         // The download grant admits only ids this session's transcript names.
+        const { startFileDownload } = await import('./file-download-panel');
         startFileDownload({ kind: 'attachment', sessionId: stored.sessionId, attachmentId: stored.id }, name);
         return;
       }

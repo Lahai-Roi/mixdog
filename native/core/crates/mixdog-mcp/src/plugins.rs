@@ -161,15 +161,6 @@ pub(crate) fn parse_registered_plugins(plugins: &[Value]) -> Vec<RegisteredPlugi
         .collect()
 }
 
-/// `<data>/plugins/registry.json`; entries whose root is missing are skipped.
-#[allow(clippy::disallowed_methods, reason = "runs as a maintenance-lane job (InLane proof)")]
-pub fn read_registry(lane: &InLane<MaintenanceIo>, data_dir: &Path) -> Vec<RegisteredPlugin> {
-    let Ok(plugins) = crate::plugin_admin::read_registry_entries(lane, &data_dir.join("plugins").join("registry.json")) else {
-        return Vec::new();
-    };
-    parse_registered_plugins(&plugins).into_iter().filter(|plugin| plugin.root.exists()).collect()
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub struct DeclaredServer {
     pub key: String,
@@ -457,10 +448,9 @@ mod tests {
         assert_eq!(intents["p"], json!({"s": {"enabled": false, "env": {"A": "2"}, "url": "https://x"}}));
     }
 
-    /// The hook bus reads the registry as the admin path does (`loadRegistry`): a damaged `registry.json` is set aside and
-    /// `registry.json.bak` restored, instead of reading as no plugins.
+    /// `loadRegistry`: a damaged `registry.json` is set aside and `registry.json.bak` restored, instead of reading as no plugins.
     #[tokio::test]
-    async fn a_damaged_registry_is_recovered_from_its_backup_for_the_hooks() {
+    async fn a_damaged_registry_is_recovered_from_its_backup() {
         let data = tempfile::tempdir().unwrap();
         let root = data.path().join("p1");
         std::fs::create_dir_all(&root).unwrap();
@@ -469,14 +459,14 @@ mod tests {
         let good = json!({"version": 1, "plugins": [{"id": "p1", "root": root.to_str().unwrap(), "enabled": true}]});
         std::fs::write(plugins.join("registry.json"), "{ not json").unwrap();
         std::fs::write(plugins.join("registry.json.bak"), good.to_string()).unwrap();
-        let dir = data.path().to_owned();
         use mixdog_rt::LaneToken as _;
         let read = mixdog_rt::testing::tokens()
             .maintenance_io
-            .submit(&tokio_util::sync::CancellationToken::new(), move |lane| read_registry(lane, &dir))
+            .submit(&tokio_util::sync::CancellationToken::new(), move |lane| crate::plugin_admin::read_registry_entries(lane, &plugins.join("registry.json")))
             .unwrap()
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(read, vec![RegisteredPlugin { id: "p1".to_owned(), root, enabled: true }]);
+        assert_eq!(parse_registered_plugins(&read), vec![RegisteredPlugin { id: "p1".to_owned(), root, enabled: true }]);
     }
 }

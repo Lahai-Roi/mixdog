@@ -481,7 +481,7 @@ pub async fn git_review_diff(git: &Git, cancel: &CancellationToken, cwd: &Path, 
         return Ok(untracked_patch(root_path, path));
     }
     let (_, reference) = resolve_review_ref(git, cancel, root_path, source).await?;
-    let mut args = vec!["--no-optional-locks", "diff"];
+    let mut args = vec!["--no-optional-locks", "--literal-pathspecs", "diff"];
     args.extend(DISPLAY_DIFF_ARGS);
     args.extend(["--src-prefix=a/", "--dst-prefix=b/", &reference, "--", path]);
     git.text(cancel, root_path, &args, &RunOptions::read()).await

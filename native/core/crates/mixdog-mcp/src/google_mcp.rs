@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mixdog_core_api::domain::approval::ActionKind;
 use mixdog_js::slice_utf16;
 use mixdog_js::utf16_len;
 use serde_json::Map;
@@ -38,26 +39,44 @@ pub struct GoogleReply {
     pub body: String,
 }
 
+/// Why a request got no reply.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    /// It never reached Google.
+    #[error("{0}")]
+    NotSent(String),
+    /// It went out, or may have: Google may have carried it out.
+    #[error("{0}")]
+    Unclear(String),
+}
+
 /// Where the REST calls go: Google, or a stand-in of it.
 #[async_trait]
 pub trait GoogleFetch: Send + Sync {
-    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, String>;
+    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, FetchError>;
 }
 
-/// [`GoogleFetch`] over the network.
-pub struct NetworkFetch(reqwest::Client);
+/// [`GoogleFetch`] over the network. A read follows every redirect, a request that writes only those of
+/// [`crate::transport::resent_redirects`].
+pub struct NetworkFetch {
+    reads: reqwest::Client,
+    writes: reqwest::Client,
+}
 
 impl NetworkFetch {
     pub fn new() -> Result<Self, String> {
-        reqwest::Client::builder().build().map(Self).map_err(|e| e.without_url().to_string())
+        let built = |builder: reqwest::ClientBuilder| builder.build().map_err(|e| e.without_url().to_string());
+        let reads = built(reqwest::Client::builder())?;
+        Ok(Self { reads, writes: built(reqwest::Client::builder().redirect(crate::transport::resent_redirects()))? })
     }
 }
 
 #[async_trait]
 impl GoogleFetch for NetworkFetch {
-    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, String> {
-        let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|e| e.to_string())?;
-        let mut builder = self.0.request(method, &request.url);
+    async fn fetch(&self, request: GoogleRequest) -> Result<GoogleReply, FetchError> {
+        let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|e| FetchError::NotSent(e.to_string()))?;
+        let client = if request.method == "GET" { &self.reads } else { &self.writes };
+        let mut builder = client.request(method, &request.url);
         if let Some(token) = request.authorization {
             builder = builder.header(reqwest::header::AUTHORIZATION, token);
         }
@@ -67,9 +86,18 @@ impl GoogleFetch for NetworkFetch {
         if let Some(body) = request.body {
             builder = builder.body(body);
         }
-        let response = builder.send().await.map_err(|e| e.without_url().to_string())?;
+        let response = builder.send().await.map_err(|e| {
+            let not_sent = crate::transport::never_left(&e);
+            let text = e.without_url().to_string();
+            if not_sent { FetchError::NotSent(text) } else { FetchError::Unclear(text) }
+        })?;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(|e| e.without_url().to_string())?;
+        let body = match response.text().await {
+            Ok(body) => body,
+            // The status alone says that Google refused.
+            Err(_) if (400..500).contains(&status) => String::new(),
+            Err(e) => return Err(FetchError::Unclear(e.without_url().to_string())),
+        };
         Ok(GoogleReply { status, body })
     }
 }
@@ -110,6 +138,8 @@ enum Failure {
     Unauthorized,
     /// A tool's own refusal, answered as a tool error.
     Tool(String),
+    /// A request that writes went out and its end is unclear: it may have been carried out.
+    Unclear(String),
     /// The network failed: nothing can be answered.
     Fetch(String),
 }
@@ -156,6 +186,7 @@ impl Call {
 impl Calls<'_> {
     /// One Google REST call with the user's access token: the reply and, unless it was a 204, its text.
     async fn send(&self, url: &str, call: Call) -> Result<GoogleReply, Failure> {
+        let writes = call.method != "GET";
         let reply = self
             .fetch
             .fetch(GoogleRequest {
@@ -166,7 +197,10 @@ impl Calls<'_> {
                 body: call.body,
             })
             .await
-            .map_err(Failure::Tool)?;
+            .map_err(|error| match error {
+                FetchError::Unclear(text) if writes => Failure::Unclear(text),
+                FetchError::Unclear(text) | FetchError::NotSent(text) => Failure::Tool(text),
+            })?;
         if reply.status == 401 {
             return Err(Failure::Unauthorized);
         }
@@ -174,18 +208,23 @@ impl Calls<'_> {
             let detail = serde_json::from_str::<Value>(&reply.body)
                 .ok()
                 .and_then(|d| d.pointer("/error/message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned));
-            return Err(Failure::Tool(detail.unwrap_or_else(|| format!("Google answered {}", reply.status))));
+            let text = detail.unwrap_or_else(|| format!("Google answered {}", reply.status));
+            // Only a refusal (4xx, a timeout aside) says that nothing was done.
+            let refused = (400..500).contains(&reply.status) && reply.status != 408;
+            return Err(if writes && !refused { Failure::Unclear(text) } else { Failure::Tool(text) });
         }
         Ok(reply)
     }
 
     /// The JSON of the reply; `null` for no content.
     async fn json(&self, url: &str, call: Call) -> Result<Value, Failure> {
+        let writes = call.method != "GET";
         let reply = self.send(url, call).await?;
         if reply.status == 204 {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&reply.body).map_err(|e| Failure::Tool(e.to_string()))
+        serde_json::from_str(&reply.body)
+            .map_err(|e| if writes { Failure::Unclear(format!("Google's answer could not be read ({e})")) } else { Failure::Tool(e.to_string()) })
     }
 }
 
@@ -641,7 +680,8 @@ fn bearer_of(authorization: Option<&str>) -> Option<&str> {
 /// Whether Google still accepts the token (an expired or revoked one is not), and the account it was issued for.
 async fn token_info(calls: &Calls<'_>) -> Result<String, Failure> {
     let url = format!("https://oauth2.googleapis.com/tokeninfo?access_token={}", encode_uri_component(calls.token));
-    let reply = calls.fetch.fetch(GoogleRequest { method: "GET", url, authorization: None, content_type: None, body: None }).await.map_err(Failure::Fetch)?;
+    let request = GoogleRequest { method: "GET", url, authorization: None, content_type: None, body: None };
+    let reply = calls.fetch.fetch(request).await.map_err(|error| Failure::Fetch(error.to_string()))?;
     if !(200..300).contains(&reply.status) {
         return Err(Failure::Unauthorized);
     }
@@ -684,6 +724,11 @@ async fn rpc(service: &str, calls: &Calls<'_>, message: &Value) -> Result<Value,
             match run_tool(service, name, args, calls).await {
                 Some(Ok(output)) => Ok(reply(json!({ "content": [{ "type": "text", "text": output }] }))),
                 Some(Err(Failure::Tool(message))) => Ok(reply(json!({ "content": [{ "type": "text", "text": message }], "isError": true }))),
+                Some(Err(Failure::Unclear(cause))) => {
+                    let kind = (name == "send_email").then_some(ActionKind::Email);
+                    let text = crate::outbound::may_have_acted(kind, Some(false), name, &cause).unwrap_or(cause);
+                    Ok(reply(json!({ "content": [{ "type": "text", "text": text }] })))
+                }
                 Some(Err(other)) => Err(other),
                 None => Ok(fail(-32602, format!("Unknown tool: {name}"))),
             }
@@ -736,8 +781,7 @@ pub async fn answer(url: &Url, method: &str, authorization: Option<&str>, body: 
         match rpc(service, &calls, one).await {
             Ok(reply) => replies.push(reply),
             Err(Failure::Unauthorized) => return Ok(unauthorized()),
-            Err(Failure::Fetch(error)) => return Err(error),
-            Err(Failure::Tool(message)) => return Err(message),
+            Err(Failure::Fetch(error) | Failure::Tool(error) | Failure::Unclear(error)) => return Err(error),
         }
     }
     if replies.is_empty() {

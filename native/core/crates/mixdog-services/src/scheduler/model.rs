@@ -48,6 +48,9 @@ pub struct Schedule {
     pub last_success_at: Option<DateTime<Utc>>,
     pub last_failed_at: Option<DateTime<Utc>>,
     pub last_skipped_at: Option<DateTime<Utc>>,
+    /// The latest slot that passed without a run (the PC slept, the core was not up), and how many passed in a row.
+    pub last_missed_at: Option<DateTime<Utc>>,
+    pub missed_count: u32,
     #[serde(deserialize_with = "lead_if_empty")]
     pub owner_agent_id: String,
     pub executor_agent_id: Option<String>,
@@ -57,6 +60,8 @@ pub struct Schedule {
     pub deferred_until: Option<DateTime<Utc>>,
     pub skipped_until: Option<DateTime<Utc>>,
     pub created_at: Option<DateTime<Utc>>,
+    /// The last save or rename; `updated_at` moves with every stamp of a run too.
+    pub saved_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -80,6 +85,8 @@ impl Default for Schedule {
             last_success_at: None,
             last_failed_at: None,
             last_skipped_at: None,
+            last_missed_at: None,
+            missed_count: 0,
             owner_agent_id: "lead".into(),
             executor_agent_id: None,
             consecutive_failures: 0,
@@ -88,6 +95,7 @@ impl Default for Schedule {
             deferred_until: None,
             skipped_until: None,
             created_at: None,
+            saved_at: None,
             updated_at: None,
         }
     }
@@ -116,6 +124,11 @@ impl Schedule {
             super::zone::resolve(tz).ok_or_else(|| format!("invalid schedule timezone \"{tz}\""))?;
         }
         Ok(())
+    }
+
+    /// When a one-shot runs: its instant, or the end of a deferral that reaches beyond it.
+    pub fn due_at(&self) -> Option<DateTime<Utc>> {
+        self.when_at.map(|at| [self.deferred_until, self.skipped_until].into_iter().flatten().fold(at, std::cmp::Ord::max))
     }
 
     /// The later of a still-future `deferredUntil` and `skippedUntil`, if any.

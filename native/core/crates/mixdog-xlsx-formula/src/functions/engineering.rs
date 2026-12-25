@@ -368,13 +368,12 @@ fn unit(value: &V, label: &str) -> Result<Option<(&'static Unit, f64)>, Failure>
     {
         return Ok(Some((u, 1.0)));
     }
-    if matches!(value, V::Utf16(_)) {
+    if matches!(value, V::Utf16(_) | V::Null) {
         return Ok(None);
     }
     let V::Text(s) = value else {
         return Err(Failure::thrown(match value {
             V::Undefined => "Cannot read properties of undefined (reading 'substring')".into(),
-            V::Null => "Cannot read properties of null (reading 'substring')".into(),
             _ => format!("{label}.substring is not a function"),
         }));
     };

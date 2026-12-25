@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { type ComponentProps, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { routeCatalogRow, routeEffortState } from './route-effort';
 import type {
   DesktopModelOption,
@@ -7,12 +7,13 @@ import type {
   DesktopStreamPosition,
   SessionSnapshot,
 } from '../shared/contract';
-import { beginBootSurface, holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
+import { holdBootSurface, reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { routePreferenceStore } from './app-route-preference';
 import { streamMarkAfterCall, useModelSelection } from './use-model-selection';
 import { publishInheritedOrchestrationMode, useInheritedOrchestrationMode } from './orchestration-mode-store';
 import type { RecordValue } from './desktop-types';
 import { t } from './i18n';
+import { showLoadFailureToast } from './load-failure';
 import {
   cachedModelRow,
   invalidateSharedModelCatalogRequest,
@@ -21,20 +22,27 @@ import {
 } from './model-catalog-cache';
 import { agentProvider, useAgentRoute } from './acp-agent-status';
 import { useProviderModelCatalog } from './use-model-catalog';
-import { catalogProviderNames, customProviderDisplayNames, filterConfiguredModels } from './model-catalog';
+import { catalogProviderNames, customProviderDisplayNames, filterConfiguredModels } from './model-catalog-helpers';
 import {
   effortForModelChoice,
   modelOffersUltrafast,
   preferredModelEffort,
   preferredModelParameters,
+  routeSpeed,
   type RouteSpeed,
   speedRouteFields,
 } from './model-route-utils';
-import { RouteEditor } from './RouteEditor';
+import { deferredModule, useDeferredModule } from './deferred-module';
+import { OPEN_MODEL_PICKER_EVENT } from './model-picker-event';
+import type { RouteEditor as RouteEditorComponent } from './RouteEditor';
+import { RouteTrigger } from './route-editor-trigger';
+import { useSurfaceActive } from './surface-activity';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { contextTokensChange, routedExactContextTokens } from './route-editor-context';
 import {
+  displayEffortLabel,
   effortAutoField,
+  formatAutoEffortLabel,
   hostRouteAutoEffort,
   pickEffortAuto,
   readEffortAuto,
@@ -43,7 +51,77 @@ import {
 } from './auto-effort-store';
 import { OpenSelect } from './OpenSelect';
 import { InitialSurface } from './InitialSurface';
-import { modelContextWindow, modelDisplayName, modelFastAvailable, modelMaxContextWindow } from './provider-display';
+import {
+  modelContextWindow,
+  modelDisplayName,
+  modelFastAvailable,
+  modelMaxContextWindow,
+  routeDaybreakBlue,
+} from './provider-display';
+
+const routeEditorModule = deferredModule(() => import('./RouteEditor'));
+/** Asked for by the user, each time anew (the hook below asks again only once the connection is back): a failed load is said. */
+const loadForOpening = () =>
+  void routeEditorModule.load().catch((error: unknown) => showLoadFailureToast(t('Model'), error));
+
+function LazyRouteEditor(props: ComponentProps<typeof RouteEditorComponent>) {
+  const [initialOpen, setInitialOpen] = useState<'toggle' | 'first' | 'last' | 'model' | null>(null);
+  const [loadedAtMount] = useState(() => routeEditorModule.peek() !== null);
+  const editorModule = useDeferredModule(routeEditorModule, { retry: true, load: initialOpen !== null });
+  // The trigger is replaced only as its editor opens, never under the user because another pane loaded it.
+  const loaded = loadedAtMount || initialOpen !== null ? editorModule : null;
+  const requestOpen = (request: 'toggle' | 'first' | 'last' | 'model') => {
+    setInitialOpen(request);
+    loadForOpening();
+  };
+  const surfaceActive = useSurfaceActive();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const sheetId = useId().replace(/:/g, '');
+  const respondsToPicker = Boolean(props.answersModelPickerRequests && surfaceActive && !props.modelDisabled);
+  useEffect(() => {
+    if (loaded || !respondsToPicker) return undefined;
+    const onOpen = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      setInitialOpen('model');
+      loadForOpening();
+    };
+    window.addEventListener(OPEN_MODEL_PICKER_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_MODEL_PICKER_EVENT, onOpen);
+  }, [loaded, respondsToPicker]);
+
+  if (loaded) {
+    const Editor = loaded.RouteEditor;
+    return <Editor {...props} initialOpen={initialOpen} />;
+  }
+  const selectedEffort = props.effortOptions.find((option) => option.value === props.effort);
+  const autoEffortOn =
+    displayEffortLabel(props.effort, { autoOn: props.autoEffort?.enabled === true, capable: true }) !== null;
+  const effortLabel = autoEffortOn ? formatAutoEffortLabel(props.turnEffort ?? '') : (selectedEffort?.label ?? '');
+  const speed = routeSpeed(props.fast, props.modelParameters ?? {});
+  const blue = routeDaybreakBlue(props.modelParameters ?? {}, props.modelParameterOptions ?? []);
+  return (
+    <div className="route-editor">
+      <RouteTrigger
+        triggerRef={triggerRef}
+        disabled={props.modelDisabled}
+        tooltip={props.tooltip ?? ''}
+        visible={false}
+        sheetId={sheetId}
+        triggerModel={props.triggerModel}
+        triggerProvider={props.triggerProvider ?? ''}
+        effort={autoEffortOn ? '' : props.effort}
+        fast={props.fast}
+        ultra={speed === 'ultrafast'}
+        blue={blue}
+        effortLabel={effortLabel}
+        rowLabel={props.triggerRowLabel ?? ''}
+        onShow={requestOpen}
+        onToggle={() => requestOpen('toggle')}
+      />
+    </div>
+  );
+}
 import { shouldShowFastControl } from './renderer-logic.mjs';
 import type { SettingsSection } from './slash-commands';
 import {
@@ -63,12 +141,12 @@ import {
   requestModelManagementProvider,
   type ModelPreferenceChange,
 } from './model-visibility';
-import { invalidateCapabilitySettings } from './settings/capability-data';
 import {
   invalidateSidebarReferenceForMutation,
   loadSidebarReferences,
   readSidebarReference,
 } from './sidebar-reference-cache';
+import { useRemoteBootWaitExpired } from './use-remote-boot-wait';
 
 // Model-style trigger for changing the active session workflow. With a
 // `sessionId` (an existing session's composer) the pick switches that session
@@ -92,7 +170,7 @@ export const WorkflowSelect = memo(function WorkflowSelect({
   const { options, optionsSettled } = useWorkflowOptions();
   const [switching, setSwitching] = useState(false);
   const switchGuard = useRef(false);
-  beginBootSurface('workflow-controls', 'catalog');
+  useLayoutEffect(() => holdBootSurface('workflow-controls', 'catalog'), []);
   // The seeded list already answers whether this control belongs in the row, so
   // a workspace that has loaded one before is ready on its first frame.
   const workflowReady = optionsSettled || options.length > 0;
@@ -641,11 +719,10 @@ export const ModelSelector = memo(function ModelSelector({
   // ignores a stale settle.
   const latestRouteToken = useRef(0);
   const modelBootKey = `${provider || 'none'}:${model || 'none'}`;
-  beginBootSurface('model-controls', modelBootKey);
   // A restored session renders its controls before its route is known
   // (`none:none`), then re-keys on the route: the superseded key must not
   // hold the boot cover waiting for a ready no render will report.
-  useEffect(() => holdBootSurface('model-controls', modelBootKey), [modelBootKey]);
+  useLayoutEffect(() => holdBootSurface('model-controls', modelBootKey), [modelBootKey]);
   // The whole catalog, newest first per provider. Which rows /model lists is
   // Model management's call (selectableModels); a hidden model in use still
   // names the trigger from here.
@@ -677,10 +754,12 @@ export const ModelSelector = memo(function ModelSelector({
     (enabled) => changeAutoEffort(enabled),
     known !== undefined
   );
+  const bootWaitExpired = useRemoteBootWaitExpired(awaitingRoute);
+  const holdsBoot = awaitingRoute && !bootWaitExpired;
   useEffect(() => {
     reportBootSurfaceStage('model-controls', modelBootKey, 'module');
-    if (!awaitingRoute) reportBootSurfaceReady('model-controls', modelBootKey, 'shell');
-  }, [awaitingRoute, modelBootKey]);
+    if (!holdsBoot) reportBootSurfaceReady('model-controls', modelBootKey, 'shell');
+  }, [holdsBoot, modelBootKey]);
   const fastCapable = known?.fastCapable ?? sourceFastCapable;
   const preferred = preferredModelParameters(known, modelParameters || {});
   // No service tier on an active Fast route means priority, even if the catalog remembers Ultrafast.
@@ -806,7 +885,9 @@ export const ModelSelector = memo(function ModelSelector({
     try {
       await api.invokeCapability({ capability: 'setModelPreferences', args: [option.provider, [saved]] });
       invalidateSidebarReferenceForMutation('setModelPreferences');
-      invalidateCapabilitySettings(api, 'setModelPreferences');
+      void import('./settings/capability-data')
+        .then(({ invalidateCapabilitySettings }) => invalidateCapabilitySettings(api, 'setModelPreferences'))
+        .catch(() => undefined);
     } catch (reason) {
       console.warn('[model-catalog] saving model preference failed', reason);
       invalidateSharedModelCatalogRequest();
@@ -915,7 +996,7 @@ export const ModelSelector = memo(function ModelSelector({
     );
   return (
     <div className="route-controls">
-      <RouteEditor
+      <LazyRouteEditor
         models={selectableModels}
         providerNames={providerNames}
         provider={provider}

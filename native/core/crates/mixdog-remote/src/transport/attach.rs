@@ -68,29 +68,122 @@ impl ByteReplies {
     }
 }
 
-/// The attached message of `text` whose `member.field` is a non-empty string of standard base64: the head is the text with that
-/// string emptied, the bytes are what it decodes to. `None` when the field is anything else, or the text is over the relay's frame
-/// ceiling (it is then refused as text, as it always was).
-pub fn lift(text: &str, member: &str, field: &str) -> Option<Vec<u8>> {
+#[cfg(test)]
+type LiftTrace = (String, std::sync::mpsc::Sender<(std::thread::ThreadId, Option<String>)>);
+
+#[cfg(test)]
+static LIFT_TRACE: std::sync::Mutex<Option<LiftTrace>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct LiftTraceGuard;
+
+#[cfg(test)]
+impl Drop for LiftTraceGuard {
+    fn drop(&mut self) {
+        *LIFT_TRACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn trace_lift_thread(needle: &str) -> (LiftTraceGuard, std::sync::mpsc::Receiver<(std::thread::ThreadId, Option<String>)>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *LIFT_TRACE.lock().unwrap_or_else(|e| e.into_inner()) = Some((needle.to_owned(), tx));
+    (LiftTraceGuard, rx)
+}
+
+/// A validated lift location inside a reply JSON text: its exact attached byte length is known before base64 decoding runs.
+#[derive(Clone, Debug)]
+pub struct LiftPlan {
+    path: String,
+    start: usize,
+    end: usize,
+    attached_len: usize,
+}
+
+impl LiftPlan {
+    /// Exact byte length of the attached message that [`Self::execute`] will produce.
+    pub const fn attached_len(&self) -> usize {
+        self.attached_len
+    }
+
+    /// Runs the base64 decode and builds the attached message bytes (intended for the bulk CPU lane).
+    pub fn execute(&self, text: &str) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if let Some((needle, tx)) = LIFT_TRACE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && text.contains(needle.as_str())
+        {
+            let current = std::thread::current();
+            let _ = tx.send((current.id(), current.name().map(str::to_owned)));
+        }
+        let head = text.len() - (self.end - self.start);
+        let mut message = Vec::with_capacity(self.attached_len);
+        message.push(ATTACHED_TAG);
+        message.push(self.path.len() as u8);
+        message.extend_from_slice(self.path.as_bytes());
+        message.extend_from_slice(&(head as u32).to_be_bytes());
+        message.extend_from_slice(&text.as_bytes()[..self.start]);
+        message.extend_from_slice(&text.as_bytes()[self.end..]);
+        STANDARD.decode_vec(&text[self.start..self.end], &mut message).ok()?;
+        Some(message)
+    }
+}
+
+const fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Exact decoded byte count if `s` is non-empty canonical standard base64 (`base64::engine::general_purpose::STANDARD`).
+fn standard_base64_decoded_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len == 0 || !len.is_multiple_of(4) {
+        return None;
+    }
+    let pad = if bytes[len - 1] == b'=' {
+        if bytes[len - 2] == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    let data_end = len - pad;
+    if !bytes[..data_end].iter().all(|&b| b64_val(b).is_some()) {
+        return None;
+    }
+    match pad {
+        1 if (b64_val(bytes[data_end - 1])? & 0x03) != 0 => return None,
+        2 if (b64_val(bytes[data_end - 1])? & 0x0f) != 0 => return None,
+        _ => {}
+    }
+    let decoded = (len / 4) * 3 - pad;
+    (decoded > 0).then_some(decoded)
+}
+
+/// Validates and locates `member.field` in `text` without running base64 decoding; returns `None` for errors, empty fields,
+/// oversize messages, or invalid base64 so only replies that will really lift enter the attached lane.
+pub fn plan_lift(text: &str, member: &str, field: &str) -> Option<LiftPlan> {
     if text.len() > MAX_APPLICATION_MESSAGE_BYTES {
         return None;
     }
     let path = format!("{member}.{field}");
     split_path(&path)?;
     let (start, end) = locate(text, member, field)?;
-    if start == end {
-        return None;
-    }
+    let decoded_len = standard_base64_decoded_len(&text[start..end])?;
     let head = text.len() - (end - start);
-    let mut message = Vec::with_capacity(1 + 1 + path.len() + 4 + head + (end - start) / 4 * 3);
-    message.push(ATTACHED_TAG);
-    message.push(path.len() as u8);
-    message.extend_from_slice(path.as_bytes());
-    message.extend_from_slice(&(head as u32).to_be_bytes());
-    message.extend_from_slice(&text.as_bytes()[..start]);
-    message.extend_from_slice(&text.as_bytes()[end..]);
-    STANDARD.decode_vec(&text[start..end], &mut message).ok()?;
-    Some(message)
+    let attached_len = 1 + 1 + path.len() + 4 + head + decoded_len;
+    Some(LiftPlan { path, start, end, attached_len })
+}
+
+/// The attached message of `text` whose `member.field` is a non-empty string of standard base64: the head is the text with that
+/// string emptied, the bytes are what it decodes to. `None` when the field is anything else, or the text is over the relay's frame
+/// ceiling (it is then refused as text, as it always was).
+pub fn lift(text: &str, member: &str, field: &str) -> Option<Vec<u8>> {
+    plan_lift(text, member, field)?.execute(text)
 }
 
 /// The head of an attached message, its JSON text with the field emptied.

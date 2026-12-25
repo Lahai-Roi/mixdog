@@ -80,12 +80,16 @@ export function useStudioPaneEdits({
   // Only its own picture: while it is still on its way the editor waits, never showing the work paged from.
   const paintingPreview = studioPreviewFor(preview, painting?.id ?? '');
   const paintingUrl = painting ? assetUrl(painting.id, 'display') || paintingPreview.url : '';
-  const editImage = async (asset: MediaAsset, edit: Omit<StudioEdit, 'assetId'>) => {
-    if (!editEngine) return;
-    setPainting(null);
-    setSelected(null);
-    setKind('image');
-    await startQueuedRequest({
+  /** Answers whether the edit started. The area editor closes only then: a refused start leaves its area and words. */
+  const editImage = async (asset: MediaAsset, edit: Omit<StudioEdit, 'assetId'>): Promise<boolean> => {
+    if (!editEngine) return false;
+    const leave = () => {
+      setSelected(null);
+      setKind('image');
+    };
+    const painted = painting?.id === asset.id;
+    if (!painted) leave();
+    const started = await startQueuedRequest({
       lane: editEngine.lane,
       kind: 'image',
       model: editEngine.model,
@@ -94,6 +98,11 @@ export function useStudioPaneEdits({
       references: [],
       edit: { ...edit, assetId: asset.id },
     });
+    if (painted && started) {
+      setPainting((current) => (current?.id === asset.id ? null : current));
+      leave();
+    }
+    return started;
   };
 
   return {

@@ -13,7 +13,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { cancelLayoutFrame, scheduleLayoutFrame } from './interaction-frame-scheduler';
-import { PANE_DOCK_CLOSE_EVENT } from './pane-dock-chrome';
+import { PANE_DOCK_CLOSE_EVENT } from './pane-dock-close-event';
 import { paneOverlayRoom } from './pane-side-dock-model';
 import {
   getSessionPanelShown,

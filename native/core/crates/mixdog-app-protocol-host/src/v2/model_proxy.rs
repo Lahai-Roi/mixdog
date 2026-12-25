@@ -320,6 +320,9 @@ pub enum ProxyCall {
     QuotaUsable {
         provider: String,
         model: String,
+        /// The account of this PC's roster the session's route is pinned to; a peer that predates it sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     ResolveWireRoute {

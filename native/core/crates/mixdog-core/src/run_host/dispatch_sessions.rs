@@ -333,7 +333,7 @@ pub async fn admit_stamped_header_with_windows(
 }
 
 fn quota_exhausted(provider: &str, model: &str) -> Value {
-    json!({ "provider": provider, "model": model, "kind": "quota_exhausted", "error": "usage limit reached" })
+    json!({ "provider": provider, "model": model, "kind": "quota_exhausted", "error": "usage limit reached", "failedAt": mixdog_rt::time::now_ms_u64() })
 }
 
 fn unavailable(provider: &str, model: &str, error: &str) -> Value {

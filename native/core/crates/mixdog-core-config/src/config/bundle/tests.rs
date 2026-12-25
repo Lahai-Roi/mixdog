@@ -1,4 +1,4 @@
-﻿use std::sync::Arc;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use mixdog_core_api::mock::MockStatePublisher;
@@ -109,6 +109,11 @@ fn exported(doc: &Doc) -> Value {
     Value::Object(export_sections(doc))
 }
 
+/// `section` without the settings it says are unset.
+fn named(section: &Value) -> Value {
+    Value::Object(section.as_object().unwrap().iter().filter(|(_, value)| !value.is_null()).map(|(key, value)| (key.clone(), value.clone())).collect())
+}
+
 #[test]
 fn an_export_carries_only_the_allowlist_and_leaks_nothing() {
     let doc = doc(stuffed());
@@ -143,7 +148,7 @@ fn an_export_carries_only_the_allowlist_and_leaks_nothing() {
     ] {
         assert!(denied.is_null(), "{denied}");
     }
-    assert_eq!(export["general"]["agent"]["compaction"], json!({ "auto": false, "summaryMode": "smart" }));
+    assert_eq!(named(&export["general"]["agent"]["compaction"]), json!({ "auto": false, "idlePrecompute": false, "summaryMode": "smart" }));
 }
 
 #[test]
@@ -203,7 +208,7 @@ fn a_custom_summary_mode_travels_with_its_route() {
     let route = json!({ "provider": "openai", "model": "gpt-x", "effort": "low" });
     let held = doc(json!({ "agent": { "compaction": { "summaryMode": "custom", "summaryRoute": merged([route.clone(), json!({ "apiKey": "route-CANARY" })]) } } }));
     let export = exported(&held);
-    assert_eq!(export["general"]["agent"]["compaction"], json!({ "auto": true, "summaryMode": "custom", "summaryRoute": route }));
+    assert_eq!(named(&export["general"]["agent"]["compaction"]), json!({ "auto": true, "idlePrecompute": false, "summaryMode": "custom", "summaryRoute": route }));
 
     let local = Doc::new();
     let plan = |compaction: Value| plan_section("general", &local, Some(&json!({ "agent": { "compaction": compaction } })), false, None);
@@ -571,4 +576,54 @@ fn apply_bundle_section_reports_the_actual_conflicting_section() {
     assert!(matches!(&error, ConfigError::Rejected(CoreError::DomainError { code: Some(code), .. }) if code.to_string() == "INSTRUCTION_FILE_CONFLICT"), "{error}");
     assert_eq!(config.get("agent.default"), Some(json!("a")));
     assert_eq!(config.get("desktop.notificationVolume"), Some(json!(99)));
+}
+
+/// A backup taken while settings stood at their defaults, imported after each was changed, puts every one of them back.
+#[test]
+fn a_backup_restores_what_stood_at_its_default() {
+    let backup = exported(&doc(json!({ "defaultsVersion": 3 })));
+    let changed = json!({
+        "defaultsVersion": 3,
+        "agent": {
+            "compaction": { "precompute": false, "idlePrecompute": true, "summaryMode": "custom", "timeoutMs": 5000, "summaryRoute": { "provider": "openai", "model": "m" } },
+            "promptCacheWarming": true,
+            "instructionFiles": "all",
+            "orchestrationMode": "swarm",
+            "default": "changed",
+            "workflow": { "active": "mine", "extra": "keep-me" },
+            "agents": { "worker": { "provider": "openai", "model": "m" } }
+        },
+        "desktop": { "keepAwake": false }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, changed);
+    let plans: Vec<SectionPlan> = CONFIG_SECTIONS.iter().map(|id| plan_section(id, &config.full(), Some(&backup[*id]), false, None)).collect();
+    assert!(plans.iter().all(|plan| plan.status != Status::Invalid), "{:?}", plans.iter().map(|plan| plan.reason.clone()).collect::<Vec<_>>());
+    block_on(config.apply_bundle(plans)).unwrap();
+    for path in ["agent.compaction.precompute", "agent.compaction.summaryMode", "agent.compaction.timeoutMs", "agent.compaction.summaryRoute", "agent.default"] {
+        assert_eq!(config.get(path), None, "{path} is unset again");
+    }
+    assert_eq!(config.get("agent.promptCacheWarming"), Some(json!(false)));
+    assert_eq!(config.get("agent.instructionFiles"), backup["general"]["agent"].get("instructionFiles").cloned());
+    assert_eq!(config.get("agent.compaction.idlePrecompute"), Some(json!(false)));
+    let general = exported(&config.full())["general"].clone();
+    assert_eq!(general["desktop"]["keepAwake"], json!(true), "the value in force, whether or not the writer stores a default");
+    assert_eq!(config.get("agent.workflow"), Some(json!({ "extra": "keep-me" })), "what no bundle carries stays");
+    for id in CONFIG_SECTIONS {
+        assert_eq!(plan_section(id, &config.full(), Some(&backup[id]), false, None).status, Status::Same, "{id}");
+    }
+    assert_eq!(config.get("agent.agents"), Some(json!({ "worker": { "provider": "openai", "model": "m" } })), "a map is laid over, never cleared");
+}
+
+/// A file of a version that did not name unset settings leaves them alone.
+#[test]
+fn an_older_file_without_the_unset_settings_still_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = open(&dir, json!({ "defaultsVersion": 3, "agent": { "compaction": { "precompute": false, "timeoutMs": 5000 }, "promptCacheWarming": true } }));
+    let old = json!({ "agent": { "compaction": { "auto": false } } });
+    let plan = plan_section("general", &config.full(), Some(&old), false, Some(defaults_version()));
+    assert_eq!(plan.status, Status::Change, "{:?}", plan.reason);
+    block_on(config.apply_bundle(vec![plan])).unwrap();
+    assert_eq!(config.get("agent.compaction"), Some(json!({ "auto": false, "precompute": false, "timeoutMs": 5000 })));
+    assert_eq!(config.get("agent.promptCacheWarming"), Some(json!(true)));
 }

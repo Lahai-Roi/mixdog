@@ -56,6 +56,11 @@ impl SessionActor {
             || self.outbox.records().any(|record| matches!(record, Record::Item(_) | Record::Amend(_) | Record::Rewind(_) | Record::Compacted(_)))
     }
 
+    /// What takes completed turns out of the conversation, or writes them anew, is not stored yet.
+    pub(super) fn has_unsaved_rewrite(&self) -> bool {
+        self.after_compaction.is_some() || self.outbox.records().any(|record| matches!(record, Record::Rewind(_) | Record::Compacted(_)))
+    }
+
     fn pending_undo_note(&self, value: Option<mixdog_app_protocol::v2::thread::PendingUndoState>) -> Note {
         Note::new("thread/pendingUndo/updated", &ThreadSectionParams { thread_id: self.id.clone(), value })
     }

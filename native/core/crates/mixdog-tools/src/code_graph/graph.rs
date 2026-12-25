@@ -36,6 +36,9 @@ mod parse;
 mod source;
 mod words;
 
+#[cfg(test)]
+pub(super) use dir_snapshot::AFTER_LISTING;
+use dir_snapshot::DirListings;
 pub(super) use dir_snapshot::{DirSnapshot, FastVerify};
 pub(super) use index::SymbolGroup;
 use index::{EdgePostings, SymbolIndex, WordPostings};
@@ -201,6 +204,14 @@ pub(super) struct Origin {
     invalid: Option<Arc<Ledger>>,
 }
 
+#[cfg(test)]
+static WORDS_WRITE_LOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn take_words_write_locks() -> usize {
+    WORDS_WRITE_LOCKS.swap(0, Ordering::AcqRel)
+}
+
 impl Origin {
     fn new(root: &Path, invalid: Option<Arc<Ledger>>) -> Arc<Self> {
         let canonical_root = mixdog_workspace::pathguard::canonical(root).unwrap_or_else(|_| root.to_path_buf());
@@ -232,6 +243,8 @@ impl Origin {
     }
 
     fn words_write(&self) -> std::sync::RwLockWriteGuard<'_, Words> {
+        #[cfg(test)]
+        WORDS_WRITE_LOCKS.fetch_add(1, Ordering::Relaxed);
         self.words.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -434,6 +447,8 @@ thread_local! {
     pub(super) static INVENTORIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many full `ignore::WalkBuilder` tree walks the calling thread has run.
     pub(super) static FULL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs on the calling thread after a full tree walk, before its [`DirSnapshot`] is built.
+    pub(super) static AFTER_WALK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     /// How many source-digest verification reads the calling thread has run.
     pub(super) static VERIFIED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Runs on the reading thread after each read of a file, before its stamp is compared with the one before it.
@@ -873,10 +888,7 @@ fn indexed_files_with_snapshot(
     check_cancelled(cancel)?;
     let base = key.trim_end_matches('/');
     let prefixes: Vec<String> = excluded.iter().map(|path| path_key(path)).collect();
-    let skip_dir = |dir: &Path| {
-        if is_cancelled(cancel) {
-            return true;
-        }
+    let pruned = move |dir: &Path| {
         if dir.file_name().is_some_and(|n| n == ".git") {
             return true;
         }
@@ -886,11 +898,27 @@ fn indexed_files_with_snapshot(
         let dir_key = path_key(dir);
         prefixes.iter().any(|prefix| dir_key == *prefix || dir_key.starts_with(&format!("{prefix}/")))
     };
+    let listings = Arc::new(DirListings::new(root));
+    let before_dir = {
+        let (pruned, listings) = (pruned.clone(), listings.clone());
+        move |dir: &Path| {
+            if !pruned(dir) {
+                listings.add(dir);
+            }
+        }
+    };
     let (mut candidates, visited_dirs) = walk_classified_files_and_dirs(
         root,
         |p| if is_cancelled(cancel) { None } else { p.extension().and_then(|s| s.to_str()).and_then(lang_for) },
-        skip_dir,
+        |dir| is_cancelled(cancel) || pruned(dir),
+        before_dir,
     )?;
+    #[cfg(test)]
+    AFTER_WALK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     check_cancelled(cancel)?;
     candidates.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let entries: Vec<Entry> = candidates
@@ -906,7 +934,49 @@ fn indexed_files_with_snapshot(
         .collect();
     check_cancelled(cancel)?;
     let indexed_rels: HashSet<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
-    let snapshot = DirSnapshot::build(root, visited_dirs, &indexed_rels, cancel);
+    let snapshot = DirSnapshot::build(root, visited_dirs, &listings, &indexed_rels, &pruned, cancel);
     check_cancelled(cancel)?;
     Ok((entries, snapshot))
+}
+
+#[cfg(test)]
+mod parse_lock_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_parse_entries_acquires_words_write_lock_once_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        for i in 0..40 {
+            let path = dir.path().join(format!("m{i}.rs"));
+            std::fs::write(&path, format!("pub fn f{i}() -> usize {{ {i} }}\n")).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            entries.push(Entry { path, rel: format!("m{i}.rs"), lang: "rust", stamp: stamp_of(&meta), identity: format!("m{i}.rs") });
+        }
+        let origin = Origin::new(dir.path(), None);
+        let indices: Vec<usize> = (0..entries.len()).collect();
+        let _ = take_words_write_locks();
+        let slots = parse::parse_entries(dir.path(), &entries, &indices, &origin, None).unwrap();
+        let locks = take_words_write_locks();
+        assert_eq!(slots.len(), 40);
+        assert_eq!(locks, 1, "40 small files in parse_entries must acquire words write lock once, not 40 times");
+
+        let _ = take_words_write_locks();
+        let (nodes, unverified) = parse::parse_all(dir.path(), &entries[..15], &origin, None).unwrap();
+        let locks_small = take_words_write_locks();
+        assert_eq!(nodes.len(), 15);
+        assert!(unverified.is_empty());
+        assert_eq!(locks_small, 1, "15 files in small parse_all must acquire words write lock once, not 15 times");
+
+        // >32 changed files whose per-batch count is <=32 (large files) must still parse each batch in parallel.
+        let _ = take_words_write_locks();
+        let _ = parse::take_parallel_batch_runs();
+        let max_file = entries.iter().map(|e| e.stamp.unwrap().0).max().unwrap();
+        let slots = parse::parse_entries_batched(dir.path(), &entries, &indices, &origin, None, max_file * 10).unwrap();
+        let locks_batched = take_words_write_locks();
+        let par_batches = parse::take_parallel_batch_runs();
+        assert_eq!(slots.len(), 40);
+        assert_eq!(locks_batched, 4, "40 files at 10 files/batch should take 4 write locks");
+        assert_eq!(par_batches, 4, "all 4 sub-batches of >32 changed files must use parallel parse");
+    }
 }

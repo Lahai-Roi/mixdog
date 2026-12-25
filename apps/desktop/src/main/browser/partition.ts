@@ -47,9 +47,13 @@ interface BrowserPartitionHost {
   downloadsDirectory(): string;
   sessionIdForGuest(guest: WebContents): string | undefined;
   defaultSessionId: string;
+  /** The agent's action that brought the page where it is; none when a person did. */
+  agentAction?(guest: WebContents): number | undefined;
   /** Called before a refused request is cancelled, so the page's failure
    *  record can say which rule refused it; Chromium reports only a code. */
   onRequestRefused?(webContentsId: number | undefined, url: string, reason: string): void;
+  /** A page's request ended without an answer: it failed, or the page gave it up. */
+  onRequestFailed?(webContentsId: number, url: string): void;
   /** A page's main-frame POST navigation with its body (linked sign-in's
    *  form_post callbacks); read in memory, never kept here. */
   onNavigationPost?(webContentsId: number, url: string, chunks: Buffer[]): void;
@@ -108,12 +112,16 @@ export function createBrowserPartition(host: BrowserPartitionHost) {
       }
     );
   });
+  partitionSession.webRequest.onErrorOccurred({ urls: ['http://*/*', 'https://*/*'] }, (details) => {
+    if (details.webContentsId !== undefined) host.onRequestFailed?.(details.webContentsId, details.url);
+  });
   // Downloads auto-save into the user's Downloads folder (no dialog); the
   // ledger is what the agent sees.
   const downloadLedger = createBrowserDownloadLedger({
     downloadsDirectory: host.downloadsDirectory,
     sessionIdForGuest: host.sessionIdForGuest,
     defaultSessionId: host.defaultSessionId,
+    agentAction: (guest) => host.agentAction?.(guest),
   });
   partitionSession.on('will-download', downloadLedger.onWillDownload);
   const uninstallPageZoom = installBrowserPageZoom(ipcMain, partitionSession);
@@ -127,6 +135,7 @@ export function createBrowserPartition(host: BrowserPartitionHost) {
       partitionSession.removeListener('will-download', downloadLedger.onWillDownload);
       permissions.uninstall(partitionSession);
       partitionSession.webRequest.onBeforeRequest(null);
+      partitionSession.webRequest.onErrorOccurred(null);
     },
   };
 }

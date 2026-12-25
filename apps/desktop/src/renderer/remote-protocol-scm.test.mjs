@@ -70,7 +70,11 @@ test('the router turns a connection that ends during a scm call into the interru
     const lost = Object.assign(new Error('connection ended'), { detail: { kind } });
     const host = {
       ctx: {},
-      client: () => ({ server: { platformFamily: 'windows' }, call: async () => Promise.reject(lost) }),
+      client: () => ({
+        server: { platformFamily: 'windows' },
+        status: { state: 'ready' },
+        call: async () => Promise.reject(lost),
+      }),
       declareLane() {},
     };
     const ready = Promise.resolve();

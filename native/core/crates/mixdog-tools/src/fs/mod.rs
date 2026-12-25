@@ -46,6 +46,7 @@ pub use patch_review::check_edit_syntax_on_durability;
 pub use read::READ_PDF_MAX_PAGES_PER_CALL;
 pub use read::ReadTool;
 pub(crate) use read::normalize_input_path;
+pub use read_paths::expand_path_spelling;
 pub(crate) use read_paths::normalize_error_message;
 pub use read_state::FileVersion;
 pub use read_state::Persistence;

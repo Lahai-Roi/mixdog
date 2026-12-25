@@ -1,13 +1,14 @@
 import { Bot } from 'lucide-react';
 import { RailPinIcon } from './RailPinIcon';
 import type React from 'react';
-import { useEffect } from 'react';
+import { Fragment, memo, useEffect, useMemo } from 'react';
 import { AGENT_PANE_VISIBLE_MS } from '../shared/core-src/runtime/shared/agent-reap-state.mjs';
 import type { RetainChoice } from './bot-order-store';
 import { desktopAgentActivityState, hasPendingDesktopAgentWork } from '../shared/agent-activity';
 import type { DesktopAgentPoolRow, DesktopSessionSummary } from '../shared/contract';
 import { type AgentActivityNode, flattenAgentActivityNodes } from './agent-activity-model';
-import { agentChatTimeLabel, agentGroupIndicator } from './agent-chat-summary';
+import { agentChatTimeLabel, agentGroupIndicator, nextLocalMidnight } from './agent-chat-summary';
+import { useClockForNext } from './use-clock';
 import { agentElapsedText } from './agent-row-meta';
 import { t } from './i18n';
 import { useLeadAvatar } from './lead-avatar-store';
@@ -203,95 +204,120 @@ function useLeadExpiry(rows: readonly AgentLeadRow[], onExpire: (() => void) | u
   }, [rows, nextExpiry, onExpire]);
 }
 
-function AgentLeadRowItem({
-  row,
-  selected,
-  open,
-  asking,
-  onOpen,
-  onOpenMenu,
-  onToggleExpanded,
-  renderSubtree,
-  labels,
-}: {
+interface AgentLeadRowItemProps {
   row: AgentLeadRow;
+  timeLabel: string;
   /** The row's fixed words, looked up once for the list. */
   labels: { working: string; pinned: string };
   selected: boolean;
   open: boolean;
-  asking?: ReadonlySet<string>;
+  isAsking: boolean;
   onOpen(sessionId: string): void;
   onOpenMenu?(row: AgentLeadRow, point: { x: number; y: number }): void;
   onToggleExpanded?(sessionId: string, expanded: boolean): void;
-  renderSubtree?(sessionId: string): React.ReactNode;
-}) {
+}
+
+function sameLeadRow(left: AgentLeadRow, right: AgentLeadRow): boolean {
   return (
-    <>
-      <li
-        className={`agent-chat-row${selected ? ' selected' : ''}`}
-        data-kind="contact"
-        data-agent-lead={row.sessionId}
-        {...subtreeRowAttr(row.hasSubAgents && Boolean(onToggleExpanded))}
-        {...contextMenuRowProps((point) => onOpenMenu?.(row, point))}
-      >
-        {row.hasSubAgents && onToggleExpanded && (
-          <SubtreeToggle expanded={open} name={row.title} onToggle={(next) => onToggleExpanded(row.sessionId, next)} />
-        )}
-        <button
-          type="button"
-          className="agent-chat-row-main"
-          aria-current={selected ? 'page' : undefined}
-          aria-haspopup="menu"
-          aria-label={row.title}
-          onClick={(event) => {
-            if ((event.target as Element).closest('.agent-chat-avatar')) return;
-            onOpen(row.sessionId);
-          }}
-        >
-          <span className="agent-chat-avatar">
-            <span className="agent-lead-plate">
-              {row.provider ? <ProviderIcon provider={row.provider} /> : <Bot aria-hidden="true" />}
-            </span>
-          </span>
-          <span className="agent-chat-body agent-contact-body">
-            <b className="agent-chat-title">{row.title}</b>
-            <span className="agent-chat-preview">{row.preview}</span>
-            <span className="agent-contact-aside" data-has-status={row.kind === 'idle' ? undefined : 'true'}>
-              {row.at > 0 && <time className="agent-chat-time">{agentChatTimeLabel(row.at)}</time>}
-              {row.kind === 'running' && (
-                <span className="agent-chat-status" data-kind="running">
-                  <ProgressSpinner size={14} aria-hidden="true" />
-                  <span className="sr-only">{labels.working}</span>
-                </span>
-              )}
-              {row.kind === 'attention' && (
-                <span className="agent-chat-status" data-kind="attention-mark">
-                  <SessionAttentionGlyph
-                    status={asking?.has(row.sessionId) ? 'asking' : 'needs-you'}
-                    name={row.title}
-                    size={14}
-                    className="agent-chat-attention"
-                  />
-                </span>
-              )}
-              {row.pinned && (
-                <span className="agent-lead-pin" data-lead-pin="true">
-                  <RailPinIcon pinned size={12} />
-                  <span className="sr-only">{labels.pinned}</span>
-                </span>
-              )}
-            </span>
-          </span>
-        </button>
-      </li>
-      {open && row.hasSubAgents && renderSubtree && (
-        <li className="agent-subtree" data-agent-subtree={row.sessionId}>
-          {renderSubtree(row.sessionId)}
-        </li>
-      )}
-    </>
+    left === right ||
+    (left.sessionId === right.sessionId &&
+      left.title === right.title &&
+      left.provider === right.provider &&
+      left.preview === right.preview &&
+      left.at === right.at &&
+      left.kind === right.kind &&
+      left.pinned === right.pinned &&
+      left.hasSubAgents === right.hasSubAgents &&
+      left.expiresAt === right.expiresAt)
   );
 }
+
+function sameLeadRowItemProps(prev: AgentLeadRowItemProps, next: AgentLeadRowItemProps): boolean {
+  return (
+    sameLeadRow(prev.row, next.row) &&
+    prev.timeLabel === next.timeLabel &&
+    prev.selected === next.selected &&
+    prev.open === next.open &&
+    prev.isAsking === next.isAsking &&
+    prev.labels.working === next.labels.working &&
+    prev.labels.pinned === next.labels.pinned &&
+    prev.onOpen === next.onOpen &&
+    prev.onOpenMenu === next.onOpenMenu &&
+    prev.onToggleExpanded === next.onToggleExpanded
+  );
+}
+
+const AgentLeadRowItem = memo(function AgentLeadRowItem({
+  row,
+  timeLabel,
+  selected,
+  open,
+  isAsking,
+  onOpen,
+  onOpenMenu,
+  onToggleExpanded,
+  labels,
+}: AgentLeadRowItemProps) {
+  return (
+    <li
+      className={`agent-chat-row${selected ? ' selected' : ''}`}
+      data-kind="contact"
+      data-agent-lead={row.sessionId}
+      {...subtreeRowAttr(row.hasSubAgents && Boolean(onToggleExpanded))}
+      {...contextMenuRowProps((point) => onOpenMenu?.(row, point))}
+    >
+      {row.hasSubAgents && onToggleExpanded && (
+        <SubtreeToggle expanded={open} name={row.title} onToggle={(next) => onToggleExpanded(row.sessionId, next)} />
+      )}
+      <button
+        type="button"
+        className="agent-chat-row-main"
+        aria-current={selected ? 'page' : undefined}
+        aria-haspopup="menu"
+        aria-label={row.title}
+        onClick={(event) => {
+          if ((event.target as Element).closest('.agent-chat-avatar')) return;
+          onOpen(row.sessionId);
+        }}
+      >
+        <span className="agent-chat-avatar">
+          <span className="agent-lead-plate">
+            {row.provider ? <ProviderIcon provider={row.provider} /> : <Bot aria-hidden="true" />}
+          </span>
+        </span>
+        <span className="agent-chat-body agent-contact-body">
+          <b className="agent-chat-title">{row.title}</b>
+          <span className="agent-chat-preview">{row.preview}</span>
+          <span className="agent-contact-aside" data-has-status={row.kind === 'idle' ? undefined : 'true'}>
+            {timeLabel && <time className="agent-chat-time">{timeLabel}</time>}
+            {row.kind === 'running' && (
+              <span className="agent-chat-status" data-kind="running">
+                <ProgressSpinner size={14} aria-hidden="true" />
+                <span className="sr-only">{labels.working}</span>
+              </span>
+            )}
+            {row.kind === 'attention' && (
+              <span className="agent-chat-status" data-kind="attention-mark">
+                <SessionAttentionGlyph
+                  status={isAsking ? 'asking' : 'needs-you'}
+                  name={row.title}
+                  size={14}
+                  className="agent-chat-attention"
+                />
+              </span>
+            )}
+            {row.pinned && (
+              <span className="agent-lead-pin" data-lead-pin="true">
+                <RailPinIcon pinned size={12} />
+                <span className="sr-only">{labels.pinned}</span>
+              </span>
+            )}
+          </span>
+        </span>
+      </button>
+    </li>
+  );
+}, sameLeadRowItemProps);
 
 export function AgentLeadRows({
   rows,
@@ -326,26 +352,41 @@ export function AgentLeadRows({
   // (and moves a face this device kept locally to the host) for the approvals.
   useLeadAvatar();
   useLeadExpiry(rows, onExpire);
+  const workingLabel = t('Working');
+  const pinnedLabel = t('Pinned');
+  const labels = useMemo(() => ({ working: workingLabel, pinned: pinnedLabel }), [workingLabel, pinnedLabel]);
+  const dayNow = useClockForNext(
+    rows.some((row) => row.at > 0),
+    nextLocalMidnight
+  );
   if (rows.length === 0) return null;
-  const labels = { working: t('Working'), pinned: t('Pinned') };
   return (
     <>
       {divider && <hr className="agent-chat-divider" aria-label={t('Leads')} />}
       <ul className="agent-contact-list" data-agent-section="leads" aria-label={t('Leads')}>
-        {rows.map((row) => (
-          <AgentLeadRowItem
-            key={row.sessionId}
-            row={row}
-            selected={row.sessionId === selectedSessionId}
-            open={expandedIds?.has(row.sessionId) === true}
-            asking={asking}
-            onOpen={onOpen}
-            onOpenMenu={onOpenMenu}
-            onToggleExpanded={onToggleExpanded}
-            renderSubtree={renderSubtree}
-            labels={labels}
-          />
-        ))}
+        {rows.map((row) => {
+          const open = expandedIds?.has(row.sessionId) === true;
+          return (
+            <Fragment key={row.sessionId}>
+              <AgentLeadRowItem
+                row={row}
+                timeLabel={row.at > 0 ? agentChatTimeLabel(row.at, dayNow) : ''}
+                selected={row.sessionId === selectedSessionId}
+                open={open}
+                isAsking={asking?.has(row.sessionId) === true}
+                onOpen={onOpen}
+                onOpenMenu={onOpenMenu}
+                onToggleExpanded={onToggleExpanded}
+                labels={labels}
+              />
+              {open && row.hasSubAgents && renderSubtree && (
+                <li className="agent-subtree" data-agent-subtree={row.sessionId}>
+                  {renderSubtree(row.sessionId)}
+                </li>
+              )}
+            </Fragment>
+          );
+        })}
       </ul>
     </>
   );

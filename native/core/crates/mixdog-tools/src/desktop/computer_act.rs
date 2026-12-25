@@ -289,11 +289,18 @@ mod tests {
 
     use super::super::computer_backend::ComputerConfig;
     use super::super::computer_backend::ComputerShared;
+    use super::super::computer_frames::InputIdle;
     use super::super::computer_targets::testing::Scripted;
     use super::*;
 
     fn backend(manager: &Arc<Scripted>) -> ProcessComputerBackend {
         ProcessComputerBackend::new(ComputerConfig::new("helper", "s1"), manager.clone())
+    }
+
+    /// `backend` with the observation a foreground step on the target is bound to, as a capture right before leaves it.
+    fn observed(backend: ProcessComputerBackend) -> ProcessComputerBackend {
+        backend.frames.remember_idle("hwnd:0x2".into(), Vec::new(), InputIdle { ready: true, monitor: json!("m1"), sequence: 4, reason: None });
+        backend
     }
 
     /// A step the helper took, with no window change around it.
@@ -371,6 +378,75 @@ mod tests {
         assert_eq!(reply["stopped_reason"], "observation_only");
         assert_eq!(reply["steps"][1]["status"], "failed");
         assert_eq!(reply["steps"][2], json!({ "index": 3, "action": "key", "status": "skipped", "reason": "observation_only" }));
+    }
+
+    /// A hold that begins while a sequence runs (the person's Stop or pause, a changed display, their input in another command of the
+    /// session) refuses the next step before it is sent: its row fails, and the steps left never reach the helper.
+    #[tokio::test]
+    async fn a_hold_taken_mid_sequence_stops_the_steps_left() {
+        for (hold, reason) in [
+            ("stop", "computer_user_takeover"),
+            ("pause", "computer_user_takeover"),
+            ("display_changed", "computer_user_takeover"),
+            ("input_cleanup_unconfirmed", "computer_user_takeover"),
+        ] {
+            for delivery in ["background", "foreground"] {
+                let control = Arc::new(super::super::computer_user_control::UserControlState::default());
+                control.session_began("s1");
+                let taking = control.clone();
+                let manager = helper(move |request| {
+                    let step = request["action"] == "sequence_step" || request["action"] == "key";
+                    step.then(|| {
+                        assert!(match hold {
+                            "stop" => taking.stop(),
+                            "pause" => taking.pause(),
+                            "display_changed" => taking.take_over_environment(hold),
+                            _ => {
+                                taking.cleanup_unconfirmed("s2");
+                                true
+                            }
+                        });
+                        Ok(if request["action"] == "key" { json!({ "text": "ok", "effect": "confirmed" }) } else { quiet_step(request) })
+                    })
+                });
+                let shared = ComputerShared { user_control: control.clone(), ..ComputerShared::default() };
+                let actions = json!([{ "type": "key", "keys": "a" }, { "type": "key", "keys": "b" }, { "type": "key", "keys": "c" }]);
+                let mut request = act(actions);
+                request.input["delivery"] = json!(delivery);
+                let parts = observed(backend(&manager)).with_shared(shared).run(request, CancellationToken::new()).await.unwrap();
+                let reply = payload(&parts);
+                assert_eq!(sent(&manager, "sequence_step").len() + sent(&manager, "key").len(), 1, "{hold} {delivery}: {reply}");
+                assert_eq!(reply["completed_steps"], 1, "{hold} {delivery}: {reply}");
+                assert_eq!(reply["stopped_reason"], reason, "{hold} {delivery}");
+                assert_eq!(reply["steps"][1]["status"], "failed", "{hold} {delivery}");
+                assert_eq!(reply["steps"][2], json!({ "index": 3, "action": "key", "status": "skipped", "reason": reason }));
+            }
+        }
+    }
+
+    /// An action looks at the windows before it is sent: a hold taken while that look is under way refuses it, in a sequence or alone.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_hold_taken_while_an_action_looks_at_the_windows_refuses_it() {
+        let focus = ComputerRequest { action: ComputerAction::Window, input: json!({ "operation": "focus", "window_id": "hwnd:0x2" }) };
+        let mut keys = act(json!([{ "type": "key", "keys": "a" }]));
+        keys.input["delivery"] = json!("foreground");
+        for (request, action) in [(focus, "focus_window"), (keys, "key")] {
+            let control = Arc::new(super::super::computer_user_control::UserControlState::default());
+            control.session_began("s1");
+            let taking = control.clone();
+            let manager = helper(move |request| {
+                // The look at what opened before the command is another session's, and comes before the command is admitted.
+                if request["action"] == "window_snapshot" && request["session_id"] == "s1" {
+                    taking.stop();
+                }
+                None
+            });
+            let shared = ComputerShared { user_control: control.clone(), ..ComputerShared::default() };
+            let outcome = observed(backend(&manager)).with_shared(shared).run(request, CancellationToken::new()).await;
+            assert!(sent(&manager, "window_snapshot").iter().any(|line| line["session_id"] == "s1"), "{action} looked at the windows");
+            assert!(sent(&manager, action).is_empty(), "{action}: {outcome:?}");
+        }
     }
 
     /// A dialog the step opened (owned by the target) is the successor: the sequence stops there and the capture is of the dialog.
@@ -1138,8 +1214,11 @@ impl ProcessComputerBackend {
         cancel: &CancellationToken,
     ) -> Result<Map<String, Value>, ComputerError> {
         // Node admits each step again right before its input transport (`input-dispatch.ts`): observation-only mode turned on
-        // mid-sequence refuses the step in the host's words, a failed row that stops the steps left.
+        // mid-sequence, or a hold of the person's, refuses the step in the host's words, a failed row that stops the steps left.
         computer_policy::admit(&step, self.observe_only(), &self.frames)?;
+        // Asked again after each wait that stands before the input, which may have let a hold begin.
+        let held = |step: &Map<String, Value>| self.shared.user_control.admit_step(&self.config.session_id, text(step, "action"));
+        held(&step)?;
         self.assert_display_unchanged(&step, cancel).await?;
         self.confirm_warning(text(&step, "window_id"), cancel).await?;
         computer_frames::map_step_in_space(&self.frames, &mut step, space)?;
@@ -1147,6 +1226,7 @@ impl ProcessComputerBackend {
         if POINTER_ACTIONS.contains(&action.as_str()) {
             self.prepare_pointer(&step, &action, window_id, cancel).await?;
         }
+        held(&step)?;
         if text(&step, "delivery") != "foreground"
             && let Some(result) = self.app_owned_input(&step, window_id, cancel).await?
         {
@@ -1154,10 +1234,12 @@ impl ProcessComputerBackend {
         }
         if delivery != "background" {
             let before = computer_settle::before(self, &action, &step, cancel).await?;
+            held(&step)?;
             let mut result = self.call(step, cancel).await?;
             computer_settle::after(self, &action, before, &mut result, cancel).await?;
             return Ok(result);
         }
+        held(&step)?;
         let mut request = Map::new();
         request.insert("action".into(), json!("sequence_step"));
         request.insert("delivery".into(), json!("background"));

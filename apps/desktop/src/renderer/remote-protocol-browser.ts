@@ -6,7 +6,7 @@ import {
   readBrowserApprovalSessions,
 } from '../shared/browser-approval-sessions';
 import { subscribeBrowserApprovals } from './browser-approval-protocol';
-import { rpc } from './remote-protocol-files';
+import { rpc } from './remote-rpc-helpers';
 import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-protocol';
 import type { DesktopBrowserApprovalEvent } from './remote-shim-state';
 import { forgetReopenedTabs, noteStreamedTabs, selectSessionTab } from './remote-sign-in-tab';

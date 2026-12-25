@@ -7,7 +7,7 @@ import { defaultSessionLaneStore } from './session-lane-store';
 import { requestSessionRead, usesVisibleSessionActivation } from './session-read-request';
 import { confirmSessionOpen } from './session-open-intent';
 import type { SessionDockOpen } from './boot-session-read';
-import { warmSessionContextStatus } from './session-rail-info';
+import { warmSessionContextStatus } from './session-context-prefetch';
 import { isDeletedSession } from './app-session-catalog';
 
 interface SessionOpenProps {

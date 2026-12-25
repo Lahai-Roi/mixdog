@@ -2,15 +2,12 @@ import type React from 'react';
 import { BottomPanel, type useBottomPanelState } from './BottomPanel';
 import { bottomPanelOpenForPane } from './bottom-panel-pane-state';
 import { WORKBENCH_PANEL_REGISTRY } from './workbench-panel-registry';
-import {
-  ProjectProblemCount,
-  WorkbenchProblemsFilter,
-  WorkbenchProblemsPane,
-  WorkbenchProblemsSeverityActions,
-  type ProblemsPanelFilter,
-} from './WorkbenchProblems';
+import type { ProblemsPanelFilter } from './problems-filter';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import { paneActiveSelection, type PaneLeaf } from './pane-layout';
 import type { EditorNavigationState } from './use-editor-navigation';
+
+const workbenchProblemsModule = deferredModule(() => import('./WorkbenchProblems'));
 
 interface PaneProblemsRendererProps {
   bottomPanel: ReturnType<typeof useBottomPanelState>;
@@ -22,21 +19,22 @@ interface PaneProblemsRendererProps {
   openProblemQuickFix: EditorNavigationState['openProblemQuickFix'];
 }
 
-export function renderPaneProblemsView(
-  leaf: PaneLeaf,
-  {
-    bottomPanel,
-    problemsFilter,
-    setProblemsFilter,
-    problemsCollapseNonce,
-    setProblemsCollapseNonce,
-    openFileTab,
-    openProblemQuickFix,
-  }: PaneProblemsRendererProps
-): React.ReactNode {
-  const active = paneActiveSelection(leaf);
-  if (active?.kind !== 'file') return null;
-  const open = bottomPanelOpenForPane(bottomPanel.openPaneIds, leaf.id);
+function LazyPaneProblems({
+  leafId,
+  project,
+  rel,
+  bottomPanel,
+  problemsFilter,
+  setProblemsFilter,
+  problemsCollapseNonce,
+  setProblemsCollapseNonce,
+  openFileTab,
+  openProblemQuickFix,
+}: PaneProblemsRendererProps & { leafId: string; project: string; rel: string }) {
+  const mod = useDeferredModule(workbenchProblemsModule);
+  if (!mod) return null;
+  const { ProjectProblemCount, WorkbenchProblemsFilter, WorkbenchProblemsPane, WorkbenchProblemsSeverityActions } = mod;
+  const open = bottomPanelOpenForPane(bottomPanel.openPaneIds, leafId);
   return (
     <BottomPanel
       open={open}
@@ -46,15 +44,15 @@ export function renderPaneProblemsView(
       tabs={WORKBENCH_PANEL_REGISTRY.map((panel) => ({
         id: panel.id,
         label: panel.label,
-        ...(panel.id === 'problems' ? { badge: <ProjectProblemCount projectPath={active.project} /> } : {}),
+        ...(panel.id === 'problems' ? { badge: <ProjectProblemCount projectPath={project} /> } : {}),
       }))}
       activeTab="problems"
       onSelectTab={() => {}}
-      onClose={() => bottomPanel.setOpenFor(leaf.id, false)}
+      onClose={() => bottomPanel.setOpenFor(leafId, false)}
       headerActions={<WorkbenchProblemsFilter filter={problemsFilter} onFilter={setProblemsFilter} />}
       actions={
         <WorkbenchProblemsSeverityActions
-          projectPath={active.project}
+          projectPath={project}
           filter={problemsFilter}
           onFilter={setProblemsFilter}
           onCollapseAll={() => setProblemsCollapseNonce((value) => value + 1)}
@@ -68,9 +66,9 @@ export function renderPaneProblemsView(
           data-surface-active="true"
         >
           <WorkbenchProblemsPane
-            projectPath={active.project}
+            projectPath={project}
             active={open}
-            activeFileRel={active.rel}
+            activeFileRel={rel}
             filter={problemsFilter}
             collapseNonce={problemsCollapseNonce}
             onOpenFile={openFileTab}
@@ -80,4 +78,10 @@ export function renderPaneProblemsView(
       )}
     </BottomPanel>
   );
+}
+
+export function renderPaneProblemsView(leaf: PaneLeaf, props: PaneProblemsRendererProps): React.ReactNode {
+  const active = paneActiveSelection(leaf);
+  if (active?.kind !== 'file') return null;
+  return <LazyPaneProblems leafId={leaf.id} project={active.project} rel={active.rel} {...props} />;
 }

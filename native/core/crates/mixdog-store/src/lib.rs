@@ -5,6 +5,7 @@ pub mod archived_agent;
 pub mod blob_gc;
 pub mod blobs;
 pub mod checkpoint_purges;
+pub mod compact_json;
 pub mod compaction_view;
 pub mod completion_receipts;
 pub mod context;

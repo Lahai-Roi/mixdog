@@ -55,6 +55,9 @@ pub struct Lexer {
     hex_string_num_warn: u32,
     /// `beginInlineImagePos`: the stream position after the `BI` token last read.
     pub begin_inline_image_pos: Option<usize>,
+    /// Whether something was read that may have taken in more than was meant: a string without an end, a hexadecimal one with
+    /// other characters, a dictionary with something else than a name for a key. It changes nothing in what is read.
+    pub(crate) overran: bool,
     guard: Arc<Guard>,
 }
 
@@ -64,7 +67,7 @@ impl Lexer {
     }
 
     pub fn with_known_commands(stream: ByteStream, guard: Arc<Guard>, known_commands: Option<Arc<KnownCommands>>) -> Self {
-        let mut lexer = Lexer { stream, current_char: -1, known_commands, hex_string_num_warn: 0, begin_inline_image_pos: None, guard };
+        let mut lexer = Lexer { stream, current_char: -1, known_commands, hex_string_num_warn: 0, begin_inline_image_pos: None, overran: false, guard };
         lexer.next_char();
         lexer
     }
@@ -165,6 +168,7 @@ impl Lexer {
             match ch {
                 -1 => {
                     tracing::warn!("Unterminated string");
+                    self.overran = true;
                     done = true;
                 }
                 0x28 => {
@@ -185,6 +189,7 @@ impl Lexer {
                     match ch {
                         -1 => {
                             tracing::warn!("Unterminated string");
+                            self.overran = true;
                             done = true;
                         }
                         0x6e => buf.push(b'\n'),
@@ -278,6 +283,7 @@ impl Lexer {
         const MAX_HEX_STRING_NUM_WARN: u32 = 5;
         let seen = self.hex_string_num_warn;
         self.hex_string_num_warn += 1;
+        self.overran = true;
         if seen == MAX_HEX_STRING_NUM_WARN {
             tracing::warn!("getHexString - ignoring additional invalid characters.");
         } else if seen < MAX_HEX_STRING_NUM_WARN {
@@ -294,6 +300,7 @@ impl Lexer {
             self.guard.tick()?;
             if ch < 0 {
                 tracing::warn!("Unterminated hex string");
+                self.overran = true;
                 break;
             } else if ch == 0x3e {
                 self.next_char();

@@ -397,6 +397,12 @@ pub fn rename_with_retry<P: WriteProof>(lane: &P, src: &Path, dst: &Path) -> io:
     crate::publish::rename_with_retry(lane, src, dst)
 }
 
+/// [`rename_with_retry`] for a target another program may save during the waits: `check` is asked right before every attempt, and an
+/// error of it ends the renaming unless it is one a rename is retried on.
+pub fn rename_with_retry_if<P: WriteProof>(lane: &P, src: &Path, dst: &Path, check: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    crate::publish::rename_with_retry_if(lane, src, dst, check)
+}
+
 /// `withFileLockSync` over `<file>.lock`.
 pub fn with_lock<P: WriteProof, R>(lane: &P, path: &Path, opts: &LockOpts, body: impl FnOnce() -> R) -> Result<R, LockError> {
     locked(lane, &lock_path(path), opts, body)

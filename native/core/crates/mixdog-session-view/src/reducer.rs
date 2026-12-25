@@ -794,9 +794,10 @@ fn apply_item_in_place(state: &mut Json, completed: bool, params: Opt) {
 }
 
 fn apply_history_reset_in_place(state: &mut Json, params: Opt) {
+    let has_older = fld(params, "hasOlder") == Some(&Value::Bool(true));
     // `hasOlder` is the transcript's flag after the reset; an absent flag reads false, as in a snapshot.
     if let Some(fields) = fields_mut(state) {
-        if fld(params, "hasOlder") == Some(&Value::Bool(true)) {
+        if has_older {
             fields.insert("transcriptHasOlder".to_owned(), json!(true));
         } else {
             fields.shift_remove("transcriptHasOlder");
@@ -809,7 +810,7 @@ fn apply_history_reset_in_place(state: &mut Json, params: Opt) {
     if let Some(slot) = map.get_mut("live") {
         *slot = Value::Null;
     }
-    if from.is_some() && at.is_none() {
+    if from.is_some() && at.is_none() && has_older {
         return;
     }
     let keep = at.map_or(0, |at| at + 1);
@@ -889,6 +890,9 @@ mod tests {
         assert!(fields(&cut).get("transcriptHasOlder").is_none());
         let unknown = reducer.apply(&state, &note("thread/historyReset", json!({ "fromItemId": "gone", "hasOlder": true })));
         assert_eq!((unknown["items"].as_array().unwrap().len(), unknown["structureRevision"].clone()), (2, json!(1)));
+        let unknown_no_older = reducer.apply(&state, &note("thread/historyReset", json!({ "reason": "rewind", "fromItemId": "gone", "hasOlder": false })));
+        assert!(unknown_no_older["items"].as_array().unwrap().is_empty(), "missing fromItemId with hasOlder=false must clear removed messages");
+        assert_eq!(unknown_no_older["structureRevision"], json!(2));
         let cleared = reducer.apply(&state, &note("thread/historyReset", json!({ "reason": "clear" })));
         assert!(cleared["items"].as_array().unwrap().is_empty());
     }

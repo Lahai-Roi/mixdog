@@ -1,5 +1,5 @@
 import { ChevronDown, GitCommitHorizontal, GitPullRequest, SlidersHorizontal, Undo2, Upload } from 'lucide-react';
-import { parseIslandGitRequestText } from './island-git-request';
+import { parseIslandGitRequestText } from './island-git-request-text';
 import {
   memo,
   type ReactNode,
@@ -14,6 +14,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { useAttachmentContextMenu } from './attachment-context-menu';
+import { canFinishLiveDocument } from './markdown-document';
 import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItemContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
@@ -55,15 +56,15 @@ import { historyPositionOf, isTranscriptUndrawnToolRow } from '../../../../packa
 import { stripInjectedDisplayText, stripSessionEnvelope } from '../shared/session-title.mjs';
 import { routineNoticeText } from './routine-notice';
 import { RoomAddressChip, RoomTranscriptRow } from './agent-room-transcript';
-import { HeldRequestCard } from './ApprovalCard';
+import { LazyHeldRequestCard as HeldRequestCard } from './approval-state';
 import { HeightSeat } from './transcript-height-motion';
 import { fitBandRestUnder, leadsIn } from './transcript-list-geometry';
 import { useKeepReadingPoint } from './transcript-reading-point';
-import { AgentTaskLine } from './agent-task-line';
+import { LazyAgentTaskLine as AgentTaskLine } from './agent-chat-lazy';
 import { MessageReactions, messageReactionsOf } from './message-reactions';
 import { asRecord } from './text-format';
 import { draftWithReplyQuotes, splitLeadingQuotes } from './reply-quotes';
-import { isUndoTarget, useMessageUndo } from './message-undo';
+import { isUndoTarget, useMessageUndo } from './message-undo-context';
 import { FoldedFindHint } from './conversation-find-hint';
 
 export { routineNoticeText };
@@ -451,9 +452,11 @@ function useRowStreaming(
   const assistant = item.kind === 'assistant';
   const rawText = assistant ? String(item.text || '') : '';
   const streamedHere = useRef(false);
+  const lastStreamedText = useRef('');
   const cachedFinal = useRef<{ text: string; root: MarkdownAstRoot } | null>(null);
   if (assistant && item.streaming) {
     streamedHere.current = true;
+    lastStreamedText.current = rawText;
     cachedFinal.current = null;
   }
   const parserLoad = useSyncExternalStore(subscribeSyncMarkdownParser, syncMarkdownParserLoad, syncMarkdownParserLoad);
@@ -467,13 +470,22 @@ function useRowStreaming(
     else if (cachedFinal.current?.text === rawText) knownFinalRoot = cachedFinal.current.root;
     else knownFinalRoot = readCachedStreamingMarkdownAst(rawText);
   }
-  // Long or math-bearing endings parse off-thread: the row stays live, its whole text revealing from the completion on,
-  // until the parse lands and it settles.
+  // Long or math-bearing endings parse off-thread unless all of `rawText` was
+  // already streamed and the live document can assemble the settled blocks directly.
+  const canFinishLive =
+    ending &&
+    parserLoad === 'ready' &&
+    Boolean(rawText) &&
+    !knownFinalRoot &&
+    lastStreamedText.current === rawText &&
+    canSyncParseMarkdown(rawText) &&
+    canFinishLiveDocument(revealKey, rawText);
   const waitingForFinalParse =
     ending &&
     parserLoad === 'ready' &&
     Boolean(rawText) &&
     !knownFinalRoot &&
+    !canFinishLive &&
     (rawText.length > SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS || !canSyncParseMarkdown(rawText));
   const awaitingFinal = waitingForParser || waitingForFinalParse;
   useEffect(() => {
@@ -544,7 +556,7 @@ function useRowStreaming(
   useEffect(() => {
     previousStreaming.current = streaming;
   }, [streaming]);
-  return { streaming, revealed, finalRoot, fade, live, announceSettled };
+  return { streaming, revealed, finalRoot, finishLive: canFinishLive && revealed.text === rawText, fade, live, announceSettled };
 }
 
 function foldUserContent(item: TranscriptItem, text: string, pastedTexts: readonly (string | undefined)[]) {
@@ -653,7 +665,7 @@ export const TranscriptRow = memo(
     const sessionScope = useContext(MarkdownSessionContext);
     const { texts: pastedTexts, records: pastedTokenRecords } = useSentPastedTexts(item, sessionScope);
     const rowRef = useRef<HTMLElement>(null);
-    const { streaming, revealed, finalRoot, fade, live, announceSettled } = useRowStreaming(
+    const { streaming, revealed, finalRoot, finishLive, fade, live, announceSettled } = useRowStreaming(
       item,
       revealKey,
       paced,
@@ -777,6 +789,7 @@ export const TranscriptRow = memo(
                     // stays live for a parse to land or a fade to run.
                     streaming={streaming}
                     preparsedRoot={finalRoot}
+                    finishLive={finishLive}
                     fadeTimeline={fade.timeline}
                   />
                 </MarkdownTranscriptItemContext.Provider>

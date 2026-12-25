@@ -259,7 +259,8 @@ mod tests {
         }
         let spawn = Arc::new(Toolchain(Mutex::default(), answer));
         let files = sources.iter().map(|f| (*f).to_owned()).collect();
-        let req = RunRequest::new(dir.path(), "rustfmt", files, spawn.clone(), mixdog_rt::testing::tokens().durability_io);
+        let mut req = RunRequest::new(dir.path(), "rustfmt", files, spawn.clone(), mixdog_rt::testing::tokens().durability_io);
+        req.host = Some(Arc::new(crate::tidy::apply::tests::Recording::default()));
         (dir, spawn, req)
     }
 

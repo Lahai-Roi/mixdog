@@ -30,6 +30,95 @@ async fn glob_takes_a_wildcard_directory_scope() {
     assert_eq!(lines(&text), ["packages/a/src/x.ts", "packages/b/src/y.ts"]);
 }
 
+/// Below a wildcard `path` a pattern matches what it matches below a plain one: a name alone at any depth, one anchored with `./`
+/// or `/` in the folders themselves, and an excluded name at any depth.
+#[tokio::test]
+async fn a_name_below_a_wildcard_scope_matches_at_any_depth() {
+    let (_dir, root) = small_dir();
+    let ctx = context_seeded_local(&root, local(), files(&["p/a/src/x.ts", "p/a/src/deep/er/x.ts", "p/a/lib/x.ts", "p/b/src/deep/x.test.ts"]));
+    for (pattern, expected) in [
+        (serde_json::json!("*.ts"), vec!["p/a/src/deep/er/x.ts", "p/a/src/x.ts", "p/b/src/deep/x.test.ts"]),
+        (serde_json::json!(["*.ts", "!*.test.ts"]), vec!["p/a/src/deep/er/x.ts", "p/a/src/x.ts"]),
+        (serde_json::json!("./*.ts"), vec!["p/a/src/x.ts"]),
+        (serde_json::json!("deep/*.ts"), vec!["p/b/src/deep/x.test.ts"]),
+    ] {
+        let (error, text) = text_of(GlobTool::new().call(&ctx, serde_json::json!({ "pattern": pattern, "path": "p/*/src", "sort": "natural" })).await);
+        assert!(!error, "{text}");
+        assert_eq!(lines(&text), expected, "{pattern}");
+    }
+}
+
+/// A miss says that ignored files were left out, as the text or name looked for may be in one; not when they were searched, nor
+/// for a file named as the path.
+#[tokio::test]
+async fn a_miss_says_that_ignored_files_were_not_searched() {
+    let (_dir, root) = small_dir();
+    let ctx = context_seeded_local(&root, local(), files(&["node_modules/zzz.txt", "b.txt"]));
+    let (glob, grep, find) = (GlobTool::new(), GrepTool::new(), FindTool::new());
+    let hint = "ignored files not searched (include_noise:true)";
+    for (tool, args, miss) in [
+        (&glob as &dyn Tool, serde_json::json!({ "pattern": "zzz.*" }), "(no files found) "),
+        (&glob, serde_json::json!({ "pattern": "node_modules/*.txt" }), "(no files found) "),
+        (&grep, serde_json::json!({ "pattern": "absent" }), "(no matches) "),
+        (&grep, serde_json::json!({ "pattern": ["absent", "gone"], "path": [".", "b.txt"] }), "(no matches) "),
+        (&find, serde_json::json!({ "query": "zzz" }), "(no fuzzy match for "),
+    ] {
+        let (error, text) = text_of(tool.call(&ctx, args.clone()).await);
+        assert!(!error && text.starts_with(miss) && text.contains(hint) && !text.contains('\n'), "{args}: {text}");
+        let mut all = args;
+        all["include_noise"] = true.into();
+        let (_, text) = text_of(tool.call(&ctx, all.clone()).await);
+        assert!(!text.contains(hint), "{all}: {text}");
+    }
+    let (_, text) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": "absent", "path": "b.txt" })).await);
+    assert_eq!(text, "(no matches)");
+}
+
+/// macOS writes `한` and `é` as their parts; the pattern finds both spellings, whichever it is written in, and in a call of several
+/// patterns the line stands under the one that matched it.
+#[tokio::test]
+async fn a_grep_finds_composed_and_decomposed_text() {
+    let (_dir, root) = small_dir();
+    let parts = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+    let ctx = context_seeded_local(
+        &root,
+        local(),
+        vec![("composed.txt".to_owned(), "한글 one\n".into()), ("parts.txt".to_owned(), format!("{parts} two\ncafe\u{301}\n").into_bytes())],
+    );
+    let grep = GrepTool::new();
+    // The last one is PCRE2's, where a brace that counts nothing is text.
+    for pattern in ["한글", parts, "^한글? (one|two)$", r"(?:한글)\s\w+", "한글{1}", "(?:x{y)?한글(?= )"] {
+        let (error, text) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": pattern, "mode": "files" })).await);
+        assert!(!error && text.contains("composed.txt") && text.contains("parts.txt"), "{pattern}: {text}");
+    }
+    let (_, several) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": ["한글", "café"], "context": 0 })).await);
+    assert!(several.contains("# grep pattern:\"café\"") && !several.contains("unattributed"), "{several}");
+}
+
+/// A file in another encoding is named when the pattern holds text it cannot match there, and only then.
+#[tokio::test]
+async fn a_grep_beyond_ascii_names_the_files_that_are_not_utf8() {
+    let (_dir, root) = small_dir();
+    let cp949 = b"\xc7\xd1\xb1\xdb needle\n".to_vec();
+    let ctx = context_seeded_local(&root, local(), vec![("old.txt".to_owned(), cp949), ("new.txt".to_owned(), "한글\n".into())]);
+    let grep = GrepTool::new();
+    let note = "[1 file(s) not valid UTF-8; non-ASCII text in another encoding was not searched there: ./old.txt]";
+    for args in [
+        serde_json::json!({ "pattern": "한글" }),
+        serde_json::json!({ "pattern": "한글", "mode": "count" }),
+        serde_json::json!({ "pattern": "한글", "mode": "files" }),
+        serde_json::json!({ "pattern": ["한글", "없음"] }),
+        serde_json::json!({ "pattern": "없음" }),
+    ] {
+        let (error, text) = text_of(grep.call(&ctx, args.clone()).await);
+        assert!(!error && text.contains(note), "{args}: {text}");
+    }
+    let (_, one) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": "한글", "path": "old.txt" })).await);
+    assert!(one.starts_with("(no matches)\n[1 file(s) not valid UTF-8;") && one.ends_with(": old.txt]"), "{one}");
+    let (_, ascii) = text_of(grep.call(&ctx, serde_json::json!({ "pattern": "needle" })).await);
+    assert!(ascii.contains("needle") && !ascii.contains("UTF-8"), "{ascii}");
+}
+
 /// rg's later glob wins: a positive glob after a negative one re-includes what the negative excluded.
 #[tokio::test]
 async fn a_later_positive_glob_reincludes_after_a_negative() {

@@ -240,11 +240,11 @@ pub fn memory_off(header: &Header) -> bool {
 /// header by `stamped_header`). Only that dispatch sets it, so it identifies maintenance traffic where message text cannot.
 pub const MEMORY_CYCLE_SOURCE: &str = "memory-cycle";
 
-/// Whether closing the session leaves its conversation out of memory: memory is off for it, or it is one of the memory
-/// cycle's own dispatches, whose prompt and reply would otherwise come back to cycle1 as rows to chunk. Every other
-/// session, agent-owned ones included, is ingested as Node's close helper does.
+/// Whether the session's conversation is left out of memory: memory is off for it, it is one of the memory cycle's own
+/// dispatches, whose prompt and reply would otherwise come back to cycle1 as rows to chunk, or it is a delegated worker's:
+/// remembered under its own id, it would outlive the conversation it worked for when the user deletes that one.
 pub fn memory_ingest_off(header: &Header) -> bool {
-    memory_off(header) || header.get("sourceType").and_then(Value::as_str) == Some(MEMORY_CYCLE_SOURCE)
+    memory_off(header) || header.get("sourceType").and_then(Value::as_str) == Some(MEMORY_CYCLE_SOURCE) || mixdog_store::agent_mode::is_agent_owner(header)
 }
 
 #[cfg(test)]
@@ -319,6 +319,15 @@ mod tests {
         let surface = SessionSurface::from_header(&header, Vec::new());
         assert!(refusal(&surface, "agent").is_some());
         assert!(!header.contains_key(HEADLESS_DELEGATION));
+    }
+
+    /// A delegated worker's conversation is not remembered under its own id; the conversation it works for is.
+    #[test]
+    fn a_workers_conversation_stays_out_of_memory_and_a_leads_does_not() {
+        let header = |fields: Value| fields.as_object().cloned().expect("a header");
+        assert!(memory_ingest_off(&header(json!({ "owner": "agent", "agent": "worker", "parentSessionId": "sess_lead" }))));
+        assert!(!memory_ingest_off(&header(json!({ "owner": "cli", "agent": "lead" }))));
+        assert!(!memory_ingest_off(&Header::new()));
     }
 
     #[test]

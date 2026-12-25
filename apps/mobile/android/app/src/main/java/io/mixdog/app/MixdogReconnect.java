@@ -79,7 +79,7 @@ final class MixdogReconnect {
     unwatchNetwork();
   }
 
-  /** Back while the cover is up leaves the failed PC. True when it did. */
+  /** Back or a pairing link while the cover is up leaves the failed PC. True when it did. */
   boolean onBack() {
     if (!state.active()) return false;
     chooseAnotherPc();

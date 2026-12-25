@@ -1,17 +1,76 @@
-import { memo, useCallback, type ReactNode, type RefObject } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { ComposerRouteLabel, useComposerStyle, useRouteLabelParts, type RouteLabelParts } from './composer-route-label';
 import { useStableCallback } from './use-stable-callback';
 import type { ComposerProps } from './Composer';
-import { ComposerAddMenu } from './ComposerAddMenu';
+import type { ComposerAddMenu as ComposerAddMenuComponent } from './ComposerAddMenu';
 import type { RoomMemberLabel } from './agent-room-parts';
-import { ComposerGoalDialog } from './ComposerGoalDialog';
 import { ModelSelector } from './model-controls';
 import { persistAgentChatRoute } from './agent-chat-route';
 import { showLocalizedErrorToast } from './notifications';
-import { DictationButton, DictationDiscard, SendButton } from './composer-surfaces';
+import { DictationButton, DictationDiscard, SendButton } from './composer-controls';
 import { ReadoutLayoutContext } from './composer-usage-readout';
 import { useConnectionLink } from './connection-link-store';
+import { deferredModule, useDeferredModule, lazyComponent } from './deferred-module';
 import { t } from './i18n';
+import { showLoadFailureToast } from './load-failure';
+import { MxIcon } from './MxIcon';
+
+const composerAddMenuModule = deferredModule(() => import('./ComposerAddMenu'));
+/** Asked for by the user, each time anew: a failed load is said. */
+const loadForOpening = () =>
+  void composerAddMenuModule.load().catch((error: unknown) => showLoadFailureToast(t('Add to message'), error));
+
+function LazyComposerAddMenu(props: Omit<ComponentProps<typeof ComposerAddMenuComponent>, 'initialOpen'>) {
+  const [requestedOpen, setRequestedOpen] = useState(false);
+  // The button is replaced only as its menu opens, never under a pointer or a focus that asked for the module.
+  const [loadedAtMount] = useState(() => composerAddMenuModule.peek() !== null);
+  const handledOpenRequest = useRef(props.openRequest);
+  useEffect(() => {
+    if (props.openRequest === handledOpenRequest.current) return;
+    handledOpenRequest.current = props.openRequest;
+    if (props.disabled) return;
+    setRequestedOpen(true);
+    loadForOpening();
+  }, [props.openRequest, props.disabled]);
+  const mod = useDeferredModule(composerAddMenuModule, { retry: true, load: requestedOpen });
+  if (mod && (loadedAtMount || requestedOpen)) {
+    const Menu = mod.ComposerAddMenu;
+    return <Menu {...props} initialOpen={requestedOpen && !props.disabled} />;
+  }
+  return (
+    <button
+      type="button"
+      className="composer-tool"
+      disabled={props.disabled}
+      aria-label={t('Add to message')}
+      data-tooltip={t('Add to message')}
+      data-tooltip-side="top"
+      aria-haspopup="menu"
+      aria-expanded={false}
+      onPointerEnter={() => void composerAddMenuModule.load().catch(() => undefined)}
+      onFocus={() => void composerAddMenuModule.load().catch(() => undefined)}
+      onClick={() => {
+        setRequestedOpen(true);
+        loadForOpening();
+      }}
+    >
+      <MxIcon name="plus" size={16} />
+    </button>
+  );
+}
+
+const LazyComposerGoalDialog = lazyComponent(() =>
+  import('./ComposerGoalDialog').then((module) => module.ComposerGoalDialog)
+);
 import type { useComposerDictation } from './use-composer-dictation';
 import type { useComposerSkill } from './composer-skill';
 import type { useComposerPalettes } from './use-composer-palettes';
@@ -305,7 +364,7 @@ export function ComposerFooter({
         }}
       />
       {goalDialogOpen && (
-        <ComposerGoalDialog
+        <LazyComposerGoalDialog
           anchor={textarea}
           disabled={goalDisabled}
           onStart={startGoal}
@@ -313,7 +372,7 @@ export function ComposerFooter({
           returnFocus={() => textarea.current?.focus()}
         />
       )}
-      <ComposerAddMenu
+      <LazyComposerAddMenu
         key={recoveryScope}
         anchor={paletteAnchor}
         sessionId={sessionId}
@@ -330,7 +389,7 @@ export function ComposerFooter({
         simple={agentMode}
       />
       {modelControls}
-      {dictation.dictationAvailable && dictation.dictationState !== 'idle' && (
+      {dictation.dictationAvailable && (dictation.dictationState !== 'idle' || dictation.recordingKept) && (
         <DictationDiscard onDiscard={discardDictation} />
       )}
       <span className="composer-primary-actions">

@@ -149,6 +149,12 @@
                 }
               ]
             },
+            "found": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "head": {
               "type": [
                 "string",
@@ -161,6 +167,14 @@
               },
               "type": [
                 "array",
+                "null"
+              ]
+            },
+            "ignoredCount": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -219,11 +233,29 @@
                 "null"
               ]
             },
+            "submodules": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "type": {
               "enum": [
                 "worktreeDirty"
               ],
               "type": "string"
+            },
+            "unreadable": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           "required": [
@@ -322,6 +354,12 @@
               ]
             },
             "entryId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "found": {
               "type": [
                 "string",
                 "null"

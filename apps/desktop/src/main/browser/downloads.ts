@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import type { WebContents } from 'electron';
 
+import type { DesktopBrowserDownload, DesktopBrowserDownloadAct } from '../../shared/contract';
 import { boundedInteger } from './host-types';
 import { redactBrowserText, redactBrowserUrl } from './redaction';
 
@@ -18,6 +19,8 @@ export interface TrackedBrowserDownload {
   total: number;
   startedAt: number;
   completedAt?: number;
+  /** The agent's last action started it: what a wait without an id is for. */
+  fromLastAction?: boolean;
 }
 
 interface BrowserDownloadsHost {
@@ -147,15 +150,23 @@ export function createBrowserDownloads(host: BrowserDownloadsHost) {
     const startedAt = Date.now();
     for (;;) {
       signal?.throwIfAborted();
-      selectedId ||= downloads(sessionId)[0]?.id;
-      const selected = downloads(sessionId).find((entry) => entry.id === selectedId);
+      const entries = downloads(sessionId);
+      selectedId ||= entries.find((entry) => entry.fromLastAction)?.id;
+      const selected = entries.find((entry) => entry.id === selectedId);
       if (selected && selected.state !== 'in_progress') {
         if (selected.state !== 'completed') {
           throw new Error(`download ${selected.id} ended as ${selected.state}`);
         }
-        return selectedId;
+        return selected.id;
       }
       if (Date.now() - startedAt >= timeoutMs) {
+        const newest = entries[0];
+        if (!selectedId && newest) {
+          throw new Error(
+            `no download started within ${timeoutMs}ms of the wait. The newest one, ${newest.id} ${redactBrowserText(newest.file)} (${newest.state}), ` +
+              'was not started by the last action: name it with downloadId if it is the one'
+          );
+        }
         throw new Error(`download ${selectedId || '(not started)'} did not complete within ${timeoutMs}ms`);
       }
       await pause(WAIT_POLL_MS, signal);
@@ -218,17 +229,69 @@ interface BrowserDownloadLedgerHost {
   /** The conversation session that owns a guest, if it is registered. */
   sessionIdForGuest(guest: WebContents): string | undefined;
   defaultSessionId: string;
+  /** The agent's action that brought the page where it is; none when a person did, whose downloads are his own. */
+  agentAction(guest: WebContents): number | undefined;
 }
 
-/** The per-session download record the `downloads` action reports, and the
- *  size guard that cancels a file before it exhausts the session's budget. */
+/** A download a person started, as their pane shows it until it is dismissed. */
+interface ShownDownload {
+  entry: TrackedBrowserDownload;
+  item: Electron.DownloadItem;
+  /** The transfer broke off and can be taken up again. */
+  interrupted: boolean;
+}
+
+function shownState({ entry, interrupted }: ShownDownload): DesktopBrowserDownload['state'] {
+  if (entry.state === 'completed') return 'done';
+  if (entry.state !== 'in_progress') return 'failed';
+  return interrupted ? 'stopped' : 'running';
+}
+
+/** The per-session download record the `downloads` action reports, the size
+ *  guard that cancels an agent's file before it exhausts the session's budget,
+ *  and what the pane shows of a person's own, which run to their end. */
 export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
   const { downloadsDirectory, sessionIdForGuest, defaultSessionId } = host;
   const downloadsBySession = new Map<string, TrackedBrowserDownload[]>();
   const downloadedBytesBySession = new Map<string, number>();
   // Transfers still running, kept apart from the history, which is capped.
   const activeBySession = new Map<string, Set<TrackedBrowserDownload>>();
+  const shownBySession = new Map<string, Map<string, ShownDownload>>();
+  // The last action of each session's agent. A page an earlier one opened keeps that one's number.
+  const lastAction = new Map<string, number>();
   let nextDownloadId = 0;
+
+  const shown = {
+    /** Newest first. */
+    list(sessionId: string): DesktopBrowserDownload[] {
+      return [...(shownBySession.get(sessionId)?.values() ?? [])].reverse().map((download) => ({
+        id: download.entry.id,
+        name: download.entry.file,
+        folder: dirname(download.entry.path),
+        state: shownState(download),
+        received: download.entry.received,
+        total: Math.max(0, download.entry.total),
+      }));
+    },
+    act(sessionId: string, id: string, act: DesktopBrowserDownloadAct): void {
+      const downloads = shownBySession.get(sessionId);
+      const download = downloads?.get(id);
+      if (!downloads || !download) return;
+      const over = download.entry.state !== 'in_progress';
+      if (act === 'dismiss' && over) downloads.delete(id);
+      else if (act === 'cancel' && !over) {
+        downloads.delete(id);
+        download.item.cancel();
+      } else if (act === 'resume' && download.interrupted) download.item.resume();
+    },
+  };
+
+  /** The agent is about to do something the page can answer with a download. */
+  function agentActs(guest: WebContents, action: number): void {
+    const sessionId = sessionIdForGuest(guest) ?? defaultSessionId;
+    for (const entry of downloadsForSession(sessionId)) entry.fromLastAction = false;
+    lastAction.set(sessionId, action);
+  }
 
   function hasActiveDownload(sessionId: string): boolean {
     return (activeBySession.get(sessionId)?.size ?? 0) > 0;
@@ -240,6 +303,7 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
 
   function onWillDownload(_event: Electron.Event, item: Electron.DownloadItem, webContents?: WebContents): void {
     const ownerSessionId = webContents ? (sessionIdForGuest(webContents) ?? defaultSessionId) : defaultSessionId;
+    const agentAction = webContents && host.agentAction(webContents);
     const destination = browserDownloadSavePath(downloadsDirectory(), item.getFilename());
     item.setSavePath(destination.path);
     const entry: TrackedBrowserDownload = {
@@ -252,6 +316,7 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
       received: 0,
       total: item.getTotalBytes(),
       startedAt: Date.now(),
+      fromLastAction: agentAction !== undefined && agentAction === lastAction.get(ownerSessionId),
     };
     const downloads = downloadsForSession(ownerSessionId);
     downloads.unshift(entry);
@@ -260,10 +325,17 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
     const active = activeBySession.get(ownerSessionId) ?? new Set();
     active.add(entry);
     activeBySession.set(ownerSessionId, active);
-    // Every download contributes to the same live session total. A per-item
+    const limited = agentAction !== undefined;
+    const own: ShownDownload | undefined = limited ? undefined : { entry, item, interrupted: false };
+    if (own) {
+      const visible = shownBySession.get(ownerSessionId) ?? new Map<string, ShownDownload>();
+      visible.set(entry.id, own);
+      shownBySession.set(ownerSessionId, visible);
+    }
+    // Every download of the agent contributes to the same live session total. A per-item
     // copy would overwrite bytes reported by concurrent downloads.
     function recordReceived(received: number): number {
-      const current = downloadsBySession.get(ownerSessionId) === downloads;
+      const current = limited && downloadsBySession.get(ownerSessionId) === downloads;
       const sessionReceived = current
         ? (downloadedBytesBySession.get(ownerSessionId) ?? 0) + Math.max(0, received - entry.received)
         : 0;
@@ -271,16 +343,15 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
       entry.received = received;
       return sessionReceived;
     }
-    let sizeLimitExceeded = browserDownloadExceedsLimit(
-      entry.received,
-      entry.total,
-      downloadedBytesBySession.get(ownerSessionId) ?? 0
-    );
-    item.on('updated', () => {
+    let sizeLimitExceeded =
+      limited &&
+      browserDownloadExceedsLimit(entry.received, entry.total, downloadedBytesBySession.get(ownerSessionId) ?? 0);
+    item.on('updated', (_updatedEvent, state) => {
       const received = item.getReceivedBytes();
       const sessionDownloadedBytes = recordReceived(received);
       entry.total = item.getTotalBytes();
-      if (!sizeLimitExceeded && browserDownloadExceedsLimit(entry.received, entry.total, sessionDownloadedBytes)) {
+      if (own) own.interrupted = state === 'interrupted';
+      else if (!sizeLimitExceeded && browserDownloadExceedsLimit(entry.received, entry.total, sessionDownloadedBytes)) {
         sizeLimitExceeded = true;
         item.cancel();
       }
@@ -288,7 +359,7 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
     item.once('done', (_doneEvent, state) => {
       const received = item.getReceivedBytes();
       const sessionDownloadedBytes = recordReceived(received);
-      sizeLimitExceeded ||= browserDownloadExceedsLimit(received, entry.total, sessionDownloadedBytes);
+      sizeLimitExceeded ||= limited && browserDownloadExceedsLimit(received, entry.total, sessionDownloadedBytes);
       entry.state = sizeLimitExceeded ? 'cancelled_size_limit' : state;
       entry.completedAt = Date.now();
       active.delete(entry);
@@ -300,7 +371,9 @@ export function createBrowserDownloadLedger(host: BrowserDownloadLedgerHost) {
     downloadsBySession.delete(sessionId);
     downloadedBytesBySession.delete(sessionId);
     activeBySession.delete(sessionId);
+    shownBySession.delete(sessionId);
+    lastAction.delete(sessionId);
   }
 
-  return { downloadsForSession, hasActiveDownload, onWillDownload, release };
+  return { agentActs, downloadsForSession, hasActiveDownload, onWillDownload, release, shown };
 }

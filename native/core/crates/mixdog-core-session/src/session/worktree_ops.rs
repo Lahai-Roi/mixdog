@@ -18,6 +18,7 @@ use mixdog_scm::worktree::measure::DIRTY_CHOICE_PREVIEW;
 use mixdog_scm::worktree::names;
 use mixdog_scm::worktree::ownership::Owner;
 use mixdog_scm::worktree::registry::WorktreeRecord;
+use mixdog_scm::worktree::removal::RemovalConsent;
 use mixdog_scm::worktree::settings::SettingsSource;
 use serde_json::Value;
 
@@ -36,6 +37,8 @@ pub(super) struct Created {
     pub record: WorktreeRecord,
     /// What happened to the project folder's uncommitted changes: `(mode, count)`.
     pub changes: Option<(&'static str, u64)>,
+    /// The recovery ref of a carry, of no more use once the session has moved.
+    pub carry_ref: Option<String>,
 }
 
 /// The session and the transaction id a worktree operation runs under.
@@ -163,8 +166,8 @@ impl Ops {
     }
 
     /// What the removal of a ready worktree would refuse, checked before anything moves.
-    pub async fn assert_removable(&self, entry_id: &str, force: bool, session: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
-        self.wt.assert_worktree_removable(entry_id, force, Some(session), cancel).await
+    pub async fn assert_removable(&self, entry_id: &str, consent: &RemovalConsent, session: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        self.wt.assert_worktree_removable(entry_id, consent.clone(), Some(session), cancel).await
     }
 
     /// A new worktree for `session` on a new branch named after `name_hint`, or the one a
@@ -190,7 +193,7 @@ impl Ops {
                 && same_path(&r.repo_common_dir, &common)
         });
         if let Some(record) = retried {
-            return Ok(Created { record, changes: None });
+            return Ok(Created { record, changes: None, carry_ref: None });
         }
         let subdir = project.project_path.strip_prefix(&project.top_level).map(|rel| rel.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let mut pending = Vec::new();
@@ -233,14 +236,11 @@ impl Ops {
             }
             return Err(failure);
         }
-        if let Some(reference) = &reference {
-            self.wt.drop_recovery_ref(&project.top_level, reference, cancel).await?;
-        }
         let changes = match &created.changes {
             Some(c) if c["mode"] == "carried" => c["count"].as_u64().map(|n| ("carried", n)),
             _ => (!pending.is_empty()).then_some(("left", pending.len() as u64)),
         };
-        Ok(Created { record, changes })
+        Ok(Created { record, changes, carry_ref: reference })
     }
 
     /// Restores the carried changes, then removes the worktree, then drops the recovery ref, stopping at the first

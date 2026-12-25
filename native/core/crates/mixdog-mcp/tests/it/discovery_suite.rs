@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use mixdog_mcp::hooks;
+use mixdog_mcp::hook_bus::config::load_config;
 use mixdog_mcp::launcher;
 use mixdog_mcp::plugins;
 use mixdog_mcp::skills;
@@ -43,7 +43,7 @@ async fn collect_fixture_skills(tokens: &mixdog_rt::LaneTokens, dir: &Path) -> (
     ];
     let found = {
         let data = data.clone();
-        tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| skills::collect_skills(lane, &data, &roots)).unwrap().await.unwrap()
+        tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| skills::collect_skills(lane, &data, &roots)).unwrap().await.unwrap().0
     };
     (found, data)
 }
@@ -161,24 +161,19 @@ async fn registry_skills_roots_and_hook_catalog_load_from_disk() {
     );
     write(&data.join("settings.json"), &json!({"trustedProjects": []}).to_string());
 
-    let (registry, roots, trusted) = {
-        let (data, plug) = (data.clone(), plug.clone());
+    let (roots, loaded) = {
+        let (data, plug, project) = (data.clone(), plug.clone(), project.clone());
         tokens
             .maintenance_io
-            .submit(&CancellationToken::new(), move |lane| {
-                (plugins::read_registry(lane, &data), plugins::skills_roots(lane, &plug), hooks::read_trusted_projects(lane, &data))
-            })
+            .submit(&CancellationToken::new(), move |lane| (plugins::skills_roots(lane, &plug), load_config(lane, &data, &project, None, None)))
             .unwrap()
             .await
             .unwrap()
     };
-    assert_eq!(registry.len(), 1, "an entry whose root is missing is skipped");
     assert_eq!(roots, vec![plug.join("skills"), plug.join("more")]);
 
-    let entries =
-        hooks::config_entries(&hooks::HookSources { env_file: None, data_dir: &data, project_dir: &project, trusted_projects: &trusted, plugins: &registry });
-    let (events, reports) = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| hooks::load_catalog(lane, &entries)).unwrap().await.unwrap();
-    assert_eq!(reports.len(), 2);
+    assert!(loaded.config.problems.is_empty(), "a plugin whose root is missing is skipped: {:?}", loaded.config.problems);
+    let events = &loaded.config.events;
     let pre = &events["PreToolUse"][0];
     assert!(pre.handlers[0].untrusted, "an untrusted project's handlers must not run");
     assert!(pre.matcher.fires("shell") && !pre.matcher.fires("read"));
@@ -210,18 +205,4 @@ async fn launcher_files_are_written_once_per_runtime_and_atomically() {
     let written = std::fs::read_to_string(first.join(launcher::SKILL_LAUNCHER_COMMAND)).unwrap();
     assert_eq!(written, launcher::render_posix(&runtime));
     assert!(std::fs::read_dir(&first).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
-}
-
-/// `parsed?.trustedProjects ?? parsed?.hooks?.trustedProjects`: a null list falls back, as an absent one does.
-#[tokio::test]
-async fn a_null_trusted_projects_falls_back_to_the_hooks_list() {
-    let tokens = mixdog_rt::testing::tokens();
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_path_buf();
-    write(&data.join("config.json"), &json!({"trustedProjects": null, "hooks": {"trustedProjects": ["/some/proj"]}}).to_string());
-    let trusted = {
-        let data = data.clone();
-        tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| hooks::read_trusted_projects(lane, &data)).unwrap().await.unwrap()
-    };
-    assert_eq!(trusted.len(), 1);
 }

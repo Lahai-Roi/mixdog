@@ -1937,6 +1937,7 @@ impl DomainService for InstructionsService {
 
 mod bundle;
 mod presets;
+pub use bundle::recover_settings_import;
 pub mod setup_actions;
 
 #[cfg(test)]

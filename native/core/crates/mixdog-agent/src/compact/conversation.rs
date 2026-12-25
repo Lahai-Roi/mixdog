@@ -3,8 +3,9 @@
 //! conversation rows and one record per tool call.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use mixdog_core_api::domain::provider::BinarySource;
 use mixdog_core_api::domain::provider::Content;
 use mixdog_core_api::domain::provider::ContentPart;
 use mixdog_core_api::domain::provider::MISSING_TOOL_RESULT;
@@ -15,11 +16,14 @@ use mixdog_js::utf16_len;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::compactor::HandoffSource;
 use super::estimate::MessageMeter;
+use super::execution_tail::Bound;
 use super::fresh::FreshContext;
 use super::fresh::split_fresh_source;
 use super::ingest::IngestView;
 use super::ingest::should_exclude_ingest_message;
+use super::live::{LiveView, SourceIndex, sanitized_cow};
 use super::messages::is_compact_conversation_row;
 use super::messages::latest_actual_user_instruction_index;
 use super::messages::pending_task_notification_indexes;
@@ -393,17 +397,193 @@ pub(super) struct Replaceable {
 
 /// A transient store error is the error.
 pub(super) async fn replaceable(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Result<Replaceable, crate::env::CompactError> {
-    let source = split_fresh_source(ctx, messages).await;
-    let latest_user = latest_actual_user_instruction_index(&source.live);
-    let mut rest = without_turn_input(ctx, source.live, latest_user).await?;
-    rest.retain(|m| is_compact_conversation_row(m) || !should_exclude(m));
-    let says = |m: &AgentMessage| m.role() != Role::Tool && (!m.tool_calls().is_empty() || !js_trim(&projected_text(m)).is_empty());
+    let base = sanitized_cow(messages);
+    let index = SourceIndex::build(&base);
+    let live = LiveView::new(&base, &index);
+    replaceable_live(ctx, &live).await
+}
+
+fn is_text_ref_part(part: &ContentPart) -> bool {
+    matches!(part, ContentPart::File { source: BinarySource::AttachmentRef(_), text: Some(_), .. })
+}
+
+async fn resolve_message_text_refs<'a>(ctx: &FreshContext<'_>, msg: Cow<'a, AgentMessage>) -> Result<Cow<'a, AgentMessage>, crate::env::CompactError> {
+    let has_ref = matches!(&msg.message.content, Content::Parts(parts) if parts.iter().any(is_text_ref_part));
+    if !has_ref {
+        return Ok(msg);
+    }
+    let resolved = super::text_utils::with_referenced_text(ctx.attachments, vec![msg.into_owned()]).await?;
+    Ok(Cow::Owned(resolved.into_iter().next().expect("single message")))
+}
+
+fn is_readable_message(m: &AgentMessage) -> bool {
+    m.role() != Role::Tool && (!m.tool_calls().is_empty() || !js_trim(&projected_text(m)).is_empty())
+}
+
+pub(super) async fn replaceable_live(ctx: &FreshContext<'_>, live: &LiveView<'_>) -> Result<Replaceable, crate::env::CompactError> {
+    let latest_user = live.index.latest_user_live_idx;
+    let pending: HashSet<usize> = live.pending_task_notification_indices().into_iter().collect();
     let meter = ctx.tail.meter;
-    Ok(Replaceable {
-        summary: source.previous_summary.as_ref().map_or(0, |m| meter.compact_message(m)),
-        conversation: meter.compact_messages(&rest),
-        readable: source.previous_summary.is_some() || rest.iter().any(says),
-    })
+    let summary = live.previous_summary().map_or(0, |m| meter.compact_message(m));
+    let mut readable = live.previous_summary().is_some();
+    let mut conversation = 0u64;
+    for idx in 0..live.len() {
+        if Some(idx) == latest_user || pending.contains(&idx) {
+            continue;
+        }
+        let msg = live.materialize_one(ctx, idx).await;
+        let msg = resolve_message_text_refs(ctx, msg).await?;
+        if is_compact_conversation_row(&msg) || !should_exclude(&msg) {
+            if !readable && is_readable_message(&msg) {
+                readable = true;
+            }
+            conversation = conversation.saturating_add(meter.compact_message(&msg));
+        }
+    }
+    Ok(Replaceable { summary, conversation, readable })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BeforeReadability {
+    Readable,
+    Unreadable,
+    StoreErr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DropsDecision {
+    Yes,
+    No,
+    TightMargin,
+}
+
+/// Demand-driven backward tracker for `replaceable(ctx, request.messages)`: walks from the end
+/// of `live` backwards and stops as soon as readability and `source.triggered(...)` are settled.
+pub(super) struct BeforeReplaceable {
+    summary_tokens: u64,
+    latest_user: Option<usize>,
+    pending: HashSet<usize>,
+    cursor: usize,
+    readable: bool,
+    measured_conversation: u64,
+    store_err: bool,
+}
+
+impl BeforeReplaceable {
+    pub(super) fn new(meter: &MessageMeter<'_>, live: &LiveView<'_>) -> Self {
+        let summary_tokens = live.previous_summary().map_or(0, |m| meter.compact_message(m));
+        let pending: HashSet<usize> = live.pending_task_notification_indices().into_iter().collect();
+        Self {
+            summary_tokens,
+            latest_user: live.index.latest_user_live_idx,
+            pending,
+            cursor: live.len(),
+            readable: live.previous_summary().is_some(),
+            measured_conversation: 0,
+            store_err: false,
+        }
+    }
+
+    async fn advance_one(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) {
+        if self.cursor == 0 || self.store_err {
+            return;
+        }
+        self.cursor -= 1;
+        let idx = self.cursor;
+        if Some(idx) == self.latest_user || self.pending.contains(&idx) {
+            return;
+        }
+        let msg = live.materialize_one(ctx, idx).await;
+        let msg = match resolve_message_text_refs(ctx, msg).await {
+            Ok(m) => m,
+            Err(_) => {
+                self.store_err = true;
+                return;
+            }
+        };
+        if is_compact_conversation_row(&msg) || !should_exclude(&msg) {
+            if !self.readable && is_readable_message(&msg) {
+                self.readable = true;
+            }
+            self.measured_conversation = self.measured_conversation.saturating_add(ctx.tail.meter.compact_message(&msg));
+        }
+    }
+
+    /// Scans backwards only until a store error or a readable message is found.
+    pub(super) async fn check_readable(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) -> BeforeReadability {
+        while !self.store_err && !self.readable && self.cursor > 0 {
+            self.advance_one(ctx, live).await;
+        }
+        if self.store_err {
+            BeforeReadability::StoreErr
+        } else if self.readable {
+            BeforeReadability::Readable
+        } else {
+            BeforeReadability::Unreadable
+        }
+    }
+
+    /// When a preview failed (`Err`), `drops_enough` is `true` iff `before` itself failed with a
+    /// store error. Only checks remaining messages carrying stored-text references.
+    pub(super) async fn check_store_err_for_failed_preview(&mut self, ctx: &FreshContext<'_>, live: &LiveView<'_>) -> bool {
+        if self.store_err {
+            return true;
+        }
+        for idx in (0..self.cursor).rev() {
+            if Some(idx) == self.latest_user || self.pending.contains(&idx) {
+                continue;
+            }
+            let raw = live.raw(idx);
+            if matches!(&raw.message.content, Content::Parts(parts) if parts.iter().any(is_text_ref_part)) {
+                let msg = live.materialize_one(ctx, idx).await;
+                if resolve_message_text_refs(ctx, msg).await.is_err() {
+                    self.store_err = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evaluates whether dropping from `before` down to `after_kept` triggers `source`.
+    /// Early-exits on a suffix only when `source.is_monotone()` guarantees monotonicity;
+    /// non-monotone sources scan the full conversation and require an exact dropped count.
+    pub(super) async fn drops_enough(
+        &mut self,
+        ctx: &FreshContext<'_>,
+        live: &LiveView<'_>,
+        source: &dyn HandoffSource,
+        after_kept: Bound<u64>,
+    ) -> DropsDecision {
+        if self.store_err {
+            return DropsDecision::Yes;
+        }
+        let monotone = source.is_monotone();
+        loop {
+            let before_lower = self.summary_tokens.saturating_add(self.measured_conversation);
+            let dropped_min = before_lower.saturating_sub(after_kept.max);
+            if monotone && source.triggered(dropped_min) {
+                return DropsDecision::Yes;
+            }
+            if self.cursor == 0 {
+                let dropped_max = before_lower.saturating_sub(after_kept.min);
+                if monotone {
+                    if source.triggered(dropped_max) {
+                        return DropsDecision::TightMargin;
+                    }
+                    return DropsDecision::No;
+                }
+                if dropped_min != dropped_max {
+                    return DropsDecision::TightMargin;
+                }
+                return if source.triggered(dropped_min) { DropsDecision::Yes } else { DropsDecision::No };
+            }
+            self.advance_one(ctx, live).await;
+            if self.store_err {
+                return DropsDecision::Yes;
+            }
+        }
+    }
 }
 
 /// `live` less the turn input (the request at `latest_user` and unanswered notifications), its stored text read.

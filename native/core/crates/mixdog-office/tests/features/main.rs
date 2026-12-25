@@ -7,8 +7,10 @@ mod contracts;
 mod documents;
 mod errors;
 mod flows;
+mod kept_content;
 mod render;
 mod support;
+mod working_copies;
 
 // The suites that were binaries of their own; one binary is one link of the dependency graph instead of four. The live
 // suites (Microsoft Office over COM) are compiled on Windows only and ignored; run them with `--run-ignored only` there.

@@ -295,6 +295,13 @@ pub struct Inner {
     agent_seq: AtomicU64,
     freeze_seq: AtomicU64,
     pub(super) recovery_startup_reconciled: std::sync::OnceLock<Done>,
+    pub(super) startup_journals_reconciled: std::sync::OnceLock<Done>,
+    /// The intent journals on disk, as last written or read: the undos and reapplies (by session and checkpoint) under
+    /// way, or interrupted with rows that are not settled.
+    pub(super) unsettled_runs: Mutex<HashMap<(String, String), super::recovery::RecoveryIntentRecord>>,
+    /// The journals on disk that are not in there because they could not be read yet; `None` until their folder is listed.
+    /// Locked before `unsettled_runs`.
+    pub(super) unread_journals: Mutex<Option<Vec<PathBuf>>>,
     /// Refcounts of recovery blob SHA-256 hashes currently being written or read by in-flight
     /// operations, protecting them from concurrent recovery-blob garbage collection.
     pub(super) in_flight_recovery_blobs: Mutex<HashMap<String, usize>>,
@@ -358,6 +365,9 @@ impl TurnReview {
                 agent_seq: AtomicU64::new(0),
                 freeze_seq: AtomicU64::new(0),
                 recovery_startup_reconciled: std::sync::OnceLock::new(),
+                startup_journals_reconciled: std::sync::OnceLock::new(),
+                unsettled_runs: Mutex::new(HashMap::new()),
+                unread_journals: Mutex::new(None),
                 in_flight_recovery_blobs: Mutex::new(HashMap::new()),
                 recovery_blob_pin_epoch: Arc::new(AtomicU64::new(0)),
                 recovery_blob_unlink_lock: Arc::new(Mutex::new(())),
@@ -889,6 +899,11 @@ impl Inner {
         } else {
             self.open_turn_snapshot(worktree, &owner, &open)
         };
+        // Files interrupted undos moved aside are put back before the baseline, by this turn alone: it is open, so no
+        // other retry touches its folder until it is sealed.
+        self.reconcile_startup_journals().await;
+        let turn_keys = self.repo_keys(&worktree_resolved);
+        self.retry_unsettled_runs(|root| Self::keys_overlap(&turn_keys, &self.repo_keys(root)), Some(&tracker)).await;
         let snapshot = if self.tracker_discarded(&owner, &tracker) { None } else { self.worktrees.create_for_session(worktree, &owner).await };
         let (live, is_current) = {
             let reg = self.reg();
@@ -1667,6 +1682,17 @@ impl Inner {
             || reg.active_seals.values().any(|tracker| self.tracker_matches_repo(repo_keys, tracker))
     }
 
+    /// A turn other than `own` is open, sealing or still copying its start in a folder that shares files with `root`.
+    pub(super) fn turn_shares_files_with(&self, root: &str, own: Option<&Arc<Tracker>>) -> bool {
+        let keys = self.repo_keys(root);
+        let reg = self.reg();
+        reg.trackers.values().filter(|tracker| Self::tracker_is_active(tracker)).chain(reg.active_seals.values()).any(|tracker| {
+            let snapshot_root = tracker.snapshot().map(|snap| snap.root()).filter(|root| !clean(root).is_empty());
+            let turn_root = snapshot_root.as_deref().unwrap_or(&tracker.meta.worktree_root);
+            own.is_none_or(|own| !Arc::ptr_eq(own, tracker)) && !clean(turn_root).is_empty() && Self::keys_overlap(&keys, &self.repo_keys(turn_root))
+        })
+    }
+
     fn activity_busy_for_repo(&self, activity: &RootActivityState, repo_keys: &(String, String), exclude_clear_id: Option<u64>) -> bool {
         activity.clearing.iter().any(|(&id, keys)| Some(id) != exclude_clear_id && Self::keys_overlap(repo_keys, keys))
             || activity.active_ops.values().any(|root| self.root_overlaps_repo(repo_keys, root))
@@ -1830,6 +1856,9 @@ impl Inner {
     async fn scan_pending_recovery_intents(&self, session_id: Option<&str>) -> Result<PendingUndoScan, ()> {
         let intents_dir = super::recovery::recovery_intents_dir(self.store.root());
         let session_owned = session_id.map(str::to_owned);
+        // Tried and left as it is, a run may wait for its folder for good, and needs nothing a purge removes; one under way
+        // keeps its session's lock and its folder busy.
+        let known: std::collections::HashSet<(String, String)> = self.unsettled_runs().keys().cloned().collect();
         let outcome: Arc<Mutex<Result<PendingUndoScan, ()>>> = Arc::new(Mutex::new(Err(())));
         let outcome_out = Arc::clone(&outcome);
         let read_res = self
@@ -1847,6 +1876,9 @@ impl Inner {
                     }
                     let Ok(Some(bytes)) = fs.read(&intents_dir.join(&name)) else { return };
                     let Ok(rec) = serde_json::from_slice::<super::recovery::RecoveryIntentRecord>(&bytes) else { return };
+                    if known.contains(&(rec.session_id.clone(), rec.checkpoint_id.clone())) {
+                        continue;
+                    }
                     if session_owned.as_deref().is_some_and(|sid| rec.session_id == sid) {
                         session_has_pending = true;
                     }

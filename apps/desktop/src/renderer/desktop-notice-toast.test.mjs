@@ -32,6 +32,11 @@ test('a notice from main shows as one toast that says what to do', async () => {
     const toasts = document.querySelectorAll('.mx-toast');
     assert.equal(toasts.length, 1);
     assert.match(toasts[0].textContent, /Gmail needs you to sign in again\. Reconnect it in Connectors\./);
+    const { readDesktopNotice } = await import('../shared/desktop-notice.ts');
+    const unfinished = readDesktopNotice({ key: 'settings-import', code: 'settings-import-unfinished', params: {} });
+    assert.ok(unfinished, 'the code the core raises is known');
+    await act(async () => notify(unfinished));
+    assert.match(document.body.textContent, /last settings import was cut short.+Restart the app/);
   } finally {
     await act(async () => root.unmount());
     restore();

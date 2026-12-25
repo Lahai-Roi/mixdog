@@ -530,11 +530,14 @@ pub(super) async fn find_files(ctx: &ToolContext, args: &JsonValue) -> ToolOutco
         let next = (offset + page.len()) as u64;
         lines.push(window_marker("entries", offset as u64 + 1, next, Some(total as u64), Some(next), None));
     }
-    if walked.capped {
+    if walked.end.capped {
         lines.push(cap_marker(&format!("{FIND_ABSOLUTE_CAP} matches"), "walk cut, global sort inexact", None, "narrow the scope (path/name/modified_after)"));
     }
-    if !walked.complete {
+    if walked.end.timed_out {
         lines.push("... walk INCOMPLETE (file enumeration timed out); matches are missing — narrow the scope (path/name/depth) and re-run".to_owned());
+    }
+    if let Some(unread) = walked.end.unread_text() {
+        lines.push(format!("... walk INCOMPLETE: {unread}"));
     }
     if unstatted > 0 {
         lines.push(format!(
@@ -542,7 +545,7 @@ pub(super) async fn find_files(ctx: &ToolContext, args: &JsonValue) -> ToolOutco
             if filter.needs_stat() { "excluded because a size/type/date filter is active" } else { "listed with \"-\" for size/date" }
         ));
     }
-    let complete = walked.complete && !walked.capped && unstatted == 0;
+    let complete = walked.end.complete() && !walked.end.capped && unstatted == 0;
     let text = if lines.is_empty() { "(no matches)".to_owned() } else { lines.join("\n") };
     Ok(list_completion(text, complete, cache_safe))
 }

@@ -19,6 +19,8 @@ export const BOOT_WARMUP = Object.freeze({
   /** The Studio chunk, so its first open mounts without a placeholder frame. */
   studioModule: 28,
   utilityDockModule: 30,
+  /** The approval and question cards: an agent that asks waits on them. */
+  requestCards: 32,
   /** A phone's agent catalog read, held off its first screen. */
   agentPool: 35,
   dockGitState: 40,

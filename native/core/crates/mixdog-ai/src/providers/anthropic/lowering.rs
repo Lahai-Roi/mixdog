@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::providers::file_text::{FileKind, file_decoded_text, file_fallback_text, file_kind};
 use mixdog_core_api::domain::provider::Content;
@@ -489,6 +491,70 @@ fn push_tool_result(result: &mut Vec<WireMessage>, message: &Message, cx: &Lower
     }
 }
 
+#[cfg(test)]
+static LOWERED_MESSAGES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn lowered_message_count() -> usize {
+    LOWERED_MESSAGES.load(Ordering::SeqCst)
+}
+
+pub(super) fn has_wire_id_remapping(messages: &[Message], owner: &ProviderId) -> bool {
+    let ids = messages.iter().flat_map(|message| {
+        let calls = (message.role == Role::Assistant).then(|| assistant_all_call_ids(message, owner)).into_iter().flatten();
+        let result = (message.role == Role::Tool).then_some(message.tool_call_id.as_deref()).flatten().into_iter();
+        calls.chain(result)
+    });
+    !tool_call_ids::wire_id_map(ids, ANTHROPIC_IDS).is_empty()
+}
+
+pub(super) fn is_blank_message_content(content: &Content) -> bool {
+    is_blank_content(content)
+}
+
+/// Whether `assistant_blocks` emits a block list for `message` even if its plain text is blank.
+pub(super) fn assistant_has_wire_blocks(message: &Message, owner: &ProviderId) -> bool {
+    let has_replay = message.replay_for(owner).any(|env| match &env.items {
+        Value::Array(items) => !items.is_empty(),
+        Value::Null => false,
+        _ => true,
+    });
+    has_replay
+        || message.assistant_blocks.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || !message.tool_calls.is_empty()
+        || message.thinking_blocks.as_ref().and_then(Value::as_array).is_some_and(|t| !t.is_empty())
+}
+
+/// Tool-use ids from `Message::call_ids()`, same-owner replay blocks, and `thinking_blocks`.
+pub(super) fn assistant_all_call_ids<'a>(message: &'a Message, owner: &'a ProviderId) -> Vec<&'a str> {
+    let mut ids = message.call_ids();
+    if message.role != Role::Assistant {
+        return ids;
+    }
+    let mut push_block_ids = |items: &'a [Value]| {
+        for block in items {
+            if block_type(block) == Some("tool_use")
+                && let Some(id) = block.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    };
+    for env in message.replay_for(owner) {
+        match &env.items {
+            Value::Array(items) => push_block_ids(items.as_slice()),
+            Value::Object(_) => push_block_ids(std::slice::from_ref(&env.items)),
+            _ => {}
+        }
+    }
+    if let Some(thinking) = message.thinking_blocks.as_ref().and_then(Value::as_array) {
+        push_block_ids(thinking.as_slice());
+    }
+    ids
+}
+
 pub(crate) fn lower_messages(messages: &[Message], cx: &LowerContext<'_>) -> Vec<WireMessage> {
     // An open call is closed as a message, before the lowering: the text that follows meets its result exactly as it
     // does once the repair has stored that result's row.
@@ -505,6 +571,8 @@ pub(crate) fn lower_messages(messages: &[Message], cx: &LowerContext<'_>) -> Vec
         if message.role == Role::System {
             continue;
         }
+        #[cfg(test)]
+        LOWERED_MESSAGES.fetch_add(1, Ordering::SeqCst);
         let turn_boundary = after_dropped_final;
         after_dropped_final = false;
         if message.role == Role::Assistant

@@ -157,8 +157,13 @@ test('progress during the window clears the suspicion; a reply to the probe is p
   const probe = probes(conn)[0]!;
   await r.timers.advance(4_000);
   conn.serverSend({ id: probe.id, result: {} });
-  await r.timers.advance(INTERVAL * 3);
+  await r.timers.advance(INTERVAL);
+  assert.equal(conn.clientClose, undefined, 'the probe reply cleared the window');
+  assert.equal(probes(conn).length, 2, 'the pending request is still watched');
+  await r.timers.advance(INTERVAL - 1);
   assert.equal(conn.clientClose, undefined);
+  await r.timers.advance(1);
+  assert.equal(closed(conn), 'core silent');
   await client.close();
 });
 
@@ -256,9 +261,13 @@ test('probe, then a suspension: the overdue timer runs before the queued receive
   assert.equal(conn.clientClose, undefined, 'the overdue timer is a scheduling gap, not silence');
   assert.equal(probes(conn).length, 2, 'a fresh probe cycle began');
   conn.serverSend({ id: probe.id, result: {} });
-  await r.timers.advance(INTERVAL * 3);
+  await r.timers.advance(INTERVAL);
+  assert.equal(conn.clientClose, undefined, 'the queued reply cleared the window');
+  assert.equal(probes(conn).length, 3, 'the pending request is still watched');
+  await r.timers.advance(INTERVAL - 1);
   assert.equal(conn.clientClose, undefined);
-  await client.close();
+  await r.timers.advance(1);
+  assert.equal(closed(conn), 'core silent');
 });
 
 test('the same suspension with no answer after resume: a fresh probe and window, then the disconnect', async () => {
@@ -324,7 +333,10 @@ test('wake check and online at once, then silence: one probe cycle at a time, on
   await r.timers.advance(INTERVAL);
   assert.deepEqual(await Promise.all([first, second]), [false, false]);
   assert.equal(closed(conn), 'core silent');
-  assert.equal(r.timers.list.length, 0, 'nothing is left watching a dropped link');
+  assert.equal(r.timers.list.length, 1, 'only the reconnect initialize is watched');
+  await r.handshake();
+  assert.equal(r.timers.list.length, 0);
+  await client.close();
 });
 
 test('a wake check is answered by progress; a link with nothing pending and no check is not watched afterwards', async () => {
@@ -366,8 +378,9 @@ test('a connection that ends while a probe is out leaves nothing running, and th
   await r.timers.advance(INTERVAL);
   first.serverClose(1006);
   await settle();
-  assert.equal(r.timers.list.length, 0);
+  assert.equal(r.timers.list.length, 1, 'the reconnect initialize is watched');
   const second = await r.handshake();
+  assert.equal(r.timers.list.length, 0);
   await r.timers.advance(INTERVAL * 5);
   assert.equal(first.clientClose, undefined, 'no stale close of the old connection');
   assert.equal(second.clientClose, undefined, 'nothing is pending on the new connection');
@@ -471,4 +484,53 @@ test('progress that arrives before the receipt does not end the window that the 
   assert.equal(conn.clientClose, undefined);
   await r.timers.advance(1);
   assert.equal(closed(conn), 'core silent', 'the window counts only what arrived after the receipt');
+});
+
+test('a reconnect whose initialize is never answered is probed, dropped as core silent, and redialed', async () => {
+  const r = rig();
+  const first = await r.handshake();
+  const client = await r.connecting;
+  first.serverClose(1006);
+  const second = await r.net.accept();
+  const init2 = JSON.parse(await second.nextSent());
+  assert.equal(init2.method, 'initialize');
+  assert.equal(await client.checkLink(), false, 'checkLink reports false before the connection is ready');
+  assert.equal(probes(second).length, 0, 'checkLink sent no probe while reconnecting');
+  await r.timers.advance(INTERVAL);
+  assert.equal(probes(second).length, 1, 'health watches the reconnect initialize');
+  await r.timers.advance(INTERVAL);
+  assert.equal(closed(second), 'core silent');
+  const third = await r.handshake();
+  assert.equal(client.status.state, 'ready');
+  assert.equal(third.clientClose, undefined);
+  assert.equal(r.timers.list.length, 0);
+  await client.close();
+});
+
+test('a probe answered before initialize completes keeps watching initialize until it is answered or the link goes silent', async () => {
+  const r = rig();
+  const first = await r.handshake();
+  const client = await r.connecting;
+  first.serverClose(1006);
+  const second = await r.net.accept();
+  const init2 = JSON.parse(await second.nextSent());
+  assert.equal(init2.method, 'initialize');
+  await r.timers.advance(INTERVAL);
+  const probe1 = probes(second)[0]!;
+  assert.ok(probe1, 'first probe sent while initialize is pending');
+  second.serverSend({
+    id: probe1.id,
+    error: { code: -32600, message: 'notInitialized', data: { reason: 'notInitialized' } },
+  });
+  await settle();
+  assert.equal(r.timers.list.length, 1, 'timer stays armed for unanswered initialize after probe reply');
+  await r.timers.advance(INTERVAL);
+  assert.equal(probes(second).length, 2, 'second probe sent when initialize remains unanswered');
+  await r.timers.advance(INTERVAL);
+  assert.equal(closed(second), 'core silent');
+  const third = await r.handshake();
+  assert.equal(client.status.state, 'ready');
+  assert.equal(third.clientClose, undefined);
+  assert.equal(r.timers.list.length, 0);
+  await client.close();
 });

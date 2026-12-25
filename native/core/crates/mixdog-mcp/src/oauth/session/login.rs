@@ -99,7 +99,7 @@ impl AuthError {
 fn token_failure(error: TokenError) -> AuthError {
     match error {
         TokenError::Oauth(code) if TYPED_ERRORS.contains(&code.as_str()) => AuthError::Rejected(code),
-        TokenError::Oauth(_) | TokenError::Failed => AuthError::Soft,
+        TokenError::Oauth(_) | TokenError::Refused | TokenError::Failed => AuthError::Soft,
     }
 }
 

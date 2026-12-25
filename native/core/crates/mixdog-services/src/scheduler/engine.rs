@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::cron::{CronExpr, plan_beat};
 use super::model::{Schedule, ScheduleError, ScheduleStatus};
+use super::rows;
 use super::store::{Clock, RunOutcome, ScheduleRunner, ScheduleStore, Ts};
 use super::zone::ScheduleZone;
 use crate::channels::running::{RunningWork, WorkGuard};
@@ -219,6 +220,7 @@ impl Scheduler {
         let until = self.inner.clock.now() + Duration::milliseconds((minutes * 60_000.0) as i64);
         self.inner.store.set_deferred(name, Some(until)).await?;
         self.inner.update(name, |s| s.deferred_until = Some(until));
+        self.inner.rearm_one_shot(name);
         Ok(())
     }
 
@@ -236,6 +238,7 @@ impl Scheduler {
             .ok_or_else(|| ScheduleError::Run("skip_today: end of day is not representable".into()))?;
         self.inner.store.set_skipped_until(name, Some(end_of_day)).await?;
         self.inner.update(name, |s| s.skipped_until = Some(end_of_day));
+        self.inner.rearm_one_shot(name);
         Ok(())
     }
 
@@ -416,7 +419,7 @@ impl Inner {
         for s in schedules {
             if let Some(cron) = s.when_cron.clone() {
                 self.arm_cron(&s, &cron);
-            } else if s.when_at.is_some() {
+            } else if rows::armed(&s) {
                 self.arm_one_shot(&s);
             }
         }
@@ -444,35 +447,34 @@ impl Inner {
         };
         let name = schedule.name.clone();
         let inner = Arc::clone(self);
-        let mut expected = expr.next_after(whole_seconds(self.clock.now()), tz);
-        self.update(&name, |s| s.next_fire_at = expected);
+        let now = whole_seconds(self.clock.now());
+        let upcoming = expr.next_after(now, tz);
+        // A stored next fire that has passed was never claimed: the first beat starts from it, so the slots that passed while
+        // no core was up are found the way those of a suspend are.
+        let mut expected = schedule.next_fire_at.filter(|slot| *slot <= now).or(upcoming);
+        self.update(&name, |s| s.next_fire_at = upcoming);
         self.spawn_task(&schedule.name, async move {
-            if let Some(next) = expected {
+            if expected == upcoming
+                && let Some(next) = upcoming
+            {
                 let (store, n) = (Arc::clone(&inner.store), name.clone());
                 tokio::spawn(async move { write_next_fire(&*store, &n, Some(next)).await });
             }
             // node-cron's heartbeat: wait for the expected slot (at most a minute at a time),
-            // then plan from the present. Slots a suspend or clock jump skipped are only
-            // logged; the next wait is computed from now, never replayed.
+            // then plan from the present. Slots a suspend or clock jump skipped are recorded
+            // as missed; the next wait is computed from now, never replayed.
             while let Some(slot) = expected {
                 let wait = (slot - inner.clock.now()).num_milliseconds();
                 mixdog_rt::time::sleep(std_delay(wait.min(MAX_BEAT_WAIT_MS))).await;
                 let plan = plan_beat(slot, whole_seconds(inner.clock.now()), MISSED_TOLERANCE_MS, |d| expr.next_after(d, tz));
                 expected = plan.next;
                 if !plan.missed.is_empty() {
-                    for missed in &plan.missed {
-                        mixdog_rt::node_stderr!("mixdog scheduler: {name}: missed execution at {}", iso(*missed));
-                    }
-                    inner.update(&name, |s| s.next_fire_at = plan.next);
-                    // A beat that only missed fires nothing, so nothing else moves the stored next fire off the passed slot.
                     // The write is queued here, ahead of any later claim, and its acknowledgement is not waited for: the
                     // wait for the next slot starts now.
-                    if plan.run.is_none() {
-                        let (store, n, next) = (Arc::clone(&inner.store), name.clone(), plan.next);
-                        let mut write = Box::pin(async move { write_next_fire(&*store, &n, next).await });
-                        if futures::poll!(write.as_mut()).is_pending() {
-                            tokio::spawn(write);
-                        }
+                    let (recorder, n, slots, next) = (Arc::clone(&inner), name.clone(), plan.missed, plan.next);
+                    let mut write = Box::pin(async move { recorder.record_missed(&n, slots, next).await });
+                    if futures::poll!(write.as_mut()).is_pending() {
+                        tokio::spawn(write);
                     }
                 }
                 if let Some(run) = plan.run {
@@ -484,32 +486,49 @@ impl Inner {
         });
     }
 
+    /// Arms a timer for the instant the one-shot is due. A row saved after that instant fires at once; one whose instant
+    /// passed unwatched (the PC slept, no core was up) is missed, as a recurring slot is.
     fn arm_one_shot(self: &Arc<Self>, schedule: &Schedule) {
-        let Some(at) = schedule.when_at else { return };
-        self.arm_one_shot_at(&schedule.name, at, at);
-    }
-
-    /// Arms a timer for `fire_at`; a past-due instant fires at once. `shown` is the
-    /// instant reported as the next fire.
-    fn arm_one_shot_at(self: &Arc<Self>, name: &str, fire_at: Ts, shown: Ts) {
+        let (Some(when_at), Some(due)) = (schedule.when_at, schedule.due_at()) else { return };
+        let saved_late = schedule.saved_at.is_some_and(|saved| saved >= due);
         let inner = Arc::clone(self);
-        let n = name.to_string();
-        self.update(name, |s| s.next_fire_at = Some(shown));
-        self.spawn_task(name, async move {
-            let persist = write_next_fire(&*inner.store, &n, Some(shown));
+        let name = schedule.name.clone();
+        let missed = move |now: Ts| !saved_late && (now - due).num_milliseconds() > MISSED_TOLERANCE_MS;
+        self.update(&schedule.name, |s| s.next_fire_at = Some(due));
+        self.spawn_task(&schedule.name, async move {
+            if missed(inner.clock.now()) {
+                return inner.miss_one_shot(&name, when_at, due).await;
+            }
+            let persist = write_next_fire(&*inner.store, &name, Some(due));
             let fire = async {
                 loop {
-                    let wait = (fire_at - inner.clock.now()).num_milliseconds();
+                    let wait = (due - inner.clock.now()).num_milliseconds();
                     if wait <= 0 {
                         break;
                     }
-                    mixdog_rt::time::sleep(std_delay(wait)).await;
+                    mixdog_rt::time::sleep(std_delay(wait.min(MAX_BEAT_WAIT_MS))).await;
                 }
-                inner.fire_one_shot(&n).await;
+                if missed(inner.clock.now()) {
+                    inner.miss_one_shot(&name, when_at, due).await;
+                } else {
+                    inner.fire_one_shot(&name).await;
+                }
             };
             // Queue the display write before any completion writes, without awaiting its acknowledgement.
             tokio::join!(biased; persist, fire);
         });
+    }
+
+    /// Moves the timer of an armed one-shot to the time a deferral gives it. One whose timer is over is left alone: its fire is
+    /// under way.
+    fn rearm_one_shot(self: &Arc<Self>, name: &str) {
+        let armed = {
+            let st = self.state.lock().unwrap();
+            st.tasks.contains_key(name).then(|| st.schedules.iter().find(|s| s.name == name).cloned()).flatten()
+        };
+        if let Some(schedule) = armed {
+            self.arm_one_shot(&schedule);
+        }
     }
 
     async fn on_cron_fire(self: &Arc<Self>, name: &str, scheduled_at: Ts) {
@@ -587,99 +606,109 @@ impl Inner {
                     mixdog_rt::node_stderr!("mixdog scheduler: {name} skip record failed: {err}");
                 }
             }
-            // A skip, not a failure: a one-shot stays pending and rename_locked re-arms it.
+            // A skip, not a failure: a one-shot is left unclaimed and rename_locked re-arms it.
             Refusal::Renaming => {
                 self.state.lock().unwrap().rename_blocked.insert(name.into());
             }
         }
     }
 
-    async fn mark_done_with_retry(&self, name: &str) -> bool {
+    /// Records the slots that passed unrun, but for those a deferral covers: the user skipped them.
+    async fn record_missed(&self, name: &str, mut slots: Vec<Ts>, next: Option<Ts>) {
+        let deferred = self.find(name).and_then(|s| [s.deferred_until, s.skipped_until].into_iter().flatten().max());
+        slots.retain(|slot| deferred.is_none_or(|until| *slot >= until));
+        let Some(latest) = slots.last().copied() else {
+            self.update(name, |s| s.next_fire_at = next);
+            return write_next_fire(&*self.store, name, next).await;
+        };
+        let count = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+        mixdog_rt::node_stderr!("mixdog scheduler: {name}: missed {count} execution(s), the latest at {}", iso(latest));
+        self.update(name, |s| rows::missed(s, latest, count, next));
+        if let Err(err) = self.store.record_missed(name, latest, count, next).await {
+            mixdog_rt::node_stderr!("mixdog scheduler: {name} recordMissed failed: {err}");
+        }
+    }
+
+    /// Claims the run of the one-shot due at `when_at`; None when it must not run.
+    async fn claim_one_shot(&self, name: &str, when_at: Ts, started_at: Option<Ts>) -> Option<Schedule> {
         for attempt in 1..=3 {
-            match self.store.mark_done(name).await {
-                Ok(()) => return true,
+            match self.store.claim_one_shot(name, when_at, started_at).await {
+                Ok(Some(row)) => {
+                    // A reload may have loaded a row saved meanwhile.
+                    self.update(name, |s| {
+                        if s.when_at == row.when_at {
+                            *s = row.clone();
+                        }
+                    });
+                    return Some(row);
+                }
+                Ok(None) => {
+                    mixdog_rt::node_stderr!("mixdog scheduler: {name}: not fired — deleted, changed, switched off or already fired");
+                    return None;
+                }
                 Err(err) => {
-                    mixdog_rt::node_stderr!("mixdog scheduler: {name} markDone failed (attempt {attempt}/3): {err}");
+                    mixdog_rt::node_stderr!("mixdog scheduler: {name} claimOneShot failed (attempt {attempt}/3): {err}");
                     if attempt < 3 {
                         mixdog_rt::time::sleep(StdDuration::from_millis(250)).await;
                     }
                 }
             }
         }
-        false
+        self.notify_failure(name, "one-shot not run: its run could not be recorded");
+        None
     }
 
-    /// Fires a one-shot exactly once, then marks it done. A fire that did not complete
-    /// leaves it pending; one that already fired only retries the done marker.
+    async fn miss_one_shot(&self, name: &str, when_at: Ts, due: Ts) {
+        // Detach this timer's own handle (dropping a JoinHandle never aborts the task).
+        self.state.lock().unwrap().tasks.remove(name);
+        if self.claim_one_shot(name, when_at, None).await.is_some() {
+            mixdog_rt::node_stderr!("mixdog scheduler: {name}: missed, it was due at {}", iso(due));
+        }
+    }
+
+    /// Fires a one-shot once: its row is claimed, and with that finished, before the run starts. A run that was cut off by a
+    /// restart or that failed is not repeated.
     async fn fire_one_shot(self: &Arc<Self>, name: &str) {
         // Detach this timer's own handle (dropping a JoinHandle never aborts the task).
         self.state.lock().unwrap().tasks.remove(name);
         let Some(armed) = self.find(name) else { return };
-        let now = self.clock.now();
-        if armed.last_fired_at.is_some() {
-            self.mark_done_with_retry(name).await;
-            return;
-        }
+        let Some(when_at) = armed.when_at else { return };
         if self.skip_until(name).is_some() {
-            self.rearm_deferred_one_shot(&armed);
+            // Its timer elapsed: arm it for the end of the deferral rather than waiting for a restart.
+            self.arm_one_shot(&armed);
             return;
         }
-        let reserved = self.reserve(name);
-        let _held = reserved.is_none().then(|| self.hold(name));
-        let result = self.run_one_shot(name, now, reserved).await;
-        if let Err(err) = result {
-            // `scheduler.mjs:374-376`: the failure mark of the catch is itself ignored.
-            let _ = self.record_failure(name).await;
-            self.notify_failure(name, &format!("one-shot failed: {err} — left pending for retry"));
+        let refusal = self.reserve(name);
+        let _held = refusal.is_none().then(|| self.hold(name));
+        if let Some(Refusal::Renaming) = refusal {
+            return self.record_refusal(name, Refusal::Renaming).await;
         }
-    }
-
-    async fn run_one_shot(self: &Arc<Self>, name: &str, started: Ts, reserved: Option<Refusal>) -> Result<(), ScheduleError> {
-        let fired = match reserved {
-            Some(refusal) => {
-                self.record_refusal(name, refusal).await;
-                false
-            }
-            None => self.fire_timed(name, FireOpts { await_dispatch: true, reserved: true }).await?,
-        };
-        if !fired && self.skipped_since(name, started) {
-            return Ok(());
+        // The finished row arms nothing, so a reload during the run ends the scheduler's own hold on the core.
+        let _busy = self.work.begin();
+        let started = self.clock.now();
+        let Some(row) = self.claim_one_shot(name, when_at, refusal.is_none().then_some(started)).await else { return };
+        if let Some(refusal) = refusal {
+            return self.record_refusal(name, refusal).await;
         }
-        if !fired {
-            // `scheduler.mjs:366`: awaited in the run's try, so a failed mark is the run's failure.
-            self.record_failure(name).await?;
-            return Ok(());
+        let (due, prompt) = (row.due_at().unwrap_or(when_at), row.prompt.clone());
+        let fired = self.fire_with_prompt(row, prompt, FireOpts { await_dispatch: true, reserved: true }).await;
+        if matches!(fired, Ok(false)) && self.skipped_since(name, started) {
+            return self.record_missed(name, vec![due], None).await;
         }
-        let now = self.clock.now();
-        self.update(name, |s| {
-            s.last_fired_at = Some(started);
-            s.last_success_at = Some(now);
-        });
-        if let Err(err) = self.store.mark_fired(name, started).await {
-            mixdog_rt::node_stderr!("mixdog scheduler: {name} markFired failed: {err}");
+        let (ok, now) = (matches!(fired, Ok(true)), self.clock.now());
+        self.update(name, |s| rows::settle_one_shot(s, started, now, ok));
+        if let Err(err) = self.store.settle_one_shot(name, started, now, ok).await {
+            mixdog_rt::node_stderr!("mixdog scheduler: {name} settleOneShot failed: {err}");
         }
-        // The turn completed; a failed display stamp must not prevent marking it done.
-        if let Err(err) = self.store.mark_success(name, now).await {
-            mixdog_rt::node_stderr!("mixdog scheduler: {name} markSuccess failed: {err}");
+        if let Err(err) = fired {
+            self.notify_failure(name, &format!("one-shot failed: {err}"));
         }
-        self.mark_done_with_retry(name).await;
-        Ok(())
     }
 
     async fn record_failure(&self, name: &str) -> Result<(), ScheduleError> {
         let now = self.clock.now();
         self.update(name, |s| s.last_failed_at = Some(now));
         self.store.mark_failure(name, now).await
-    }
-
-    /// A deferred one-shot's timer already elapsed, so it re-arms for the later of its
-    /// instant and the deferral's end rather than waiting for a restart.
-    fn rearm_deferred_one_shot(self: &Arc<Self>, schedule: &Schedule) {
-        let until = self.skip_until(&schedule.name);
-        let target = [schedule.when_at, until].into_iter().flatten().max();
-        let Some(target) = target else { return };
-        let min_target = self.clock.now() + Duration::milliseconds(1);
-        self.arm_one_shot_at(&schedule.name, target.max(min_target), target);
     }
 
     /// The stored row decides whether, and with what prompt, an armed fire still happens.
@@ -704,12 +733,16 @@ impl Inner {
         // Node: `schedule.prompt = row.prompt` (the reference), then `resolvePrompt(schedule)`.
         let row_prompt = row.map(|r| r.prompt).unwrap_or_default();
         self.update(name, |s| s.prompt = row_prompt.clone());
-        let prompt = self.resolve_prompt(name, row_prompt).await;
+        self.fire_with_prompt(armed, row_prompt, opts).await
+    }
+
+    async fn fire_with_prompt(self: &Arc<Self>, schedule: Schedule, row_prompt: String, opts: FireOpts) -> Result<bool, ScheduleError> {
+        let prompt = self.resolve_prompt(&schedule.name, row_prompt).await;
         if prompt.is_empty() {
-            self.notify_failure(name, "prompt not found — fire skipped");
+            self.notify_failure(&schedule.name, "prompt not found — fire skipped");
             return Ok(false);
         }
-        self.fire_timed_prompt(armed, prompt, opts).await
+        self.fire_timed_prompt(schedule, prompt, opts).await
     }
 
     /// `resolvePrompt`: the file the row's prompt names (a path, or a name under the prompts folder;
@@ -743,8 +776,7 @@ impl Inner {
                 inner.dispatch_run(&schedule, &prompt, opts.await_dispatch).await
             }
         };
-        // Cron-style fires are fire-and-forget; a one-shot awaits the dispatch so a
-        // rejected run leaves the entry pending for retry.
+        // "Run now" is fire-and-forget; a timed fire awaits the run to stamp its outcome.
         if opts.await_dispatch {
             return run.await;
         }

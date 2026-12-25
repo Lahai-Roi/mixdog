@@ -25,6 +25,7 @@ use mixdog_mcp::hook_bus::HookObserver;
 use mixdog_mcp::hook_bus::config::FileProblem;
 use mixdog_mcp::hook_bus::config::HookConfig;
 use mixdog_mcp::hook_bus::config::Inspection;
+use mixdog_mcp::hook_bus::config::document_in_force;
 use mixdog_mcp::hook_bus::config::inspect_config;
 use mixdog_mcp::hooks::SourceType;
 use mixdog_mcp::hooks::config_report;
@@ -254,16 +255,6 @@ fn status_note(config: &HookConfig, configured: &[String], rule_count: usize) ->
     }
 }
 
-/// A hooks file's document (the files `sources` lists): `None` when it is missing, damaged or
-/// `null`.
-fn parsed_document(path: &Path) -> Option<Value> {
-    let Ok(Some(content)) = mixdog_statefile::read_content(path) else { return None };
-    if mixdog_statefile::holds_no_data(&content) {
-        return None;
-    }
-    mixdog_statefile::parse_json_text(&content).ok().filter(|document| !document.is_null())
-}
-
 struct Source {
     path: PathBuf,
     kind: SourceType,
@@ -294,8 +285,8 @@ impl HooksStatus for HookStatus {
     /// The configuration as a load finds it, read without restoring or moving any file. One not read in full (a file in scope
     /// not read at all, or a damaged one a load would first restore) is reported as such (`loaded: false`) with each file's
     /// problem: no switch, rule, event or mode is stated for it, as the file that could set them was not read. Each problem
-    /// of a file is told in words that quote nothing of it, and says whether the file was read at all (`unread`) or in part
-    /// (`partial`).
+    /// of a file is told in words that quote nothing of it, and says whether the file was read at all (`unread`), in part
+    /// (`partial`), or not any more while what it last held stays in force (`kept`): that configuration is known, and stated.
     async fn status(&self) -> Value {
         let loaded = self.load(self.log.cwd()).await;
         let (counts, recent) = {
@@ -352,6 +343,7 @@ impl HooksStatus for HookStatus {
             .map(|(file, problem)| {
                 let (effect, error) = match problem {
                     FileProblem::Unread(error) => ("unread", error),
+                    FileProblem::Kept(error) => ("kept", error),
                     FileProblem::Partial(error) => ("partial", error),
                 };
                 json!({ "file": file.display().to_string(), "effect": effect, "error": error })
@@ -421,7 +413,7 @@ impl HookStatus {
                 let mut sources = Vec::new();
                 let mut configured: Vec<String> = Vec::new();
                 for entry in &entries {
-                    let Some(document) = parsed_document(&entry.path) else { continue };
+                    let Some(document) = document_in_force(&entry.path).filter(|document| !document.is_null()) else { continue };
                     sources.push(Source { path: entry.path.clone(), kind: entry.source_type, plugin_root: entry.plugin_root.clone() });
                     if !config_report(&document).standard {
                         continue;
@@ -549,6 +541,23 @@ mod tests {
         let error = recorded[0]["payload"]["error"].as_str().unwrap();
         assert!(error.contains("not valid JSON") && !error.contains("sk-live"), "{error}");
         assert!(!recorded[0]["summary"].as_str().unwrap().contains("sk-live"), "{}", recorded[0]);
+    }
+
+    /// A hooks file that was read and then stops reading keeps its guards, which the status states beside the problem.
+    #[tokio::test]
+    async fn a_hooks_file_that_stops_reading_is_reported_with_the_hooks_it_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hooks.json");
+        let document = json!({ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": "echo hi" }] }] } });
+        std::fs::write(&file, document.to_string()).unwrap();
+        let hooks = status_over(dir.path());
+        assert_eq!(hooks.status().await["errors"], json!([]));
+
+        std::fs::write(&file, "{ damaged").unwrap();
+        let status = hooks.status().await;
+        assert_eq!((&status["loaded"], &status["enabled"], &status["configuredEvents"]), (&json!(true), &json!(true), &json!(["PreToolUse"])), "{status}");
+        assert_eq!(status["errors"][0]["effect"], "kept", "{status}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ damaged", "the file is left as it is");
     }
 
     /// A lone hooks file that does not parse, with no backup to read instead, leaves the configuration unread: no switch, rule

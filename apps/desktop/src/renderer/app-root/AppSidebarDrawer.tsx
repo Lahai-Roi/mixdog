@@ -14,11 +14,24 @@ import {
   type WorkbenchSideTitleDragProps,
   type WorkbenchSideViewId,
 } from '../workbench-side-view-layout';
-import { SidebarDiffColumn } from '../sidebar-diff-column';
+import type { SidebarDiffColumn as SidebarDiffColumnComponent } from '../sidebar-diff-column';
+import { deferredModule, useDeferredModule } from '../deferred-module';
 import type { StarterGuide as StarterGuideComponent } from '../StarterGuide';
 import { starterGuideModule } from '../first-screen-deferred';
+
+const sidebarDiffColumnModule = deferredModule(() => import('../sidebar-diff-column'));
+
+function LazySidebarDiffColumn(props: React.ComponentProps<typeof SidebarDiffColumnComponent>) {
+  const active = Boolean(props.diff) && props.showing;
+  // Shown once, it stays mounted and hides itself: the diff keeps its scroll and folds.
+  const [everActive, setEverActive] = useState(active);
+  if (active && !everActive) setEverActive(true);
+  const mod = useDeferredModule(sidebarDiffColumnModule, { retry: true, load: active });
+  if (!everActive || !mod) return null;
+  const Column = mod.SidebarDiffColumn;
+  return <Column {...props} />;
+}
 import { starterGuideRetiredLocally } from '../starter-guide-gate';
-import { useDeferredModule } from '../deferred-module';
 import { settingsViewModule } from '../app-shell-components';
 import { desktopFeatureEnabled } from '../desktop-feature-config';
 import type { useAppShellPanels } from '../use-app-shell-panels';
@@ -202,6 +215,7 @@ export function AppSidebarDrawer({
         onSelectNavigation={selectSideView}
         sidebarOpen={sidebarOpen}
         wideTouchRemote={wideTouchRemote}
+        railVisible={!phone || sidebarOpen}
         onToggleSidebar={toggleSidebar}
       />
       <WorkbenchSidePanel
@@ -229,7 +243,7 @@ export function AppSidebarDrawer({
           ) : undefined
         }
       />
-      <SidebarDiffColumn
+      <LazySidebarDiffColumn
         diff={sidebarDiff?.diff ?? null}
         showing={
           Boolean(sidebarDiff) &&

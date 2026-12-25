@@ -18,6 +18,7 @@ class FakeSession {
     this.webRequest = {
       onBeforeRequest: (...args) => this.requestListeners.push(args),
       onBeforeSendHeaders: (...args) => this.headerListeners.push(args),
+      onErrorOccurred() {},
     };
   }
   setUserAgent(userAgent, acceptLanguages) {

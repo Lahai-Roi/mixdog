@@ -232,6 +232,10 @@ pub struct EnsureRequest {
     pub profile: Option<SpawnProfile>,
     pub cols: Option<u32>,
     pub rows: Option<u32>,
+    /// Names a tab a client has just opened, until its first answer: the ensure starts a terminal of its own, or answers the one started for
+    /// this name before, and never another tab's. An id held by another tab gives way to the session's next free number, which the answer
+    /// names. Without it, an id names whatever terminal it has.
+    pub opener: Option<String>,
 }
 
 /// Which terminal a tab id names: the run of the tab layer it came from (another core, a restarted one included, has another `core`)
@@ -294,7 +298,7 @@ pub struct TabEntry {
 }
 
 const SESSION_TERMINAL_PREFIX: &str = "session-terminal:";
-/// How long a disposed tab's shell has to end after its terminal closed before its tree is ended: node-pty's own bound on the same step
+/// How long a disposed tab's shell has to end after its terminal closed before it is ended: node-pty's own bound on the same step
 /// (`windowsPtyAgent.js` `_getConsoleProcessList`, lines 213-217 of @homebridge/node-pty-prebuilt-multiarch 0.13: the console's process
 /// list is awaited 5000 ms, then the shell's pid is killed).
 const HANG_UP_GRACE: std::time::Duration = std::time::Duration::from_millis(5000);
@@ -319,6 +323,20 @@ fn requestable_id(id: &str) -> bool {
             valid_id_chars(session, 120) && (1..=3).contains(&tab.len()) && tab.bytes().all(|b| b.is_ascii_digit()) && !tab.starts_with('0')
         }
     }
+}
+
+/// `id`, or the next number of its session that no tab holds; `None` when there is none, or `id` has no numbers.
+fn free_id(table: &HashMap<String, Slot>, id: &str) -> Option<String> {
+    if !table.contains_key(id) {
+        return Some(id.to_owned());
+    }
+    let rest = id.strip_prefix(SESSION_TERMINAL_PREFIX)?;
+    let (session, tab) = match rest.split_once(':') {
+        Some((session, tab)) => (session, tab.parse::<u32>().ok()?),
+        None => (rest, 1),
+    };
+    // `requestable_id` takes three digits.
+    (tab + 1..=999).chain(2..tab).map(|n| format!("{SESSION_TERMINAL_PREFIX}{session}:{n}")).find(|id| !table.contains_key(id))
 }
 
 /// Shell label for a spawn path: `C:\...\pwsh.exe` -> `pwsh`.
@@ -380,8 +398,20 @@ fn clamp_size(value: u32, default: u32, max: u32) -> u16 {
 
 enum Slot {
     /// A spawn for this id is under way; waiters are woken when the sender is dropped.
-    Spawning(watch::Receiver<()>),
+    Spawning {
+        done: watch::Receiver<()>,
+        opener: Option<String>,
+    },
     Live(Arc<Tab>),
+}
+
+impl Slot {
+    fn opener(&self) -> Option<&str> {
+        match self {
+            Slot::Spawning { opener, .. } => opener.as_deref(),
+            Slot::Live(tab) => tab.opener.as_deref(),
+        }
+    }
 }
 
 /// Holds the id's spawn slot; whatever the outcome, dropping it wakes the waiters.
@@ -401,7 +431,7 @@ impl SpawnGuard {
 impl Drop for SpawnGuard {
     fn drop(&mut self) {
         let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(tabs.get(&self.id), Some(Slot::Spawning(_))) {
+        if matches!(tabs.get(&self.id), Some(Slot::Spawning { .. })) {
             tabs.remove(&self.id);
         }
     }
@@ -517,7 +547,7 @@ impl TerminalTabs {
             .values()
             .filter_map(|slot| match slot {
                 Slot::Live(tab) => Some(Arc::clone(tab)),
-                Slot::Spawning(_) => None,
+                Slot::Spawning { .. } => None,
             })
             .collect()
     }
@@ -556,17 +586,29 @@ impl TerminalTabs {
         Attached { id: tab.id.clone(), replay, replay_lead, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id), replay_grids, spawned }
     }
 
-    fn claim(&self, id: &str) -> Claim {
+    fn generated_id(&self) -> String {
+        format!("term_{}_{}", std::process::id(), self.sequence.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Claims the terminal of `id`, or the one of the tab `opener` names ([`EnsureRequest::opener`]).
+    fn claim(&self, id: &str, opener: Option<&str>) -> Claim {
         let mut table = self.table();
-        let prior = match table.get(id) {
+        let id = match opener {
+            Some(opener) => {
+                let made = table.iter().find_map(|(id, slot)| (slot.opener() == Some(opener)).then(|| id.clone()));
+                made.or_else(|| free_id(&table, id)).unwrap_or_else(|| self.generated_id())
+            }
+            None => id.to_owned(),
+        };
+        let prior = match table.get(&id) {
             Some(Slot::Live(tab)) if tab.running() => return Claim::Reattach(Arc::clone(tab)),
-            Some(Slot::Spawning(rx)) => return Claim::Wait(rx.clone()),
+            Some(Slot::Spawning { done, .. }) => return Claim::Wait(done.clone()),
             Some(Slot::Live(tab)) => Some(Arc::clone(tab)),
             None => None,
         };
         let (tx, rx) = watch::channel(());
-        table.insert(id.to_owned(), Slot::Spawning(rx));
-        Claim::Spawn { guard: SpawnGuard { tabs: Arc::clone(&self.tabs), id: id.to_owned(), _done: tx }, prior }
+        table.insert(id.clone(), Slot::Spawning { done: rx, opener: opener.map(str::to_owned) });
+        Claim::Spawn { guard: SpawnGuard { tabs: Arc::clone(&self.tabs), id, _done: tx }, prior }
     }
 
     /// Attaches to a PTY that is already running, never starting one: its id and replay, or
@@ -618,7 +660,7 @@ impl TerminalTabs {
         }
         loop {
             let waiting = match self.table().get(id) {
-                Some(Slot::Spawning(rx)) => Some(rx.clone()),
+                Some(Slot::Spawning { done, .. }) => Some(done.clone()),
                 _ => None,
             };
             match waiting {
@@ -640,16 +682,17 @@ impl TerminalTabs {
         let requested = id.filter(|id| requestable_id(id));
         let tab_id = match requested {
             Some(id) => id.to_owned(),
-            None => format!("term_{}_{}", std::process::id(), self.sequence.fetch_add(1, Ordering::AcqRel) + 1),
+            None => self.generated_id(),
         };
+        let opener = request.opener.as_deref().filter(|opener| !opener.is_empty());
         loop {
-            match self.claim(&tab_id) {
+            match self.claim(&tab_id, opener) {
                 Claim::Reattach(tab) => return Ok(self.attached(&tab, false)),
                 Claim::Wait(mut rx) => {
                     let _ = rx.changed().await;
                 }
                 Claim::Spawn { guard, prior } => {
-                    let tab = self.spawn_tab(&tab_id, prior, &request).await?;
+                    let tab = self.spawn_tab(&guard.id, prior, &request).await?;
                     let attached = self.attached(&tab, true);
                     guard.finish(tab);
                     return Ok(attached);
@@ -714,6 +757,7 @@ impl TerminalTabs {
             output: std::sync::OnceLock::new(),
             shell: shell.id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| shell_label(&shell.path)),
             cwd: request.cwd.clone().filter(|c| !c.is_empty()),
+            opener: request.opener.clone().filter(|opener| !opener.is_empty()),
             state: Mutex::new(TabState {
                 buffer,
                 scanner: plan.integration.map(|_| MarkerScanner::default()),
@@ -860,6 +904,11 @@ impl TerminalTabs {
         states.into_iter().map(|(_, id, state)| (id, state)).collect()
     }
 
+    /// The programs started from the tabs that end with this core ([`LocalProcessManager::terminal_programs`]).
+    pub fn programs(&self) -> Option<Vec<String>> {
+        self.manager.terminal_programs(|handle| self.all_tabs().iter().any(|tab| tab.handle == *handle && tab.lock().activity.may_be_busy()))
+    }
+
     /// Where the tab `id` stands in creation order, if it is open.
     pub fn creation_order(&self, id: &str) -> Option<u64> {
         self.live(id).map(|tab| tab.seq)
@@ -916,10 +965,8 @@ impl TerminalTabs {
 
     fn note_input(tab: &Tab, data: &str) {
         let mut state = tab.lock();
-        if state.scanner.is_some() {
-            let change = state.activity.input(data);
-            tab.publish_after_output(&mut state, change);
-        }
+        let change = state.activity.input(data);
+        tab.publish_after_output(&mut state, change);
     }
 
     /// A view reports its size (`terminal-manager.ts` `resize`). `client` is the connection of a
@@ -1038,9 +1085,9 @@ impl TerminalTabs {
     }
 
     /// Ends a disposed tab's process as node-pty's `kill` did on Windows: its terminal is closed, so the shell ends with its own answer to
-    /// that (`STATUS_CONTROL_C_EXIT`: the exit line Node's phone saw, golden.json, every `[process exited with code -1073741510]`); the
-    /// tree is ended once the shell has exited (what it started may outlive the console), or after [`HANG_UP_GRACE`] if it has not.
-    /// The tree ended is the disposed process's own, captured here: never a process created under the same id since.
+    /// that (`STATUS_CONTROL_C_EXIT`: the exit line Node's phone saw, golden.json, every `[process exited with code -1073741510]`); one
+    /// that has not exited after [`HANG_UP_GRACE`] is ended. A program the user started from it that outlives the console lives on.
+    /// The process ended is the disposed one, captured here: never a process created under the same id since.
     /// Elsewhere, and for a tab whose terminal cannot be closed, the tree is ended at once.
     fn end_process(&self, handle: &ProcessHandle) {
         // A write waiting for room in the tab's input ends now (Node's dispose leaves no write behind); already closed or gone is fine.

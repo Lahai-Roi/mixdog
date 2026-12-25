@@ -132,7 +132,7 @@ test('a disabled form field becomes editable before fill dispatches exactly once
     const result = await formActions.fill({
       guest,
       command: { action: 'fill', ref: 'ref', text: 'ready' },
-      refRecovery: reply.refRecoveryFor(guest),
+      refRecovery: reply.refRecoveryFor(guest, { action: 'fill', ref: 'ref' }),
       services: { state, refActions, reply },
       actionSnapshot: async () => ({ text: 'filled' }),
     });

@@ -27,10 +27,12 @@ import { DialogBackButton } from './ui/primitives';
 import { useSurfaceActive } from './surface-activity';
 import { touchPrimaryPointer } from './surface-input-focus';
 import { clampOverlayIntoView } from './anchored-panel';
+import { displayProjectFolder } from './project-folder-label';
 import { acquireTitleBarDim } from './titlebar-dim';
 import { closeOnUserScroll } from './menu-dismiss';
 import { useAnchoredPlacement } from './use-anchored-placement';
 import { useSessionTitle } from './session-glance-store';
+import { registerSessionRelease } from './session-release-registry';
 import {
   type BranchGroup,
   type BranchRow,
@@ -361,6 +363,11 @@ export function useBranchMenuActions({
   };
 
   const { repoCommonDir, nothingToClean, readCleanup } = useWorktreeCleanupPreview(menu, menuOpen, sessionId);
+  // An interrupted move left the project folder's changes in the retained worktree while the session stayed here.
+  const changesIn =
+    menu?.retainedWorktree && !menu.workspace.worktreeId && menu.warnings?.includes('carried-changes')
+      ? displayProjectFolder(menu.retainedWorktree.path)
+      : '';
 
   /** "Clean up": the manual prune (clean, merged worktrees no session keeps;
    *  registrations whose folder is gone), its summary as the notice, then a
@@ -384,6 +391,7 @@ export function useBranchMenuActions({
     management: {
       projectPath,
       refresh: load,
+      changesIn,
       ...(repoCommonDir ? { prune, nothingToClean } : {}),
     },
     busy,
@@ -584,6 +592,8 @@ type BranchMenuContentsProps = {
   management?: {
     projectPath: string;
     refresh(): Promise<unknown>;
+    /** The kept worktree folder that holds this folder's uncommitted changes, or ''. */
+    changesIn: string;
     prune?(): Promise<void>;
     /** "Clean up" has nothing it could act on (disabled). */
     nothingToClean?: boolean;
@@ -669,6 +679,11 @@ function BranchMenuContents({
       {notice && (
         <p className="branch-menu-notice" role="alert">
           {notice}
+        </p>
+      )}
+      {management?.changesIn && (
+        <p className="branch-menu-notice" data-kind="changes-in" role="status">
+          {t('Uncommitted changes from this folder are in the worktree "{{name}}".', { name: management.changesIn })}
         </p>
       )}
       <div className="branch-menu-list" ref={list} onScroll={track} onPointerOver={track} onFocusCapture={track}>
@@ -1464,3 +1479,5 @@ export function BranchMenuLayer({
     </>
   );
 }
+
+registerSessionRelease(releaseBranchMenuHeights);

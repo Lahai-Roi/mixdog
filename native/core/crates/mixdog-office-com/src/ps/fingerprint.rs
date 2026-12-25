@@ -4,6 +4,7 @@
 //! hex. The Rust host computes the same text with [`super::json`], so a fingerprint a PowerShell host recorded (the
 //! transaction journal keeps them) still verifies after the switch.
 
+use mixdog_fsio::ReadProof;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -17,6 +18,16 @@ pub const FINGERPRINT_DEPTH: usize = 30;
 /// `Text-Sha256`: SHA-256 of the UTF-8 bytes of `text`, lower-case hex.
 pub fn text_sha256(text: &str) -> String {
     hex_lower(&Sha256::digest(text.as_bytes()))
+}
+
+/// SHA-256 of `bytes`, lower-case hex.
+pub fn bytes_sha256(bytes: &[u8]) -> String {
+    hex_lower(&Sha256::digest(bytes))
+}
+
+/// [`bytes_sha256`] of the file at `path`, as the caller tells whether a file is still the one it knows; `None` when it cannot be read.
+pub fn file_sha256<P: ReadProof>(proof: &P, path: &str) -> Option<String> {
+    mixdog_fsio::read(proof, path).ok().map(|bytes| bytes_sha256(&bytes))
 }
 
 /// `Snapshot-Fingerprint`: `Text-Sha256` of the depth-30 text of the value as the pipeline hands it to `ConvertTo-Json`

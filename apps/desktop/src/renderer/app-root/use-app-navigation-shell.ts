@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NavigationSelection } from '../navigation';
+import { navigationKey } from '../text-format';
 import { isMobileRemoteSurface } from '../mobile-surface';
 import { usePaneTypingFocus } from '../use-composer-focus';
 import { useDraftPanePreferences } from '../use-draft-pane-preferences';
@@ -10,6 +11,7 @@ import { useAppOnboarding } from '../use-app-boot';
 import { useAppFrameEntryIntake } from './app-frame-entry-intake';
 import { useAppFrameNavigationState } from './app-frame-navigation-state';
 import { useAppFrameBootEffects } from './app-frame-boot-effects';
+import { useSessionListState } from './use-app-session-activity';
 import { useSidebarFocusRestore } from './use-sidebar-focus-restore';
 import { useAppInvocation } from './use-app-invocation';
 import type { AppWorkspaceShell } from './use-app-workspace-shell';
@@ -119,7 +121,8 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
     resolvedDraftPrefsFor,
     connected,
   });
-  const [sessionCatalogReady, setSessionCatalogReady] = useState(false);
+  const { sessionCatalogReady, setSessionCatalogReady, sessionListFailed, setSessionListFailed, onListed } =
+    useSessionListState();
   const [startupSettled, setStartupSettled] = useState(() =>
     Boolean((window as typeof window & { __mixdogStartupSettled?: boolean }).__mixdogStartupSettled)
   );
@@ -133,15 +136,19 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
 
   const closeSidebarForNavigation = useCloseSidebarForNavigation(applySidebarOpen, paneSideDocks, focusedLeafIdRef);
 
-  const sessionCatalog = useUnreadSessionCatalog(unreadViewedSessionRef);
+  const sessionCatalog = useUnreadSessionCatalog(unreadViewedSessionRef, onListed);
   useAppFrameEntryIntake({
+    startupSettled,
     sessionCatalogReady,
+    sessionListFailed,
     sessions: sessionCatalog.sessions,
+    refreshSessions: sessionCatalog.refreshSessions,
     openSessionRef,
     activatePaneSurfaceRef,
     navigationEpoch,
     setRequestedSessionId,
     paneWorkspace,
+    viewedKey: focusedPaneSelection ? navigationKey(focusedPaneSelection) : '',
   });
 
   return {
@@ -185,6 +192,8 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
     stageNewTaskOrchestrationMode,
     sessionCatalogReady,
     setSessionCatalogReady,
+    sessionListFailed,
+    setSessionListFailed,
     startupSettled,
     setStartupSettled,
     composerFocusRequest,
@@ -201,7 +210,10 @@ export function useAppNavigationShell(shell: AppWorkspaceShell) {
 }
 
 /** Unread-session dots and the sidebar session catalog they reconcile against. */
-function useUnreadSessionCatalog(unreadViewedSessionRef: Parameters<typeof useUnreadSessions>[0]['viewedSessionRef']) {
+function useUnreadSessionCatalog(
+  unreadViewedSessionRef: Parameters<typeof useUnreadSessions>[0]['viewedSessionRef'],
+  onListed: () => void
+) {
   const unreadScreenSessionIdsRef = useRef<readonly string[]>([]);
   const { unreadSessionIds, reconcileUnreadSessions, promoteUnreadSessions, consumeUnread, forgetUnreadSession } =
     useUnreadSessions({
@@ -221,7 +233,7 @@ function useUnreadSessionCatalog(unreadViewedSessionRef: Parameters<typeof useUn
     pendingDeletes: pendingSessionDeletes,
     invalidateInFlight: invalidateSessionListings,
     subscribeRemoved: subscribeSessionsRemoved,
-  } = useSessionCatalog(reconcileUnreadSessions, promoteUnreadSessions, forgetUnreadSession);
+  } = useSessionCatalog(reconcileUnreadSessions, promoteUnreadSessions, forgetUnreadSession, onListed);
 
   return {
     unreadSessionIds,

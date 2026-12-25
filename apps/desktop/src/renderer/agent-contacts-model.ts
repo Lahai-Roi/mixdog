@@ -1,5 +1,5 @@
 import { agentIdOfHomeSession } from '../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import { type AgentAvatarValue, agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar.mjs';
+import { type AgentAvatarValue, agentAvatar } from '../shared/core-src/runtime/shared/agent-avatar-model.mjs';
 import { plainPreviewText } from '../shared/core-src/runtime/shared/plain-preview.mjs';
 import { MIXY_AGENT_ID, agentRowName, contactAgentRows } from '../shared/agent-contacts';
 import type { DesktopSessionSummary } from '../shared/contract';

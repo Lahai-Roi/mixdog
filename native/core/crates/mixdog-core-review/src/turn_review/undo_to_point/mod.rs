@@ -446,11 +446,16 @@ fn classify_file_entry(
 }
 
 fn not_revertable_file(path: String, old_path: Option<String>, reason: UndoToPointRefusalReason, detail: String) -> UndoPreviewFile {
-    UndoPreviewFile { path, old_path, state: UndoPreviewFileState::NotRevertable, reason: Some(reason), detail: Some(detail), force_restorable: false }
+    UndoPreviewFile { reason: Some(reason), detail: Some(detail), ..file_in_state(path, old_path, UndoPreviewFileState::NotRevertable) }
 }
 
 fn file_in_state(path: String, old_path: Option<String>, state: UndoPreviewFileState) -> UndoPreviewFile {
-    UndoPreviewFile { path, old_path, state, reason: None, detail: None, force_restorable: false }
+    UndoPreviewFile { path, old_path, state, reason: None, detail: None, force_restorable: false, outside_tools: false, mixed_with_tool_edit: false }
+}
+
+/// A preview file taken from a recovery entry, which exists only for what the file tools do not account for.
+fn recovery_file(file: UndoPreviewFile, entry: &RecoveryPathEntry) -> UndoPreviewFile {
+    UndoPreviewFile { outside_tools: !entry.mixed_with_tool_edit, mixed_with_tool_edit: entry.mixed_with_tool_edit, ..file }
 }
 
 fn file_less_checkpoint(checkpoint_id: String, revision: u64, status: &str, turn: Option<(UndoToPointRefusalReason, String)>) -> UndoPreviewCheckpoint {
@@ -479,6 +484,9 @@ fn sim_state_matches_end(state: &SimState, expected: &Option<(String, u64)>) -> 
         _ => false,
     }
 }
+
+/// Exact path key → the path as named and what is there.
+type InspectedPaths = IndexMap<String, (String, Result<WorkspaceInspect, FsCheckError>)>;
 
 type InterleavedReverseOutcome = (Vec<UndoToPointRefusal>, Vec<(usize, usize, UndoToPointRefusalReason, String)>, Vec<(String, UndoToPointRefusal)>);
 
@@ -1416,12 +1424,37 @@ impl Inner {
         (tracker.meta.owner_generation > 0 && (!tracker.sealed() || tracker.freezing().is_some())).then(|| clean(&tracker.meta.checkpoint_id).to_owned())
     }
 
+    /// The live state of each of `rel_paths`, by exact key. One [`Inner::held_by_unsettled_runs`] keeps is not looked at: a
+    /// file moved aside is not a file the user deleted.
+    async fn inspect_workspace(&self, root: &UndoRootIdentity, rel_paths: &[String]) -> Result<InspectedPaths, UndoToPointError> {
+        let mut paths: IndexMap<String, String> = IndexMap::new();
+        for rel in rel_paths {
+            paths.entry(exact_path_key(rel)).or_insert_with(|| rel.clone());
+        }
+        let places: Vec<String> = paths.values().map(|rel| nodepath::resolve_host(&[&root.canonical_path, rel])).collect();
+        let held = self.held_by_unsettled_runs(&places).await;
+        let root = root.clone();
+        self.run_read_job(move || {
+            let mut inspected = InspectedPaths::new();
+            for ((key, rel), held) in paths.into_iter().zip(held) {
+                let found = match held {
+                    Some(detail) => Ok(WorkspaceInspect::Unsafe(detail)),
+                    None => fs_ops::inspect_path(&root, &rel),
+                };
+                inspected.insert(key, (rel, found));
+            }
+            inspected
+        })
+        .await
+        .map_err(|e| UndoToPointError::Io { detail: format!("inspect workspace: {e}") })
+    }
+
     pub(super) async fn preview_undo_to_point(self: &Arc<Self>, request: UndoToPointPreviewRequest) -> Result<UndoToPointPreview, UndoToPointError> {
         let owner = clean(&request.session_id).to_owned();
         if owner.is_empty() {
             return Err(UndoToPointError::Refused { refusals: vec![refusal("", None, UndoToPointRefusalReason::InvalidOperation, "session_id is required")] });
         }
-        self.reconcile_startup_recovery().await;
+        self.reconcile_recovery().await;
 
         let mut fp_buf: Vec<u8> = Vec::new();
         let put_str = |buf: &mut Vec<u8>, s: &str| {
@@ -1660,7 +1693,7 @@ impl Inner {
                 for entry in &tr.paths {
                     if entry.state == "reverted" {
                         if preview_path_keys.insert(exact_path_key(&entry.rel_path)) {
-                            preview_files.push(file_in_state(entry.rel_path.clone(), None, UndoPreviewFileState::AlreadyReverted));
+                            preview_files.push(recovery_file(file_in_state(entry.rel_path.clone(), None, UndoPreviewFileState::AlreadyReverted), entry));
                         }
                         continue;
                     }
@@ -1674,7 +1707,7 @@ impl Inner {
                         let key = record_path_key(&mut path_by_key, &resolved.rel_path);
                         if preview_path_keys.insert(key.clone()) {
                             let file_idx = preview_files.len();
-                            preview_files.push(file_in_state(resolved.rel_path.clone(), None, UndoPreviewFileState::Revertable));
+                            preview_files.push(recovery_file(file_in_state(resolved.rel_path.clone(), None, UndoPreviewFileState::Revertable), entry));
                             recovery_preview_files.push(PreviewRecoveryFile { cp_idx, file_idx });
                         }
                         has_applied = true;
@@ -1682,7 +1715,7 @@ impl Inner {
                     } else {
                         for r in entry_refusals {
                             let p = r.path.clone().unwrap_or_else(|| entry.rel_path.clone());
-                            let preview = not_revertable_file(p.clone(), None, r.reason.clone(), r.detail.clone());
+                            let preview = recovery_file(not_revertable_file(p.clone(), None, r.reason.clone(), r.detail.clone()), entry);
                             let key = exclude_path(&mut path_by_key, &mut excluded_by_key, &mut excluded_refusals, &p, r);
                             if preview_path_keys.insert(key) {
                                 preview_files.push(preview);
@@ -1822,23 +1855,7 @@ impl Inner {
                         }
                     }
 
-                    let mut unique_paths: IndexMap<String, String> = IndexMap::new();
-                    for rel in &candidate_rel_paths {
-                        unique_paths.entry(exact_path_key(rel)).or_insert_with(|| rel.clone());
-                    }
-                    let paths_to_inspect: Vec<(String, String)> = unique_paths.into_iter().collect();
-                    let root_id_for_inspect = root_identity.clone();
-                    let inspected: IndexMap<String, (String, Result<WorkspaceInspect, FsCheckError>)> = self
-                        .run_read_job(move || {
-                            let mut map = IndexMap::new();
-                            for (key, rel) in paths_to_inspect {
-                                let res = fs_ops::inspect_path(&root_id_for_inspect, &rel);
-                                map.insert(key, (rel, res));
-                            }
-                            map
-                        })
-                        .await
-                        .map_err(|e| UndoToPointError::Io { detail: format!("inspect workspace: {e}") })?;
+                    let inspected = self.inspect_workspace(&root_identity, &candidate_rel_paths).await?;
 
                     let mut initial_map: IndexMap<String, (String, SimState)> = IndexMap::new();
                     for (key, (rel, res)) in inspected {
@@ -2041,7 +2058,7 @@ impl Inner {
 
         let inner = self.clone();
         let owner_for_lock = owner.clone();
-        self.reconcile_startup_recovery().await;
+        self.reconcile_recovery().await;
         self.serialize_mutation(&owner_for_lock, async move { inner.prepare_undo_to_point_locked(op_id, owner, request).await }).await
     }
 
@@ -2391,24 +2408,7 @@ impl Inner {
         }
         let _path_guards = self.acquire_rel_path_locks(&root_identity.canonical_path, &candidate_rel_paths).await;
 
-        let mut unique_paths: IndexMap<String, String> = IndexMap::new();
-        for rel in &candidate_rel_paths {
-            let key = exact_path_key(rel);
-            unique_paths.entry(key).or_insert_with(|| rel.clone());
-        }
-        let paths_to_inspect: Vec<(String, String)> = unique_paths.into_iter().collect();
-        let root_id_for_inspect = root_identity.clone();
-        let inspected: IndexMap<String, (String, Result<WorkspaceInspect, FsCheckError>)> = self
-            .run_read_job(move || {
-                let mut map = IndexMap::new();
-                for (key, rel) in paths_to_inspect {
-                    let res = fs_ops::inspect_path(&root_id_for_inspect, &rel);
-                    map.insert(key, (rel, res));
-                }
-                map
-            })
-            .await
-            .map_err(|e| UndoToPointError::Io { detail: format!("inspect workspace: {e}") })?;
+        let inspected = self.inspect_workspace(&root_identity, &candidate_rel_paths).await?;
 
         let mut initial_map: IndexMap<String, (String, SimState)> = IndexMap::new();
         for (key, (rel, res)) in inspected {

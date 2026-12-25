@@ -193,7 +193,7 @@ fn already_exists(pool: Pool<'_>, element: &str) -> MemoryError {
 
 /// Adds an active entry to a pool; archived entries are never overwritten.
 pub async fn add(db: &Db, input: &Value, project_id: Option<&str>, agent_id: Option<&str>, caller: &MemoryCaller) -> Result<CoreEntry> {
-    add_cancellable(db, input, project_id, agent_id, caller, None).await
+    add_cancellable(db, input, project_id, agent_id, caller, WriteStop::default()).await
 }
 
 /// The SQL mutation has not started while the request waits for a connection, lock or validation.
@@ -210,7 +210,7 @@ pub(crate) async fn add_cancellable(
     project_id: Option<&str>,
     agent_id: Option<&str>,
     caller: &MemoryCaller,
-    cancel: Option<&CancellationToken>,
+    stop: WriteStop<'_>,
 ) -> Result<CoreEntry> {
     if agent_id.is_some() && project_id.is_some() {
         return Err(MemoryError::rejected("agent memory has no project scope"));
@@ -228,7 +228,7 @@ pub(crate) async fn add_cancellable(
         lock_pool(tx, &[pool_lock_key(project_id, agent_id)]).await?;
         let collisions = key_rows(tx, project_id, agent_id, &element, None).await?;
         let dup_summary = !explicit_element && summary_collision(tx, project_id, agent_id, &summary, None).await?;
-        check_write_start(cancel)?;
+        check_write_start(stop.cancel)?;
         if !collisions.is_empty() || dup_summary {
             return Err(MemoryError::rejected(format!("{}; use an explicit edit/delete", already_exists(pool, &element).message())));
         }
@@ -240,6 +240,7 @@ pub(crate) async fn add_cancellable(
                 &[&element, &summary, &normalized.category, &project_id, &agent_id, &now, &now],
             )
             .await?;
+        stop.begin_commit()?;
         Ok(CoreEntry::from_row(&inserted))
     })
     .await
@@ -256,7 +257,7 @@ pub struct Edit<'a> {
 
 /// `_editCoreImpl` (core-memory-store.mjs:192), its statement text.
 pub async fn edit(db: &Db, id: i64, request: Edit<'_>) -> Result<CoreEntry> {
-    edit_cancellable(db, id, request, None).await
+    edit_cancellable(db, id, request, WriteStop::default()).await
 }
 
 struct EditPlan<'a> {
@@ -308,9 +309,10 @@ fn plan_edit<'a>(request: &Edit<'a>, current: &CoreEntry) -> Result<EditPlan<'a>
 }
 
 /// A category-only change: guarded by the snapshot the patch was computed against, without the pool lock.
-async fn update_category_guarded(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, now: i64, cancel: Option<&CancellationToken>) -> Result<()> {
+async fn update_category_guarded(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, now: i64, stop: WriteStop<'_>) -> Result<()> {
     let client = db.client().await?;
-    check_write_start(cancel)?;
+    // One statement commits itself.
+    stop.begin_commit()?;
     let updated = client
         .execute(
             "UPDATE core_entries SET category = $1, updated_at = $2
@@ -325,7 +327,7 @@ async fn update_category_guarded(db: &Db, current: &CoreEntry, plan: &EditPlan<'
     Ok(())
 }
 
-async fn update_under_lock(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, now: i64, cancel: Option<&CancellationToken>) -> Result<()> {
+async fn update_under_lock(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, now: i64, stop: WriteStop<'_>) -> Result<()> {
     let id = current.id;
     let agent_id = current.agent_id.as_deref();
     let EditPlan { element, explicit_element, summary, category, target_project, project_changed, .. } = plan;
@@ -358,7 +360,7 @@ async fn update_under_lock(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, no
         if dup_elem || dup_summary {
             return Err(already_exists(Pool { project_id: target_project, agent_id }, element));
         }
-        check_write_start(cancel)?;
+        check_write_start(stop.cancel)?;
         tx.execute(
             "UPDATE core_entries
        SET element = $1, summary = $2, category = $3, project_id = $4, updated_at = $5
@@ -366,12 +368,12 @@ async fn update_under_lock(db: &Db, current: &CoreEntry, plan: &EditPlan<'_>, no
             &[&element, &summary, &category, &target_project, &now, &id],
         )
         .await?;
-        Ok(())
+        stop.begin_commit()
     })
     .await
 }
 
-pub(crate) async fn edit_cancellable(db: &Db, id: i64, request: Edit<'_>, cancel: Option<&CancellationToken>) -> Result<CoreEntry> {
+pub(crate) async fn edit_cancellable(db: &Db, id: i64, request: Edit<'_>, stop: WriteStop<'_>) -> Result<CoreEntry> {
     let current = db
         .query_opt("SELECT * FROM core_entries WHERE id = $1", &[&id])
         .await?
@@ -380,9 +382,9 @@ pub(crate) async fn edit_cancellable(db: &Db, id: i64, request: Edit<'_>, cancel
     let plan = plan_edit(&request, &current)?;
     let now = now_ms();
     if plan.text_changed || plan.project_changed {
-        update_under_lock(db, &current, &plan, now, cancel).await?;
+        update_under_lock(db, &current, &plan, now, stop).await?;
     } else {
-        update_category_guarded(db, &current, &plan, now, cancel).await?;
+        update_category_guarded(db, &current, &plan, now, stop).await?;
     }
     Ok(CoreEntry {
         element: plan.element,
@@ -395,7 +397,7 @@ pub(crate) async fn edit_cancellable(db: &Db, id: i64, request: Edit<'_>, cancel
 }
 
 #[derive(Default)]
-enum DeletePhase {
+enum WritePhase {
     #[default]
     Pending,
     Interrupted,
@@ -405,26 +407,43 @@ enum DeletePhase {
 /// The proxy may report interruption only before the transaction claims COMMIT.
 /// Once claimed, it must wait for the real commit outcome and snapshot refresh.
 #[derive(Default)]
-pub(crate) struct DeleteSettlement(std::sync::Mutex<DeletePhase>);
+pub(crate) struct WriteSettlement(std::sync::Mutex<WritePhase>);
 
-impl DeleteSettlement {
+impl WriteSettlement {
     pub(crate) fn interrupt(&self) -> bool {
-        let mut phase = self.0.lock().expect("delete settlement");
-        if matches!(*phase, DeletePhase::Committing) {
+        let mut phase = self.0.lock().expect("write settlement");
+        if matches!(*phase, WritePhase::Committing) {
             return false;
         }
-        *phase = DeletePhase::Interrupted;
+        *phase = WritePhase::Interrupted;
         true
     }
 
     pub(crate) fn begin_commit(&self, cancel: Option<&CancellationToken>) -> Result<()> {
-        let mut phase = self.0.lock().expect("delete settlement");
-        if matches!(*phase, DeletePhase::Interrupted) {
+        let mut phase = self.0.lock().expect("write settlement");
+        if matches!(*phase, WritePhase::Interrupted) {
             return Err(crate::memory::recall::aborted());
         }
         check_write_start(cancel)?;
-        *phase = DeletePhase::Committing;
+        *phase = WritePhase::Committing;
         Ok(())
+    }
+}
+
+/// What can end a write before its commit: the request's cancel, and the settlement of a caller that waits for the outcome.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteStop<'a> {
+    pub cancel: Option<&'a CancellationToken>,
+    pub settlement: Option<&'a WriteSettlement>,
+}
+
+impl WriteStop<'_> {
+    /// Asked right before the commit: a statement can wait on a row lock, and nothing is taken back after it.
+    fn begin_commit(self) -> Result<()> {
+        match self.settlement {
+            Some(settlement) => settlement.begin_commit(self.cancel),
+            None => check_write_start(self.cancel),
+        }
     }
 }
 
@@ -434,8 +453,7 @@ pub(crate) async fn delete_cancellable(
     expected_project_id: Option<&str>,
     expected_agent_id: Option<&str>,
     caller: &MemoryCaller,
-    cancel: Option<&CancellationToken>,
-    settlement: Option<&DeleteSettlement>,
+    stop: WriteStop<'_>,
 ) -> Result<CoreEntry> {
     let current = db.query_opt("SELECT project_id, agent_id FROM core_entries WHERE id = $1", &[&id]).await?;
     let missing = || MemoryError::rejected(format!("no entry with id={id}"));
@@ -448,16 +466,11 @@ pub(crate) async fn delete_cancellable(
     // The pool just authorised: a concurrent move out of it deletes nothing.
     let sql = "DELETE FROM core_entries WHERE id = $1
        AND project_id IS NOT DISTINCT FROM $2 AND agent_id IS NOT DISTINCT FROM $3 RETURNING *";
-    let removed = if cancel.is_some() {
+    let removed = if stop.cancel.is_some() {
         transaction(db, async |tx| {
-            check_write_start(cancel)?;
+            check_write_start(stop.cancel)?;
             let removed = tx.query_opt(sql, &[&id, &project, &agent]).await?;
-            // DELETE can wait on a row lock. Check again before COMMIT, not after it.
-            if let Some(settlement) = settlement {
-                settlement.begin_commit(cancel)?;
-            } else {
-                check_write_start(cancel)?;
-            }
+            stop.begin_commit()?;
             Ok(removed)
         })
         .await?

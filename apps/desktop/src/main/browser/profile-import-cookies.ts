@@ -283,7 +283,8 @@ export function importBrowserCookies(
   sourceFailures: NativeCookieImportFailures,
   stillSelected: () => boolean,
   marks?: Set<string>,
-  brought?: CookieScope[]
+  brought?: CookieScope[],
+  signedInHere?: ReadonlySet<string>
 ): Promise<CookieImportOutcome | undefined>;
 /** Preserve host-only identity, including Chromium's mandatory __Host- rules.
  * With a source lease (an automatic import), only write while selected, leave
@@ -292,7 +293,8 @@ export function importBrowserCookies(
  * may have been restored deliberately. `marks` (the cookies here that an import
  * wrote) is brought up to date in place; `brought` gains where each stored
  * cookie is sent, however the import ends: for an automatic import only one
- * that was new or had another value. */
+ * that was new or had another value. `signedInHere`: the sites the app recorded
+ * a sign-in on (signInsMadeHere). */
 export async function importBrowserCookies(
   partition: { cookies: BrowserCookieJar },
   cookies: BrowserImportCookie[],
@@ -300,7 +302,8 @@ export async function importBrowserCookies(
   sourceFailures?: NativeCookieImportFailures,
   stillSelected?: () => boolean,
   marks: Set<string> = new Set(),
-  brought: CookieScope[] = []
+  brought: CookieScope[] = [],
+  signedInHere: ReadonlySet<string> = new Set()
 ): Promise<CookieImportOutcome | undefined> {
   const skipped: CookieImportOutcome['skipped'] = {
     encoding: sourceFailures?.invalidEncoding ?? 0,
@@ -324,7 +327,9 @@ export async function importBrowserCookies(
     for (const mark of marks) if (!held.has(mark)) marks.delete(mark);
     const values = new Map(existing.map((cookie) => [cookieKey(cookie), cookie.value]));
     const sourceKeys = new Set(storable.map((cookie) => cookieKey(sourceRow(cookie))));
-    const keepsOwn = stillSelected ? ownSignInGuard(existing, storable.map(sourceRow), marks) : () => false;
+    const keepsOwn = stillSelected
+      ? ownSignInGuard(existing, storable.map(sourceRow), marks, signedInHere)
+      : () => false;
     let imported = 0;
     let failed = (sourceFailures?.decryption ?? 0) + (sourceFailures?.domainMismatch ?? 0);
     let leftForNextRun = false;

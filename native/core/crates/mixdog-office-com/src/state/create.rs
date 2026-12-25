@@ -85,8 +85,10 @@ fn document_of(value: Value) -> Result<Obj> {
     value.into_obj().ok_or_else(|| Error::host("Microsoft Office did not answer a document."))
 }
 
-/// The steps of the creation; the document is handed out as soon as it exists so a failing step can close it.
-fn build(app: &Obj, format: &str, path: &str, visible: bool, created: &mut Option<Obj>) -> Result<()> {
+/// The steps of the creation; the document is handed out as soon as it exists so a failing step can close it. `may_write` is asked
+/// right before the save: Office replaces a file there without a word, and starting it took its time.
+fn build(app: &Obj, format: &str, path: &str, visible: bool, may_write: &dyn Fn() -> bool, created: &mut Option<Obj>) -> Result<()> {
+    let assert_free = || if may_write() { Ok(()) } else { Err(Error::host(target_exists(path))) };
     let save_format = save_format_for_path(format, path).map_or(Value::Null, Value::I4);
     let save_arguments = [Value::from(path), save_format];
     match format {
@@ -94,6 +96,7 @@ fn build(app: &Obj, format: &str, path: &str, visible: bool, created: &mut Optio
             let document = document_of(app.get("Documents")?.call_member("Add", &[])?)?;
             *created = Some(document.clone());
             apply_word_defaults(&document)?;
+            assert_free()?;
             if document.call("SaveAs2", &save_arguments).is_err() {
                 document.call("SaveAs", &save_arguments)?;
             }
@@ -101,11 +104,13 @@ fn build(app: &Obj, format: &str, path: &str, visible: bool, created: &mut Optio
         "xlsx" => {
             let document = document_of(app.get("Workbooks")?.call_member("Add", &[])?)?;
             *created = Some(document.clone());
+            assert_free()?;
             document.call("SaveAs", &save_arguments)?;
         }
         "pptx" => {
             let document = document_of(app.get("Presentations")?.call_member("Add", &[Value::Bool(visible)])?)?;
             *created = Some(document.clone());
+            assert_free()?;
             document.call("SaveAs", &save_arguments)?;
         }
         _ => {}
@@ -116,11 +121,16 @@ fn build(app: &Obj, format: &str, path: &str, visible: bool, created: &mut Optio
     Ok(())
 }
 
+/// The refusal of a target that is already there.
+pub fn target_exists(path: &str) -> String {
+    format!("Office create target already exists: {path}")
+}
+
 /// `Create-OwnedDocument`: a failure is the text of the error, extended with what the cleanup of the half-made document
 /// said when it failed too.
-pub fn create_owned_document(app: &Obj, format: &str, path: &str, visible: bool) -> std::result::Result<Obj, String> {
+pub fn create_owned_document(app: &Obj, format: &str, path: &str, visible: bool, may_write: &dyn Fn() -> bool) -> std::result::Result<Obj, String> {
     let mut created: Option<Obj> = None;
-    match build(app, format, path, visible, &mut created) {
+    match build(app, format, path, visible, may_write, &mut created) {
         Ok(()) => created.ok_or_else(|| format!("Unsupported Office session format: {format}")),
         Err(error) => {
             let mut message = error.message().to_owned();

@@ -38,7 +38,7 @@ import {
 } from './transcript-turn-lifecycle';
 import type { TurnChangesRef } from './turn-changes-model';
 import { streamingTextPaints } from './use-transcript-text-reveal';
-import { visualizeCardCalls, withWorkerOpens } from './visualize-card-model';
+import { useVisualizeCardBridgeVersion, visualizeCardCalls, withWorkerOpens } from './visualize-card-bridge';
 import { callRowsOf, mergeToolRows } from '../../../../packages/protocol-client/src/rows.ts';
 
 export { _transcriptLifecycleStatsForTest, releaseTranscriptRowLifecycle } from './transcript-turn-lifecycle';
@@ -307,9 +307,7 @@ export function useTranscriptRows({
   // band's place, at the band's height, as a row that had stood there showing nothing could not.
   const liveRowItem = chat && liveItem && agentReplyUnfinished(true, liveItem) ? null : liveItem;
   const liveTextPaints = liveRowItem?.kind === 'assistant' && streamingTextPaints(String(liveRowItem.text || ''));
-  const callsFrom = liveTextPaints
-    ? callsAfterLiveText(settledRowItems, liveRowItem?.follows)
-    : settledRowItems.length;
+  const callsFrom = liveTextPaints ? callsAfterLiveText(settledRowItems, liveRowItem?.follows) : settledRowItems.length;
   const heldRowItems = useRef<{ from: readonly TranscriptItem[]; items: TranscriptItem[] } | null>(null);
   const rowItems = useMemo(() => {
     const items = callsFrom < settledRowItems.length ? settledRowItems.slice(0, callsFrom) : settledRowItems;
@@ -455,6 +453,8 @@ export function useTranscriptRows({
   // The same owner and reveal the row renderer reads (conversation-support.tsx footerAfterCards, cardsRevealed).
   const closingAt = endBeforeTrailingReports(settledProjection.rows) - 1;
   const closingRow = settledProjection.rows[closingAt];
+  // Read again once the model of the visualize calls has loaded.
+  useVisualizeCardBridgeVersion();
   const endFooterHeld = (() => {
     if (!footerFollowsCards || !turnSettled || closingRow?._tag !== 'AssistantPart') return false;
     if (!showsResponseFooter(closingRow.item, closingRow.completion)) return false;

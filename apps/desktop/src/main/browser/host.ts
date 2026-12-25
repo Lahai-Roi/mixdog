@@ -606,19 +606,38 @@ export function createBrowserHost(
     pageSettled: (sessionId) => handedOver.settled(sessionId),
   });
 
-  const userReclaimTimer = setInterval(() => {
-    lifecycle.reclaimIdleBackgroundPages();
-    reclaimIdleUserSessions({
-      sessions,
-      power: display.power,
-      isBackgroundBusy: base.isBackgroundBusy,
-      holdsPage: (guest, sessionId) =>
-        state.holdsUnfinishedWork(guest, sessions.turnLive(sessionId)) || guest.isCurrentlyAudible(),
-      downloading: (sessionId) => base.partition.downloadLedger.hasActiveDownload(sessionId),
-      unload: (sessionId) => browserHost.releaseSession(sessionId, { restore: true }),
-    });
-  }, BACKGROUND_RECLAIM_INTERVAL_MS);
-  userReclaimTimer.unref?.();
+  let userReclaimTimer: NodeJS.Timeout | null = null;
+  const clearReclaimTimer = (): void => {
+    if (!userReclaimTimer) return;
+    clearInterval(userReclaimTimer);
+    userReclaimTimer = null;
+  };
+  const syncUserReclaimTimer = (hasPages: boolean): void => {
+    if (!hasPages) {
+      clearReclaimTimer();
+      return;
+    }
+    if (userReclaimTimer) return;
+    userReclaimTimer = setInterval(() => {
+      lifecycle.reclaimIdleBackgroundPages();
+      reclaimIdleUserSessions({
+        sessions,
+        power: display.power,
+        isBackgroundBusy: base.isBackgroundBusy,
+        holdsPage: (guest, sessionId) =>
+          state.holdsUnfinishedWork(guest, sessions.turnLive(sessionId)) || guest.isCurrentlyAudible(),
+        downloading: (sessionId) => base.partition.downloadLedger.hasActiveDownload(sessionId),
+        unload: (sessionId) => browserHost.releaseSession(sessionId, { restore: true }),
+      });
+    }, BACKGROUND_RECLAIM_INTERVAL_MS);
+    userReclaimTimer.unref?.();
+  };
+  const stopLivePagesWatch = sessions.onLivePagesChange(syncUserReclaimTimer);
+  syncUserReclaimTimer(sessions.hasLivePages());
+  const stopUserReclaim = (): void => {
+    stopLivePagesWatch();
+    clearReclaimTimer();
+  };
 
   const handedOver = createHostHandedOverPages({
     base,
@@ -759,7 +778,7 @@ export function createBrowserHost(
     ...createBrowserHostLifecycleMethods({
       bridge: agent.bridge,
       remoteTabs: shown.remoteTabs,
-      userReclaimTimer,
+      stopUserReclaim,
       stopFollowingScale: shown.stopFollowingScale,
       presentationReads: shown.presentationReads,
       stopSessionAutosave: base.stopSessionAutosave,

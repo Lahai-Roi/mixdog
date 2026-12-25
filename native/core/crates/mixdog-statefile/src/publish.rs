@@ -314,10 +314,18 @@ pub(crate) mod rename_sleep {
 
 /// `renameWithRetrySync`.
 pub(crate) fn rename_with_retry(proof: &impl WriteProof, src: &Path, dst: &Path) -> io::Result<()> {
+    rename_with_retry_if(proof, src, dst, || Ok(()))
+}
+
+/// [`rename_with_retry`] with `check` asked right before every attempt; an error of it is taken as one of the rename.
+pub(crate) fn rename_with_retry_if(proof: &impl WriteProof, src: &Path, dst: &Path, mut check: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let mut attempt = 0;
     loop {
-        record("rename", &[src, dst]);
-        match mixdog_fsio::rename(proof, src, dst) {
+        let renamed = check().and_then(|()| {
+            record("rename", &[src, dst]);
+            mixdog_fsio::rename(proof, src, dst)
+        });
+        match renamed {
             Ok(()) => return Ok(()),
             Err(error) => match next_rename_delay(proof, &error, attempt, dst) {
                 Some(delay) => {

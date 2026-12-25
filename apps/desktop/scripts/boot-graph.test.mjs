@@ -403,7 +403,6 @@ test('first-screen hints emit overlapping desktop bootstrap, locale, style and c
       'PretendardVariable.subset.89-dddd4444.woff2',
       'PretendardVariable.subset.90-eeee5555.woff2',
       'PretendardVariable.subset.91-ffff6666.woff2',
-      'codicon-2222bbbb.ttf?9aab6318a6710999273bab9c78a9fd71',
       'seti-3333cccc.woff',
     ]
   );
@@ -436,7 +435,6 @@ test('first-screen hints emit overlapping desktop bootstrap, locale, style and c
     'jetbrains-mono-latin-wght-normal-aaaa1111.woff2',
     'PretendardVariable.subset.89-dddd4444.woff2',
     'PretendardVariable.subset.90-eeee5555.woff2',
-    'codicon-2222bbbb.ttf',
     'seti-3333cccc.woff',
   ]);
 

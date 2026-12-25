@@ -50,6 +50,9 @@ async function renderRecentActionsSidebar() {
         async onArchiveSession(id, archived) {
           archivedCalls.push([id, archived]);
         },
+        async onDeleteArchivedSessions(ids) {
+          deletedCalls.push(...ids);
+        },
         async onDeleteSession(id) {
           deletedCalls.push(id);
         },

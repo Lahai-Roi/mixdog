@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use mixdog_rt::MaintenanceIo;
 use mixdog_workspace::pathguard::canonical;
@@ -22,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ScmFailure;
 use crate::repo::on_lane;
-use crate::worktree::ownership::pid_alive_or_unknown;
+use crate::worktree::ownership::writer_alive_or_unknown;
 
 const POLL: Duration = Duration::from_millis(25);
 /// Node waits 5 s for a held lock (`acquireAdvisoryLock` `timeoutMs`).
@@ -90,15 +91,24 @@ fn holder_pid(token: &str) -> i64 {
     digits.parse().unwrap_or(0)
 }
 
-fn holder_dead(pid: i64) -> bool {
+fn holder_dead(pid: i64, written: Option<SystemTime>) -> bool {
     match u32::try_from(pid) {
-        Ok(pid) if pid > 0 => !(0..3).any(|_| pid_alive_or_unknown(Some(pid))),
+        Ok(pid) if pid > 0 => !(0..3).any(|_| writer_alive_or_unknown(Some(pid), written)),
         _ => true,
     }
 }
 
 fn read_token(file: &Path) -> String {
     std::fs::read(file).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()).unwrap_or_default()
+}
+
+/// The token a lock file carries, and whether its holder is gone. The file's time is read after its token: a lock published
+/// in between only reads as younger.
+fn read_holder(file: &Path) -> (String, bool) {
+    let token = read_token(file);
+    let written = std::fs::metadata(file).and_then(|meta| meta.modified()).ok();
+    let dead = holder_dead(holder_pid(&token), written);
+    (token, dead)
 }
 
 fn try_gate(marker: &Path) -> io::Result<Option<File>> {
@@ -162,6 +172,7 @@ impl Drop for PathLock {
 
 enum Attempt {
     Taken(PathLock),
+    /// Another holder's token, with the gate when that holder is gone.
     Held(PathBuf, String, Option<File>),
 }
 
@@ -193,8 +204,8 @@ async fn try_create(lane: MaintenanceIo, dir: &Path, target: &Path, token: &str,
                 Ok(Attempt::Taken(PathLock { file, token: mine, _gate: gate }))
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let held = read_token(&file);
-                Ok(Attempt::Held(file, held, Some(gate)))
+                let (held, dead) = read_holder(&file);
+                Ok(Attempt::Held(file, held, dead.then_some(gate)))
             }
             Err(error) => Err(error),
         }
@@ -275,12 +286,12 @@ impl PathLock {
                 }
             };
             let pid = holder_pid(&held);
-            if let Some(gate) = gate && holder_dead(pid) {
+            if let Some(gate) = gate {
                 // Under load a live holder can probe dead once: pause, read again, and reclaim only when the
                 // holder is unchanged and dead on a second probe.
                 mixdog_rt::time::sleep(Duration::from_millis(50)).await;
                 let again = file.clone();
-                let second = on_lane(lane, cancel, move || read_token(&again)).await?;
+                let (second, dead) = on_lane(lane, cancel, move || read_holder(&again)).await?;
                 if second != held {
                     if std::time::Instant::now() >= deadline {
                         let second_pid = holder_pid(&second);
@@ -288,7 +299,7 @@ impl PathLock {
                     }
                     continue;
                 }
-                if holder_dead(pid) {
+                if dead {
                     let (stale, expected) = (file.clone(), held.clone());
                     on_lane(lane, cancel, move || {
                         let _gate = gate;
@@ -359,5 +370,21 @@ mod tests {
         // A holder that is not a live process (no pid at all) never wedges the path.
         std::fs::write(&file, "0.stale").unwrap();
         drop(PathLock::acquire_in(lane(), &locks, &target, Duration::from_millis(100), &cancel).await.expect("a dead holder's lock is reclaimed"));
+    }
+
+    /// Our own pid stands for one handed out again after a reboot: a process that started after the lock was written never took it.
+    #[tokio::test]
+    async fn a_lock_older_than_the_process_that_has_its_pid_now_is_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("folder");
+        let marker = lock_file_for(dir.path(), &target);
+        let cancel = CancellationToken::new();
+        std::fs::write(&marker, format!("{}.left", std::process::id())).unwrap();
+        let refused = PathLock::acquire_in(lane(), dir.path(), &target, Duration::from_millis(30), &cancel).await;
+        assert!(refused.is_err(), "a lock written while the process runs is its own");
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+        File::options().write(true).open(&marker).unwrap().set_modified(long_ago).unwrap();
+        drop(PathLock::acquire_in(lane(), dir.path(), &target, TIMEOUT, &cancel).await.expect("the lock its dead holder left is reclaimed"));
+        assert!(!marker.exists());
     }
 }

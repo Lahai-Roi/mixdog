@@ -28,6 +28,7 @@ use mixdog_scm::worktree::manager::RepoFacts;
 use mixdog_scm::worktree::manager::Worktrees;
 use mixdog_scm::worktree::names;
 use mixdog_scm::worktree::registry::WorktreeRecord;
+use mixdog_scm::worktree::removal::RemovalConsent;
 use mixdog_scm::worktree::settings::SettingsSource;
 use mixdog_scm::worktree::texts::failure_text;
 use mixdog_tools::git::SessionOp;
@@ -231,9 +232,7 @@ enum Target {
         branch: String,
         create: bool,
     },
-    Remove {
-        force: bool,
-    },
+    Remove(RemovalConsent),
     /// Out of the managed worktree to the project folder, then to the Project folder `cwd`: the pending Project move
     /// `pending` carried out.
     Project {
@@ -614,12 +613,12 @@ impl SessionWorkspaces {
     pub async fn remove_worktree(
         &self,
         session: &str,
-        force: bool,
+        consent: impl Into<RemovalConsent>,
         expected_revision: Option<u64>,
         own_turn: bool,
         cancel: &CancellationToken,
     ) -> Result<JsonValue, ScmFailure> {
-        self.inner.remove_worktree(session, force, expected_revision, own_turn, cancel).await
+        self.inner.remove_worktree(session, consent, expected_revision, own_turn, cancel).await
     }
 }
 

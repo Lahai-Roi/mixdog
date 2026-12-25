@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::Value as JsonValue;
 use tokio::sync::watch;
+use unicode_normalization::UnicodeNormalization;
 
 const MCP_TOOL_PREFIX: &str = "mcp__plugin_mixdog_mixdog__";
 
@@ -325,9 +326,38 @@ mod tests {
         assert!(may_affect_read("edit", &edit_a, "code_graph", &serde_json::json!({ "mode": "overview" }), cwd));
         assert!(may_affect_read("edit", &edit_a, "peek", &serde_json::json!({}), cwd));
     }
+
+    /// Two spellings of one file overlap when the file tools take both to that file.
+    #[test]
+    fn a_path_from_the_home_folder_is_the_file_it_names() {
+        let cwd = Path::new("/ws");
+        let edit = serde_json::json!({ "file_path": "~/a.rs", "old_string": "x", "new_string": "y" });
+        let patch = serde_json::json!({ "base_path": "~", "patch": "*** Update File: a.rs\n@@\n-x\n+y\n" });
+        for (name, args) in [("edit", &edit), ("apply_patch", &patch)] {
+            let read = |path: &str| serde_json::json!({ "file_path": mixdog_tools::fs::expand_path_spelling(path) });
+            assert!(may_affect_read(name, args, "read", &read("~/a.rs"), cwd), "{name}");
+            assert!(!may_affect_read(name, args, "read", &read("~/b.rs"), cwd), "{name}");
+        }
+    }
+
+    /// A name in either Unicode form is the file the file tools take both forms to: its edits run in order, and a read waits.
+    #[test]
+    fn both_unicode_forms_of_a_path_are_one_file() {
+        let cwd = Path::new("/ws");
+        let (composed, parts) = ("\u{d55c}/\u{e9}.rs", "\u{1112}\u{1161}\u{11ab}/e\u{301}.rs");
+        let edit = |path: &str| serde_json::json!({ "file_path": path, "old_string": "x", "new_string": "y" });
+        for (first, second) in [(composed, parts), (parts, composed)] {
+            let mut barriers = Barriers::default();
+            let (_, done) = watch::channel(false);
+            barriers.register("e1", "edit", &edit(first), cwd, done, Arc::new(AtomicBool::new(false)));
+            assert_eq!(barriers.preceding_for("edit", &edit(second), cwd).ids(), ["e1"], "{second}");
+            assert_eq!(edit_path_key(&edit(first), cwd), edit_path_key(&edit(second), cwd));
+            assert!(may_affect_read("edit", &edit(first), "read", &serde_json::json!({ "file_path": second }), cwd), "{second}");
+        }
+    }
 }
 
-/// The file an edit targets, resolved and case-folded (`_editPathKey`); `None` when the call does not say.
+/// The file an edit targets, resolved, in one Unicode form and case-folded (`_editPathKey`); `None` when the call does not say.
 pub(crate) fn edit_path_key(args: &JsonValue, cwd: &Path) -> Option<String> {
     let raw = args.get("file_path").or_else(|| args.get("path")).or_else(|| args.get("file"))?.as_str()?;
     let text = mixdog_js::js_trim(raw);
@@ -353,7 +383,7 @@ fn norm_path(raw: &str, cwd: &Path) -> Option<String> {
     if resolved.split('/').any(|part| part == "..") {
         return None;
     }
-    let mut folded = resolved.to_lowercase();
+    let mut folded = resolved.nfc().collect::<String>().to_lowercase();
     while folded.len() > 1 && folded.ends_with('/') {
         let bytes = folded.as_bytes();
         if bytes.len() == 3 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {

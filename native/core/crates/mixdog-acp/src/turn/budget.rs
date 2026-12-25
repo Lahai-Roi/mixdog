@@ -104,7 +104,7 @@ impl Reply<'_> {
                     let projected_only = context.used < trigger;
                     let due = crate::runs::Due { used: if projected_only { projected } else { context.used }, trigger };
                     self.mid_turn_compact = Some(match self.mid_turn_compact {
-                        Some(MidTurnCompact::Withdrawn) => MidTurnCompact::Withdrawn,
+                        Some(MidTurnCompact::Withdrawn { .. }) => MidTurnCompact::Withdrawn { due, effective_window: effective },
                         Some(MidTurnCompact::Cancelling { .. }) => MidTurnCompact::Cancelling { due, effective_window: effective },
                         Some(MidTurnCompact::Trigger { .. }) => MidTurnCompact::Trigger { due, effective_window: effective },
                         _ if projected_only || !self.is_quiet() => MidTurnCompact::Trigger { due, effective_window: effective },
@@ -121,9 +121,10 @@ impl Reply<'_> {
                             // The agent compacted its own context before the prompt was cancelled: nothing is left to compact.
                             self.mid_turn_compact = None;
                         }
-                        Some(MidTurnCompact::Cancelling { .. }) => {
+                        Some(MidTurnCompact::Cancelling { .. } | MidTurnCompact::Withdrawn { .. }) => {
                             // A below-trigger reading arrived before Mixdog's rollover began: withdraw the rollover.
-                            self.mid_turn_compact = Some(MidTurnCompact::Withdrawn);
+                            let due = crate::runs::Due { used: context.used, trigger };
+                            self.mid_turn_compact = Some(MidTurnCompact::Withdrawn { due, effective_window: effective });
                         }
                         _ => {}
                     }

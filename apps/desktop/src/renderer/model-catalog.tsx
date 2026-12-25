@@ -24,6 +24,16 @@ import {
 } from './provider-display';
 import type { RecordValue } from './desktop-types';
 import { emptyStateHost } from './empty-state-host';
+import {
+  agentEntry,
+  catalogProviderNames,
+  customProviderDisplayNames,
+  filterConfiguredModels,
+  providerEntryUsable,
+  providerSetupEntries,
+} from './model-catalog-helpers';
+
+export { catalogProviderNames, customProviderDisplayNames, filterConfiguredModels };
 
 const RECENT_MODELS_KEY = 'mixdog.desktop-recent-models';
 const RECENT_MODELS_LIMIT = 7;
@@ -31,57 +41,9 @@ const RECENT_MODELS_LIMIT = 7;
 // not rewind recents across catalog instances.
 let latestModelChoice = 0;
 
-function providerSetupEntries(value: unknown): Array<RecordValue & { group: 'api' | 'oauth' | 'local' }> {
-  const setup = record(value);
-  return (['api', 'oauth', 'local'] as const).flatMap((group) => {
-    const entries = setup[group];
-    return Array.isArray(entries)
-      ? entries.map(record).map((entry) => ({ ...entry, group }) as RecordValue & { group: typeof group })
-      : [];
-  });
-}
-
-/** Resolve generated provider ids to their setup names. */
-export function customProviderDisplayNames(providerSetup: unknown): Record<string, string> {
-  if (providerSetup == null) return {};
-  const names: Record<string, string> = {};
-  for (const entry of providerSetupEntries(providerSetup)) {
-    const id = String(entry.id || entry.provider || '').trim();
-    const name = String(entry.name || entry.label || '').trim();
-    if (id && name) names[id] = name;
-  }
-  return names;
-}
-
-/** Provider names: setup names win, then the name carried on catalog rows
- *  (usable before/without the setup load). Custom providers only. */
-export function catalogProviderNames(
-  models: ReadonlyArray<{ provider: string; providerName?: string }> | null | undefined,
-  setupNames?: Record<string, string>
-): Record<string, string> {
-  const names: Record<string, string> = {};
-  for (const model of models || []) {
-    if (model.provider.startsWith('custom-') && model.providerName) names[model.provider] = model.providerName;
-  }
-  return { ...names, ...setupNames };
-}
-
 /** Setup names apply only to custom providers; built-ins keep curated labels. */
 export function resolveProviderDisplayName(id: string, providerNames?: Record<string, string>): string {
   return (id.startsWith('custom-') && providerNames?.[id]) || providerDisplayName(id);
-}
-
-/** Whether a setup entry can run its models: signed in, keyed, or detected. */
-function providerEntryUsable(provider: RecordValue, providerSetup: unknown): boolean {
-  if (record(providerSetup).managedByClient === true) return provider.usable === true;
-  if (provider.custom === true) {
-    // An invalid stored config (`usable: false` + configError) cannot run.
-    if (provider.usable === false || provider.configError) return false;
-    return provider.enabled !== false && (provider.authenticated !== false || provider.auth === 'none');
-  }
-  return provider.group === 'local'
-    ? provider.detected === true && provider.enabled === true
-    : provider.authenticated === true;
 }
 
 /** Setup entries of the connected providers, in setup order (oauth/api/local
@@ -99,30 +61,6 @@ export function providerCatalogFailure(entry: RecordValue): unknown {
   return typeof failure.message === 'string' && failure.message
     ? errorWithKind(failure.message, failure.errorKind)
     : null;
-}
-
-export function filterConfiguredModels(
-  models: DesktopModelOption[],
-  providerSetup: unknown,
-  providerSetupError = ''
-): DesktopModelOption[] {
-  if (providerSetup == null || providerSetupError) return models;
-  const entries = providerSetupEntries(providerSetup);
-  return models.filter((model) => {
-    // An external agent is no provider of the setup: the core lists its models only while it can run them.
-    if (agentEntry(model)) return true;
-    const provider = entries.find((entry) => String(entry.id || entry.provider || '') === model.provider);
-    if (!provider) return false;
-    // Hidden by the effective row or by the model's own v2 override (a server
-    // window receives the desktop's hidden models as overrides).
-    const hidden =
-      provider.custom === true &&
-      ((Array.isArray(provider.models) &&
-        provider.models.map(record).some((row) => row.id === model.model && row.hidden === true)) ||
-        (Object.hasOwn(record(provider.modelOverrides), model.model) &&
-          record(record(provider.modelOverrides)[model.model]).hidden === true));
-    return !hidden && providerEntryUsable(provider, providerSetup);
-  });
 }
 
 /** Touch surfaces raise the on-screen keyboard on focus. */
@@ -160,11 +98,6 @@ function writeRecentModelKeys(keys: string[]): void {
 function emptyCatalogText(loading: boolean, hasQuery: boolean): string {
   if (loading) return t('Loading models…');
   return hasQuery ? t('No matching models.') : t('No connected provider models.');
-}
-
-/** An external agent's entry: it runs its own loop instead of a provider's model. */
-function agentEntry(option: DesktopModelOption): boolean {
-  return option.runner === 'acp';
 }
 
 function rowModelName(option: DesktopModelOption): string {

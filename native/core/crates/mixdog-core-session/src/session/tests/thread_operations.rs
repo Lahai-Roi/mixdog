@@ -269,11 +269,13 @@ async fn a_delete_whose_mark_fails_logs_no_close() {
     rig.store.listed.store(true, std::sync::atomic::Ordering::SeqCst);
     let delete = |handle: &Arc<SessionHandle>, op: &'static str| {
         let (handle, id) = (handle.clone(), handle.id.clone());
-        async move { handle.request(request("thread/delete", json!({ "threadId": id, "opId": op }), op)).await.expect("thread/delete") }
+        async move { handle.request(request("thread/delete", json!({ "threadId": id, "opId": op }), op)).await }
     };
     rig.store.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     let reply = delete(&handle, "op-fail").await;
-    assert!(matches!(reply, Reply::Value(Value::Bool(false))), "{reply:?}");
+    assert!(matches!(&reply, Err(CoreError::DomainError { code: Some(code), .. }) if &**code == "SESSION_NOT_DELETED"), "{reply:?}");
+    let told = [format!("asked:{}:0", handle.id), format!("ended:{}:false", handle.id)];
+    assert_eq!(*lock(&rig.deletes.10), told, "memory hears that the conversation stays");
     // Discard goes straight to the delete mark, without the client's preceding detach write.
     rig.store.fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     directory.discard(&handle.id).await;
@@ -283,7 +285,7 @@ async fn a_delete_whose_mark_fails_logs_no_close() {
     assert!(lock(&rig.deletes.2).is_empty(), "nor does it release the session's MCP scope");
     assert!(lock(&rig.side.forgets).is_empty(), "the session still owns its last request");
     let reply = delete(&other, "op-ok").await;
-    assert!(matches!(reply, Reply::Value(Value::Bool(true))), "{reply:?}");
+    assert!(matches!(reply, Ok(Reply::Value(Value::Bool(true)))), "{reply:?}");
     assert_eq!(closes(&rig), 1);
     assert_eq!(*lock(&rig.deletes.2), [other.id.as_str().to_owned()]);
     assert_eq!(*lock(&rig.side.forgets), [(other.id.as_str().to_owned(), super::super::turn_ops::SideEnd::Tombstone)]);

@@ -26,46 +26,32 @@ fn removal_warning(recursive: bool, force: bool) -> Option<&'static str> {
     }
 }
 
-static SHORT_FLAGS: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^-[a-zA-Z]+$"));
-
-fn classify_rm(args: &[String]) -> Option<&'static str> {
-    let (mut r, mut f) = (false, false);
-    for t in args {
-        if t == "--" {
-            break;
-        }
-        if t == "--recursive" || t == "-r" || t == "-R" {
-            r = true;
-        } else if t == "--force" || t == "-f" {
-            f = true;
-        } else if SHORT_FLAGS.is_match(t) {
-            r |= t.contains(['r', 'R']);
-            f |= t.contains('f');
-        } else if !t.starts_with('-') {
-            break;
-        }
-    }
-    removal_warning(r, f)
-}
-
 const PS_REMOVE_COMMANDS: [&str; 6] = ["remove-item", "ri", "del", "erase", "rd", "rmdir"];
 
-fn classify_remove_item(args: &[String]) -> Option<&'static str> {
+/// The options stand before the path or after it. Those of a command in parentheses are not the removal's. `rm` is GNU's program
+/// or PowerShell's alias, so it takes the options of both.
+fn classify_removal(args: &[String], rm: bool) -> Option<&'static str> {
     static RECURSE: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^-r(?:ec(?:urse)?)?(?::\$true)?$"));
     static FORCE: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^-fo(?:rce)?(?::\$true)?$"));
-    let (mut r, mut f) = (false, false);
+    static RM_LETTERS: LazyLock<JsRegex> = LazyLock::new(|| cs(r"^-[dfiIPrRvWx]+$"));
+    let (mut r, mut f, mut depth) = (false, false, 0_usize);
     for t in args {
-        if t == "--" {
+        if depth == 0 && t == "--" {
             break;
         }
         let low = t.to_lowercase();
-        if !low.starts_with('-') {
-            break;
-        }
-        if RECURSE.is_match(&low) || low == "-recursive" {
+        if depth > 0 {
+            // Another command's argument.
+        } else if RECURSE.is_match(&low) || low == "-recursive" || (rm && t == "--recursive") {
             r = true;
-        } else if FORCE.is_match(&low) {
+        } else if FORCE.is_match(&low) || (rm && t == "--force") {
             f = true;
+        } else if rm && RM_LETTERS.is_match(t) {
+            r |= t.contains(['r', 'R']);
+            f |= t.contains('f');
+        }
+        if !t.starts_with(['\'', '"']) {
+            depth = (depth + t.matches('(').count()).saturating_sub(t.matches(')').count());
         }
     }
     removal_warning(r, f)
@@ -207,10 +193,10 @@ fn classify_segment(tokens: &[String]) -> Option<&'static str> {
     let (cmd, rest) = peeled.split_first()?;
     let low = cmd.to_lowercase();
     if cmd == "rm" {
-        return classify_rm(rest);
+        return classify_removal(rest, true);
     }
     if PS_REMOVE_COMMANDS.contains(&low.as_str())
-        && let Some(warning) = classify_remove_item(rest)
+        && let Some(warning) = classify_removal(rest, false)
     {
         return Some(warning);
     }
@@ -325,6 +311,38 @@ mod tests {
     fn text_after_a_heredoc_opener_and_stray_quotes_stay_visible() {
         assert_eq!(destructive_command_warning("cat <<EOF | rm -rf /\nx\nEOF"), Some("may recursively force-remove files"));
         assert_eq!(destructive_command_warning("echo it's; rm -rf /"), Some("may recursively force-remove files"));
+    }
+
+    /// The options of a removal count wherever they stand, as PowerShell and GNU `rm` read them.
+    #[test]
+    fn a_removal_is_named_by_its_options_after_the_path_too() {
+        for command in [
+            "Remove-Item C:\\work\\build -Recurse -Force",
+            "Remove-Item -Path C:\\work\\build -Force -Recurse:$true",
+            "rm C:\\work\\build -Recurse -Force",
+            "rm build -rf",
+            "rm -r build -f",
+            "ri build -r -fo",
+            "rm $(ls -- -a) -rf",
+        ] {
+            assert_eq!(destructive_command_warning(command), Some("may recursively force-remove files"), "{command}");
+        }
+        for (command, warning) in [
+            ("Remove-Item notes.txt -Force", Some("may force-remove files")),
+            ("rm notes.txt -Force", Some("may force-remove files")),
+            ("rm build -Recurse", Some("may recursively remove files")),
+            ("Remove-Item build -Recurse:$false", None),
+            ("rm -- -rf", None),
+            ("rm notes.txt", None),
+            ("rm $(ls -r -t)", None),
+            ("rm (Get-ChildItem -Recurse -Force)", None),
+            ("rm notes.txt -ErrorAction SilentlyContinue -Confirm", None),
+            ("Remove-Item (Join-Path a b) -Recurse", Some("may recursively remove files")),
+            ("Remove-Item notes.txt; echo -Recurse -Force", None),
+            ("rm notes.txt\nls -Recurse -Force", None),
+        ] {
+            assert_eq!(destructive_command_warning(command), warning, "{command}");
+        }
     }
 
     #[test]

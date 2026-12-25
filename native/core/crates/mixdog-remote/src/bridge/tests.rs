@@ -608,6 +608,112 @@ async fn a_quiet_session_is_not_woken_between_its_pings() {
     session.close(EndReason::SessionEnded);
 }
 
+/// L4b, L4 order & L4 accounting: a liftable byte-range reply runs base64 decode on `CpuBulk`, records bulk-read
+/// completion at handover (before `CpuBulk` finishes packing), and keeps unliftable replies in the ordered lane ahead
+/// of notifications sent immediately after them.
+#[tokio::test]
+async fn byte_range_reply_lift_runs_on_pack_lane() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    use crate::e2ee::Sealed;
+    use crate::transport::attach;
+    use crate::transport::frame;
+
+    mixdog_rt::testing::tokens();
+    let identity = ServerIdentity::generate();
+    let challenge = Challenge::create(&["binaryFrames", "transportWebrtc", "mediaE2ee", "binaryRecords"]);
+    let options = ClientHandshakeOptions { transport: true, binary_records: true, ..Default::default() };
+    let (hello, mut phone_channel) = create_client_handshake(&identity.pairing(), &challenge, options).unwrap();
+    let pc = accept_client_hello(&identity, &challenge, &hello).unwrap();
+    let ready = json!({ "type": "e2ee-ready", "version": 1, "transcript": pc.handshake_confirmation().unwrap() });
+    let written = Arc::new(Written { messages: Mutex::new(Vec::new()), changed: watch::channel(0).0 });
+    let mut changes = written.changed.subscribe();
+    let session = TransportSession::open(Arc::new(RelayEnv(written.clone())), "p1", "cred-1".to_owned(), challenge.challenge(), pc);
+    session.send(&ready.to_string(), false).await.unwrap();
+    let box_of = |index: usize| -> Vec<u8> {
+        let raw = written.messages.lock().unwrap()[index].clone();
+        match decode_message(&raw).expect("valid frame") {
+            Message::Record(RecordMessage::App { box_bytes, .. }) => box_bytes,
+            other => panic!("expected single-record app frame, got {other:?}"),
+        }
+    };
+    until(&mut changes, || parts_of(&written, 1).0.len() == 1).await;
+    let first_box = box_of(parts_of(&written, 1).0[0]);
+    let opened_ready: Value = serde_json::from_slice(&phone_channel.open(Wire::Binary(&first_box)).unwrap()).unwrap();
+    phone_channel.confirm_handshake(&opened_ready).unwrap();
+
+    // Register 3 byte-reply calls: #7 (lifted), #8 (error reply), #9 (empty data reply).
+    for req in [
+        r#"{"id":7,"method":"transfer/readRange","params":{"offset":0}}"#,
+        r#"{"id":8,"method":"transfer/readRange","params":{"offset":1}}"#,
+        r#"{"id":9,"method":"projectFs/previewFile","params":{"path":"a.txt"}}"#,
+    ] {
+        let Sealed::Binary(req_box) = phone_channel.seal(req.as_bytes(), true).unwrap() else { panic!("binary box") };
+        for msg in frame::encode_record(&req_box).unwrap() {
+            session.receive_relay(&msg);
+        }
+    }
+    mixdog_rt::time::sleep(Duration::from_millis(20)).await;
+
+    // 1. Hold `CpuBulk` full while sending a liftable reply: if `attach::lift` ran inline on the async worker (old code),
+    // it would already have executed before `CpuBulk` was released. With L4, `attach::lift` runs only inside the `CpuBulk` job.
+    let raw = vec![0xABu8; 64];
+    let needle = "l4-lift-thread-probe";
+    let reply = format!(r#"{{"id":7,"result":{{"tag":"{needle}","data":"{}"}}}}"#, STANDARD.encode(&raw));
+    let (_guard, lift_rx) = attach::trace_lift_thread(needle);
+    let held_bulk = mixdog_rt::testing::hold_full(mixdog_rt::LaneKind::CpuBulk);
+    let send_lifted = session.send(&reply, false);
+    mixdog_rt::time::timeout(Duration::from_secs(2), held_bulk.met_by_a_submit()).await.expect("lift submitted to CpuBulk");
+    assert!(lift_rx.try_recv().is_err(), "attach::lift must NOT run on the async caller task before CpuBulk admits it");
+
+    // Bulk-read completion and attached byte count must already be recorded at handover, before `CpuBulk` is released.
+    let expected_bytes = attach::plan_lift(&reply, "result", "data").expect("planned").attached_len();
+    let while_packing = session.bulk_summary().expect("bulk completion must be recorded at handover before packing finishes");
+    assert!(
+        while_packing.contains(&format!("transfer/readRange=calls:1,bytes:{expected_bytes},")),
+        "expected calls:1 and attached byte count before CpuBulk release, got: {while_packing}"
+    );
+
+    drop(held_bulk);
+    send_lifted.await.unwrap();
+    until(&mut changes, || parts_of(&written, 2).0.len() == 1).await;
+    lift_rx.recv_timeout(Duration::from_secs(2)).expect("attach::lift ran once CpuBulk admitted the job");
+
+    let reply_box = box_of(parts_of(&written, 2).0[0]);
+    let opened = phone_channel.open(Wire::Binary(&reply_box)).unwrap();
+    assert_eq!(opened.first(), Some(&attach::ATTACHED_TAG), "reply was lifted into an attached record");
+    assert_eq!(opened.len(), expected_bytes, "attached length recorded at handover matches packed record");
+    assert_eq!(attach::splice(&opened).unwrap(), reply.as_bytes());
+
+    // 2. Unliftable replies (error reply and empty-data reply) must stay ahead of notifications sent right after them.
+    let err_reply = r#"{"error":{"code":-32000,"message":"denied"},"id":8}"#;
+    let note_after_err = r#"{"method":"process/outputDelta","params":{"n":1}}"#;
+    let f1 = session.send(err_reply, false);
+    let f2 = session.send(note_after_err, false);
+    f1.await.unwrap();
+    f2.await.unwrap();
+    until(&mut changes, || parts_of(&written, 4).0.len() == 1).await;
+    let seq3 = String::from_utf8(phone_channel.open(Wire::Binary(&box_of(parts_of(&written, 3).0[0]))).unwrap()).unwrap();
+    let seq4 = String::from_utf8(phone_channel.open(Wire::Binary(&box_of(parts_of(&written, 4).0[0]))).unwrap()).unwrap();
+    assert_eq!(seq3, err_reply, "error reply must not be overtaken by the following notification");
+    assert_eq!(seq4, note_after_err);
+
+    let empty_reply = r#"{"id":9,"result":{"data":""}}"#;
+    let note_after_empty = r#"{"method":"process/outputDelta","params":{"n":2}}"#;
+    let f3 = session.send(empty_reply, false);
+    let f4 = session.send(note_after_empty, false);
+    f3.await.unwrap();
+    f4.await.unwrap();
+    until(&mut changes, || parts_of(&written, 6).0.len() == 1).await;
+    let seq5 = String::from_utf8(phone_channel.open(Wire::Binary(&box_of(parts_of(&written, 5).0[0]))).unwrap()).unwrap();
+    let seq6 = String::from_utf8(phone_channel.open(Wire::Binary(&box_of(parts_of(&written, 6).0[0]))).unwrap()).unwrap();
+    assert_eq!(seq5, empty_reply, "empty-data reply must not be overtaken by the following notification");
+    assert_eq!(seq6, note_after_empty);
+
+    session.close(EndReason::SessionEnded);
+}
+
 /// A phone sink whose hand-over completes only once `open` is set, as a session busy taking the frame before it.
 struct SlowHandOver {
     open: watch::Receiver<bool>,

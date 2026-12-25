@@ -51,9 +51,11 @@ fn rewrite_record(shared: &Shared, owner: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `id` can name a job's files: a shell task id, nothing that reaches outside the folder (`validJobId`).
+/// Whether `id` can name a job's files: a shell task id that names nothing outside the folder. What follows `task-` is the call
+/// id in the records of versions that named their jobs by it: whatever a provider or a session's own mark (`~1`) put there.
 fn job_file_id(id: &str) -> bool {
-    id.strip_prefix("task-").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    // Windows drops the dots and spaces a path's part ends with, so a part of nothing else is the folder itself or its parent.
+    id.strip_prefix("task-").is_some_and(|rest| !rest.is_empty()) && id.split(['/', '\\']).all(|part| !part.trim_matches(['.', ' ']).is_empty())
 }
 
 /// The two logs of job `id` in `dir` (stdout, stderr).
@@ -77,6 +79,14 @@ pub async fn read_record(lane: impl LaneToken, cancel: &CancellationToken, dir: 
     let path = dir.join(format!("{id}{OWNER_SUFFIX}"));
     let job = lane.submit(cancel, move |_| parse_record(&path)).ok()?;
     job.await.ok()?
+}
+
+/// When job `id`'s ownership record in `dir` was last written, in Unix ms; `None` when that cannot be read.
+pub async fn record_written_ms(lane: impl LaneToken, cancel: &CancellationToken, dir: &Path, id: &str) -> Option<u64> {
+    let path = dir.join(format!("{id}{OWNER_SUFFIX}"));
+    let job = lane.submit(cancel, move |_| std::fs::metadata(path).and_then(|meta| meta.modified()).ok()).ok()?;
+    let written = job.await.ok()??;
+    written.duration_since(std::time::UNIX_EPOCH).ok().and_then(|at| u64::try_from(at.as_millis()).ok())
 }
 
 /// The ownership records of `dir` by task id, in name order, those last written more than `within` ago left out
@@ -203,10 +213,10 @@ fn capture_log(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
 /// a session resumed days later may still read them.
 pub const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Removes the logs of the jobs of `dir` that their ownership record shows ended, when the record and both logs were
-/// last modified more than `RETENTION_MS` ago, by the system clock the modification times are written with
-/// (`sweepExpiredShellOutput`). A running job's logs, this process's or another's, are never taken, however long they
-/// have been silent; a file named like a log that has no ownership record (a user's, an older version's) stays, and
+/// Removes the logs of the jobs of `dir` that nothing writes any more by their ownership record ([`nothing_writes`]), when the
+/// record and both logs were last modified more than `RETENTION_MS` ago, by the system clock the modification times are
+/// written with (`sweepExpiredShellOutput`). A running job's logs, this process's or another's, are never taken, however long
+/// they have been silent; a file named like a log that has no ownership record (a user's, an older version's) stays, and
 /// is counted in a log line. Returns that count. Best effort: a file that cannot be read or removed stays.
 pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir: &Path) -> usize {
     #[cfg(test)]
@@ -229,8 +239,7 @@ pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir
             if !(aged(&owner) && logs.iter().all(|log| aged(log))) {
                 continue;
             }
-            let finished = parse_record(&owner).is_some_and(|record| record.get("state").and_then(serde_json::Value::as_str) == Some("finished"));
-            if finished {
+            if parse_record(&owner).is_some_and(|record| nothing_writes(&record)) {
                 remove_job(&owner, &logs);
             }
         }
@@ -244,7 +253,20 @@ pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir
     handle.await.ok().and_then(Result::ok).unwrap_or(0)
 }
 
-/// Removes a finished job's logs, then its ownership record only once no log is left: sweeps find logs through records.
+/// Whether nothing writes the logs of `record`'s job any more: it ended, or it was a foreground command of a process that is
+/// gone, which no one marks as ended. A background one is ended by the start that tells its owner.
+fn nothing_writes(record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let writer = || record.get("clientHostPid").and_then(serde_json::Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
+    match record.get("state").and_then(serde_json::Value::as_str) {
+        Some("finished") => true,
+        Some("running") => {
+            record.get("background").and_then(serde_json::Value::as_bool) != Some(true) && writer().is_some_and(|pid| !mixdog_statefile::process_exists(pid))
+        }
+        _ => false,
+    }
+}
+
+/// Removes such a job's logs, then its ownership record only once no log is left: sweeps find logs through records.
 fn remove_job(owner: &Path, logs: &[std::path::PathBuf]) {
     let gone = |path: &Path| match std::fs::remove_file(path) {
         Ok(()) => true,
@@ -915,20 +937,6 @@ pub(crate) mod launcher_gate {
     }
 }
 
-/// Writes or refreshes the skill launcher files of the installation (best effort) and answers
-/// their directory.
-pub async fn ensure_launchers(lane: SpawnIo, cancel: &CancellationToken, kept: &KeptLaunchers, rt: &SkillRuntime, data_dir: &Path) -> PathBuf {
-    let plan = kept
-        .plan
-        .get_or_init(|| Arc::new(LauncherPlan { dir: PathBuf::from(skill_launcher_dir(rt, &data_dir.to_string_lossy())), files: skill_launcher_files(rt) }))
-        .clone();
-    let checked = plan.clone();
-    if let Ok(job) = lane.submit(cancel, move |_| write_launchers(&checked)) {
-        let _ = job.await;
-    }
-    plan.dir.clone()
-}
-
 /// Removes a file; best effort (an unconfirmed kill may keep it locked). Whether it is gone. Never
 /// the cancellable work of a call: a file the tool made goes when its command is over, stopped or not.
 pub async fn remove_file(lane: impl LaneToken, path: &Path) -> bool {
@@ -943,10 +951,69 @@ pub async fn remove_file(lane: impl LaneToken, path: &Path) -> bool {
     }
 }
 
-/// Creates a directory (and parents) for a session scratch folder. Best effort.
-pub async fn create_dir(lane: SpawnIo, cancel: &CancellationToken, dir: &Path) {
-    let dir = dir.to_owned();
-    if let Ok(handle) = lane.submit(cancel, move |_| std::fs::create_dir_all(&dir)) {
-        let _ = handle.await;
+/// Whether `path` is a folder; the error when it cannot be looked at (`NotFound` when nothing is there).
+pub async fn is_folder(lane: SpawnIo, cancel: &CancellationToken, path: &Path) -> std::io::Result<bool> {
+    let path = path.to_owned();
+    let job = lane.submit(cancel, move |_| std::fs::metadata(path).map(|meta| meta.is_dir())).map_err(std::io::Error::other)?;
+    job.await.map_err(std::io::Error::other)?
+}
+
+/// Ensures the session scratch directory and skill launchers in at most one spawn-lane job.
+pub async fn prepare_command_dirs(
+    lane: SpawnIo,
+    cancel: &CancellationToken,
+    scratch: Option<&Path>,
+    launchers: &KeptLaunchers,
+    skill_runtime: Option<&SkillRuntime>,
+    data_dir: Option<&Path>,
+    fallback_launcher_dir: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    let scratch = scratch.map(Path::to_path_buf);
+    let plan = match (skill_runtime, data_dir) {
+        (Some(rt), Some(data)) => Some(
+            launchers
+                .plan
+                .get_or_init(|| Arc::new(LauncherPlan { dir: PathBuf::from(skill_launcher_dir(rt, &data.to_string_lossy())), files: skill_launcher_files(rt) }))
+                .clone(),
+        ),
+        _ => None,
+    };
+    let launcher_dir = plan.as_ref().map(|p| p.dir.clone()).or_else(|| fallback_launcher_dir.cloned());
+    if scratch.is_none() && plan.is_none() {
+        return launcher_dir;
+    }
+    if let Ok(job) = lane.submit(cancel, move |_| {
+        if let Some(dir) = &scratch {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Some(plan) = &plan {
+            let _ = write_launchers(plan);
+        }
+    }) {
+        let _ = job.await;
+    }
+    launcher_dir
+}
+
+#[cfg(test)]
+mod scratch_dir_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepare_command_dirs_recreates_scratch_after_removal_between_commands() {
+        let tokens = mixdog_rt::testing::tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch").join("sess-1");
+        let launchers = KeptLaunchers::default();
+        let cancel = CancellationToken::new();
+
+        let _ = prepare_command_dirs(tokens.spawn_io, &cancel, Some(&scratch), &launchers, None, None, None).await;
+        assert!(scratch.is_dir());
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(!scratch.exists());
+
+        let _ = prepare_command_dirs(tokens.spawn_io, &cancel, Some(&scratch), &launchers, None, None, None).await;
+        assert!(scratch.is_dir(), "scratch directory removed between commands must be recreated");
     }
 }

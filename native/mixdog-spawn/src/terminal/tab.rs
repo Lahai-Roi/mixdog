@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 use crate::manager::OutputFilter;
 
@@ -75,6 +77,8 @@ pub(super) struct Tab {
     pub(super) output: std::sync::OnceLock<Arc<Feed>>,
     pub(super) shell: String,
     pub(super) cwd: Option<String>,
+    /// [`super::EnsureRequest::opener`] of the ensure that started it.
+    pub(super) opener: Option<String>,
     /// Lock order, outermost first: `TerminalTabs::tabs`, `TerminalTabs::cursor_floors`,
     /// `Tab::pty_gate`, the process feed's state (the reader admitting a chunk, [`TabFilter::admitted`]), `Tab::state`. No code holds
     /// `state` while calling the process manager or taking an earlier lock: it copies what it needs out and drops the guard first.
@@ -323,10 +327,14 @@ impl TabFilter {
 
     /// `admitted` with the ticker and the flush dispatch of the held-tail release given (the tests give theirs).
     pub(super) fn admitted_with(&mut self, ticker: Option<&mixdog_rt::Ticker>, dispatch: impl FnOnce(Arc<Tab>, u64) + Send + 'static) -> bool {
-        let mut state = self.tab.lock();
         let text = std::mem::take(&mut self.text);
+        self.admitted_text_with(&text, ticker, dispatch)
+    }
+
+    fn admitted_text_with(&mut self, text: &str, ticker: Option<&mixdog_rt::Ticker>, dispatch: impl FnOnce(Arc<Tab>, u64) + Send + 'static) -> bool {
+        let mut state = self.tab.lock();
         let grew = !text.is_empty();
-        state.buffer.append(&text);
+        state.buffer.append(text);
         Tab::emitted(&mut state, text.len());
         if grew {
             self.tab.notify_output(&state);
@@ -349,19 +357,42 @@ impl TabFilter {
 
 impl OutputFilter for TabFilter {
     fn filter(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let out = self.filter_cow(bytes).into_owned();
+        // Keep `self.text` populated for callers that invoke `filter` + `admitted` directly.
+        self.text = String::from_utf8(out.clone()).expect("TabFilter always emits valid UTF-8");
+        out
+    }
+
+    fn filter_cow<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         let mut state = self.tab.wait_flush();
         if let Some(timer) = state.held_timer.take() {
             timer.cancel();
         }
         state.held_gen += 1;
-        let decoded = state.decoder.push(bytes);
-        let (text, markers) = match state.scanner.as_mut() {
-            Some(scanner) => scanner.scan(&decoded),
-            None => (decoded, Vec::new()),
+        let decoded = state.decoder.push_cow(bytes);
+        let (out, markers): (Cow<'a, [u8]>, Vec<Marker>) = match state.scanner.as_mut() {
+            Some(scanner) => match decoded {
+                Cow::Borrowed(s) => {
+                    let (scanned, markers) = scanner.scan_cow(s);
+                    let out = match scanned {
+                        Cow::Borrowed(b) => Cow::Borrowed(b.as_bytes()),
+                        Cow::Owned(o) => Cow::Owned(o.into_bytes()),
+                    };
+                    (out, markers)
+                }
+                Cow::Owned(s) => {
+                    let (scanned, markers) = scanner.scan_cow(&s);
+                    (Cow::Owned(scanned.into_owned().into_bytes()), markers)
+                }
+            },
+            None => match decoded {
+                Cow::Borrowed(s) => (Cow::Borrowed(s.as_bytes()), Vec::new()),
+                Cow::Owned(s) => (Cow::Owned(s.into_bytes()), Vec::new()),
+            },
         };
-        self.text = text;
+        self.text.clear();
         self.markers = markers;
-        self.text.as_bytes().to_vec()
+        out
     }
 
     fn finish(&mut self) -> Vec<u8> {
@@ -379,5 +410,11 @@ impl OutputFilter for TabFilter {
 
     fn admitted(&mut self) -> bool {
         self.admitted_with(None, Tab::dispatch_flush)
+    }
+
+    fn admitted_bytes(&mut self, bytes: &[u8]) -> bool {
+        // `filter_cow` always produces valid UTF-8.
+        let text = std::str::from_utf8(bytes).expect("TabFilter always emits valid UTF-8");
+        self.admitted_text_with(text, None, Tab::dispatch_flush)
     }
 }

@@ -217,6 +217,11 @@ impl SessionIngest {
         }
     }
 
+    /// The session's place in its ingest order: no ingest of it runs while this is held.
+    pub(crate) async fn hold(&self, session_id: &str) -> Result<mixdog_rt::GateGuard> {
+        self.0.chains.enter(session_id, &self.0.cancel).await.map_err(|_| MemoryError::Cancelled)
+    }
+
     /// Shutdown: ingests waiting for their session's turn, and the ones running, end cancelled.
     pub fn close(&self) {
         self.0.cancel.cancel();
@@ -242,6 +247,9 @@ impl SessionIngest {
         let explicit_cwd = args.get("cwd").and_then(Value::as_str);
         let project_id = resolve_project_scope(inner.lane, explicit_cwd, inner.session_cwd.as_deref()).await?;
         crate::memory::core::store::check_write_start(Some(request))?;
+        if crate::memory::forget::is_forgotten(&inner.db, session_id).await? {
+            return Ok(format!("ingest_session: considered=0 inserted=0 session={session_id}"));
+        }
 
         let mut state = inner.ordinals.lock().expect("ordinal store").take(session_id);
         state.ensure_durable_loaded(&inner.db, session_id).await;

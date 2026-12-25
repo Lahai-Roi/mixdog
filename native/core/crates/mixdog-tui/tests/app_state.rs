@@ -535,3 +535,163 @@ fn lasting_only_tool_approval_labels_always_allow_blocks_y_and_sends_always() {
     app.on_key("", &KeyFlags { return_key: true, ..KeyFlags::default() });
     assert_eq!(*resolved.borrow(), vec![("apr-1".to_owned(), json!({ "approved": true, "reason": "approved by user", "remember": "always" }))]);
 }
+
+#[test]
+fn store_notice_and_prompt_restore_events_are_displayed_and_restored() {
+    use mixdog_session_view::store::StoreEvent;
+    use mixdog_term::paste::{PastedImage, PromptContent, PromptPart};
+    use mixdog_tui::editor::helpers::HintTone;
+    use mixdog_tui::slash::host::{CommittedClear, ImageRestoreMeta, SubmitOptions};
+
+    struct RecordingSubmitStore {
+        state: Arc<Value>,
+        submitted: Rc<RefCell<Vec<(Value, Value)>>>,
+    }
+
+    impl AppStore for RecordingSubmitStore {
+        fn call(&mut self, _action: &str, _args: &[Value]) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn has_method(&self, _name: &str) -> bool {
+            true
+        }
+        fn state(&self) -> Arc<Value> {
+            Arc::clone(&self.state)
+        }
+        fn tick(&mut self) -> bool {
+            false
+        }
+        fn push_notice(&mut self, _text: &str, _level: &str) {}
+        fn submit(&mut self, prompt: &Value, options: &Value) -> Result<bool, String> {
+            self.submitted.borrow_mut().push((prompt.clone(), options.clone()));
+            Ok(true)
+        }
+        fn abort(&mut self, _options: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn restore_queued(&mut self, _current_text: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn resolve_tool_approval(&mut self, _id: &str, _decision: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn onboarding_completed(&mut self) -> bool {
+            true
+        }
+        fn dispose(&mut self, _reason: &str) -> bool {
+            true
+        }
+    }
+
+    let submitted = Rc::new(RefCell::new(Vec::new()));
+    let state = Arc::new(json!({ "items": [{ "id": "u0", "kind": "user", "text": "hi" }], "cwd": "C:/work" }));
+    let options = AppOptions { cwd: "C:/work".to_owned(), version: "1.2.3".to_owned(), force_onboarding: false, onboarding_completed: Some(true) };
+    let mut app = AppState::new(Box::new(RecordingSubmitStore { state, submitted: Rc::clone(&submitted) }), Clock::new(1_000), options);
+    app.mount();
+    app.on_store_event(&StoreEvent::Notice { text: "saved".to_owned(), level: "warn".to_owned() });
+    assert_eq!((app.prompt.hint.text(), app.prompt.hint.tone()), ("saved", HintTone::Warn));
+
+    let content = PromptContent::Parts(vec![
+        PromptPart::Text("look ".to_owned()),
+        PromptPart::Image { data: "AA==".to_owned(), mime_type: "image/png".to_owned(), paste_id: 7 },
+    ]);
+    let mut pasted_images = std::collections::BTreeMap::new();
+    pasted_images.insert(7, ImageRestoreMeta { id: 7, media_type: Some("image/png".to_owned()), metadata_text: Some("shot.png".to_owned()), size_bytes: 1 });
+    let mut pasted_texts = std::collections::BTreeMap::new();
+    pasted_texts.insert(3, "pasted body".to_owned());
+    let submit_opts = SubmitOptions {
+        display_text: Some("look [Image #7] [Pasted text #3 +1 lines]".to_owned()),
+        pasted_images,
+        pasted_texts,
+        on_committed: Some(CommittedClear { images: [7].into_iter().collect(), texts: [3].into_iter().collect() }),
+    };
+    app.prompt.buffers.images.install(
+        &[(7, PastedImage { id: 7, content: "AA==".to_owned(), media_type: Some("image/png".to_owned()), metadata_text: Some("shot.png".to_owned()) })]
+            .into_iter()
+            .collect(),
+        false,
+    );
+    app.prompt.buffers.texts.install(&[(3, "pasted body".to_owned())].into_iter().collect(), false);
+    assert_eq!(app.store_submit("submit", &content, Some(&submit_opts)), Ok(json!(true)));
+    assert!(app.prompt.buffers.images.entries().is_empty());
+    assert!(app.prompt.buffers.texts.entries().is_empty());
+    let own_id = submitted.borrow()[0].1["id"].as_str().expect("stamped submission id").to_owned();
+
+    // Another device's or stale restore is ignored.
+    app.on_store_event(&StoreEvent::PromptRestore(json!({ "id": "r-other", "ids": ["foreign-id"], "text": "not mine" })));
+    assert!(app.prompt.value.is_empty());
+
+    // Matching own submission restores text and attachments once per restore id.
+    app.on_store_event(&StoreEvent::PromptRestore(json!({ "id": "r1", "ids": [own_id], "text": "returned prompt" })));
+    assert_eq!(app.prompt.value, "returned prompt");
+    assert_eq!(app.prompt.buffers.texts.entries().get(&3).map(String::as_str), Some("pasted body"));
+    assert_eq!(app.prompt.buffers.images.entries().get(&7).and_then(|img| img.metadata_text.as_deref()), Some("shot.png"));
+
+    app.on_store_event(&StoreEvent::PromptRestore(json!({ "id": "r1", "ids": [own_id], "text": "duplicate" })));
+    assert_eq!(app.prompt.value, "returned prompt");
+}
+
+#[test]
+fn failed_async_submits_restore_prompt_text_and_pasted_attachments() {
+    struct FailingSubmitStore {
+        state: Arc<Value>,
+        failed: Rc<RefCell<Vec<(Value, Value)>>>,
+    }
+
+    impl AppStore for FailingSubmitStore {
+        fn call(&mut self, _action: &str, _args: &[Value]) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn has_method(&self, _name: &str) -> bool {
+            true
+        }
+        fn state(&self) -> Arc<Value> {
+            Arc::clone(&self.state)
+        }
+        fn tick(&mut self) -> bool {
+            false
+        }
+        fn push_notice(&mut self, _text: &str, _level: &str) {}
+        fn submit(&mut self, _prompt: &Value, _options: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn take_failed_submits(&mut self) -> Vec<(Value, Value)> {
+            std::mem::take(&mut *self.failed.borrow_mut())
+        }
+        fn abort(&mut self, _options: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn restore_queued(&mut self, _current_text: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn resolve_tool_approval(&mut self, _id: &str, _decision: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn onboarding_completed(&mut self) -> bool {
+            true
+        }
+        fn dispose(&mut self, _reason: &str) -> bool {
+            true
+        }
+    }
+
+    let failed = Rc::new(RefCell::new(vec![(
+        json!([
+            { "type": "text", "text": "check " },
+            { "type": "image", "data": "AA==", "mimeType": "image/png", "pasteId": 7 }
+        ]),
+        json!({
+            "displayText": "check [Image #7] [Pasted text #3 +1 lines]",
+            "pastedImages": { "7": { "id": 7, "mediaType": "image/png", "metadataText": "shot.png" } },
+            "pastedTexts": { "3": "pasted body" }
+        }),
+    )]));
+    let state = Arc::new(json!({ "items": [{ "id": "u0", "kind": "user", "text": "hi" }], "cwd": "C:/work" }));
+    let options = AppOptions { cwd: "C:/work".to_owned(), version: "1.2.3".to_owned(), force_onboarding: false, onboarding_completed: Some(true) };
+    let mut app = AppState::new(Box::new(FailingSubmitStore { state, failed }), Clock::new(1_000), options);
+    app.mount();
+    app.on_timers();
+    assert_eq!(app.prompt.value, "check [Image #7] [Pasted text #3 +1 lines]");
+    assert_eq!(app.prompt.buffers.texts.entries().get(&3).map(String::as_str), Some("pasted body"));
+    assert_eq!(app.prompt.buffers.images.entries().get(&7).and_then(|img| img.metadata_text.as_deref()), Some("shot.png"));
+}

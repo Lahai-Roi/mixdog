@@ -241,6 +241,8 @@ async function close(host: PagesHost, ctx: EngineContext, params: Record<string,
     }
     return { closed: false };
   }
+  // The engine goes by who made the page; only this side knows that a person took it since (`retain`, `selectDisplayTab`).
+  if (reason === 'turnEnd' && (found[1].kind === 'user' || found[1].keepAlive)) return { closed: false };
   host.lifecycle.destroyBackgroundPage(sessionId, found[0], found[1]);
   const next = host.sessions.currentGuest(sessionId);
   return next ? { closed: true, nextActivePageId: host.store.pageId(next) } : { closed: true };

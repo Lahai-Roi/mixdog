@@ -33,6 +33,8 @@ test('parked text reaches only its own conversation, and is stored nowhere once 
   ];
   window.localStorage.setItem(DRAFTS_KEY, JSON.stringify(stale));
   const stored = () => JSON.parse(window.localStorage.getItem(DRAFTS_KEY) ?? '[]');
+  const storedSending = () =>
+    stored().map(([scope, text, sends = []]) => [scope, text, ...sends.map((send) => send.text)]);
   const noop = () => {};
   window.mixdogDesktop = {
     rendererDiagnostic: noop,
@@ -159,12 +161,16 @@ test('parked text reaches only its own conversation, and is stored nowhere once 
     await sent.promise;
   });
   assert.equal(input().value, '');
-  assert.deepEqual(stored(), stale, 'sent: stored nowhere, before any hide');
+  assert.deepEqual(
+    storedSending(),
+    [...stale, ['draft:mx-new', '', '000']],
+    'on its way: its draft holds it as sent, for a page that goes before the answer'
+  );
 
   // Typed again while the first prompt is in flight and parked by another hide; then the draft becomes its session.
   await type('000');
   await hide();
-  assert.deepEqual(stored(), [...stale, ['draft:mx-new', '000']]);
+  assert.deepEqual(storedSending(), [...stale, ['draft:mx-new', '000', '000']]);
   noteDraftPromotion('mx-new', 'sess_from_draft');
   await act(async () => {
     acknowledged.resolve(true);

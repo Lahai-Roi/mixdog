@@ -412,3 +412,22 @@ test('session registry records each turn begin and finish with its turn number i
     ['browser-turn-finish', { session: 'c3dee5bf', turn: 3, reason: 'link-closed' }],
   ]);
 });
+
+test('B8: onLivePagesChange transitions only on 0<->N pages so reclaim timer stays unarmed when empty', () => {
+  const registry = new BrowserSessionRegistry();
+  const transitions = [];
+  const off = registry.onLivePagesChange((hasPages) => transitions.push(hasPages));
+  assert.equal(registry.hasLivePages(), false);
+  const g1 = { id: 1, isDestroyed: () => false };
+  const g2 = { id: 2, isDestroyed: () => false };
+  registry.registerVisibleGuest(g1);
+  registry.registerVisibleGuest(g2);
+  assert.equal(registry.hasLivePages(), true);
+  assert.deepEqual(transitions, [true]);
+  registry.unregisterVisibleGuest(g1);
+  assert.deepEqual(transitions, [true]);
+  registry.unregisterVisibleGuest(g2);
+  assert.equal(registry.hasLivePages(), false);
+  assert.deepEqual(transitions, [true, false]);
+  off();
+});

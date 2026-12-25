@@ -689,6 +689,35 @@ button.remote-pc-card-head {
 .remote-pc-card-menu {
   margin-top: 6px;
 }
+/* The failed link's line, under the PC's name (phone drawer) or first in the PC menu. */
+.remote-link-retry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px 4px 12px;
+  color: var(--mx-text-soft);
+}
+.remote-link-retry > span {
+  flex: 1;
+  min-width: 0;
+}
+.remote-link-retry > button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mx-radius-sm);
+  color: var(--mx-text);
+  background: transparent;
+  font: inherit;
+  font-weight: var(--mx-weight-medium);
+  cursor: pointer;
+}
+.remote-link-retry > button:disabled {
+  color: var(--mx-text-muted);
+  cursor: default;
+}
 .remote-pc-label-name {
   min-width: 0;
   overflow: hidden;

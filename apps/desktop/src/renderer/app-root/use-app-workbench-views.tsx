@@ -1,15 +1,16 @@
 import type React from 'react';
 import { useEffect, useMemo } from 'react';
 import { agentIdOfHomeSession } from '../../shared/core-src/runtime/agent/orchestrator/session/agent-home.mjs';
-import type { DesktopProjectSummary, DesktopWorkspaceFolder } from '../../shared/contract';
+import type { DesktopProjectSummary, DesktopSessionDeleteOptions, DesktopWorkspaceFolder } from '../../shared/contract';
 import { SessionSidebar, type NavigationSelection } from '../navigation';
+import { SessionSidebarPanelShell } from '../session-sidebar';
 import { paneActiveSelection, type PaneLeaf } from '../pane-layout';
 import { navigationKey } from '../text-format';
 import { useStableEvent } from '../use-stable-event';
 import type { usePaneWorkspace } from '../pane-workspace-state';
 import { DEFAULT_SIDEBAR_VIEW_ORDER } from '../sidebar-view-layout';
 import type { SidebarPanelKey } from '../app-shell-components';
-import { requestPaneDockClose } from '../pane-dock-chrome';
+import { requestPaneDockClose } from '../pane-dock-close-event';
 import type { SessionDiffPane as SessionDiffPaneComponent } from '../SessionDiffPane';
 import type { ServerPortsPanel as ServerPortsPanelComponent } from '../ServerPortsPanel';
 import { deferredModule, useDeferredModule } from '../deferred-module';
@@ -24,7 +25,12 @@ import type { RoutinesPane as RoutinesPaneComponent } from '../RoutinesPane';
 import type { AgentRoomPanel as AgentRoomPanelComponent } from '../AgentRoomPanel';
 import type { VisualizePane as VisualizePaneComponent } from '../VisualizePane';
 import { DesktopLoadingSurface } from '../RendererRecovery';
-import { AgentSessionPanel } from '../AgentSessionPanel';
+import type { AgentSessionPanel as AgentSessionPanelComponent } from '../AgentSessionPanel';
+const agentSessionPanelModule = deferredModule(() => import('../AgentSessionPanel'));
+function AgentSessionPanel(props: React.ComponentProps<typeof AgentSessionPanelComponent>) {
+  const module = useDeferredModule(agentSessionPanelModule, { load: props.active });
+  return module ? <module.AgentSessionPanel {...props} /> : <DesktopLoadingSurface label={t('Loading view…')} />;
+}
 import { prefetchDiffView } from '../lazy-widgets';
 import { SnapshotUtilityDock } from '../app-snapshot-views';
 import type { DesktopSnapshotStore } from '../desktop-snapshot-store';
@@ -46,7 +52,16 @@ import type { useSessionCatalog } from '../app-session-catalog';
 import type { useSideViewReordering } from '../app-shell-side-views';
 import type { useEditorNavigation } from '../use-editor-navigation';
 import type { createSideFileGuard } from '../side-file-guard';
-import { WorkbenchProblemsPane } from '../WorkbenchProblems';
+import type { WorkbenchProblemsPane as WorkbenchProblemsPaneComponent } from '../WorkbenchProblems';
+
+const workbenchProblemsModule = deferredModule(() => import('../WorkbenchProblems'));
+
+function LazyWorkbenchProblemsPane(props: React.ComponentProps<typeof WorkbenchProblemsPaneComponent>) {
+  const mod = useDeferredModule(workbenchProblemsModule);
+  if (!mod) return null;
+  const Pane = mod.WorkbenchProblemsPane;
+  return <Pane {...props} />;
+}
 import type { EditorSaveHandle } from '../use-pane-tab-close';
 import { cleanDiffTarget, sessionChangesCwd, sessionOwnsWorkspace } from './workspace-targets';
 import { useSessionLaneSelector } from '../session-lane-store';
@@ -54,7 +69,7 @@ import { showErrorToast } from '../desktop-toasts';
 import { t } from '../i18n';
 import { resolveLocalLink } from '../local-link-resolver';
 import { useSessionDiffTurnLifetime } from '../session-diff-focus';
-import { SessionDiffLoadingShell } from '../session-diff-chrome';
+import { InitialSurface } from '../InitialSurface';
 import { isAbsolutePath } from '../session-diff-model';
 import { sideFileKey } from '../side-file-tabs';
 import { closingDrawerFirst } from './drawer-navigation';
@@ -86,9 +101,7 @@ function SessionDiffPane({
   useSessionDiffTurnLifetime(props.sessionId, props.active);
   const laneCwd = useSessionLaneSelector(ownsWorkspace ? props.sessionId : '', selectLaneCwd);
   const cwd = sessionChangesCwd(ownsWorkspace, laneCwd, props.cwd ?? '');
-  const loading = (
-    <SessionDiffLoadingShell headerControlsExternal={props.headerControlsExternal} onClose={props.onClose} />
-  );
+  const loading = <InitialSurface variant="rows" />;
   return module ? <module.SessionDiffPane {...props} cwd={cwd} /> : loading;
 }
 
@@ -133,7 +146,8 @@ export interface UseAppWorkbenchViewsOptions {
   archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
   favoriteSession: (sessionId: string, favorite: boolean) => Promise<void>;
   moveSessionToProject: (sessionId: string, projectPath: string) => Promise<void>;
-  deleteSession: (sessionId: string) => Promise<void>;
+  deleteSession: (sessionId: string, options?: DesktopSessionDeleteOptions) => Promise<void>;
+  deleteArchivedSessions: (sessionIds: readonly string[]) => Promise<void>;
 
   sideViewDescriptors: ReturnType<typeof createAppSideViewDescriptors>;
   renderSidebarPanel: (id: SidebarPanelKey, active: boolean) => React.ReactNode;
@@ -278,7 +292,6 @@ export function useAppWorkbenchViews({
   unreadSessionIds,
   sidebarSelection,
   sidebarNewTask,
-  sidebarNewStudio,
   sidebarShowStudio,
   prefetchSession,
   sidebarResumeSession,
@@ -287,6 +300,7 @@ export function useAppWorkbenchViews({
   favoriteSession,
   moveSessionToProject,
   deleteSession,
+  deleteArchivedSessions,
   sideViewDescriptors,
   renderSidebarPanel,
   mountedSidebarPanels,
@@ -347,39 +361,46 @@ export function useAppWorkbenchViews({
       prewarm?: boolean;
     }
   ): React.ReactNode => {
-    const sessionSidebarProps = {
-      open: active,
-      panelTitleDragProps: titleDragProps,
-      sessions,
-      sessionsReady: sessionCatalogReady,
-      projects,
-      onNewProjectTask: sidebarNewProjectTask,
-      onOpenSessionInSplit: sidebarOpenSessionInSplit,
-      onInheritSession: sidebarInheritSession,
-      onRenameProject: sidebarRenameProject,
-      onRevealProject: sidebarRevealProject,
-      onOpenProjectSettings: sidebarOpenProjectSettings,
-      onAddProject: sidebarAddProject,
-      revealedProject,
-      workingSessionIds,
-      unreadSessionIds,
-      selection: sidebarSelection,
-      onNewTask: sidebarNewTask,
-      onNewStudio: sidebarNewStudio,
-      onPrefetchSession: window.mixdogDesktop?.prefetchSession ? prefetchSession : undefined,
-      onResumeSession: sidebarResumeSession,
-      onOpenAgent: sidebarOpenAgent,
-      onRenameSession: renameSession,
-      onArchiveSession: archiveSession,
-      onFavoriteSession: favoriteSession,
-      onMoveSessionToProject: moveSessionToProject,
-      onDeleteSession: deleteSession,
-    };
-    if (id === 'sessions') return <SessionSidebar {...sessionSidebarProps} />;
+    if (id === 'sessions') {
+      return (
+        <SessionSidebar
+          open={active}
+          panelTitleDragProps={titleDragProps}
+          sessions={sessions}
+          sessionsReady={sessionCatalogReady}
+          projects={projects}
+          onNewProjectTask={sidebarNewProjectTask}
+          onOpenSessionInSplit={sidebarOpenSessionInSplit}
+          onInheritSession={sidebarInheritSession}
+          onRenameProject={sidebarRenameProject}
+          onRevealProject={sidebarRevealProject}
+          onOpenProjectSettings={sidebarOpenProjectSettings}
+          onAddProject={sidebarAddProject}
+          revealedProject={revealedProject}
+          workingSessionIds={workingSessionIds}
+          unreadSessionIds={unreadSessionIds}
+          selection={sidebarSelection}
+          onNewTask={sidebarNewTask}
+          onPrefetchSession={window.mixdogDesktop?.prefetchSession ? prefetchSession : undefined}
+          onResumeSession={sidebarResumeSession}
+          onOpenAgent={sidebarOpenAgent}
+          onRenameSession={renameSession}
+          onArchiveSession={archiveSession}
+          onFavoriteSession={favoriteSession}
+          onMoveSessionToProject={moveSessionToProject}
+          onDeleteSession={deleteSession}
+          onDeleteArchivedSessions={deleteArchivedSessions}
+        />
+      );
+    }
     const sidebarPanel = (body: React.ReactNode) => (
-      <SessionSidebar {...sessionSidebarProps} panelActive panelTitle={sideViewDescriptors.get(id)?.label}>
+      <SessionSidebarPanelShell
+        open={active}
+        panelTitle={sideViewDescriptors.get(id)?.label}
+        panelTitleDragProps={titleDragProps}
+      >
         {body}
-      </SessionSidebar>
+      </SessionSidebarPanelShell>
     );
     if (id === 'studio') return sidebarPanel(<StudioPanel active={active} onShowStudio={sidebarShowStudio} />);
     if (DEFAULT_SIDEBAR_VIEW_ORDER.includes(id as SidebarPanelKey)) {
@@ -573,7 +594,7 @@ export function useAppWorkbenchViews({
         renameProjectEntry,
         moveProjectEntry,
         renderFileProblems: (file) => (
-          <WorkbenchProblemsPane
+          <LazyWorkbenchProblemsPane
             projectPath={file.project}
             active
             activeFileRel={file.rel}

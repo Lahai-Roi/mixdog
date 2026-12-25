@@ -20,6 +20,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::access::MemoryAccess;
+use super::forget::Forgetting;
 use super::session_search::db::SessionSearchDb;
 
 const METHOD: &str = "thread/search";
@@ -34,16 +35,17 @@ pub type HiddenSessions = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub struct ThreadSearchService {
     search: MemoryAccess,
     hidden: Option<HiddenSessions>,
+    forgetting: Option<Arc<Forgetting>>,
 }
 
 impl ThreadSearchService {
     pub fn new(search: MemoryAccess) -> Arc<Self> {
-        Arc::new(Self { search, hidden: None })
+        Arc::new(Self { search, hidden: None, forgetting: None })
     }
 
-    /// [`Self::new`] that never answers the sessions `hidden` names when a search runs.
-    pub fn hiding(search: MemoryAccess, hidden: HiddenSessions) -> Arc<Self> {
-        Arc::new(Self { search, hidden: Some(hidden) })
+    /// [`Self::new`] that never answers the sessions `hidden` names when a search runs, nor those `forgetting` still owes.
+    pub fn hiding(search: MemoryAccess, hidden: HiddenSessions, forgetting: Arc<Forgetting>) -> Arc<Self> {
+        Arc::new(Self { search, hidden: Some(hidden), forgetting: Some(forgetting) })
     }
 
     /// `requiredSessionContentQuery` then the search: `[{ sessionId, snippet, rank, position? }]`.
@@ -53,10 +55,19 @@ impl ThreadSearchService {
             return Err(failed(DOMAIN, "session search query is invalid."));
         }
         let query = text.to_owned();
-        let hidden = self.hidden.as_ref().map(|hidden| hidden()).unwrap_or_default();
+        let mut hidden = self.hidden.as_ref().map(|hidden| hidden()).unwrap_or_default();
+        let forgetting = self.forgetting.clone();
         let hits = self
             .search
-            .run("services.memory.thread-search", move |db| async move { SessionSearchDb::over(db).search_excluding(&query, LIMIT, &hidden).await })
+            .run("services.memory.thread-search", move |db| async move {
+                let Some(forgetting) = forgetting else { return SessionSearchDb::over(db).search_excluding(&query, LIMIT, &hidden).await };
+                // What cannot be settled now is left out of the answer, and so is what is deleted while the search runs.
+                hidden.extend(forgetting.left_out().await?);
+                let mut hits = SessionSearchDb::over(db).search_excluding(&query, LIMIT, &hidden).await?;
+                let withheld = forgetting.withheld();
+                hits.retain(|hit| !withheld.contains(&hit.session_id));
+                Ok(hits)
+            })
             .await
             .map_err(|e| failed(DOMAIN, e.to_string()))?;
         let mut out = Vec::with_capacity(hits.len());

@@ -236,6 +236,31 @@ pub(super) fn home_dir() -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty()).or_else(|| dirs::home_dir().map(|h| h.to_string_lossy().into_owned()))
 }
 
+/// `p` (trimmed) with a leading `~` as the home folder and in the host's spelling: the path every file tool means by it.
+pub fn expand_path_spelling(p: &str) -> String {
+    spelled_from(p, home_dir)
+}
+
+pub(super) fn from_home(p: &str) -> bool {
+    p == "~" || p.starts_with("~/") || p.starts_with("~\\")
+}
+
+fn spelled_from(p: &str, home: impl FnOnce() -> Option<String>) -> String {
+    if from_home(p)
+        && let Some(home) = home()
+    {
+        return host_spelling(&format!("{home}{}", &p[1..]), Host::current());
+    }
+    host_spelling(p, Host::current())
+}
+
+/// [`expand_path_spelling`]; `None` for a path from a `home` folder that is not known or not absolute: joined to the project
+/// it would name another place.
+pub(super) fn path_named(p: &str, home: impl FnOnce() -> Option<String>) -> Option<String> {
+    let spelled = spelled_from(p, home);
+    (!from_home(p) || std::path::Path::new(&spelled).is_absolute()).then_some(spelled)
+}
+
 /// The host-specific part of `normalizeInputPath`, after trim and `~`: the POSIX spellings of a
 /// drive on Windows, the Windows drive spelling under WSL.
 pub(super) fn host_spelling(out: &str, host: Host) -> String {
@@ -331,6 +356,23 @@ pub(crate) fn normalize_error_message(msg: &str, cwd: Option<&str>) -> String {
             (None, None) => c[0].to_owned(),
         })
         .into_owned()
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::path_named;
+
+    #[test]
+    fn a_path_from_a_home_folder_not_known_as_an_absolute_path_names_no_place() {
+        let known = if cfg!(windows) { "C:\\Users\\u" } else { "/home/u" };
+        for path in ["~", "~/a.txt", "~\\a.txt"] {
+            for home in [None, Some("home"), Some("./home")] {
+                assert_eq!(path_named(path, || home.map(str::to_owned)), None, "{path} from {home:?}");
+            }
+            assert_eq!(path_named(path, || Some(known.to_owned())), Some(format!("{known}{}", &path[1..])));
+        }
+        assert_eq!(path_named("~a.txt", || None).as_deref(), Some("~a.txt"));
+    }
 }
 
 #[cfg(test)]

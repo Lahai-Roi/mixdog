@@ -297,6 +297,7 @@ export const ComposerAddMenu = React.memo(function ComposerAddMenu({
   onGoal,
   onMore,
   simple = false,
+  initialOpen = false,
 }: {
   /** Agent mode: attachments (and, in a room, "Call an agent") only. */
   simple?: boolean;
@@ -315,8 +316,9 @@ export const ComposerAddMenu = React.memo(function ComposerAddMenu({
   onSkill(name: string): void;
   onGoal(command: string): Promise<boolean>;
   onMore(): void;
+  initialOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initialOpen);
   const [askOpen, setAskOpen] = useState(false);
   useEffect(() => {
     if (!open) setAskOpen(false);

@@ -21,6 +21,8 @@ export interface IndicatorWindow {
 export interface IndicatorWindowHandlers {
   /** The pill's Stop was pressed; settles once every session has been told. */
   stop(): Promise<void>;
+  /** The window is on screen. */
+  shown(): void;
   /** The window died (renderer gone); the host may recreate it. */
   gone(): void;
 }
@@ -41,11 +43,15 @@ export interface RemoteScreenIndicatorOptions {
   deviceLabel: string;
   /** Ends this remote session. Never touches Computer Use. */
   onStop(): void | Promise<void>;
+  /** The pill cannot be shown: nobody at this PC sees the session. Absent: it ends, as by Stop. */
+  onUnseen?(): void;
   /** Electron display id being viewed; the primary display when absent or unknown. */
   displayId?: number;
 }
 
 export interface RemoteScreenIndicatorHandle {
+  /** Settles once the pill window is on screen (or rejects if it closed before showing). */
+  ready: Promise<void>;
   update(deviceLabel: string): void;
   close(): void;
 }
@@ -54,15 +60,75 @@ interface Session {
   label: string;
   displayId?: number;
   onStop(): void | Promise<void>;
+  onUnseen?(): void;
+  closed: boolean;
+  failed: Error | null;
+  readyPromise: Promise<void> | null;
 }
+
+const SHOW_TIMEOUT_MESSAGE = 'Remote control indicator window did not show in time.';
+const CLOSED_BEFORE_SHOW_MESSAGE = 'Remote control indicator window closed before showing.';
 
 export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
   const sessions = new Set<Session>();
+  const readyWaiters = new Map<Session, { resolve(): void; reject(error: Error): void }>();
   let window: IndicatorWindow | null = null;
+  let windowShown = false;
   let slot: RemotePillSlot = 'top';
   let appliedBounds = '';
+  let showTimer: NodeJS.Timeout | null = null;
   let retryTimer: NodeJS.Timeout | null = null;
   let unsubscribers: Array<() => void> = [];
+
+  const clearShowTimer = (): void => {
+    if (showTimer) clearTimeout(showTimer);
+    showTimer = null;
+  };
+
+  const clearRetryTimer = (): void => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+  };
+
+  const armShowTimer = (): void => {
+    if (showTimer || windowShown || sessions.size === 0) return;
+    showTimer = setTimeout(() => {
+      showTimer = null;
+      if (windowShown || sessions.size === 0) return;
+      const stalled = window;
+      window = null;
+      windowShown = false;
+      stalled?.destroy();
+      settleAllReady(new Error(SHOW_TIMEOUT_MESSAGE));
+      unseen();
+      retryLater();
+    }, deps.retryMs ?? 5_000);
+    showTimer.unref?.();
+  };
+
+  const settleReady = (session: Session, error?: Error): void => {
+    if (error && !session.closed) session.failed = error;
+    else if (!error) session.failed = null;
+    const waiter = readyWaiters.get(session);
+    if (!waiter) return;
+    readyWaiters.delete(session);
+    if (error) waiter.reject(error);
+    else waiter.resolve();
+  };
+
+  const settleAllReady = (error?: Error): void => {
+    for (const session of sessions) {
+      if (error && !session.closed) session.failed = error;
+      else if (!error) session.failed = null;
+    }
+    for (const session of [...readyWaiters.keys()]) {
+      const waiter = readyWaiters.get(session);
+      if (!waiter) continue;
+      readyWaiters.delete(session);
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
+  };
 
   const targetDisplay = (): IndicatorDisplay | undefined => {
     const displays = deps.displays();
@@ -80,17 +146,19 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
       .filter(Boolean)
       .join('\n');
 
-  const stopAll = async (): Promise<void> => {
+  const tell = async (word: (session: Session) => void | Promise<void>): Promise<void> => {
     await Promise.all(
       [...sessions].map(async (session) => {
         try {
-          await session.onStop();
+          await word(session);
         } catch (error) {
           console.warn('[remote-screen] indicator_stop_failed', String((error as Error)?.message || error));
         }
       })
     );
   };
+
+  const stopAll = (): Promise<void> => tell((session) => session.onStop());
 
   /** The slot only ever moves top → below (see nextRemoteSlot). */
   const place = (): Rect | null => {
@@ -111,23 +179,61 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
   const open = (): void => {
     if (window || sessions.size === 0) return;
     const bounds = place();
-    if (!bounds) return;
+    if (!bounds) {
+      armShowTimer();
+      return;
+    }
     appliedBounds = boundsKey(bounds);
+    let shown = false;
+    windowShown = false;
     const created = deps.createWindow(bounds, {
       stop: stopAll,
+      shown: () => {
+        if (window !== created) return;
+        shown = true;
+        windowShown = true;
+        clearShowTimer();
+        settleAllReady();
+      },
       gone: () => {
         if (window !== created) return;
         window = null;
-        if (sessions.size === 0 || retryTimer) return;
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          open();
-        }, deps.retryMs ?? 5_000);
-        retryTimer.unref?.();
+        windowShown = false;
+        clearShowTimer();
+        if (sessions.size === 0) return;
+        // One that was on screen comes back; one that never came up left the sessions unseen.
+        if (!shown) {
+          settleAllReady(new Error(CLOSED_BEFORE_SHOW_MESSAGE));
+          unseen();
+        }
+        retryLater();
       },
     });
     window = created;
+    clearRetryTimer();
+    armShowTimer();
     created.setTooltip(tooltip());
+  };
+
+  const unseen = (): void => void tell((session) => (session.onUnseen ? session.onUnseen() : session.onStop()));
+
+  const retryLater = (): void => {
+    if (sessions.size === 0 || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      reopen();
+    }, deps.retryMs ?? 5_000);
+    retryTimer.unref?.();
+  };
+
+  const reopen = (): void => {
+    try {
+      open();
+    } catch (error) {
+      console.warn('[remote-screen] indicator_reopen_failed', String((error as Error)?.message || error));
+      unseen();
+      retryLater();
+    }
   };
 
   const subscribe = (): void => {
@@ -137,7 +243,7 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
       deps.onDisplaysChange(() => {
         // A display coming back recovers a pill that had nowhere to open; a
         // pending retry already owns the reopen, so never double-create.
-        if (!window && !retryTimer) open();
+        if (!window && !retryTimer) reopen();
         layout();
       }),
     ];
@@ -146,10 +252,12 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
   const teardown = (): void => {
     for (const off of unsubscribers) off();
     unsubscribers = [];
-    if (retryTimer) clearTimeout(retryTimer);
-    retryTimer = null;
+    clearRetryTimer();
+    clearShowTimer();
     window?.destroy();
     window = null;
+    windowShown = false;
+    settleAllReady();
     appliedBounds = '';
     // The next pill starts fresh and takes the top slot again if it is free.
     slot = 'top';
@@ -157,13 +265,39 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
 
   return {
     show(options: RemoteScreenIndicatorOptions): RemoteScreenIndicatorHandle {
-      const session: Session = { label: options.deviceLabel, displayId: options.displayId, onStop: options.onStop };
+      const session: Session = {
+        label: options.deviceLabel,
+        displayId: options.displayId,
+        onStop: options.onStop,
+        onUnseen: options.onUnseen,
+        closed: false,
+        failed: null,
+        readyPromise: null,
+      };
       sessions.add(session);
       subscribe();
-      open();
+      try {
+        open();
+      } catch (error) {
+        sessions.delete(session);
+        if (sessions.size === 0) teardown();
+        throw error;
+      }
       layout();
       window?.setTooltip(tooltip());
       return {
+        get ready() {
+          if (!session.readyPromise) {
+            if (session.closed || (window && windowShown)) session.readyPromise = Promise.resolve();
+            else if (session.failed) session.readyPromise = Promise.reject(session.failed);
+            else {
+              session.readyPromise = new Promise<void>((resolve, reject) => {
+                readyWaiters.set(session, { resolve, reject });
+              });
+            }
+          }
+          return session.readyPromise;
+        },
         update(deviceLabel) {
           if (!sessions.has(session)) return;
           session.label = deviceLabel;
@@ -171,6 +305,8 @@ export function createRemoteScreenIndicatorHost(deps: IndicatorDeps) {
         },
         close() {
           if (!sessions.delete(session)) return;
+          session.closed = true;
+          settleReady(session);
           if (sessions.size === 0) teardown();
           else {
             layout();

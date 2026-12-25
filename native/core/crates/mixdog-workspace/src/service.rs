@@ -2913,6 +2913,18 @@ impl WorkspaceService {
         Ok(RelayTarget { root: project, rel: rel.to_owned(), absolute })
     }
 
+    /// The unsaved drafts as the caller's device has them: a paired device's own under its pairing, else the PC's.
+    fn backups_of(&self, req: &CoreRequest) -> Arc<crate::editorcfg::Backups> {
+        if req.ctx.origin != mixdog_protocol::Origin::Relay {
+            return self.backups.clone();
+        }
+        let credential = match (&req.ctx.caller, self.phone_grants.get()) {
+            (mixdog_core_api::call::Caller::Connection(id), Some(grants)) => (grants.credential_of)(*id).unwrap_or_default(),
+            _ => String::new(),
+        };
+        Arc::new(self.backups.of_device(&credential))
+    }
+
     async fn relay_backup(&self, req: &CoreRequest, source: String) -> WsResult<String> {
         if req.ctx.origin != mixdog_protocol::Origin::Relay {
             return Ok(source);

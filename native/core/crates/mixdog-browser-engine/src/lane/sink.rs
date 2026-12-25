@@ -26,8 +26,13 @@ impl EngineSink for EngineSinkImpl {
         self.mirror.events(params);
     }
 
+    /// The last facts of a page say it is gone, whoever closed it: its ledgers and the person's hold on it go with it.
     fn facts(&self, params: HostBrowserPageFactsParams) {
         self.mirror.facts(&params.facts);
+        if !params.facts.alive {
+            self.mirror.forget(&params.facts.page_id);
+            self.hold.release_page(&params.facts.page_id);
+        }
     }
 
     fn user_input(&self, params: HostBrowserUserInputParams) {
@@ -78,6 +83,19 @@ mod tests {
         sink.facts(HostBrowserPageFactsParams { page_id: "p1".into(), seq: 2, facts: facts("p1", 2) });
         assert_eq!(mirror.cursor("p1"), Some(2));
         assert_eq!(mirror.cursor("p2"), None);
+    }
+
+    #[test]
+    fn a_page_that_is_gone_leaves_neither_ledgers_nor_a_hold() {
+        let (sink, mirror, hold) = sink();
+        for page in ["p1", "p2"] {
+            sink.events(events(page, 1));
+            sink.user_input(held(page));
+        }
+        let closed = PageFacts { alive: false, ..facts("p1", 2) };
+        sink.facts(HostBrowserPageFactsParams { page_id: "p1".into(), seq: 2, facts: closed });
+        assert_eq!((mirror.cursor("p1"), hold.holds(&page("p1"))), (None, false));
+        assert_eq!((mirror.cursor("p2"), hold.holds(&page("p2"))), (Some(1), true));
     }
 
     #[test]

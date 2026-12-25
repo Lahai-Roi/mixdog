@@ -49,7 +49,7 @@ fn entries_of(registry: Option<Value>) -> Vec<Value> {
 
 /// `loadRegistry` (`plugin-admin.mjs:40`): the registry's plugin entries; a damaged `registry.json` is set aside and
 /// `registry.json.bak` restored as [`mixdog_statefile::read_json`] describes, a missing or unrecoverable one is empty.
-/// The reader of the runtime's plugin loads and of the hook bus.
+/// The reader an admin change starts from.
 pub(crate) fn read_registry_entries(lane: &InLane<MaintenanceIo>, path: &Path) -> std::io::Result<Vec<Value>> {
     Ok(entries_of(read_json(lane, path, Some(&has_list), &registry_opts())?))
 }
@@ -99,6 +99,10 @@ fn not_registered(key: &str) -> PluginAdminError {
 pub trait GitRunner: Send + Sync {
     fn run(&self, args: &[String], timeout: Duration) -> std::result::Result<String, String>;
 }
+
+/// Ends the MCP servers running from a plugin's files (its id) before those change, and keeps them down until the answer is
+/// dropped: Windows refuses to move or delete a folder a process runs in.
+pub type HoldServers = dyn Fn(&str) -> Box<dyn Send>;
 
 pub struct PluginAdmin {
     data_dir: PathBuf,
@@ -372,7 +376,7 @@ impl PluginAdmin {
         self.git.run(&args, Duration::from_millis(120_000)).map_err(PluginAdminError)
     }
 
-    fn materialize(&self, lane: &InLane<MaintenanceIo>, source: &Source, id: &str) -> Result<(PathBuf, bool)> {
+    fn materialize(&self, lane: &InLane<MaintenanceIo>, source: &Source, id: &str, hold_servers: &HoldServers) -> Result<(PathBuf, bool)> {
         if source.local {
             return Ok((source.path.clone().unwrap_or_default(), false));
         }
@@ -384,7 +388,10 @@ impl PluginAdmin {
         temp.push(format!(".tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
         let temp = PathBuf::from(temp);
         let url = source.url.clone().unwrap_or_default();
-        let outcome = self.run_git(&["clone", "--depth", "1", &url, &temp.to_string_lossy()]).and_then(|_| publish_managed_root(&root, &temp));
+        let outcome = self.run_git(&["clone", "--depth", "1", &url, &temp.to_string_lossy()]).and_then(|_| {
+            let _down = hold_servers(id);
+            publish_managed_root(&root, &temp)
+        });
         if outcome.is_err() {
             let _ = remove_tree(&temp);
         }
@@ -394,7 +401,7 @@ impl PluginAdmin {
 
     /// `addPlugin(source, { name })`: registers a plugin (installing a Git one); an already
     /// registered source is updated instead.
-    pub fn add_plugin(&self, lane: &InLane<MaintenanceIo>, source_input: &Value, name: Option<&Value>) -> Result<Value> {
+    pub fn add_plugin(&self, lane: &InLane<MaintenanceIo>, source_input: &Value, name: Option<&Value>, hold_servers: &HoldServers) -> Result<Value> {
         let source = normalize_source(lane, source_input)?;
         let identity = if source.display_source.is_empty() {
             source.url.clone().or_else(|| source.path.as_ref().map(|p| p.to_string_lossy().into_owned())).unwrap_or_default()
@@ -408,9 +415,9 @@ impl PluginAdmin {
         let lock_id = initial.iter().find(|p| matches(p)).and_then(|p| p.get("id")).map(clean).filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone());
         self.with_plugin_mutation(lane, &lock_id, || {
             if let Some(existing) = self.load_registry(lane)?.into_iter().find(|p| matches(p)) {
-                return self.update_locked(lane, &existing);
+                return self.update_locked(lane, &existing, hold_servers);
             }
-            let (root, managed) = self.materialize(lane, &source, &id)?;
+            let (root, managed) = self.materialize(lane, &source, &id, hold_servers)?;
             let manifest_value = manifest(lane, &root).1;
             let given = name.map(clean).unwrap_or_default();
             let display = display_name_from_url(&source.display_source);
@@ -446,10 +453,12 @@ impl PluginAdmin {
         })
     }
 
-    fn update_locked(&self, lane: &InLane<MaintenanceIo>, current: &Value) -> Result<Value> {
+    fn update_locked(&self, lane: &InLane<MaintenanceIo>, current: &Value, hold_servers: &HoldServers) -> Result<Value> {
         let id = clean_field(current, "id");
         let position = |plugins: &[Value]| plugins.iter().position(|p| p.get("id") == current.get("id")).ok_or_else(|| not_registered(&id));
         if current.get("sourceType").and_then(Value::as_str) == Some("local") || current.get("managed") == Some(&Value::Bool(false)) {
+            // Its files changed in place: a server started before runs the old ones.
+            let _down = hold_servers(&id);
             return self.mutate_registry(lane, |plugins| {
                 let index = position(plugins)?;
                 let mut next = self.enrich_entry(lane, &plugins[index]);
@@ -460,7 +469,7 @@ impl PluginAdmin {
         }
         let from = ["url", "source"].iter().map(|k| current.get(*k)).find(|v| v.is_some_and(truthy)).flatten().unwrap_or(&Value::Null);
         let source = normalize_source(lane, from)?;
-        let (root, managed) = self.materialize(lane, &source, &id)?;
+        let (root, managed) = self.materialize(lane, &source, &id, hold_servers)?;
         self.mutate_registry(lane, |plugins| {
             let index = position(plugins)?;
             let mut entry = plugins[index].clone();
@@ -484,13 +493,13 @@ impl PluginAdmin {
         plugin_index(&initial, key).map(|i| initial[i]["id"].clone()).ok_or_else(|| not_registered(key))
     }
 
-    pub fn update_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value) -> Result<Value> {
+    pub fn update_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value, hold_servers: &HoldServers) -> Result<Value> {
         let key = Self::require_key(id_or_name)?;
         let id = self.registered_id(lane, &key)?;
         self.with_plugin_mutation(lane, &clean(&id), || {
             let registry = self.load_registry(lane)?;
             let current = registry.iter().find(|p| p.get("id") == Some(&id)).ok_or_else(|| not_registered(&key))?;
-            self.update_locked(lane, current)
+            self.update_locked(lane, current, hold_servers)
         })
     }
 
@@ -504,7 +513,7 @@ impl PluginAdmin {
         })
     }
 
-    pub fn remove_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value) -> Result<Value> {
+    pub fn remove_plugin(&self, lane: &InLane<MaintenanceIo>, id_or_name: &Value, hold_servers: &HoldServers) -> Result<Value> {
         let key = Self::require_key(id_or_name)?;
         let id = self.registered_id(lane, &key)?;
         self.with_plugin_mutation(lane, &clean(&id), || {
@@ -515,6 +524,7 @@ impl PluginAdmin {
             let root = clean_field(&entry, "root");
             if entry.get("managed") != Some(&Value::Bool(false)) && !root.is_empty() {
                 ensure_inside(&self.install_root(), &root)?;
+                let _down = hold_servers(&clean(&id));
                 remove_tree(Path::new(&root)).map_err(io)?;
                 remove_tree(Path::new(&format!("{root}.backup"))).map_err(io)?;
                 cleanup_partials(Path::new(&root));

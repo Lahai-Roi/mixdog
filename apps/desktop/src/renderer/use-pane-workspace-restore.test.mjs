@@ -145,6 +145,8 @@ function bridge({ file = null, catalog = SESSIONS, sections = false, pool, gone 
   return { api, calls };
 }
 
+const ignoreListFailure = () => {};
+
 /** The session lifecycle beside the restore, as the app wires them: the real catalog hook feeds the real activity hook
  *  and, with its removal notices, the real session actions; their pane close takes the session's tabs out of the pane tree. */
 function useLifecycle(workspace) {
@@ -170,6 +172,7 @@ function useLifecycle(workspace) {
     setTabs,
     refreshSessions: catalog.refreshSessions,
     setSessionCatalogReady() {},
+    setSessionListFailed: ignoreListFailure,
     closePaneTab,
   });
   useAppSessionActions({

@@ -811,6 +811,67 @@ async fn isolated_spawn_never_resumes_or_reuses_shared_session_and_refuses_neste
     assert!(iso_d.created.lock().unwrap().is_empty());
 }
 
+/// An isolated spawn that names no tag leaves a copy no tag finds: a later spawn tagged with the agent's name works in a copy of
+/// its own, and only the tag's own next spawn continues in that one.
+#[tokio::test]
+async fn the_copy_of_an_untagged_isolated_agent_is_not_given_to_a_tag_named_like_the_agent() {
+    use mixdog_agent::agent_tool::isolation::IsolatedWorkerInfo;
+    use mixdog_agent::agent_tool::isolation::IsolationFailure;
+    use mixdog_agent::agent_tool::isolation::IsolationPort;
+    use mixdog_tools::orch::agent::IntegrateView;
+    use tokio_util::sync::CancellationToken;
+
+    /// The tag each copy was made with, as the store records it and finds it by.
+    struct KeptCopies(Mutex<Vec<String>>);
+
+    fn copy(idx: usize, cleanup_on_failure: bool) -> IsolatedWorkerInfo {
+        IsolatedWorkerInfo {
+            worker_id: format!("iso_{idx}"),
+            worktree_root: format!("/iso/w-{idx}"),
+            effective_cwd: format!("/iso/w-{idx}"),
+            source_cwd: "/work".into(),
+            build_dir: format!("/iso/build-{idx}"),
+            worker_session_id: None,
+            cleanup_on_failure,
+        }
+    }
+
+    #[async_trait]
+    impl IsolationPort for KeptCopies {
+        async fn create_worker(&self, _: &str, _: &str, tag: &str, _: &CancellationToken) -> Result<IsolatedWorkerInfo, IsolationFailure> {
+            let mut tags = self.0.lock().unwrap();
+            tags.push(tag.to_owned());
+            Ok(copy(tags.len(), true))
+        }
+        async fn integrate(&self, _: &str, _: &str, _: Option<&str>, _: &CancellationToken) -> Result<IntegrateView, IsolationFailure> {
+            unreachable!()
+        }
+        async fn worker_for_cwd(&self, _: &str, _: &str, _: &CancellationToken) -> Option<IsolatedWorkerInfo> {
+            None
+        }
+        async fn worker_for_tag(&self, _: &str, tag: &str, _: &str, _: &CancellationToken) -> Option<IsolatedWorkerInfo> {
+            self.0.lock().unwrap().iter().rposition(|made_with| made_with == tag).map(|at| copy(at + 1, false))
+        }
+    }
+
+    let caller = Caller { scope: Scope { caller_session_id: Some("lead1".into()), host_pid: Some(4242) }, cwd: "/work".into(), ..Caller::default() };
+    let copies = Arc::new(KeptCopies(Mutex::new(Vec::new())));
+    let mut given = Vec::new();
+    for args in [
+        json!({ "agent": "worker", "prompt": "first", "isolation": "worktree" }),
+        json!({ "agent": "worker", "prompt": "second", "tag": "worker", "isolation": "worktree" }),
+        json!({ "agent": "worker", "prompt": "third", "tag": "worker", "isolation": "worktree" }),
+    ] {
+        let world = world_with(json!({}), &[]);
+        let reply = runtime(&world).with_isolation(Some(copies.clone())).handle(&args, &caller).await;
+        let trace = world.trace.lock().unwrap().clone();
+        let spawned = trace.iter().find(|e| e[0] == "startSpawn").unwrap_or_else(|| panic!("no spawn: {reply:?} {trace:?}"));
+        given.push(spawned[3]["isolatedWorkerId"].as_str().unwrap_or_default().to_owned());
+    }
+    assert_eq!(given, ["iso_1", "iso_2", "iso_2"]);
+    assert_eq!(copies.0.lock().unwrap().as_slice(), &["", "worker"]);
+}
+
 #[tokio::test]
 async fn agent_integrate_resolves_worker_and_surfaces_apply_or_mismatch() {
     use mixdog_agent::agent_tool::isolation::IsolatedWorkerInfo;

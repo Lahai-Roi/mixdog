@@ -36,13 +36,21 @@ pub use page_header::safe_data_image_url;
 
 mod page_header;
 
-/// Accessible names of non-native controls that send or publish (word match, any case; `\b` is ASCII-only as in V8).
+/// Accessible names of non-native controls that send or publish (word match, any case; `\b` is ASCII-only as in V8, so a Korean
+/// word counts where it ends the phrase: `게시판` and `전송 내역` do not).
 /// Conservative: includes `reply` and `comment`; nothing about the control exempts a send word.
-static POST_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(&approval_rules().post_control_name, "i"));
+static POST_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| {
+    let rules = approval_rules();
+    JsRegex::new_static(&format!("{}|{}|{}", rules.publish_control_name, rules.send_control_name, rules.submit_control_name), "i")
+});
 
-/// Publishing/posting words that classify even a native form submit control (`<button type="submit">Post comment</button>`)
-/// as `Post` rather than an ordinary form `Submit`.
-static SUBMIT_POST_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\b(?:post|publish|tweet|reply|comment)\b", "i"));
+/// Publishing and sending words that classify even a native form submit control (`<button type="submit">Post comment</button>`)
+/// as `Post` rather than an ordinary form `Submit`; `Submit` alone stays one.
+static SUBMIT_POST_CONTROL_NAME: LazyLock<JsRegex> =
+    LazyLock::new(|| JsRegex::new_static(&format!("{}|{}", approval_rules().publish_control_name, approval_rules().send_control_name), "i"));
+
+/// The exact names of a button that signs in.
+static SIGN_IN_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(&approval_rules().sign_in_control_name, "i"));
 
 /// Field labels/names that hold secrets whose entered values must be masked in step descriptions and details.
 static SENSITIVE_FIELD_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(&approval_rules().sensitive_field_name, "i"));
@@ -191,6 +199,8 @@ pub struct StepDomFacts {
     /// True when the inspected form submits with `method="delete"`, submitter `formmethod="delete"`,
     /// or a `_method`/`method` form control whose value is `delete`.
     pub is_delete_form: bool,
+    /// The name of the button Enter in this field presses; empty for anything else.
+    pub submitter_name: String,
     /// Resolved URL receiving data (`formaction`, default submitter `formaction`, `<form action>`, or owning frame URL).
     pub receiver_url: String,
     /// Per-document node identity key binding the exact DOM node shown to the user.
@@ -288,36 +298,43 @@ fn any_named(candidates: &[&str], name: &JsRegex) -> bool {
     candidates.iter().any(|text| !text.trim().is_empty() && name.is_match(text))
 }
 
+/// What pressing the control asks: by a key it holds the focus for, or by a click.
+fn control_kind(candidates: &[&str], dom: Option<&StepDomFacts>) -> Option<Remember> {
+    let dom = dom.filter(|dom| dom.resolved);
+    if dom.is_some_and(|dom| dom.is_submit_control) {
+        return Some(if any_named(candidates, &SUBMIT_POST_CONTROL_NAME) { Remember::Post } else { Remember::Submit });
+    }
+    if any_named(candidates, &POST_CONTROL_NAME) {
+        return Some(Remember::Post);
+    }
+    // A page's own sign-in button hands over the password like a form's.
+    let signs_in = dom.is_some_and(|dom| dom.is_button_like && dom.has_credential_field) && any_named(candidates, &SIGN_IN_CONTROL_NAME);
+    signs_in.then_some(Remember::Submit)
+}
+
+/// Whether Enter posts: it presses the button that holds the focus, or the one that submits the form of the field.
+fn enter_posts(dom: &StepDomFacts) -> bool {
+    dom.resolved
+        && (dom.is_button_like && control_kind(&[dom.text.as_str(), dom.label.as_str()], Some(dom)) == Some(Remember::Post)
+            || any_named(&[dom.submitter_name.as_str()], &SUBMIT_POST_CONTROL_NAME))
+}
+
 /// Classification of one step into its remember kind, if any.
-/// - Any `submit: true`, any Enter chord, or `type` text containing a newline always asks (`Submit`).
-/// - Clicks on a native submit control ask (`Submit`); clicks on a send-word control ask (`Post`).
+/// - Any `submit: true`, any Enter chord, or `type` text containing a newline always asks (`Submit`, or `Post` when the button it
+///   presses publishes or sends).
+/// - Clicks on a native submit control ask (`Submit`, or `Post` when its name publishes or sends); clicks on another control named by
+///   such a word or by a submit word ask (`Post`).
 /// - Right clicks open a context menu and do not activate a control.
 /// - Space on a focused activatable control is judged as a click on that control.
 /// - A send word asks whatever the control is, a navigating link included.
 pub fn step_kind(step: &StepFacts) -> Option<Remember> {
-    if step.submit {
-        return Some(Remember::Submit);
-    }
     let action = normalized_action(&step.action);
-    if action == "press" && is_enter_key(&step.key) {
-        return Some(Remember::Submit);
-    }
-    if action == "type" && step.value.as_deref().is_some_and(has_newline) {
-        return Some(Remember::Submit);
+    if step.submit || action == "press" && is_enter_key(&step.key) || action == "type" && step.value.as_deref().is_some_and(has_newline) {
+        return Some(if step.dom.as_ref().is_some_and(enter_posts) { Remember::Post } else { Remember::Submit });
     }
     if action == "press" && is_space_key(&step.key) {
-        let dom = step.dom.as_ref()?;
-        let candidates = [dom.text.as_str(), dom.label.as_str()];
-        if dom.resolved && dom.is_submit_control {
-            if any_named(&candidates, &SUBMIT_POST_CONTROL_NAME) {
-                return Some(Remember::Post);
-            }
-            return Some(Remember::Submit);
-        }
-        if dom.resolved && (dom.is_button_like || dom.role.eq_ignore_ascii_case("button")) && any_named(&candidates, &POST_CONTROL_NAME) {
-            return Some(Remember::Post);
-        }
-        return None;
+        let dom = step.dom.as_ref().filter(|dom| dom.resolved && (dom.is_submit_control || dom.is_button_like || dom.role.eq_ignore_ascii_case("button")))?;
+        return control_kind(&[dom.text.as_str(), dom.label.as_str()], Some(dom));
     }
     if action == "click" {
         if is_right_click(step) {
@@ -325,15 +342,7 @@ pub fn step_kind(step: &StepFacts) -> Option<Remember> {
         }
         let candidates =
             [step.target_name.as_str(), step.dom.as_ref().map_or("", |dom| dom.text.as_str()), step.dom.as_ref().map_or("", |dom| dom.label.as_str())];
-        if step.dom.as_ref().is_some_and(|dom| dom.resolved && dom.is_submit_control) {
-            if any_named(&candidates, &SUBMIT_POST_CONTROL_NAME) {
-                return Some(Remember::Post);
-            }
-            return Some(Remember::Submit);
-        }
-        if any_named(&candidates, &POST_CONTROL_NAME) {
-            return Some(Remember::Post);
-        }
+        return control_kind(&candidates, step.dom.as_ref());
     }
     None
 }
@@ -365,6 +374,10 @@ fn submit_kinds(command: &ApprovalCommand) -> Vec<Remember> {
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
+    }
+    // A batch `fill` has its facts on its fields.
+    if command.step.submit && command.fields.iter().filter_map(|field| field.dom.as_ref()).any(enter_posts) {
+        kinds = vec![Remember::Post];
     }
     kinds
 }
@@ -1433,6 +1446,7 @@ mod tests {
             is_navigating_link: obj.get("isNavigatingLink").and_then(Value::as_bool).unwrap_or(false),
             has_credential_field: obj.get("hasCredentialField").and_then(Value::as_bool).unwrap_or(false),
             is_delete_form: obj.get("isDeleteForm").and_then(Value::as_bool).unwrap_or(false),
+            submitter_name: obj.get("submitterName").and_then(Value::as_str).unwrap_or_default().to_owned(),
             receiver_url: obj.get("receiverUrl").and_then(Value::as_str).unwrap_or_default().to_owned(),
             element_key: obj.get("elementKey").and_then(Value::as_str).unwrap_or_default().to_owned(),
             ..Default::default()
@@ -1579,6 +1593,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_control_names_ask_as_a_post_as_a_submit_or_not_at_all() {
+        let raw = include_str!("../../../../../../apps/desktop/src/main/browser/fixtures/approval-classification.json");
+        let corpus: Value = serde_json::from_str(raw).expect("valid fixture json");
+        let kind_of = |name: &str, native: bool| {
+            let mut command = click(name);
+            command.step.dom = Some(StepDomFacts {
+                resolved: true,
+                text: name.into(),
+                label: name.into(),
+                is_button_like: true,
+                is_submit_control: native,
+                ..Default::default()
+            });
+            step_kind(&command.step)
+        };
+        for (group, plain, native) in [
+            ("publish", Some(Remember::Post), Some(Remember::Post)),
+            ("send", Some(Remember::Post), Some(Remember::Post)),
+            ("submit", Some(Remember::Post), Some(Remember::Submit)),
+            ("harmless", None, Some(Remember::Submit)),
+        ] {
+            let names = corpus["controlNames"][group].as_array().expect("control names");
+            assert!(names.len() > 5, "{group}");
+            for name in names.iter().filter_map(Value::as_str) {
+                assert_eq!(kind_of(name, false), plain, "{group}: {name}");
+                assert_eq!(kind_of(name, true), native, "{group}, native submit: {name}");
+            }
+        }
+    }
+
+    #[test]
     fn click_only_submit_populates_metadata_target_box_and_masked_form_fields() {
         let mut command = click("Submit");
         command.step.dom = Some(StepDomFacts {
@@ -1640,7 +1685,7 @@ mod tests {
 
     #[test]
     fn post_labelled_native_submit_control_is_classified_as_post() {
-        for label in ["Post comment", "Publish", "Reply", "Comment", "Tweet"] {
+        for label in ["Post comment", "Publish", "Reply", "Comment", "Tweet", "Send", "보내기"] {
             let cmd = ApprovalCommand {
                 step: StepFacts {
                     action: "click".into(),

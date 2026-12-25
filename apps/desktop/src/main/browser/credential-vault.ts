@@ -403,6 +403,13 @@ export class CredentialVault {
     });
   }
 
+  /** The hosts a saved login signed in on here (`markUsed`). */
+  usedHosts(): Promise<string[]> {
+    return this.transaction(async () =>
+      (await this.load()).filter((login) => login.lastUsedAt).map((login) => new URL(login.url).hostname)
+    );
+  }
+
   /** Save one login (site+username, exactly, is one entry): its password,
    *  source and authenticator key are replaced, note kept unless the entry is
    *  new, and the auto sign-in pause is cleared. */

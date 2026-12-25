@@ -33,8 +33,8 @@ export interface ParkedPayloadBackend {
   remove(id: string): Promise<void>;
   /** The owners that have payloads stored. */
   owners(): Promise<string[]>;
-  /** Deletes every payload of `owner`, in one transaction. */
-  removeOwner(owner: string): Promise<void>;
+  /** Deletes every payload of `owner` but the `kept` ones, in one transaction. */
+  removeOwner(owner: string, kept: ReadonlySet<string>): Promise<void>;
 }
 
 export interface ParkedPayloadStore {
@@ -171,14 +171,14 @@ export function indexedDbParkedPayloadBackend(factory: Pick<IDBFactory, 'open'>)
       const all = await request(db.transaction(OWNERS).objectStore(OWNERS).getAll() as IDBRequest<string[]>);
       return [...new Set(all.map(String))];
     },
-    async removeOwner(owner) {
+    async removeOwner(owner, kept) {
       const tx = (await open()).transaction([OWNERS, DATA], 'readwrite');
       const done = transactionDone(tx);
       const cursor = tx.objectStore(OWNERS).openCursor();
       cursor.onsuccess = () => {
         const at = cursor.result;
         if (!at) return;
-        if (String(at.value) === owner) {
+        if (String(at.value) === owner && !kept.has(String(at.key))) {
           tx.objectStore(DATA).delete(at.key);
           at.delete();
         }
@@ -206,12 +206,18 @@ export function holdPayloadOwner(locks: OwnerLocks, owner: string): Promise<void
 
 /** Deletes the payloads of every owner whose own lock this window can take: no window lives under that owner, and none
  *  can again (an owner id is never reused), so no draft references them. A window reloaded is a new owner: what it
- *  parked before is deleted here as well, as the reload lost those drafts' attachments (it always did). */
-export async function sweepClosedOwners(backend: ParkedPayloadBackend, locks: OwnerLocks, self: string): Promise<void> {
+ *  parked before is deleted here as well, as the reload lost those drafts' attachments (it always did). What a stored
+ *  message not sent yet names (`kept`) stays. */
+export async function sweepClosedOwners(
+  backend: ParkedPayloadBackend,
+  locks: OwnerLocks,
+  self: string,
+  kept: () => ReadonlySet<string> = () => new Set()
+): Promise<void> {
   for (const owner of await backend.owners()) {
     if (owner === self) continue;
     await locks.request(OWNER_LOCK_PREFIX + owner, { ifAvailable: true }, async (lock) => {
-      if (lock) await backend.removeOwner(owner);
+      if (lock) await backend.removeOwner(owner, kept());
     });
   }
 }
@@ -219,6 +225,7 @@ export async function sweepClosedOwners(backend: ParkedPayloadBackend, locks: Ow
 /** The store of this window, or null where payloads stay in memory: the remote surface keeps no conversation content on
  *  the device, and without IndexedDB or Web Locks no window could tell its payloads from a closed window's. */
 export function defaultParkedPayloadStore(
+  kept?: () => ReadonlySet<string>,
   env: { remote: boolean; indexedDB?: Pick<IDBFactory, 'open'>; locks?: OwnerLocks; newOwner(): string } = {
     remote: isRemoteContentSurface(),
     indexedDB: globalThis.indexedDB,
@@ -231,6 +238,6 @@ export function defaultParkedPayloadStore(
   const owner = env.newOwner();
   const backend = indexedDbParkedPayloadBackend(env.indexedDB);
   const ready = holdPayloadOwner(locks, owner);
-  void ready.then(() => sweepClosedOwners(backend, locks, owner)).catch(() => undefined);
+  void ready.then(() => sweepClosedOwners(backend, locks, owner, kept)).catch(() => undefined);
   return createParkedPayloadStore({ backend, owner, ready });
 }

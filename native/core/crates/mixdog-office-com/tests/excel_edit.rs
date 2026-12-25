@@ -393,6 +393,39 @@ fn a_text_excel_would_type_as_a_date_is_put_back_as_text_under_the_old_format() 
 }
 
 #[test]
+fn a_figure_with_more_digits_than_excel_keeps_is_put_back_as_text_and_fifteen_digits_stay_a_number() {
+    let book = Book::new(&[], |path, call| match path {
+        _ if call.kind != Kind::Get => None,
+        path if path.ends_with(".NumberFormat") => Some(Ok(Com::Str("General".to_owned()))),
+        path if path.ends_with(".Value2") => Some(Ok(Com::R8(1_234_567_890_123_450.0))),
+        _ => None,
+    });
+    book.run(r#"{"op":"set_cell","cell":"A1","value":"1234567890123456"}"#).expect("a card number");
+    book.run(r#"{"op":"set_cell","cell":"A2","value":"123456789012345"}"#).expect("a number");
+    book.run(r#"{"op":"set_cell","cell":"A3","value":"10000000000000000"}"#).expect("a round number");
+    book.run(r#"{"op":"set_cell","cell":"A4","value":"123456789012345.6789"}"#).expect("a figure no number holds");
+    book.run(r#"{"op":"set_cell","cell":"A5","value":"-12345678901234.56"}"#).expect("sixteen digits, two of them behind the point");
+    book.run(r#"{"op":"set_cell","cell":"A6","value":"-1234567890123.45"}"#).expect("a figure of fifteen digits");
+    book.run(r#"{"op":"set_cell","cell":"A7","value":"87654321098765.02%"}"#).expect("a percentage of sixteen digits");
+    assert_eq!(
+        lines_with(&book.log(), ".Value2 = "),
+        [
+            "put Book.ActiveSheet.Range(\"A1\").Value2 = array[1x1]{\"1234567890123456\"}",
+            "put Book.ActiveSheet.Range(\"A1\").Value2 = array[1x1]{\"'1234567890123456\"}",
+            "put Book.ActiveSheet.Range(\"A2\").Value2 = array[1x1]{\"123456789012345\"}",
+            "put Book.ActiveSheet.Range(\"A3\").Value2 = array[1x1]{\"10000000000000000\"}",
+            "put Book.ActiveSheet.Range(\"A4\").Value2 = array[1x1]{\"123456789012345.6789\"}",
+            "put Book.ActiveSheet.Range(\"A4\").Value2 = array[1x1]{\"'123456789012345.6789\"}",
+            "put Book.ActiveSheet.Range(\"A5\").Value2 = array[1x1]{\"-12345678901234.56\"}",
+            "put Book.ActiveSheet.Range(\"A5\").Value2 = array[1x1]{\"'-12345678901234.56\"}",
+            "put Book.ActiveSheet.Range(\"A6\").Value2 = array[1x1]{\"-1234567890123.45\"}",
+            "put Book.ActiveSheet.Range(\"A7\").Value2 = array[1x1]{\"87654321098765.02%\"}",
+            "put Book.ActiveSheet.Range(\"A7\").Value2 = array[1x1]{\"'87654321098765.02%\"}",
+        ]
+    );
+}
+
+#[test]
 fn a_text_that_stays_text_is_not_read_back_and_numbers_go_in_as_doubles() {
     let book = plain();
     book.run(r#"{"op":"set_cell","cell":"B2","value":"abc"}"#).expect("text");
@@ -410,6 +443,66 @@ fn a_text_that_stays_text_is_not_read_back_and_numbers_go_in_as_doubles() {
         ]
     );
     assert!(lines_with(&book.log(), "NumberFormat").is_empty());
+}
+
+#[test]
+fn a_text_is_searched_as_written_and_a_formula_is_not_a_text() {
+    // The first sheet has no formula, the second has some, the third nothing else, and the fourth is protected and has some.
+    let book = Book::new(&[("Book.Worksheets", 4)], |path, call| match path {
+        "Book.Worksheets[0].UsedRange.HasFormula" => Some(Ok(Com::Bool(false))),
+        "Book.Worksheets[2].UsedRange.HasFormula" => Some(Ok(Com::Bool(true))),
+        path if path.ends_with(".UsedRange.HasFormula") => Some(Ok(Com::Null)),
+        "Book.Worksheets[2].Cells.SpecialCells(i4:2)" | "Book.Worksheets[3].Cells.SpecialCells(i4:2)" => Some(Err(failure("No cells were found."))),
+        "Book.Worksheets[2].ProtectContents" => Some(Ok(Com::Bool(false))),
+        "Book.Worksheets[3].ProtectContents" => Some(Ok(Com::Bool(true))),
+        "Book.Worksheets[3].Name" => Some(Ok(Com::Str("Locked".to_owned()))),
+        _ if call.member == "Replace" => Some(Ok(Com::Bool(true))),
+        _ => None,
+    });
+    assert_eq!(
+        book.run(r#"{"op":"replace_text","find":"2*3 ~?","replace":"a*?~"}"#),
+        Ok(r#"{"op":"replace_text","changed":true,"skippedProtectedSheets":["Locked"]}"#.to_owned())
+    );
+    let arguments = r#"Replace("2~*3 ~~~?", "a*?~", i4:2, i4:1, false, false, false, false)"#;
+    assert_eq!(
+        calls_with(&book.log(), ".Replace("),
+        [format!("call Book.Worksheets[0].Cells.{arguments}"), format!("call Book.Worksheets[1].Cells.SpecialCells(i4:2).{arguments}")]
+    );
+}
+
+#[test]
+fn the_only_value_of_a_sheet_of_formulas_is_replaced_in_its_cell() {
+    let cell = "Book.Worksheets[0].Cells.SpecialCells(i4:2)";
+    // The value of the cell, what is typed for it, and what Excel makes of that.
+    let replace = |value: Com, op: &str, typed: Com| {
+        let written = Cell::new(false);
+        let book = Book::new(&[("Book.Worksheets", 1)], move |path, call| {
+            let member = path.strip_prefix("Book.Worksheets[0].Cells.SpecialCells(i4:2).");
+            match (path, member) {
+                ("Book.Worksheets[0].UsedRange.HasFormula", _) => Some(Ok(Com::Null)),
+                (_, Some("CountLarge")) => Some(Ok(Com::I8(1))),
+                (_, Some("NumberFormat")) if call.kind == Kind::Get => Some(Ok(Com::Str("General".to_owned()))),
+                (_, Some("Formula")) => Some(Ok(Com::Str("2024".to_owned()))),
+                (_, Some("Value2")) if call.kind == Kind::Get => Some(Ok(if written.get() { typed.clone() } else { value.clone() })),
+                (_, Some("Value2")) => {
+                    written.set(true);
+                    None
+                }
+                _ => None,
+            }
+        });
+        let record = book.run(op).expect("replaced");
+        let log = book.log();
+        assert!(calls_with(&log, ".Replace(").is_empty(), "{log:?}");
+        (record.contains("\"changed\":true"), lines_with(&log, ".Value2 = "))
+    };
+    let text = |text: &str| Com::Str(text.to_owned());
+    let put = |typed: &str| format!("put {cell}.Value2 = array[1x1]{{\"{typed}\"}}");
+    assert_eq!(replace(text("Draft $1 draft"), r#"{"op":"replace_text","find":"draft","replace":"$1"}"#, text("$1 $1 $1")), (true, vec![put("$1 $1 $1")]));
+    // A text that comes out as a figure stays a text, and a figure a figure.
+    assert_eq!(replace(text("No. 7"), r#"{"op":"replace_text","find":"No. ","replace":"00"}"#, Com::R8(7.0)), (true, vec![put("007"), put("'007")]));
+    assert_eq!(replace(Com::R8(2024.0), r#"{"op":"replace_text","find":"24","replace":"25"}"#, Com::R8(2025.0)), (true, vec![put("2025")]));
+    assert_eq!(replace(text("a"), r#"{"op":"replace_text","find":"b*","replace":"c"}"#, text("a")), (false, Vec::new()));
 }
 
 #[test]

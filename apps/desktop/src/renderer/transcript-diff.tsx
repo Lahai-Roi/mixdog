@@ -1,13 +1,22 @@
 import { FileDiff } from 'lucide-react';
-import { Component, useMemo, type ReactNode } from 'react';
+import { Component, type ComponentProps, useMemo, type ReactNode } from 'react';
+import { deferredModule, useDeferredModule } from './deferred-module';
 import type { TranscriptItem } from './desktop-types';
-import { InlineDiff } from './inline-diff';
+import type { InlineDiff } from './inline-diff';
 import { normalizeApplyPatch, parseUnifiedDiff } from './renderer-logic.mjs';
+
 import { toolActivityCodeLanguage } from './transcript-tool-format';
 import { asRecord } from './text-format';
 import { CopyControl } from './transcript-primitives';
 import { registerIdleReclaim } from './idle-reclaim';
 import { RendererLruCache } from './renderer-lru-cache';
+
+const inlineDiffModule = deferredModule(() => import('./inline-diff'));
+
+function FileHunks({ patch, ...props }: ComponentProps<typeof InlineDiff> & { patch: string }) {
+  const loaded = useDeferredModule(inlineDiffModule, { retry: true });
+  return loaded ? <loaded.InlineDiff {...props} /> : <pre className="diff-fallback">{patch}</pre>;
+}
 
 export const PATCH_CACHE_LIMIT = 24;
 const PATCH_CACHE_ENTRY_MAX_CHARS = 1024 * 1024;
@@ -120,7 +129,11 @@ export function CodeDiff({ patch, target = '' }: { patch: string; target?: strin
                   </header>
                 )}
                 {file.renderable && file.hunks.length > 0 ? (
-                  <InlineDiff hunks={renderHunks(file)} language={toolActivityCodeLanguage(file.newFile.fileName)} />
+                  <FileHunks
+                    patch={file.patch}
+                    hunks={renderHunks(file)}
+                    language={toolActivityCodeLanguage(file.newFile.fileName)}
+                  />
                 ) : (
                   <pre className="diff-fallback">{file.patch}</pre>
                 )}

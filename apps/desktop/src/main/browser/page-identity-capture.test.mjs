@@ -16,7 +16,9 @@ registerHooks({
         }
       : next(specifier, context),
 });
-const { captureBrowserPageThumbnail, readBrowserFavicon } = await import('./page-identity-capture.ts');
+const { captureBrowserPageThumbnail, PASSWORD_FIELDS, readBrowserFavicon, TYPED_FIELDS } = await import(
+  './page-identity-capture.ts'
+);
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
@@ -166,4 +168,80 @@ test('a page that starts to close while its fields are read is not captured', as
   ]);
   assert.equal(await captureBrowserPageThumbnail(guest), null);
   assert.equal(guest.captures, 0);
+});
+
+test('B14: PASSWORD_FIELDS and TYPED_FIELDS avoid querySelectorAll("*") while still catching light and shadow passwords', async () => {
+  const { JSDOM } = await import('jsdom');
+  const html = `<!doctype html><body>${'<div><span>item</span></div>'.repeat(200)}<input id="u" type="text"><input id="p" type="password"><div id="host"></div></body>`;
+  const { window } = new JSDOM(html, { runScripts: 'outside-only' });
+  let starQueries = 0;
+  const origQsa = window.Document.prototype.querySelectorAll;
+  window.Document.prototype.querySelectorAll = function patched(selector) {
+    if (selector === '*') starQueries += 1;
+    return origQsa.call(this, selector);
+  };
+  assert.equal(window.eval(PASSWORD_FIELDS), 0);
+  assert.equal(window.eval(TYPED_FIELDS), 0);
+  assert.equal(starQueries, 0, 'neither script calls querySelectorAll("*")');
+
+  window.document.getElementById('u').value = 'alice';
+  assert.equal(window.eval(PASSWORD_FIELDS), 0, 'PASSWORD_FIELDS ignores plain text inputs');
+  assert.equal(window.eval(TYPED_FIELDS), 1, 'TYPED_FIELDS still reports typed text');
+
+  window.document.getElementById('p').value = 'secret';
+  assert.equal(window.eval(PASSWORD_FIELDS), 2, 'light-DOM password caught');
+  window.document.getElementById('p').value = '';
+
+  const shadow = window.document.getElementById('host').attachShadow({ mode: 'open' });
+  const sp = window.document.createElement('input');
+  sp.type = 'password';
+  sp.value = 'shadow-secret';
+  shadow.appendChild(sp);
+  assert.equal(window.eval(PASSWORD_FIELDS), 2, 'open shadow-DOM password caught');
+  assert.equal(starQueries, 0, 'still 0 querySelectorAll("*") calls');
+});
+
+test('a page is not pictured while a field shows a password, a code or a card, by its kind or its name', async () => {
+  const { JSDOM } = await import('jsdom');
+  const holds = (html) => {
+    const { window } = new JSDOM(html, { runScripts: 'outside-only' });
+    return window.eval(PASSWORD_FIELDS);
+  };
+  for (const field of [
+    '<input type="text" name="password" value="shown">',
+    '<input type="text" autocomplete="current-password" value="shown">',
+    '<input autocomplete="section-a one-time-code" value="123456">',
+    '<input type="tel" id="otpCode" value="123456">',
+    '<input placeholder="인증번호 6자리" value="123456">',
+    '<input aria-label="카드 번호" value="4111">',
+    '<label>비밀번호 <input value="shown"></label>',
+    '<input autocomplete="cc-csc" value="123">',
+    '<span id="l">카드번호</span><input aria-labelledby="hint l" value="4111">',
+    '<input type="month" autocomplete="cc-exp" value="2030-01">',
+    '<input type="month" name="cardExpiry" value="2030-01">',
+    '<input name="cardNo" value="4111">',
+    '<input name="card_no" value="4111">',
+    '<input name="user_pw" value="shown">',
+    '<input name="userPwCheck" value="shown">',
+    '<label>유효기간 <input value="0130"></label>',
+  ]) {
+    assert.equal(holds(field), 2, field);
+    assert.equal(holds(field.replace(/value="[^"]*"/, '')), 0, `${field} while empty`);
+  }
+  for (const field of [
+    '<input type="hidden" name="csrf_token" value="abc">',
+    '<input type="submit" id="forgot-password" value="Forgot password">',
+    '<input type="checkbox" name="show-password" value="1" checked>',
+    '<input type="search" name="q" value="123456">',
+    '<input type="email" autocomplete="username" value="me@a.test">',
+    '<textarea name="note">text</textarea>',
+    '<input type="month" name="from" value="2030-01">',
+    '<input name="cardNotes" value="blue">',
+    '<select name="cardMonth"><option>01</option><option selected>02</option></select>',
+  ]) {
+    assert.equal(holds(field), 0, field);
+  }
+  const month = (chosen) =>
+    holds(`<select autocomplete="cc-exp-month"><option>MM</option><option ${chosen}>01</option></select>`);
+  assert.deepEqual([month(''), month('selected')], [0, 2], 'a month is told once it is chosen');
 });

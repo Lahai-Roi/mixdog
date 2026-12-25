@@ -128,13 +128,15 @@ impl IsolationFailure {
 
 #[async_trait]
 pub trait IsolationPort: Send + Sync {
-    /// Creates an isolated detached checkout snapshotted from Lead's active checkout.
+    /// Creates an isolated detached checkout snapshotted from Lead's active checkout. `worker_tag` is the tag the spawn
+    /// names, whose next spawn continues in the copy ([`Self::worker_for_tag`]); empty when it names none, and then no
+    /// tag finds the copy.
     /// Fails with a typed reason before any worker starts when unsupported/unsafe/non-git/too large.
     async fn create_worker(
         &self,
         lead_cwd: &str,
         owner_session_id: &str,
-        worker_tag_hint: &str,
+        worker_tag: &str,
         cancel: &CancellationToken,
     ) -> Result<IsolatedWorkerInfo, IsolationFailure>;
 

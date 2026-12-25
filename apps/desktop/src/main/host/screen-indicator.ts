@@ -84,6 +84,16 @@ export function registerScreenIndicatorHost(
         pendingLabels.delete(screenId);
         handle.update(updatedLabel);
       }
+      try {
+        await handle.ready;
+      } catch (error) {
+        if (generations.get(screenId) === gen) {
+          shown.delete(screenId);
+          handle.close();
+          throw error;
+        }
+        return {};
+      }
     } else if (state === 'update') {
       if (clientLabel !== undefined) {
         const current = shown.get(screenId);

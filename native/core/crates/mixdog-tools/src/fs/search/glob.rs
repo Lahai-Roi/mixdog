@@ -112,6 +112,16 @@ async fn wildcard_scope(ctx: &ToolContext, raw: &str) -> (String, String) {
     (base.unwrap_or_else(|| ".".to_owned()), segments.join("/"))
 }
 
+/// `pattern` below the wildcard part of its call's `path`: as below a plain one, a name alone matches at any depth, and a leading
+/// `/` or `./` anchors it.
+fn below_wildcard(prefix: &str, pattern: &str) -> String {
+    let (negation, body) = pattern.strip_prefix('!').map_or(("", pattern), |rest| ("!", rest));
+    let body = body.trim();
+    let name = strip_dot_slash(body).trim_start_matches('/');
+    let any_depth = if name.len() == body.len() && !name.contains('/') { "**/" } else { "" };
+    format!("{negation}{prefix}/{any_depth}{name}")
+}
+
 /// The base used by each glob group, including groups outside the caller's project.
 pub fn glob_result_roots(args: &JsonValue) -> Option<Vec<String>> {
     let args = promote_legacy_args(args.clone(), true);
@@ -408,7 +418,7 @@ async fn visit_glob(
     budget: u64,
     unique: bool,
     visit: impl FnMut(WalkEntry) -> bool,
-) -> Result<(bool, bool), ToolError> {
+) -> Result<WalkEnd, ToolError> {
     let root_path = root.as_path();
     let descent = Descent { max_depth: globs.max_depth, bare: if include_noise { Vec::new() } else { noise_bare() }, ..Descent::default() };
     let request = WalkRequest {
@@ -459,14 +469,14 @@ pub(crate) async fn glob_files(
     let globs = compile_globs(patterns)?;
     let work = |budget: u64| async move {
         let mut entries = Vec::new();
-        let (complete, capped) = visit_glob(ctx, root, globs, include_noise, cap, budget, false, |entry| {
+        let end = visit_glob(ctx, root, globs, include_noise, cap, budget, false, |entry| {
             entries.push(entry);
             true
         })
         .await?;
         let total = entries.len();
         if total == 0 || keep == 0 {
-            return Ok::<_, ToolError>((Vec::new(), total, complete, capped, false));
+            return Ok::<_, ToolError>((Vec::new(), total, end.complete(), end.capped, false));
         }
         use futures::StreamExt as _;
         let mut followed_link = entries.iter().any(|e| e.kind == EntryKind::Symlink);
@@ -497,7 +507,7 @@ pub(crate) async fn glob_files(
             }
         }
         let out = top.sorted().into_iter().map(|(_, p)| p).collect();
-        Ok::<_, ToolError>((out, total, complete, capped, followed_link))
+        Ok::<_, ToolError>((out, total, end.complete(), end.capped, followed_link))
     };
     let ((found, total, complete, capped, followed_link), turn) = broad_search_turn(ctx, BROAD_REFUSALS[1], work).await?;
     Ok((found, total, complete, capped, followed_link, turn))
@@ -564,8 +574,7 @@ struct GlobBatch {
     total: usize,
     missing_stat: bool,
     followed_link: bool,
-    complete: bool,
-    capped: bool,
+    end: WalkEnd,
 }
 
 fn new_glob_path(path: &AbsPath, seen: Option<&HashSet<AbsPath>>, added: Option<&mut HashSet<AbsPath>>) -> bool {
@@ -595,7 +604,7 @@ async fn rank_glob_group(
         let remaining = ranking.cap.map_or(usize::MAX, |cap| cap.saturating_sub(ranking.total));
         if ranking.natural {
             let mut merged_cap = false;
-            let (complete, walk_cap) = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
+            let mut end = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
                 if !new_glob_path(&entry.path, seen, added.as_mut()) {
                     return true;
                 }
@@ -608,14 +617,15 @@ async fn rank_glob_group(
                 true
             })
             .await?;
-            return Ok(GlobBatch { top, added, total, missing_stat: false, followed_link: false, complete, capped: walk_cap || merged_cap });
+            end.capped |= merged_cap;
+            return Ok(GlobBatch { top, added, total, missing_stat: false, followed_link: false, end });
         }
 
         // Keep the enumeration's soft deadline separate from the metadata budget.
         let mut entries = Vec::new();
         let mut followed_link = false;
         let mut merged_cap = false;
-        let (complete, walk_cap) = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
+        let mut end = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
             followed_link |= entry.kind == EntryKind::Symlink;
             if !new_glob_path(&entry.path, seen, added.as_mut()) {
                 return true;
@@ -628,7 +638,7 @@ async fn rank_glob_group(
             true
         })
         .await?;
-        let capped = walk_cap || merged_cap;
+        end.capped |= merged_cap;
         let mut missing_stat = false;
         let files = entries.iter().filter(|entry| entry.kind == EntryKind::File).map(|entry| &entry.path);
         let allowed_parents = super::super::common::admit_dirs(ctx, parent_dirs(files)).await?;
@@ -654,7 +664,7 @@ async fn rank_glob_group(
                 top.push(ranking.rank(number, path, mtime));
             }
         }
-        Ok(GlobBatch { top, added, total, missing_stat, followed_link, complete, capped })
+        Ok(GlobBatch { top, added, total, missing_stat, followed_link, end })
     })
     .await
 }
@@ -962,10 +972,7 @@ impl GlobTool {
         raw = scoped;
         if !prefix.is_empty() {
             for pattern in patterns.iter_mut().filter(|p| !is_absolute_pattern(p.trim_start_matches('!'))) {
-                *pattern = match pattern.strip_prefix('!') {
-                    Some(rest) => format!("!{prefix}/{}", strip_dot_slash(rest.trim()).trim_start_matches('/')),
-                    None => format!("{prefix}/{}", strip_dot_slash(pattern.trim()).trim_start_matches('/')),
-                };
+                *pattern = below_wildcard(&prefix, pattern);
             }
         }
         let raw = raw.as_str();
@@ -997,7 +1004,7 @@ impl GlobTool {
             bound = bound.min(GLOB_ACCUM_CAP);
         }
         let mut ranking = GlobRanking { top: Top::new(bound), natural, cap, total: 0, missing_stat: false };
-        let (mut complete, mut capped) = (true, false);
+        let mut end = WalkEnd::default();
         let mut followed_link = false;
         let mut errors = Vec::new();
         // Each walk deduplicates its own paths. Only overlapping roots need cross-group deduplication.
@@ -1010,7 +1017,7 @@ impl GlobTool {
             .then(HashSet::new);
         let (mut walk_ms, mut admitted_directly, mut queued_behind_others) = (0u64, 0usize, false);
         for (group_root, rels, label) in &groups {
-            if capped {
+            if end.capped {
                 break;
             }
             if let Some(missing) = require_dir(ctx, &fwd(group_root.as_path()), group_root).await? {
@@ -1027,8 +1034,9 @@ impl GlobTool {
             walk_ms += turn.ran_ms;
             admitted_directly += usize::from(!turn.queued);
             queued_behind_others |= turn.queued;
-            complete &= batch.complete;
-            capped |= batch.capped;
+            end.timed_out |= batch.end.timed_out;
+            end.unread += batch.end.unread;
+            end.capped |= batch.end.capped;
             followed_link |= batch.followed_link;
             ranking.missing_stat |= batch.missing_stat;
             ranking.total += batch.total;
@@ -1068,7 +1076,7 @@ impl GlobTool {
         // Node's bounded newest-first page is a top-(offset+limit+1) window of the whole set, counted in full, that
         // then passes the same GLOB_ACCUM_CAP fold as every listing (`mergeGlobRuns`).
         if !natural && limit != usize::MAX && offset.saturating_add(limit).saturating_add(1).min(total) > GLOB_ACCUM_CAP {
-            capped = true;
+            end.capped = true;
         }
         let missing_stat = ranking.missing_stat;
         let page = ranking.top.into_page(offset).take(limit);
@@ -1108,20 +1116,24 @@ impl GlobTool {
                     Ok(_) => "path exists (file)",
                     Err(_) => "path does not exist (ENOENT)",
                 };
-                let empty = if complete { "(no files found)" } else { "(no files found yet)" };
-                text = format!("{empty} pattern={shown_patterns} path={base_label}; {base_label}: {base}");
+                let empty = if end.timed_out { "(no files found yet)" } else { "(no files found)" };
+                let ignored = if include_noise { String::new() } else { format!("; {IGNORED_HINT}") };
+                text = format!("{empty} pattern={shown_patterns} path={base_label}; {base_label}: {base}{ignored}");
             }
         }
         if !errors.is_empty() {
             text.push_str(&format!("\n... [warning] {}", errors.join(" | ")));
         }
-        if capped {
+        if end.capped {
             text.push_str(&format!("\n{}", cap_marker(&format!("{GLOB_ACCUM_CAP} matches"), "results incomplete", None, "narrow the pattern or path")));
         }
-        if !complete {
+        if end.timed_out {
             text.push_str("\n[warning] search deadline reached; partial results shown.");
         }
-        let whole = complete && !capped && errors.is_empty() && !direct_fallback && text.len() <= locator_max_bytes() && !missing_stat;
+        if let Some(unread) = end.unread_text() {
+            text.push_str(&format!("\n[warning] {unread}."));
+        }
+        let whole = end.complete() && !end.capped && errors.is_empty() && !direct_fallback && text.len() <= locator_max_bytes() && !missing_stat;
         Ok(text_output(locator_budget(text, budget_target, offset), whole, natural || !followed_link))
     }
 }

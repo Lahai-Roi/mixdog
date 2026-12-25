@@ -35,7 +35,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use super::attach::ByteReplies;
-use super::attach::lift;
+use super::attach::LiftPlan;
+use super::attach::plan_lift;
 use super::bulk::BulkReads;
 use super::bulk::Call;
 use super::consts::BUFFER_HIGH_BYTES;
@@ -76,7 +77,6 @@ use crate::e2ee::ControlOpen;
 use crate::e2ee::E2eeError;
 use crate::e2ee::Sealed;
 use crate::e2ee::Wire;
-use crate::e2ee::deflates;
 use crate::media::MediaSources;
 use crate::media::Permit;
 use crate::webrtc::carrier::CarrierChannel;
@@ -149,6 +149,10 @@ impl StreamChannel for ChannelAdapter {
 
     fn seal_control(&mut self, message: &Value, lane: &ControlLane) -> Result<Vec<u8>, ()> {
         self.0.seal_control(message.to_string().as_bytes(), lane).map_err(|_| ())
+    }
+
+    fn seal_control_bytes(&mut self, plaintext: &[u8], lane: &ControlLane) -> Result<Vec<u8>, ()> {
+        self.0.seal_control(plaintext, lane).map_err(|_| ())
     }
 
     fn open_control(&mut self, raw: &[u8], lane: &ControlLane) -> Result<ControlOpen, ()> {
@@ -453,8 +457,8 @@ struct Unpacked {
 enum Work {
     /// A text that compresses or splits, and its fragment id.
     Text(String, u64),
-    /// An attached message, deflated when it shrinks.
-    Attached(Vec<u8>),
+    /// A validated attached reply whose base64 decode and attachment packing run on the bulk CPU lane.
+    Attached(String, LiftPlan),
     Ready(Result<Prepared, SendError>),
 }
 
@@ -467,7 +471,7 @@ async fn pack_text(lane: CpuBulk, text: String, format: RecordFormat, id: u64) -
     pack_on(lane, move || prepare_send(&text, format, id)).await
 }
 
-async fn pack_on(lane: CpuBulk, pack: impl FnOnce() -> Result<Prepared, SendError> + Send + 'static) -> Result<Prepared, SendError> {
+async fn pack_on<T: Send + 'static>(lane: CpuBulk, pack: impl FnOnce() -> Result<T, SendError> + Send + 'static) -> Result<T, SendError> {
     let cancel = CancellationToken::new();
     let job = match lane.submit_wait(&cancel, move |_| pack()).await {
         Ok(job) => job,
@@ -476,13 +480,13 @@ async fn pack_on(lane: CpuBulk, pack: impl FnOnce() -> Result<Prepared, SendErro
     job.await.unwrap_or_else(|error| Err(SendError::Other(error.to_string())))
 }
 
-/// An attached message's records, made on `lane` when it may deflate: the look at whether it shrinks is such work too.
-async fn pack_attached(lane: CpuBulk, message: Vec<u8>, format: RecordFormat) -> Result<Prepared, SendError> {
-    let records = |message, deflate| prepare_attached(message, deflate).map_err(|error| SendError::Other(error.to_string()));
-    if !deflates(message.len(), format.deflate) {
-        return records(message, false);
-    }
-    pack_on(lane, move || records(message, true)).await
+/// Decodes a validated attached reply's base64 bytes and packs its records on `lane` (off the async worker).
+async fn pack_attached(lane: CpuBulk, text: String, plan: LiftPlan, format: RecordFormat) -> Result<Prepared, SendError> {
+    pack_on(lane, move || {
+        let message = plan.execute(&text).ok_or_else(|| SendError::Other("attachment lift failed".to_owned()))?;
+        prepare_attached(message, format.deflate).map_err(|error| SendError::Other(error.to_string()))
+    })
+    .await
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -657,13 +661,13 @@ impl TransportSession {
     pub fn send_handed(self: &Arc<Self>, handed: Handed, text: &str, droppable: bool, gate: Option<WriteGate>) -> BoxFuture<'static, SendResult> {
         let at = Instant::now();
         let field = if self.format.binary { lock(&self.byte_replies).take(text) } else { None };
-        let attached = field.and_then(|field| lift(text, "result", field));
-        let bytes = attached.as_ref().map_or(text.len(), Vec::len);
+        let plan = field.and_then(|field| plan_lift(text, "result", field));
+        let bytes = plan.as_ref().map_or(text.len(), LiftPlan::attached_len);
         lock(&self.bulk).reply(text, bytes, at);
         let (waiter, result) = oneshot::channel();
         let id = || self.fragment_ids.fetch_add(1, Ordering::Relaxed) + 1;
-        let work = match attached {
-            Some(message) => Work::Attached(message),
+        let work = match plan {
+            Some(plan) => Work::Attached(text.to_owned(), plan),
             None if packs_off_runtime(text.len(), self.format) => Work::Text(text.to_owned(), id()),
             None => Work::Ready(prepare_send(text, self.format, id())),
         };
@@ -675,7 +679,7 @@ impl TransportSession {
                 self.submit(prepared, options, waiter, handed);
             }
             work => {
-                let attached = matches!(work, Work::Attached(_)) && !packer.busy;
+                let attached = matches!(work, Work::Attached(..)) && !packer.busy;
                 let unpacked = Unpacked { work, options, waiter, handed };
                 if attached {
                     drop(packer);
@@ -707,14 +711,14 @@ impl TransportSession {
                 next
             };
             let Some(unpacked) = next else { return };
-            if !attached && matches!(unpacked.work, Work::Attached(_)) {
+            if !attached && matches!(unpacked.work, Work::Attached(..)) {
                 self.pack_later(lock(&self.attached), true, unpacked);
                 continue;
             }
             let Unpacked { work, options, waiter, handed } = unpacked;
             let prepared = match work {
                 Work::Text(text, id) => pack_text(self.env.pack_lane(), text, self.format, id).await,
-                Work::Attached(message) => pack_attached(self.env.pack_lane(), message, self.format).await,
+                Work::Attached(text, plan) => pack_attached(self.env.pack_lane(), text, plan, self.format).await,
                 Work::Ready(prepared) => prepared,
             };
             self.submit(prepared, options, waiter, handed);

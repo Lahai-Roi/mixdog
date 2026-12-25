@@ -25,6 +25,44 @@ const FALLBACK_STREAM_BOX = { maxWidth: 1280, maxHeight: 720 };
 
 export type StreamFrameMeta = Omit<DesktopRemoteBrowserStreamFrame, 'image'>;
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  let leftCount = 0;
+  for (const key of Object.keys(left)) {
+    if (left[key] === undefined) continue;
+    leftCount += 1;
+    if (!sameValue(left[key], right[key])) return false;
+  }
+  let rightCount = 0;
+  for (const key of Object.keys(right)) {
+    if (right[key] !== undefined) rightCount += 1;
+  }
+  return leftCount === rightCount;
+}
+
+/** Structural comparison of every frame field except `image` (already omitted) and per-frame identifiers
+ *  (`seq`, `frameId`), so nested or future fields can never be skipped. */
+export function sameFrameMeta(a: StreamFrameMeta, b: StreamFrameMeta): boolean {
+  const left = a as unknown as Record<string, unknown>;
+  const right = b as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  for (const key of keys) {
+    if (key === 'seq' || key === 'frameId') continue;
+    if (!sameValue(left[key], right[key])) return false;
+  }
+  return true;
+}
+
 const NO_INPUT_GEOMETRY = { width: 0, height: 0, viewportWidth: 0, viewportHeight: 0 };
 
 function inputGeometry(
@@ -199,9 +237,10 @@ export function useRemoteBrowserStream({
         resetDocumentInput();
         setActionFailure('');
       }
+      const unchanged = latest !== null && sameFrameMeta(latest, meta);
       latest = meta;
       frameRef.current = { documentId: next.documentId, ...inputGeometry(next, imageSize.current) };
-      setFrame(meta);
+      if (!unchanged) setFrame(meta);
       setFailure('');
       if (!addressFocused.current) setAddress(next.url === 'about:blank' ? '' : next.url);
       onFrameRef.current?.(previous?.documentId !== next.documentId);

@@ -3,19 +3,22 @@
 //! holds it afterwards. The host writes the staged document itself, so no browser, script runtime or Office is involved.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mixdog_fsio::Unlaned;
 use mixdog_office::author::pptx_session::{
-    AuthorError, STAGING_PREFIX, land_staged_deck, release_existing_session, release_staging_target, reusable_authored_session, staging_target,
+    AuthorError, Landing, STAGING_PREFIX, land_staged_deck, release_existing_session, release_staging_target, reusable_authored_session, staging_target,
     swap_authored_document, throw_if_authoring_cancelled,
 };
+use mixdog_office::author::sidecars::Sidecars;
 use mixdog_office::author::{AuthorCall, AuthorHost, StageHost, author, sweep_stale_picture_dirs_in};
 use mixdog_office::session::registry::{clear_session_picture_dirs, lock};
 use mixdog_office::session::{Backend, DesignState, Mode, Session, SessionHandle, SessionInit, SnapshotCache};
 use mixdog_office_author::html_browser::RunError;
+use mixdog_office_base::working_copy::{Earlier, Replace, fingerprint, move_over, move_to_new};
 use mixdog_rt::CancellationToken;
 use serde_json::{Value, json};
 
@@ -30,6 +33,8 @@ struct Fake {
     answer: RefCell<Value>,
     deck_snapshot: RefCell<Result<Value, String>>,
     office: RefCell<Vec<Value>>,
+    /// The call that is cancelled while Office answers.
+    cancels: RefCell<Option<CancellationToken>>,
     closed: Cell<usize>,
     noted: RefCell<Vec<String>>,
     runs: Cell<usize>,
@@ -43,6 +48,16 @@ struct Fake {
     docx_returns_pages: Cell<bool>,
     /// When true, `run_docx_html` suspends forever after writing a picture, to test drop cleanup.
     suspend_after_picture: Cell<bool>,
+    /// The step that fails: the run, the session on the landed file, or its render.
+    fails_at: Cell<&'static str>,
+    /// What somebody else does to the target while the document is made.
+    meanwhile: RefCell<Option<(PathBuf, &'static str)>>,
+    /// The same later: right before the file is kept ("keep"), when the session on it ends ("release"), while Office swaps its document
+    /// ("office"), or right before the new file takes its place ("move").
+    later: RefCell<Option<(&'static str, PathBuf, &'static str)>>,
+    /// Whether the runs write the files kept beside the document.
+    keeps_sidecars: Cell<bool>,
+    own_files: RefCell<HashMap<PathBuf, String>>,
 }
 
 impl Fake {
@@ -52,6 +67,7 @@ impl Fake {
             answer: RefCell::new(json!({ "ok": true, "bytes": 11, "logs": [], "kit": "html", "elapsedMs": 4, "slideCount": 2 })),
             deck_snapshot: RefCell::new(Ok(json!({ "slides": [] }))),
             office: RefCell::new(Vec::new()),
+            cancels: RefCell::new(None),
             closed: Cell::new(0),
             noted: RefCell::new(Vec::new()),
             runs: Cell::new(0),
@@ -60,7 +76,29 @@ impl Fake {
             render_answer: RefCell::new(None),
             docx_returns_pages: Cell::new(false),
             suspend_after_picture: Cell::new(false),
+            fails_at: Cell::new(""),
+            meanwhile: RefCell::new(None),
+            later: RefCell::new(None),
+            keeps_sidecars: Cell::new(false),
+            own_files: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn rival(&self, step: &str) {
+        if let Some((_, path, users)) = self.later.borrow_mut().take_if(|(at, _, _)| *at == step) {
+            put(&path, users);
+        }
+    }
+
+    /// As the runners do: what stays beside the document is written where the call says, before anything can fail. Answers whether the
+    /// run fails then.
+    fn fails_after_sidecars(&self, files: &[(&Path, &str)]) -> bool {
+        if self.keeps_sidecars.get() {
+            for (path, text) in files {
+                put(path, text);
+            }
+        }
+        self.fails_at.get() == "run"
     }
 
     /// As the runners do: the browser's picture of page 1 goes to the folder the run was given, under the document's name.
@@ -89,6 +127,7 @@ impl Fake {
         session.authored.authored = authored;
         session.com.ownership = Some("owned".to_owned());
         session.com.visible = Some(false);
+        session.written = fingerprint(&Unlaned, Path::new(target));
         let handle = Arc::new(Mutex::new(session));
         self.sessions.lock().expect("sessions").push((target.to_owned(), Arc::clone(&handle)));
         handle
@@ -96,6 +135,9 @@ impl Fake {
 
     fn write_staged(&self, output: &Path, text: &str) {
         mixdog_fsio::write(&Unlaned, output, text).expect("write the staged document");
+        if let Some((path, users)) = self.meanwhile.borrow_mut().take() {
+            put(&path, users);
+        }
     }
 }
 
@@ -121,8 +163,31 @@ impl StageHost for Fake {
         Err("no folder".to_owned())
     }
 
-    async fn copy_file(&self, from: &Path, to: &Path) -> Result<(), String> {
-        mixdog_fsio::copy(&Unlaned, from, to).map(drop).map_err(|error| error.to_string())
+    async fn move_file(&self, from: &Path, to: &Path, over: Option<&str>) -> std::io::Result<()> {
+        if self.later.borrow().as_ref().is_some_and(|(_, path, _)| path == to) {
+            self.rival("move");
+        }
+        match over {
+            Some(expected) => move_over(&Unlaned, from, to, expected),
+            None => move_to_new(&Unlaned, from, to),
+        }
+    }
+
+    async fn fingerprint(&self, path: &Path) -> Option<String> {
+        fingerprint(&Unlaned, path)
+    }
+
+    async fn keep_earlier(&self, path: &Path) -> Result<Earlier, String> {
+        self.rival("keep");
+        Earlier::keep(&Unlaned, path).map_err(|error| error.to_string())
+    }
+
+    async fn let_go(&self, earlier: &Earlier) {
+        earlier.let_go(&Unlaned);
+    }
+
+    async fn put_back(&self, earlier: &Earlier, written: Option<&str>) -> Result<bool, String> {
+        earlier.put_back(&Unlaned, written)
     }
 
     async fn remove_file(&self, path: &Path) {
@@ -142,6 +207,7 @@ impl StageHost for Fake {
     }
 
     fn release_session(&self, handle: &SessionHandle) {
+        self.rival("release");
         clear_session_picture_dirs(handle);
         self.sessions.lock().expect("sessions").retain(|(_, held)| !Arc::ptr_eq(held, handle));
     }
@@ -158,16 +224,37 @@ impl AuthorHost for Fake {
         self.noted.borrow_mut().push(path.to_string_lossy().into_owned());
     }
 
+    fn own_file(&self, path: &Path) -> Option<String> {
+        self.own_files.borrow().get(path).cloned()
+    }
+
+    fn note_own_file(&self, path: &Path, written: String) {
+        self.own_files.borrow_mut().insert(path.to_path_buf(), written);
+    }
+
     fn now_iso(&self) -> String {
         "2026-01-01T00:00:00.000Z".to_owned()
     }
 
-    async fn office_call(&self, _request: &Value, _signal: Option<&CancellationToken>) -> Value {
+    async fn office_call(&self, request: &Value, _signal: Option<&CancellationToken>) -> Value {
+        self.rival("office");
         let mut scripted = self.office.borrow_mut();
-        if scripted.is_empty() { json!({ "ok": false }) } else { scripted.remove(0) }
+        let answer = if scripted.is_empty() { json!({ "ok": false }) } else { scripted.remove(0) };
+        if answer["ok"] == true && request["action"] == "reload_document" {
+            let path = |key: &str| PathBuf::from(request[key].as_str().expect("path"));
+            assert_eq!(request["replaces"], json!(fingerprint(&Unlaned, &path("path"))), "the host is told which file it may replace");
+            put(&path("path"), &get(&path("source")));
+        }
+        if let Some(signal) = self.cancels.borrow_mut().take() {
+            let _ = signal.cancel();
+        }
+        answer
     }
 
     async fn create_authored_session(&self, _args: &Value, target: &str, _signal: Option<&CancellationToken>) -> Result<SessionHandle, String> {
+        if self.fails_at.get() == "open" {
+            return Err("Office could not open it".to_owned());
+        }
         Ok(self.register(target, Backend::MixdogOoxml, Mode::Portable, true))
     }
 
@@ -196,14 +283,18 @@ impl AuthorHost for Fake {
 
     async fn run_pptx_html(
         &self,
-        _html: &str,
+        html: &str,
         output: &Path,
         target: &Path,
         pictures: &Path,
+        sidecars: &Sidecars,
         _signal: Option<&CancellationToken>,
         _frame: bool,
     ) -> Result<Value, RunError> {
         self.runs.set(self.runs.get() + 1);
+        if self.fails_after_sidecars(&[(sidecars.source(), html)]) {
+            return Ok(run_failed());
+        }
         let answer = self.answer.borrow().clone();
         if answer["ok"] == json!(true) {
             self.write_staged(output, "<html deck>");
@@ -212,8 +303,19 @@ impl AuthorHost for Fake {
         Ok(answer)
     }
 
-    async fn run_docx_html(&self, _html: &str, output: &Path, target: &Path, pictures: &Path, _signal: Option<&CancellationToken>) -> Result<Value, RunError> {
+    async fn run_docx_html(
+        &self,
+        html: &str,
+        output: &Path,
+        target: &Path,
+        pictures: &Path,
+        sidecars: &Sidecars,
+        _signal: Option<&CancellationToken>,
+    ) -> Result<Value, RunError> {
         self.runs.set(self.runs.get() + 1);
+        if self.fails_after_sidecars(&[(sidecars.source(), html), (sidecars.print(), "%PDF of the HTML")]) {
+            return Ok(run_failed());
+        }
         self.write_staged(output, "<html docx>");
         self.draw_picture(pictures, target, ".mixdog-html-page-1.png");
         if self.suspend_after_picture.get() {
@@ -228,8 +330,19 @@ impl AuthorHost for Fake {
         Ok(json!({ "ok": true, "bytes": 11, "logs": [], "elapsedMs": 2, "htmlPages": html_pages }))
     }
 
-    async fn run_xlsx_html(&self, _html: &str, output: &Path, target: &Path, pictures: &Path, _signal: Option<&CancellationToken>) -> Result<Value, RunError> {
+    async fn run_xlsx_html(
+        &self,
+        html: &str,
+        output: &Path,
+        target: &Path,
+        pictures: &Path,
+        sidecars: &Sidecars,
+        _signal: Option<&CancellationToken>,
+    ) -> Result<Value, RunError> {
         self.runs.set(self.runs.get() + 1);
+        if self.fails_after_sidecars(&[(sidecars.source(), html)]) {
+            return Ok(run_failed());
+        }
         self.write_staged(output, "<html xlsx>");
         self.draw_picture(pictures, target, ".mixdog-html-sheet-1.png");
         Ok(self.xlsx_answer.borrow().clone())
@@ -237,14 +350,17 @@ impl AuthorHost for Fake {
 
     async fn print_pdf(
         &self,
-        _html: &str,
+        html: &str,
         output: &Path,
-        _source: &Path,
+        source: &Path,
         _properties: &Value,
         _frame: bool,
         _signal: Option<&CancellationToken>,
     ) -> Result<Value, RunError> {
         self.runs.set(self.runs.get() + 1);
+        if self.fails_after_sidecars(&[(source, html)]) {
+            return Ok(run_failed());
+        }
         self.write_staged(output, "%PDF printed");
         Ok(json!({ "ok": true, "bytes": 12, "pageCount": 2, "area": { "width": 794, "height": 1123 }, "warnings": [], "elapsedMs": 3 }))
     }
@@ -254,6 +370,9 @@ impl AuthorHost for Fake {
     }
 
     async fn render(&self, _handle: &SessionHandle, _args: &Value, _cwd: &Path) -> Result<Value, String> {
+        if self.fails_at.get() == "render" {
+            return Err("LibreOffice is not there".to_owned());
+        }
         Ok(self
             .render_answer
             .borrow()
@@ -290,6 +409,10 @@ impl AuthorHost for Fake {
     async fn compose_comparison(&self, _left: Option<Vec<u8>>, _right: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
         Ok(Vec::new())
     }
+}
+
+fn run_failed() -> Value {
+    json!({ "ok": false, "error": { "message": "bad html", "line": 3 }, "logs": [], "elapsedMs": 9 })
 }
 
 const SLIDE_HTML: &str = "<!doctype html><section class=\"slide\"><h1>Retention rose</h1></section>";
@@ -381,13 +504,237 @@ fn a_run_that_failed_leaves_the_existing_deck_and_no_staging_folder() {
     assert_eq!(result["ok"], json!(false));
     assert_eq!(result["reason"], json!("html_failed"));
     assert_eq!(result["error"]["message"], json!("bad html"));
-    assert_eq!(result["nextAction"], json!("Fix the HTML the error names and call author again."));
+    assert_eq!(
+        result["nextAction"],
+        json!(
+            "Fix the HTML the error names and call author again. The file at this path is replaced only with overwrite:true, so pass it when calling author again."
+        )
+    );
     assert_eq!(get(&directory.path().join("deck.pptx")), "unrelated existing deck");
     assert_eq!(names(directory.path()), vec!["deck.pptx".to_owned()]);
 }
 
+/// A target of each route with the HTML it is made of and what the runner writes there.
+const TARGETS: [(&str, &str, &str); 4] = [
+    ("deck.pptx", SLIDE_HTML, "<html deck>"),
+    ("memo.docx", "<!doctype html><p>Memo</p>", "<html docx>"),
+    ("book.xlsx", "<!doctype html><section data-sheet=\"A\"></section>", "<html xlsx>"),
+    ("report.pdf", "<!doctype html><p>Report</p>", "%PDF printed"),
+];
+
+fn every_route() -> Fake {
+    let host = Fake::new();
+    *host.xlsx_answer.borrow_mut() = json!({ "ok": true, "bytes": 11, "logs": [], "elapsedMs": 2, "htmlPages": [] });
+    host
+}
+
 #[test]
-fn an_existing_target_is_replaced_only_with_overwrite_or_from_its_own_source() {
+fn a_finished_document_is_not_authored_over_unasked() {
+    for (name, html, made) in TARGETS {
+        let directory = tempfile::tempdir().expect("folder");
+        let (cwd, target) = (folder(&directory), directory.path().join(name));
+        let sources = [json!({ "path": name, "script": html, "render": false }), json!({ "path": name, "render": false })];
+        put(&directory.path().join(format!("{name}.mixdog-source.html")), html);
+        put(&target, "the user's finished document");
+        let host = every_route();
+        let refused = |host: &Fake| {
+            for args in &sources {
+                let error = author_with(host, args.clone(), &cwd).expect_err("refused");
+                assert!(
+                    error.message().contains("already exists") && error.message().contains("pass overwrite:true to replace it, or another path"),
+                    "{error}"
+                );
+            }
+            assert_eq!(host.runs.get(), 0, "{name}: nothing ran");
+        };
+        refused(&host);
+        // A session that merely reads the document is no leave either.
+        let reading = host.register(&target.to_string_lossy(), Backend::MixdogOoxml, Mode::Portable, false);
+        lock(&reading).written = None;
+        refused(&host);
+        assert_eq!(get(&target), "the user's finished document");
+        // The session that wrote the document goes on with it, until somebody else changes it.
+        host.release_session(&reading);
+        put(&target, made);
+        host.register(&target.to_string_lossy(), Backend::MixdogOoxml, Mode::Portable, true);
+        for args in &sources {
+            author_with(&host, args.clone(), &cwd).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        put(&target, "changed by the user");
+        let error = author_with(&host, sources[1].clone(), &cwd).expect_err("changed since");
+        assert!(error.message().contains("overwrite:true"), "{error}");
+        assert_eq!(get(&target), "changed by the user");
+    }
+}
+
+#[test]
+fn a_call_that_fails_after_the_landing_gives_the_earlier_file_back() {
+    for (name, html, made) in TARGETS {
+        for step in ["open", "render"] {
+            if step == "open" && name.ends_with(".pdf") {
+                continue;
+            }
+            let directory = tempfile::tempdir().expect("folder");
+            let (cwd, target) = (folder(&directory), directory.path().join(name));
+            let host = every_route();
+            let author = |args: Value| author_with(&host, args, &cwd);
+            put(&target, "the earlier document");
+            host.fails_at.set(step);
+            let error = author(json!({ "path": name, "script": html, "overwrite": true })).expect_err("the step fails");
+            assert!(error.message().contains("is the file it was before this call again"), "{name} {step}: {error}");
+            assert_eq!(get(&target), "the earlier document", "{name} {step}");
+            assert!(host.session_for_document(&target.to_string_lossy()).is_none(), "{name} {step}: no session stands on what went");
+            assert_eq!(names(directory.path()), [name], "{name} {step}");
+            host.fails_at.set("");
+            author(json!({ "path": name, "script": html, "overwrite": true })).expect("authored");
+            assert_eq!((get(&target).as_str(), names(directory.path())), (made, vec![name.to_owned()]), "the kept file is gone");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_appears_while_the_document_is_made_is_not_replaced() {
+    for (name, html, _) in TARGETS {
+        let directory = tempfile::tempdir().expect("folder");
+        let target = directory.path().join(name);
+        let host = every_route();
+        *host.meanwhile.borrow_mut() = Some((target.clone(), "saved by another program"));
+        let error = author_with(&host, json!({ "path": name, "script": html, "render": false }), &folder(&directory)).expect_err("taken");
+        assert!(error.message().contains("already exists"), "{name}: {error}");
+        assert_eq!(get(&target), "saved by another program");
+    }
+}
+
+#[test]
+fn a_document_changed_while_the_call_takes_it_over_stays() {
+    for (name, html, made) in TARGETS {
+        for step in ["keep", "release"] {
+            let directory = tempfile::tempdir().expect("folder");
+            let (cwd, target) = (folder(&directory), directory.path().join(name));
+            let host = every_route();
+            put(&target, made);
+            host.register(&target.to_string_lossy(), Backend::MixdogOoxml, Mode::Portable, true);
+            // The session wrote the file, so the call may replace it; the user saves it after the call looked.
+            *host.later.borrow_mut() = Some((step, target.clone(), "saved by the user"));
+            let error = author_with(&host, json!({ "path": name, "script": html, "render": false }), &cwd).expect_err("changed since");
+            assert!(error.message().contains("overwrite:true"), "{name} {step}: {error}");
+            assert_eq!(get(&target), "saved by the user", "{name} {step}");
+            let left: Vec<String> = names(directory.path()).into_iter().filter(|left| !left.starts_with(STAGING_PREFIX)).collect();
+            assert_eq!(left, [name], "{name} {step}: nothing is left beside it but the deck the call made");
+        }
+    }
+}
+
+#[test]
+fn what_is_saved_right_before_the_new_file_takes_its_place_stays() {
+    for (name, html, _) in TARGETS {
+        let directory = tempfile::tempdir().expect("folder");
+        let (cwd, target) = (folder(&directory), directory.path().join(name));
+        let mut places = sidecars_of(&target);
+        places.push(target);
+        for saved in &places {
+            let host = every_route();
+            host.keeps_sidecars.set(true);
+            places.iter().for_each(|path| put(path, "the user's own"));
+            *host.later.borrow_mut() = Some(("move", saved.clone(), "saved by the user"));
+            let error = author_with(&host, json!({ "path": name, "script": html, "overwrite": true, "render": false }), &cwd).expect_err("changed since");
+            assert!(error.message().contains("was changed while its replacement was made"), "{name} {}: {error}", saved.display());
+            for path in &places {
+                assert_eq!(get(path), if path == saved { "saved by the user" } else { "the user's own" }, "{name}: {}", path.display());
+            }
+            assert!(!names(directory.path()).iter().any(|left| left.contains(".mixdog-earlier-")), "{name}: {:?}", names(directory.path()));
+        }
+    }
+}
+
+#[test]
+fn a_swap_office_refused_does_not_make_another_programs_save_its_own() {
+    let directory = tempfile::tempdir().expect("folder");
+    let target = directory.path().join("deck.pptx");
+    put(&target, "old");
+    let host = Fake::new();
+    host.register(&target.to_string_lossy(), Backend::MicrosoftOfficeCom, Mode::Background, true);
+    *host.later.borrow_mut() = Some(("office", target.clone(), "saved by the user"));
+    let error = author_with(&host, json!({ "path": "deck.pptx", "script": SLIDE_HTML, "render": false }), &folder(&directory)).expect_err("changed since");
+    assert!(error.message().contains("overwrite:true"), "{error}");
+    assert_eq!(get(&target), "saved by the user");
+}
+
+fn sidecars_of(target: &Path) -> Vec<PathBuf> {
+    let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", target.display()));
+    let mut files = vec![beside(".mixdog-source.html")];
+    if target.extension().is_some_and(|extension| extension == "docx") {
+        files.push(beside(".mixdog-html.pdf"));
+    }
+    files
+}
+
+#[test]
+fn the_files_beside_a_new_document_are_replaced_only_when_the_call_says_so_and_succeeds() {
+    for (name, html, _) in TARGETS {
+        let directory = tempfile::tempdir().expect("folder");
+        let (cwd, target) = (folder(&directory), directory.path().join(name));
+        let sidecars = sidecars_of(&target);
+        let host = every_route();
+        host.keeps_sidecars.set(true);
+        let author = |args: Value| author_with(&host, args, &cwd);
+        let untouched = |step: &str| {
+            for path in &sidecars {
+                assert_eq!(get(path), "the user's own", "{name} {step}: {}", path.display());
+            }
+        };
+        sidecars.iter().for_each(|path| put(path, "the user's own"));
+        let error = author(json!({ "path": name, "script": html, "render": false })).expect_err("refused");
+        assert!(error.message().contains(".mixdog-source.html; pass overwrite:true to replace it"), "{name}: {error}");
+        assert_eq!(host.runs.get(), 0, "{name}: nothing ran");
+        untouched("refused");
+        host.fails_at.set("run");
+        let failed = author(json!({ "path": name, "script": html, "overwrite": true })).expect("a refusal is an answer");
+        assert_eq!((failed["ok"].clone(), failed.get("htmlSource")), (json!(false), None), "{name}: the HTML there is not this call's");
+        untouched("run");
+        host.fails_at.set("render");
+        author(json!({ "path": name, "script": html, "overwrite": true })).expect_err("the render fails");
+        untouched("render");
+        host.fails_at.set("");
+        author(json!({ "path": name, "script": html, "overwrite": true })).expect("authored");
+        assert_eq!(get(&sidecars[0]), html, "{name}");
+        assert_eq!(names(directory.path()).len(), 1 + sidecars.len(), "{name}: {:?}", names(directory.path()));
+    }
+}
+
+#[test]
+fn the_html_of_a_failed_run_can_be_mended_or_sent_again_until_somebody_changes_it() {
+    for (name, html, _) in TARGETS {
+        let directory = tempfile::tempdir().expect("folder");
+        let (cwd, target) = (folder(&directory), directory.path().join(name));
+        let source = sidecars_of(&target).remove(0);
+        let host = every_route();
+        host.keeps_sidecars.set(true);
+        let author = |script: Option<&str>| {
+            let mut args = json!({ "path": name, "render": false });
+            if let Some(script) = script {
+                args["script"] = json!(script);
+            }
+            author_with(&host, args, &cwd)
+        };
+        host.fails_at.set("run");
+        let failed = author(Some(html)).expect("a refusal is an answer");
+        assert_eq!((failed["ok"].clone(), get(&source)), (json!(false), html.to_owned()), "{name}");
+        host.fails_at.set("");
+        let second = format!("{html}<!-- 2 -->");
+        author(Some(&second)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(get(&source), second);
+        let mended = format!("{html}<!-- mended by the user -->");
+        put(&source, &mended);
+        let error = author(Some(html)).expect_err("the user's HTML would go");
+        assert!(error.message().contains("overwrite:true"), "{name}: {error}");
+        author(None).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(get(&source), mended);
+    }
+}
+
+#[test]
+fn an_existing_target_is_replaced_only_with_overwrite() {
     let directory = tempfile::tempdir().expect("folder");
     let cwd = folder(&directory);
     put(&directory.path().join("deck.pptx"), "old");
@@ -397,10 +744,12 @@ fn an_existing_target_is_replaced_only_with_overwrite_or_from_its_own_source() {
     assert_eq!(host.runs.get(), 0, "nothing ran");
     author_with(&host, json!({ "path": "deck.pptx", "script": SLIDE_HTML, "overwrite": true, "render": false }), &cwd).expect("overwritten");
     assert_eq!(get(&directory.path().join("deck.pptx")), "<html deck>");
-    // With no script the deck is built again from the HTML kept beside it, and that needs no overwrite.
+    // With no script the deck is built again from the HTML kept beside it. That asks too once its session is gone.
     put(&directory.path().join("deck.pptx.mixdog-source.html"), SLIDE_HTML);
-    host.release_session(&host.session_for_document(&directory.path().join("deck.pptx").to_string_lossy()).expect("the session"));
     author_with(&host, json!({ "path": "deck.pptx", "render": false }), &cwd).expect("rebuilt from its own source");
+    host.release_session(&host.session_for_document(&directory.path().join("deck.pptx").to_string_lossy()).expect("the session"));
+    assert!(author_with(&host, json!({ "path": "deck.pptx", "render": false }), &cwd).is_err());
+    author_with(&host, json!({ "path": "deck.pptx", "overwrite": true, "render": false }), &cwd).expect("rebuilt when asked");
 }
 
 #[test]
@@ -472,13 +821,16 @@ fn a_cancelled_fallback_preserves_the_target_and_does_not_consume_the_staged_dec
     put(&staging, "new deck");
     let signal = CancellationToken::new();
     let _ = signal.cancel();
-    let error = run(land_staged_deck(&Fake::new(), &staging, &target, Some(&signal))).expect_err("cancelled");
+    let host = Fake::new();
+    let mut landing = Landing::default();
+    run(landing.keep(&host, &target, &Replace::Any)).expect("kept");
+    let error = run(land_staged_deck(&host, &staging, &target, &mut landing, Some(&signal))).expect_err("cancelled");
     assert!(error.is_abort());
     assert_eq!(get(&target), "old deck");
     assert_eq!(get(&staging), "new deck");
     // Uncancelled, the staged deck lands and goes.
-    run(land_staged_deck(&Fake::new(), &staging, &target, None)).expect("landed");
-    assert_eq!(get(&target), "new deck");
+    run(land_staged_deck(&host, &staging, &target, &mut landing, None)).expect("landed");
+    assert_eq!((get(&target).as_str(), landing.written), ("new deck", fingerprint(&Unlaned, &target)));
     assert!(!there(&staging));
 }
 
@@ -579,6 +931,23 @@ fn a_reusable_session_swaps_its_document_and_the_target_still_receives_the_stage
     assert!(result.get("reusedSession").is_none());
     assert_eq!(get(Path::new(&target)), "<html deck>");
     assert_eq!(host.closed.get(), 1);
+}
+
+#[test]
+fn a_call_cancelled_after_office_swapped_the_deck_gives_the_earlier_one_back() {
+    let directory = tempfile::tempdir().expect("folder");
+    let cwd = folder(&directory);
+    let target = directory.path().join("deck.pptx");
+    put(&target, "old");
+    let host = Fake::new();
+    host.register(&target.to_string_lossy(), Backend::MicrosoftOfficeCom, Mode::Background, true);
+    host.office.borrow_mut().push(json!({ "ok": true, "appPid": 9 }));
+    let signal = CancellationToken::new();
+    *host.cancels.borrow_mut() = Some(signal.clone());
+    let args = json!({ "path": "deck.pptx", "script": SLIDE_HTML, "render": false });
+    let error = run(author(&host, &args, &call(&cwd, Some(&signal)))).expect_err("cancelled");
+    assert!(error.is_abort() && error.message().contains("is the file it was before this call again"), "{error}");
+    assert_eq!((get(&target).as_str(), names(directory.path())), ("old", vec!["deck.pptx".to_owned()]));
 }
 
 #[test]

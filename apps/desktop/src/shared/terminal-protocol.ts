@@ -8,6 +8,9 @@ import type { TerminalSizeOwner, TerminalSizeOwnerEvent } from './terminal-size-
 const text = (value: unknown): string | undefined => (typeof value === 'string' && value ? value : undefined);
 
 export type TerminalEnsureSize = { cols: number; rows: number };
+/** What a `termEnsure` asks beside the folder and the shell: the grid a shell it starts starts at, and the name of a tab opened just now
+ *  (the core's `options.opener`: it gets a terminal of its own, whatever the asked id already is). */
+export type TerminalEnsureAsk = { cols?: number; rows?: number; opener?: string };
 
 /** A positive grid within the core's PTY bounds, 2..500 x 2..200. */
 const ptyGrid = (cols: number, rows: number): TerminalEnsureSize => ({
@@ -24,22 +27,24 @@ function positiveGridSize(value: unknown): TerminalEnsureSize | undefined {
   return ptyGrid(c, r);
 }
 
-/** `termEnsure(id, cwd, shell, size?)`: each string counts only when non-empty; a positive `{ cols, rows }`
+/** `termEnsure(id, cwd, shell, ask?)`: each string counts only when non-empty; a positive `{ cols, rows }`
  *  size is floored and clamped to `2..500 x 2..200` as initial PTY dimensions; with no id the core makes one. */
 export function terminalEnsureRequest(
   tabId: unknown,
   cwd: unknown,
   profile: unknown,
-  size?: unknown
+  ask?: unknown
 ): { method: 'terminal/ensure'; params: Record<string, unknown> } {
   const options: Record<string, unknown> = {};
   if (text(cwd)) options.cwd = cwd;
   if (text(profile)) options.profile = profile;
-  const grid = positiveGridSize(size);
+  const grid = positiveGridSize(ask);
   if (grid) {
     options.cols = grid.cols;
     options.rows = grid.rows;
   }
+  const { opener } = (ask ?? {}) as TerminalEnsureAsk;
+  if (text(opener)) options.opener = opener;
   return { method: 'terminal/ensure', params: { ...(text(tabId) ? { tabId } : {}), options } };
 }
 
