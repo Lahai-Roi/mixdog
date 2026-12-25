@@ -1,7 +1,7 @@
 // Credentials, browser registration and the approval handoff.
 import { relayDeviceKeyId, type RelayE2EEDeviceKey, type RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import { earlyUiT } from './early-ui-i18n';
-import { isInstalledMobileWebAppSurface, markDirectBrowserSurface } from './mobile-surface';
+import { isInstalledMobileWebAppSurface, markDirectBrowserSurface } from './mobile-surface-dom';
 import {
   REMOTE_PAIRING_STORAGE_KEYS,
   clearStoredRemotePairing,

@@ -11,7 +11,7 @@ import {
 } from '../shared/remote-e2ee';
 import { earlyUiT } from './early-ui-i18n';
 import { nativeAppInfo } from '../shared/native-app';
-import { isInstalledMobileWebAppSurface, isIOSWebSurface, markDirectBrowserSurface } from './mobile-surface';
+import { isInstalledMobileWebAppSurface, isIOSWebSurface, markDirectBrowserSurface } from './mobile-surface-dom';
 import { browserProfile } from './remote-browser-identity';
 import { isRemoteClientCredential, type ReleaseOffer } from './remote-pairing-recovery';
 
