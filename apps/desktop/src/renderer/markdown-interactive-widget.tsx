@@ -292,24 +292,14 @@ const WidgetCard = memo(function WidgetCard({
   const [view, setView] = useState(() => widgetView(key));
   // The last load took the page down with it: it runs again only when asked.
   const [interrupted, setInterrupted] = useState(() => widgetMountInterrupted(hash));
-  const [engaged, setEngaged] = useState(false);
   const [shown, setShown] = useState(false);
   const showsCode = view.code || view.unavailable;
   const wanted = surfaceActive && near && !showsCode && !view.collapsed && !interrupted;
   const { live, evicted, touch, resume } = useLiveSlot(wanted, near, scope.sessionId);
-  if (!live && (engaged || shown)) {
-    setEngaged(false);
+  if (!live && shown) {
     setShown(false);
   }
   const frame = useDeferredModule(frameModule, { load: live, retry: true });
-  const shield = useRef<HTMLButtonElement>(null);
-  const releasing = useRef(false);
-  // The control that let go of the page is gone: the focus goes to what enters it again.
-  useLayoutEffect(() => {
-    if (!releasing.current || engaged) return;
-    releasing.current = false;
-    shield.current?.focus({ preventScroll: true });
-  });
   const change = useCallback(
     (next: Partial<WidgetView>) => {
       setView((prev) => {
@@ -331,6 +321,7 @@ const WidgetCard = memo(function WidgetCard({
       data-md-unit={unit}
       data-freedog-widget={kind}
       data-collapsed={view.collapsed ? '' : undefined}
+      onPointerDownCapture={live ? touch : undefined}
     >
       <div className="freedog-widget-head">
         <span className="freedog-widget-name">
@@ -341,19 +332,6 @@ const WidgetCard = memo(function WidgetCard({
         </span>
         <span className="freedog-widget-actions">
           <span className="freedog-widget-texts">
-            {live && engaged ? (
-              <button
-                type="button"
-                className="freedog-widget-action is-engaged"
-                data-widget-release=""
-                onClick={() => {
-                  releasing.current = true;
-                  setEngaged(false);
-                }}
-              >
-                {t('Stop interacting')}
-              </button>
-            ) : null}
             {view.collapsed ? null : (
               <button
                 type="button"
@@ -402,28 +380,14 @@ const WidgetCard = memo(function WidgetCard({
                   source={source}
                   hash={hash}
                   title={title}
-                  interactive={engaged}
                   held={held}
                   onShown={onShown}
                   onHeight={report}
+                  onTouch={touch}
                   onUnavailable={onUnavailable}
                 />
               ) : null}
               {live && !shown ? <span className="freedog-widget-loading">{t('Loading…')}</span> : null}
-              {live && !engaged ? (
-                <button
-                  ref={shield}
-                  type="button"
-                  className="freedog-widget-shield"
-                  data-widget-shield=""
-                  onClick={() => {
-                    touch();
-                    setEngaged(true);
-                  }}
-                >
-                  <span>{touchSurface ? t('Tap to interact') : t('Click to interact')}</span>
-                </button>
-              ) : null}
               {paused ? (
                 <button
                   type="button"

@@ -164,7 +164,6 @@ test('the reader folds and unfolds a widget as often as they like', async (t) =>
   const height = () => page.$eval('.freedog-widget-stage', (stage) => stage.style.height);
   await pause(300);
   assert.equal(await height(), '300px');
-  await page.click('[data-widget-shield]');
   const button = await frame().$('button');
   for (const expected of ['120px', '300px', '120px', '300px', '120px', '300px']) {
     await button.click();
@@ -386,6 +385,87 @@ test('uniform height steps grow and shrink accurately, and absolute/fixed layout
   assert.ok((await stageHeight()) >= 400, `toggled absolute panel expands stage (got ${await stageHeight()})`);
 });
 
+test('transcript scrolls over live chart and UI widgets on wheel and touch while controls work immediately', async (t) => {
+  // 1. Desktop mouse wheel over live chart and UI widget scrolls the outer transcript.
+  {
+    const { page, show, shown, frame } = await openReply(t);
+    await page.evaluate(() => {
+      const tr = document.querySelector('.transcript');
+      tr.style.height = '420px';
+      tr.style.overflowY = 'auto';
+      const pad = document.createElement('div');
+      pad.style.height = '900px';
+      tr.appendChild(pad);
+    });
+    for (const [kind, source] of [
+      ['freedog-chart', '{"xAxis":{"data":["A","B","C"]},"yAxis":{},"series":[{"type":"bar","data":[10,20,15]}]}'],
+      ['freedog-ui', '<button id="btn" style="padding:12px" onclick="this.textContent=\'clicked\'">tap</button><div style="height:220px"></div>'],
+    ]) {
+      await show(kind, source);
+      await shown();
+      await pause(150);
+      await page.evaluate(() => { document.querySelector('.transcript').scrollTop = 0; });
+      const box = await page.$eval('.freedog-widget-frame', (el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      });
+      await page.mouse.move(box.x, box.y);
+      await page.mouse.wheel({ deltaY: 220 });
+      await pause(180);
+      const scrolled = await page.$eval('.transcript', (el) => el.scrollTop);
+      assert.ok(scrolled > 40, `desktop wheel over ${kind} scrolls transcript (got scrollTop=${scrolled})`);
+      if (kind === 'freedog-ui') {
+        await page.evaluate(() => { document.querySelector('.transcript').scrollTop = 0; });
+        await (await frame().$('#btn')).click();
+        assert.equal(await frame().$eval('#btn', (el) => el.textContent), 'clicked', 'UI button works immediately without shield');
+      }
+    }
+  }
+
+  // 2. Mobile touch vertical drag over live chart and UI widget scrolls the outer transcript.
+  {
+    const { page, show, shown } = await openReply(t, { width: 390, phone: true });
+    await page.setViewport({ width: 390, height: 700, hasTouch: true, isMobile: true });
+    await page.evaluate(() => {
+      const tr = document.querySelector('.transcript');
+      tr.style.height = '420px';
+      tr.style.overflowY = 'auto';
+      const pad = document.createElement('div');
+      pad.style.height = '900px';
+      tr.appendChild(pad);
+    });
+    const cdp = await page.createCDPSession();
+    for (const [kind, source] of [
+      ['freedog-chart', '{"xAxis":{"data":["A","B","C"]},"yAxis":{},"series":[{"type":"bar","data":[10,20,15]}]}'],
+      ['freedog-ui', '<input id="sl" type="range" min="0" max="100" value="50" style="width:100%" /><div style="height:220px"></div>'],
+    ]) {
+      await show(kind, source);
+      await shown();
+      await pause(150);
+      await page.evaluate(() => { document.querySelector('.transcript').scrollTop = 0; });
+      const box = await page.$eval('.freedog-widget-frame', (el) => {
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      });
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: box.x, y: box.y + 80, id: 1 }],
+      });
+      for (let step = 1; step <= 8; step += 1) {
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: box.x, y: box.y + 80 - step * 20, id: 1 }],
+        });
+        await pause(16);
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await pause(200);
+      const scrolled = await page.$eval('.transcript', (el) => el.scrollTop);
+      assert.ok(scrolled > 40, `mobile touch drag over ${kind} scrolls transcript (got scrollTop=${scrolled})`);
+    }
+  }
+});
+
 test('every control of a widget stays in its header in a phone column, in the long languages at every text size', async (t) => {
   for (const [width, scale] of [
     [390, 1],
@@ -397,13 +477,12 @@ test('every control of a widget stays in its header in a phone column, in the lo
     for (const locale of ['ru', 'de', 'fr', 'it', 'es', 'pt-BR', 'ko']) {
       await show('freedog-ui', '<title>Quarterly revenue calculator for the whole team</title><p>x</p>', locale);
       await shown();
-      await page.click('[data-widget-shield]');
       const problems = await page.evaluate(() => {
         const head = document.querySelector('.freedog-widget-head');
         const box = head.getBoundingClientRect();
         const items = [...head.querySelectorAll('button, .freedog-widget-title')];
         const found = [];
-        if (items.length !== 5) found.push(`${items.length} items`);
+        if (items.length !== 4) found.push(`${items.length} items`);
         for (const [index, item] of items.entries()) {
           const at = item.getBoundingClientRect();
           const name = item.textContent || item.getAttribute('aria-label');

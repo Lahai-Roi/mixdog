@@ -118,10 +118,18 @@ const WIDGET_REPORT_SCRIPT = `${PREVIEW_LINK_START}
   var port = window.mixdogWidgetPort;
   delete window.mixdogWidgetPort;
   var reported = false;
+  var lastTouch = 0;
   window.mixdogWidgetHeight = function (message) {
     reported = true;
     port.postMessage(message);
   };
+  window.addEventListener('pointerdown', function (event) {
+    if (!event.isTrusted) return;
+    var now = Date.now();
+    if (now - lastTouch < 1000) return;
+    lastTouch = now;
+    port.postMessage({ type: 'mixdog-widget-touch' });
+  }, { capture: true, passive: true });
   // The height observer starts in the capture phase, scheduling its check first.
   function painted() {
     requestAnimationFrame(function () {
@@ -284,6 +292,7 @@ export function loadSandboxedPage(
       return;
     }
     if (data.type !== PREVIEW_READY) {
+      if (data.type === 'mixdog-widget-touch') return;
       options?.onMessage?.(data as Record<string, unknown>, frame);
       return;
     }
@@ -296,8 +305,10 @@ export function loadSandboxedPage(
         let first = true;
         port.onmessage = ({ data }) => {
           if (stopped || !data) return;
-          if (data.type === 'mixdog-widget-height') options?.onMessage?.(data, frame);
-          else if (data.type !== PREVIEW_PAINTED) return;
+          if (data.type === 'mixdog-widget-height' || data.type === 'mixdog-widget-touch') {
+            options?.onMessage?.(data, frame);
+            if (data.type === 'mixdog-widget-touch') return;
+          } else if (data.type !== PREVIEW_PAINTED) return;
           if (first && !stopped) {
             first = false;
             reveal(true);

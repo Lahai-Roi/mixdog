@@ -88,9 +88,6 @@
   width: 28px;
   padding: 0;
 }
-.freedog-widget-action.is-engaged {
-  color: var(--mx-text-accent);
-}
 .freedog-widget-action:hover {
   background: var(--mx-hover);
   color: var(--mx-text);
@@ -98,7 +95,7 @@
 .freedog-widget-action:active {
   background: var(--mx-pressed);
 }
-.freedog-widget :is(.freedog-widget-action, .freedog-widget-shield, .freedog-widget-run):focus-visible {
+.freedog-widget :is(.freedog-widget-action, .freedog-widget-run):focus-visible {
   outline: 2px solid var(--mx-focus);
   outline-offset: -2px;
 }
@@ -155,7 +152,6 @@
   height: 100%;
   border: 0;
   background: var(--mx-bg-base);
-  overscroll-behavior: contain;
 }
 .freedog-widget-loading {
   position: absolute;
@@ -172,20 +168,6 @@
     opacity: 0;
   }
 }
-/* Over the page until the reader enters it: a wheel or a swipe over the widget is the transcript's. */
-.freedog-widget-shield {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-end;
-  padding: 0 10px 10px 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  touch-action: pan-y;
-  cursor: pointer;
-}
 .freedog-widget-run {
   position: absolute;
   inset: 0;
@@ -198,7 +180,7 @@
   touch-action: pan-y;
   cursor: pointer;
 }
-.freedog-widget :is(.freedog-widget-shield, .freedog-widget-run) > span {
+.freedog-widget-run > span {
   padding: 4px 10px;
   border-radius: var(--mx-radius-pill);
   background: color-mix(in srgb, var(--mx-text) 8%, var(--mx-bg-base));
@@ -209,14 +191,4 @@
 }
 .freedog-widget-run:hover > span {
   color: var(--mx-text);
-}
-/* A mouse finds the hint by hovering; a finger has no hover and always sees it. */
-@media (hover: hover) {
-  .freedog-widget-shield > span {
-    opacity: 0;
-    transition: opacity var(--mx-motion-ink);
-  }
-  .freedog-widget-shield:is(:hover, :focus-visible) > span {
-    opacity: 1;
-  }
 }

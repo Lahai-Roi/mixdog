@@ -8,6 +8,7 @@ import { isBundledEcharts } from './visualize-inline-remote';
 
 export const WIDGET_HEIGHT_REPORT = 'mixdog-widget-height';
 export const WIDGET_THEME_UPDATE = 'mixdog-widget-theme';
+export const WIDGET_TOUCH_REPORT = 'mixdog-widget-touch';
 
 type ChartColors = Omit<InlineTheme, 'scheme'>;
 
@@ -430,8 +431,53 @@ const CHART_SCRIPT = `(function () {
   if (typeof echarts === 'undefined') return fail('ECharts failed to load.');
   try {
     var option = JSON.parse(document.getElementById('option').textContent);
-    chart = echarts.init(box, dress(JSON.parse(document.getElementById('theme').textContent)));
-    chart.setOption(option);
+    var inspectOpt = function (opt) {
+      if (!opt || typeof opt !== 'object') return false;
+      var gestures = Boolean(opt.dataZoom || opt.brush || opt.parallelAxis);
+      var feat = opt.toolbox && opt.toolbox.feature;
+      if (feat && (feat.brush || feat.dataZoom)) gestures = true;
+      var vm = Array.isArray(opt.visualMap) ? opt.visualMap : opt.visualMap ? [opt.visualMap] : [];
+      for (var i = 0; i < vm.length; i++) {
+        if (vm[i] && vm[i].calculable && vm[i].orient !== 'horizontal') gestures = true;
+      }
+      var geo = Array.isArray(opt.geo) ? opt.geo : opt.geo ? [opt.geo] : [];
+      for (var g = 0; g < geo.length; g++) {
+        if (geo[g] && geo[g].roam) gestures = true;
+      }
+      var series = Array.isArray(opt.series) ? opt.series : opt.series ? [opt.series] : [];
+      for (var s = 0; s < series.length; s++) {
+        var item = series[s];
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'treemap' && item.roam === undefined) item.roam = false;
+        if (item.roam || item.type === 'parallel' || item.draggable || (item.type === 'sankey' && item.draggable !== false)) gestures = true;
+      }
+      if (inspectOpt(opt.baseOption)) gestures = true;
+      if (Array.isArray(opt.options)) {
+        for (var o = 0; o < opt.options.length; o++) if (inspectOpt(opt.options[o])) gestures = true;
+      }
+      if (Array.isArray(opt.media)) {
+        for (var m = 0; m < opt.media.length; m++) if (opt.media[m] && inspectOpt(opt.media[m].option)) gestures = true;
+      }
+      return gestures;
+    };
+    // Keep transcript scroll responsive over charts unless the chart explicitly opts into gestures.
+    var origAdd = !inspectOpt(option) && Element.prototype.addEventListener;
+    if (origAdd) {
+      box.classList.add('is-scroll-pass');
+      Element.prototype.addEventListener = function (type, listener, opts) {
+        if (type === 'touchstart' || type === 'touchmove' || type === 'wheel') {
+          var next = opts && typeof opts === 'object' ? Object.assign({}, opts, { passive: true }) : { capture: Boolean(opts), passive: true };
+          return origAdd.call(this, type, listener, next);
+        }
+        return origAdd.call(this, type, listener, opts);
+      };
+    }
+    try {
+      chart = echarts.init(box, dress(JSON.parse(document.getElementById('theme').textContent)));
+      chart.setOption(option);
+    } finally {
+      if (origAdd) Element.prototype.addEventListener = origAdd;
+    }
   } catch (error) {
     return fail(error.message);
   }
@@ -458,7 +504,7 @@ const CHART_SCRIPT = `(function () {
 const WIDGET_HEAD =
   withBlockedNetwork('') +
   `<script>${NO_PEERS_SCRIPT}</script>` +
-  `<style>html,body{overscroll-behavior:contain}</style><style data-freedog-widget-theme>`;
+  `<style>html,body{overscroll-behavior:auto}</style><style data-freedog-widget-theme>`;
 const uiHead = (held: number) =>
   `</style><script>${THEME_SCRIPT}</script><script>${heightScript(held)}</script>${HTML_THEME_PRELUDE}`;
 const UI_HEAD = uiHead(0);
@@ -476,6 +522,7 @@ const jsonBlock = (json: string): string => json.replace(/</g, '\\u003c');
 const CHART_STYLE =
   `</style><style>html,body{margin:0;height:100%}body{background:var(--mx-bg-base);color:var(--mx-text);` +
   `font:13px system-ui,sans-serif}#chart{box-sizing:border-box;width:100%;height:100%;padding:8px}` +
+  `#chart.is-scroll-pass,#chart.is-scroll-pass>div,#chart.is-scroll-pass canvas{touch-action:pan-y!important}` +
   `#error{margin:12px;color:var(--mx-text-muted);white-space:pre-wrap}</style>`;
 const CHART_BODY = `</head><body><div id="error" role="alert" hidden></div><div id="chart"></div>`;
 const CHART_BOOT = THEME_SCRIPT + CHART_SCRIPT;

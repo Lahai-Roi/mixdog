@@ -6,6 +6,7 @@ import {
   subscribeWidgetTheme,
   WIDGET_HEIGHT_REPORT,
   WIDGET_THEME_UPDATE,
+  WIDGET_TOUCH_REPORT,
   type WidgetTheme,
   widgetThemeFromDocument,
 } from './markdown-interactive-widget-page';
@@ -20,6 +21,8 @@ interface WidgetFrameEvents {
   onShown: () => void;
   /** A height the page reported, unchecked, and whether it holds that height. */
   onHeight: (height: unknown, held: boolean) => void;
+  /** The reader interacted inside the widget: refresh its LRU slot. */
+  onTouch?: () => void;
   /** No frame here runs its scripts. */
   onUnavailable: () => void;
 }
@@ -30,7 +33,6 @@ export function InteractiveWidgetFrame({
   source,
   hash,
   title,
-  interactive,
   held,
   ...events
 }: WidgetFrameEvents & {
@@ -38,8 +40,6 @@ export function InteractiveWidgetFrame({
   source: string;
   hash: string;
   title: string;
-  /** The reader entered it: until then it takes no focus either. */
-  interactive: boolean;
   /** The height it was held at when it last ran here (0: none). */
   held: number;
 }) {
@@ -84,6 +84,10 @@ export function InteractiveWidgetFrame({
           allowLinks: false,
           // Only messages of this frame's own window arrive here (loadSandboxedPage).
           onMessage: (data) => {
+            if (data.type === WIDGET_TOUCH_REPORT) {
+              latest.current.onTouch?.();
+              return;
+            }
             if (data.type !== WIDGET_HEIGHT_REPORT) return;
             settle?.();
             latest.current.onHeight(data.height, data.held === true);
@@ -100,17 +104,19 @@ export function InteractiveWidgetFrame({
         }
       );
     }
+    const onWindowBlur = () => {
+      if (document.activeElement === frame) latest.current.onTouch?.();
+    };
+    window.addEventListener('blur', onWindowBlur);
     const unsubscribe = subscribeWidgetTheme(paint);
     return () => {
       stopped = true;
+      window.removeEventListener('blur', onWindowBlur);
       unsubscribe();
       unload?.();
       settle?.();
     };
   }, [frame, kind, source, hash]);
-  useEffect(() => {
-    if (interactive) frame?.focus({ preventScroll: true });
-  }, [interactive, frame]);
   return (
     <iframe
       ref={setFrame}
@@ -118,7 +124,6 @@ export function InteractiveWidgetFrame({
       className="freedog-widget-frame"
       sandbox={WIDGET_FRAME_SANDBOX}
       referrerPolicy="no-referrer"
-      tabIndex={interactive ? 0 : -1}
     />
   );
 }

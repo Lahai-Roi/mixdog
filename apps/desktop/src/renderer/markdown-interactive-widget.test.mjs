@@ -191,34 +191,23 @@ test('only an assistant row runs widgets', async (t) => {
   assert.match(document.getElementById('root').textContent, /Building interactive UI…/);
 });
 
-test('the live frame is an opaque origin behind a shield the reader enters and leaves', async (t) => {
-  const { document, window, show, click, say, frame } = mount(t);
+test('the live frame is an opaque origin that is immediately interactive without a shield', async (t) => {
+  const { document, show, click, say, frame } = mount(t);
   await show(PATHS.MarkdownCodeBlock(fence('freedog-ui', UI), scope(false)));
   assert.equal(frame().getAttribute('sandbox'), 'allow-scripts allow-forms');
   assert.equal(frame().getAttribute('referrerpolicy'), 'no-referrer');
   assert.equal(frame().hasAttribute('allow'), false);
   assert.equal(frame().hasAttribute('allowfullscreen'), false);
   assert.equal(frame().getAttribute('src'), '/preview-frame?net=none');
-  assert.equal(frame().tabIndex, -1);
+  assert.equal(frame().hasAttribute('tabindex'), false);
+  assert.equal(document.querySelector('[data-widget-shield]'), null);
+  assert.equal(document.querySelector('[data-widget-release]'), null);
 
   const posted = [];
   frame().contentWindow.postMessage = (message) => posted.push(message);
   await say({ type: 'mixdog-preview-ready' });
   assert.ok(posted[0].html.includes(BLOCKED_NETWORK_CSP));
   assert.ok(posted[0].html.includes(UI));
-
-  const shield = document.querySelector('[data-widget-shield]');
-  assert.equal(shield.textContent, 'Click to interact');
-  const heard = [];
-  document.getElementById('root').addEventListener('wheel', (event) => heard.push(event.target));
-  shield.dispatchEvent(new window.WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-  assert.deepEqual(heard, [shield], 'the wheel stays in the transcript');
-  await click('[data-widget-shield]');
-  assert.equal(document.querySelector('[data-widget-shield]'), null);
-  assert.equal(frame().tabIndex, 0);
-  assert.equal(document.querySelector('[data-widget-release]').textContent, 'Stop interacting');
-  await click('[data-widget-release]');
-  assert.equal(document.activeElement, document.querySelector('[data-widget-shield]'));
 
   await click('[data-widget-view]');
   assert.equal(document.querySelector('.freedog-widget-code').textContent.trim(), UI);
@@ -479,7 +468,7 @@ test('a widget page takes the app look over the shared prelude, with no outside 
     assert.equal(page.match(/<!doctype/gi).length, 1);
     assert.ok(page.includes(`<style data-freedog-widget-theme>${theme.css}</style>`));
     assert.ok(page.includes(HTML_THEME_PRELUDE));
-    assert.ok(page.includes('overscroll-behavior:contain'));
+    assert.ok(page.includes('overscroll-behavior:auto'));
     assert.ok(page.includes('mixdog-widget-height'));
     assert.ok(page.indexOf(BLOCKED_NETWORK_CSP) < page.indexOf('<script'), 'the policy comes before any script');
   }
