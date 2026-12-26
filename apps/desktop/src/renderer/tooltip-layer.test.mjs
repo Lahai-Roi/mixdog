@@ -212,3 +212,70 @@ test('shortcuts stay readable and technical content is never automatically trunc
   host.lastElementChild.dataset.tooltip = details;
   assert.equal(await hover(host.lastElementChild), details);
 });
+
+test('a trigger whose aria-expanded flips to true before pointerout or before hover delay never fires a ghost tooltip', async (t) => {
+  const host = await mount(
+    '<button aria-label="Jump to message: very long text" aria-expanded="false"></button><div class="other"></div>',
+    t
+  );
+  const [button, other] = host.children;
+  await act(async () => {
+    button.dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }));
+    button.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+    button.setAttribute('aria-expanded', 'true');
+    button.dispatchEvent(new window.MouseEvent('pointerout', { bubbles: true, relatedTarget: other }));
+    wait(620);
+  });
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+
+  // Even while staying over the trigger, expanding its popup suppresses the pending tooltip.
+  button.setAttribute('aria-expanded', 'false');
+  await act(async () => {
+    button.dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }));
+    button.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+    button.setAttribute('aria-expanded', 'true');
+    wait(620);
+  });
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+});
+
+test('moving the pointer over an unrelated element cancels a pending tooltip even without pointerout', async (t) => {
+  const host = await mount('<button aria-label="Open panel"></button><div class="other"></div>', t);
+  const [button, other] = host.children;
+  await act(async () => {
+    button.dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }));
+    button.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+    other.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+    wait(620);
+  });
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+});
+
+test('leaving or blurring an already-visible tooltip whose trigger became aria-expanded dismisses it at once', async (t) => {
+  const host = await mount(
+    '<button aria-label="Menu" aria-expanded="false"></button><div class="other" tabindex="0"></div>',
+    t
+  );
+  const [button, other] = host.children;
+  assert.equal(await hover(button), 'Menu');
+  button.setAttribute('aria-expanded', 'true');
+  await act(async () => {
+    button.dispatchEvent(new window.MouseEvent('pointerout', { bubbles: true, relatedTarget: other }));
+  });
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+
+  // Same for keyboard focusout after aria-expanded changes while visible.
+  button.setAttribute('aria-expanded', 'false');
+  await act(async () => {
+    key('keydown', 'Tab');
+    button.focus();
+    key('keyup', 'Tab');
+    wait(170);
+  });
+  assert.equal(document.querySelector('[role="tooltip"]')?.textContent, 'Menu');
+  button.setAttribute('aria-expanded', 'true');
+  await act(async () => {
+    other.focus();
+  });
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+});

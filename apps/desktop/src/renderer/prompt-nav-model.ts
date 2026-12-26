@@ -21,6 +21,8 @@ export const PROMPT_LANDING_TOP = 20;
 const WHEEL_NOTCH = 50;
 /** A wheel pause longer than this starts a new step. */
 const WHEEL_GAP_MS = 200;
+/** Max code points kept for a prompt's single-line label; longer prompts end with an ellipsis. */
+export const PROMPT_LABEL_MAX = 80;
 
 export interface NavPrompt {
   readonly key: string;
@@ -38,7 +40,13 @@ export interface StoredPrompt {
   readonly text: string;
 }
 
-const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+const oneLine = (text: string): string => {
+  const single = text.replace(/\s+/g, ' ').trim();
+  if (single.length <= PROMPT_LABEL_MAX) return single;
+  const chars = Array.from(single);
+  if (chars.length <= PROMPT_LABEL_MAX) return single;
+  return `${chars.slice(0, PROMPT_LABEL_MAX).join('').trimEnd()}…`;
+};
 
 /** The prompts the transcript draws, in order, each as one line. Rows carried on from a list already read are read from
  *  the ones it did not keep, and while none of those is a prompt the list is the one made before. */

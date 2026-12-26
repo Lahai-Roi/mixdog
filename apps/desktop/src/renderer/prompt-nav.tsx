@@ -62,6 +62,8 @@ const LANDED_SLACK = 2;
 const STORED_PAGE = 200;
 /** The width of the rail, and of a gutter that holds it whole. */
 const RAIL_GUTTER = 36;
+/** Brief hover intent delay so brushing past the left edge never flashes the list open. */
+export const PROMPT_HOVER_OPEN_DELAY_MS = 180;
 /** Rows that start the reading column (12-transcript.css); a blank row takes no room and no inset. */
 const COLUMN_ROWS = ['AssistantPart', 'UserMessage']
   .map((tag) => `${ROW}[data-tag="${tag}"]:not([data-blank="true"])`)
@@ -486,6 +488,8 @@ function PromptRail(props: PromptNavProps) {
   promptsRef.current = prompts;
   const hoverRef = useRef(hover);
   hoverRef.current = hover;
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<number | null>(null);
   const zoneRef = useRef<HTMLDivElement | null>(null);
   const hitRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
@@ -526,10 +530,46 @@ function PromptRail(props: PromptNavProps) {
     };
   }, [sessionKey, shown, viewport]);
 
-  const setHover = useCallback((index: number | null, centre = true) => {
-    setHoverState(index);
-    if (index !== null && centre) setWindowStart(promptWindowStart(index, promptsRef.current.length));
+  const clearHoverOpen = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    pendingHoverRef.current = null;
   }, []);
+
+  const setHover = useCallback(
+    (index: number | null, centre = true) => {
+      clearHoverOpen();
+      setHoverState(index);
+      if (index !== null && centre) setWindowStart(promptWindowStart(index, promptsRef.current.length));
+    },
+    [clearHoverOpen]
+  );
+
+  const scheduleHoverOpen = useCallback(
+    (index: number) => {
+      if (hoverRef.current !== null) {
+        setHover(index);
+        return;
+      }
+      pendingHoverRef.current = index;
+      if (hoverOpenTimerRef.current !== null) return;
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = null;
+        const next = pendingHoverRef.current;
+        pendingHoverRef.current = null;
+        const total = promptsRef.current.length;
+        if (next !== null && total >= PROMPT_NAV_MIN) setHover(clamp(next, 0, total - 1));
+      }, PROMPT_HOVER_OPEN_DELAY_MS);
+    },
+    [setHover]
+  );
+
+  useEffect(() => {
+    if (!shown) clearHoverOpen();
+    return clearHoverOpen;
+  }, [clearHoverOpen, shown]);
 
   /** After a jump by pointer, keys stay in the conversation (the list's rows hide as it closes). */
   const keepPaneFocus = useCallback(() => {
@@ -550,21 +590,27 @@ function PromptRail(props: PromptNavProps) {
       event.preventDefault();
       const direction = stepper(event, viewport.current?.clientHeight ?? 0);
       if (!direction) return;
-      const base = hoverRef.current ?? Math.max(0, currentRef.current);
+      const base = hoverRef.current ?? pendingHoverRef.current ?? Math.max(0, currentRef.current);
       // Notches can land faster than renders: each steps from the one before it.
       hoverRef.current = clamp(base + direction, 0, promptsRef.current.length - 1);
       setHover(hoverRef.current);
     };
     const close = () => setHover(null);
-    const nodes: (HTMLElement | null)[] = [hitRef.current, listRef.current];
+    const leaveHit = () => {
+      if (hoverRef.current === null) clearHoverOpen();
+    };
+    const hit = hitRef.current;
+    const nodes: (HTMLElement | null)[] = [hit, listRef.current];
     const targets = nodes.filter((node): node is HTMLElement => node !== null);
     for (const target of targets) target.addEventListener('wheel', onWheel, { passive: false });
+    hit?.addEventListener('mouseleave', leaveHit);
     zone.addEventListener('mouseleave', close);
     return () => {
       for (const target of targets) target.removeEventListener('wheel', onWheel);
+      hit?.removeEventListener('mouseleave', leaveHit);
       zone.removeEventListener('mouseleave', close);
     };
-  }, [currentRef, shown, setHover, viewport]);
+  }, [clearHoverOpen, currentRef, shown, setHover, viewport]);
 
   if (!shown) return null;
 
@@ -597,6 +643,7 @@ function PromptRail(props: PromptNavProps) {
           type="button"
           ref={hitRef}
           className="prompt-nav-hit"
+          data-tooltip=""
           aria-label={t('Jump to message: {{text}}', { text: labelOf(hover ?? reading) })}
           aria-keyshortcuts={shortcut}
           aria-expanded={open}
@@ -604,7 +651,7 @@ function PromptRail(props: PromptNavProps) {
           onMouseMove={(event) => {
             if (still(event)) return;
             const index = pointerIndex(event);
-            if (index !== null) setHover(index);
+            if (index !== null) scheduleHoverOpen(index);
           }}
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
@@ -626,7 +673,7 @@ function PromptRail(props: PromptNavProps) {
             if (to !== undefined) {
               event.preventDefault();
               setHover(clamp(to, 0, count - 1));
-            } else if (event.key === 'Escape' && hover !== null) {
+            } else if (event.key === 'Escape' && (hover !== null || hoverOpenTimerRef.current !== null)) {
               event.preventDefault();
               setHover(null);
             }
@@ -659,7 +706,7 @@ function PromptRail(props: PromptNavProps) {
                 aria-current={index === current ? 'true' : undefined}
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseMove={(event) => {
-                  if (!still(event)) setHover(index, false);
+                  if (!still(event) && hoverRef.current !== null) setHover(index, false);
                 }}
                 onClick={() => {
                   land(index);

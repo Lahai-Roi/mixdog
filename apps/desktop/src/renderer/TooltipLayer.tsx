@@ -166,16 +166,28 @@ export function TooltipLayer() {
       setPosition(null);
       setTooltip(null);
     };
+    const leaving = (candidate: HTMLElement | null, target: EventTarget | null, related: EventTarget | null) =>
+      candidate !== null &&
+      target instanceof Node &&
+      candidate.contains(target) &&
+      (!(related instanceof Node) || !candidate.contains(related));
     const reveal = (target: HTMLElement, delay: number) => {
       if (active.current === target) return;
       if (timer.current !== null) window.clearTimeout(timer.current);
       active.current = target;
       timer.current = window.setTimeout(() => {
         if (!target.isConnected || active.current !== target) return;
+        if (tooltipTarget(target) !== target) {
+          cancel();
+          return;
+        }
         const text = (
           target.hasAttribute('data-tooltip') ? target.dataset.tooltip : target.getAttribute('aria-label')
         )?.trim();
-        if (!text) return;
+        if (!text) {
+          cancel();
+          return;
+        }
         setPosition(null);
         setTooltip(tooltipStateFor(target, text));
         startWatchdog();
@@ -184,16 +196,30 @@ export function TooltipLayer() {
     const onPointerOver = (event: PointerEvent) => {
       hovered = tooltipTarget(event.target);
     };
-    const onPointerMove = () => {
+    const onPointerMove = (event: PointerEvent) => {
       const target = hovered;
+      if (
+        active.current &&
+        event.target instanceof Node &&
+        !active.current.contains(event.target) &&
+        !active.current.matches(':focus-visible')
+      ) {
+        cancel();
+      }
       if (!target) return;
       hovered = null;
       reveal(target, HOVER_DELAY_MS);
     };
     const onPointerOut = (event: PointerEvent) => {
-      const target = tooltipTarget(event.target);
       const related = event.relatedTarget;
-      if (target && (!(related instanceof Node) || !target.contains(related))) cancel();
+      if (leaving(hovered, event.target, related)) hovered = null;
+      const target = tooltipTarget(event.target);
+      if (
+        leaving(active.current, event.target, related) ||
+        (target && (!(related instanceof Node) || !target.contains(related)))
+      ) {
+        cancel();
+      }
     };
     const onFocusIn = (event: FocusEvent) => {
       const target = tooltipTarget(event.target);
@@ -203,7 +229,7 @@ export function TooltipLayer() {
       if (target && navigating) reveal(target, FOCUS_DELAY_MS);
     };
     const onFocusOut = (event: FocusEvent) => {
-      if (tooltipTarget(event.target)) cancel();
+      if (leaving(active.current, event.target, event.relatedTarget) || tooltipTarget(event.target)) cancel();
     };
     const onKeyUp = () => {
       navigating = false;

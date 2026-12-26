@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { afterEach, beforeEach, mock } from 'node:test';
 
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { installTestDom } from './test-support/test-dom.mjs';
 
-installTestDom(null, {
+const { dom } = installTestDom(null, {
   html: '<!doctype html><html><body></body></html>',
   expose: [
     'Element',
@@ -18,6 +18,12 @@ installTestDom(null, {
     'navigator',
   ],
 });
+dom.window.setTimeout = (...args) => globalThis.setTimeout(...args);
+dom.window.clearTimeout = (...args) => globalThis.clearTimeout(...args);
+dom.window.setInterval = (...args) => globalThis.setInterval(...args);
+dom.window.clearInterval = (...args) => globalThis.clearInterval(...args);
+beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'setInterval'] }));
+afterEach(() => mock.timers.reset());
 globalThis.ResizeObserver = window.ResizeObserver = class {
   observe() {}
   unobserve() {}
@@ -28,8 +34,9 @@ const { heldInPlace, setHistoryPositions } = await import('../../../../packages/
 const { PaneKeyContext } = await import('./pane-key-context.ts');
 const { openReaderPlace, pendingReaderPlace, voidReaderPlace } = await import('./transcript-list-reader-place.ts');
 const { noteCarried } = await import('./list-carry.ts');
-const { createWheelStepper, mergeStoredPrompts, navPrompts } = await import('./prompt-nav-model.ts');
-const { PromptNav, promptStepOf } = await import('./prompt-nav.tsx');
+const { createWheelStepper, mergeStoredPrompts, navPrompts, PROMPT_LABEL_MAX } = await import('./prompt-nav-model.ts');
+const { PROMPT_HOVER_OPEN_DELAY_MS, PromptNav, promptStepOf } = await import('./prompt-nav.tsx');
+const { TooltipLayer } = await import('./TooltipLayer.tsx');
 const { setPromptRail } = await import('./prompt-rail-preference.ts');
 const { GeneralPanel } = await import('./settings/general-panel.tsx');
 
@@ -114,13 +121,16 @@ async function mount(rows, { sessionId = '', before } = {}) {
     lit: (state) =>
       [...shell.querySelectorAll('.prompt-nav-mark')].flatMap((node, dot) => (node.dataset[state] ? [dot] : [])),
     railHeight: () => shell.querySelector('.prompt-nav-rail')?.style.height,
-    /** Points at prompt `index` of `count` on a laid-out rail. */
-    async pointAt(index, count) {
+    /** Points at prompt `index` of `count` on a laid-out rail and waits out hover-intent when closed. */
+    async pointAt(index, count, { waitHover = true } = {}) {
       const height = Number.parseFloat(this.railHeight());
       const node = hit();
       node.getBoundingClientRect = () => rect(100, height, 8);
       const clientY = 100 + DOT / 2 + (index / (count - 1)) * (height - DOT);
-      await act(async () => node.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientY })));
+      await act(async () => {
+        node.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientY }));
+        if (waitHover) mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS);
+      });
     },
     async click(node, init = { detail: 1 }) {
       await act(async () => node.dispatchEvent(new window.MouseEvent('click', { bubbles: true, ...init })));
@@ -289,7 +299,10 @@ test('pointing at a dot of a short conversation names its own prompt from edge t
     node.getBoundingClientRect = () => rect(100, Number.parseFloat(nav.railHeight()));
     for (const [dot, top] of nav.dots().entries()) {
       for (const clientY of [100 + top, 100 + top + DOT]) {
-        await act(async () => node.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientY })));
+        await act(async () => {
+          node.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientY }));
+          if (!nav.open()) mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS);
+        });
         assert.equal(nav.hovered(), String(dot), `${clientY - 100}px down`);
       }
     }
@@ -1223,5 +1236,100 @@ test('a touch layout, which never draws the rail, is not offered the setting', a
     assert.deepEqual(settings.titles(), ['Confirm question answers', 'Suggest the next message']);
   } finally {
     await settings.unmount();
+  }
+});
+
+test('brushing across the rail without dwelling never pops the list open, and closed rows ignore hover', async () => {
+  const nav = await mount(turns(8));
+  try {
+    await nav.pointAt(2, 8, { waitHover: false });
+    assert.equal(nav.open(), false);
+    await act(async () => {
+      mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS - 20);
+      nav.nav().dispatchEvent(new window.MouseEvent('mouseleave'));
+      mock.timers.tick(100);
+    });
+    assert.equal(nav.open(), false);
+
+    // Moving over a row while closed must not reopen the list.
+    await act(async () => nav.row(2).dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true })));
+    assert.equal(nav.open(), false);
+
+    // Dwelling past the hover intent delay opens at the latest pointed prompt, then tracks immediately.
+    await nav.pointAt(1, 8, { waitHover: false });
+    await nav.pointAt(5, 8, { waitHover: false });
+    assert.equal(nav.open(), false);
+    await act(async () => mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS));
+    assert.equal(nav.open(), true);
+    assert.equal(nav.hovered(), '5');
+    await nav.pointAt(2, 8, { waitHover: false });
+    assert.equal(nav.hovered(), '2');
+
+    // Leaving directly on the rail button also cancels a pending hover.
+    await act(async () => nav.nav().dispatchEvent(new window.MouseEvent('mouseleave')));
+    assert.equal(nav.open(), false);
+    await nav.pointAt(3, 8, { waitHover: false });
+    await act(async () => {
+      nav.hit().dispatchEvent(new window.MouseEvent('mouseleave'));
+      mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS + 20);
+    });
+    assert.equal(nav.open(), false);
+  } finally {
+    await nav.unmount();
+  }
+});
+
+test('wheeling or pressing Escape during hover-intent delay respects the pointed prompt and dismisses cleanly', async () => {
+  const nav = await mount(turns(20));
+  try {
+    // Current prompt is 19 (live end). Point at 5 and wheel down before hover-intent fires -> steps to 6.
+    await nav.pointAt(5, 20, { waitHover: false });
+    assert.equal(nav.open(), false);
+    await act(async () => {
+      wheel(nav.hit(), 100);
+    });
+    assert.equal(nav.open(), true);
+    assert.equal(nav.hovered(), '6');
+
+    // Focused rail: Escape closes, moving over another dot arms pending hover, second Escape cancels it.
+    await act(async () => nav.hit().focus());
+    await nav.key(nav.hit(), { key: 'Escape' });
+    assert.equal(nav.open(), false);
+    await nav.pointAt(2, 20, { waitHover: false });
+    await nav.key(nav.hit(), { key: 'Escape' });
+    await act(async () => mock.timers.tick(PROMPT_HOVER_OPEN_DELAY_MS + 20));
+    assert.equal(nav.open(), false);
+  } finally {
+    await nav.unmount();
+  }
+});
+
+test('long prompt labels truncate with an ellipsis and the rail suppresses duplicate TooltipLayer bubbles', async () => {
+  const longText = `긴 프롬프트 테스트 ${'가나다라마바사아자차'.repeat(12)} 끝부분`;
+  const emojiText = '🙂'.repeat(PROMPT_LABEL_MAX + 5);
+  const nav = await mount(turns(3, (n) => (n === 1 ? longText : n === 2 ? emojiText : '짧은 질문')));
+  const tooltipHost = document.createElement('div');
+  document.body.append(tooltipHost);
+  const tooltipRoot = createRoot(tooltipHost);
+  await act(async () => tooltipRoot.render(React.createElement(TooltipLayer)));
+  try {
+    const [first, second, third] = nav.labels();
+    assert.ok(first.endsWith('…'));
+    assert.ok(Array.from(first).length <= PROMPT_LABEL_MAX + 1);
+    assert.equal(second, `${'🙂'.repeat(PROMPT_LABEL_MAX)}…`);
+    assert.equal(third, '짧은 질문');
+    assert.equal(nav.hit().getAttribute('data-tooltip'), '');
+
+    // Neither brushing across nor dwelling over the rail spawns a TooltipLayer bubble.
+    await act(async () => {
+      nav.hit().dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }));
+      nav.hit().dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true }));
+      mock.timers.tick(700);
+    });
+    assert.equal(document.querySelector('[role="tooltip"]'), null);
+  } finally {
+    await act(async () => tooltipRoot.unmount());
+    tooltipHost.remove();
+    await nav.unmount();
   }
 });

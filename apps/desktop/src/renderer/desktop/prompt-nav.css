@@ -75,7 +75,7 @@
   box-shadow: var(--mx-popup-shadow);
   opacity: 0;
   visibility: hidden;
-  pointer-events: auto;
+  pointer-events: none;
   overscroll-behavior: contain;
   transform: translateY(-50%);
   transition:
@@ -85,6 +85,7 @@
 .prompt-nav[data-open] .prompt-nav-list {
   opacity: 1;
   visibility: visible;
+  pointer-events: auto;
 }
 /* Bridges the gap to the rail, so the pointer crossing it keeps the list open. */
 .prompt-nav-list::before {
