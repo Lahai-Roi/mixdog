@@ -6,12 +6,17 @@ import { Readable } from 'node:stream';
 import { type OnBeforeSendHeadersListenerDetails, protocol, type Session, session } from 'electron';
 
 import { mediaResponsePlan } from '../../../relay/lib/media-http.mjs';
+// @ts-expect-error The relay bootstrap module is untyped.
+import { NETWORK_BLOCKED_PREVIEW_FRAME_CSP, NETWORK_BLOCKED_PREVIEW_FRAME_HTML } from '../../../relay/lib/relay-preview-frame.mjs';
 import type { DesktopService } from './desktop-service-contract';
 import { FILE_PREVIEW_SCHEME, ensureFilePreviewFile, filePreviewServable, resolveFilePreview } from './file-preview';
 import { forgetMediaFileTarget, resolveMediaFileTarget } from './media-source';
 
 export const MEDIA_SCHEME = FILE_PREVIEW_SCHEME;
+export const PREVIEW_FRAME_HOST = 'preview-frame';
+export const DESKTOP_PREVIEW_FRAME_URL = `${MEDIA_SCHEME}://${PREVIEW_FRAME_HOST}/index.html`;
 const PAGE_THUMB_HOST = 'page-thumb';
+const previewFrameSessions = new WeakSet<Session>();
 
 /** Must run before app ready: a non-privileged scheme cannot stream or be
  *  fetched, so ranges (video seeking) would never reach the handler. */
@@ -36,6 +41,30 @@ function headerStrings(headers: Record<string, string | number>): Record<string,
 
 function textResponse(status: number, body: string): Response {
   return new Response(body, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+}
+
+function previewFrameResponse(request: Request, url: URL): Response {
+  if (url.host !== PREVIEW_FRAME_HOST || url.pathname !== '/index.html') {
+    return new Response(request.method === 'HEAD' ? null : 'Not found.', { status: 404 });
+  }
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+  return new Response(request.method === 'HEAD' ? null : NETWORK_BLOCKED_PREVIEW_FRAME_HTML, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': NETWORK_BLOCKED_PREVIEW_FRAME_CSP,
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+export function registerPreviewFrameProtocol(targetSession: Session): void {
+  if (previewFrameSessions.has(targetSession) || targetSession.protocol.isProtocolHandled(MEDIA_SCHEME)) return;
+  targetSession.protocol.handle(MEDIA_SCHEME, (request) => previewFrameResponse(request, new URL(request.url)));
+  previewFrameSessions.add(targetSession);
 }
 
 const PAGE_THUMB_PROOF_HEADER = 'x-mixdog-page-thumb-proof';
@@ -207,6 +236,7 @@ export function registerMediaProtocol(
     } catch {
       return textResponse(400, 'Bad request.');
     }
+    if (url.hostname === PREVIEW_FRAME_HOST) return previewFrameResponse(request, url);
     if (url.hostname === PAGE_THUMB_HOST) return pageThumbnailResponse(request, url, pageThumbProofBuf);
     const resolved = await resolveMediaRequest(host, url);
     if (resolved instanceof Response) return resolved;

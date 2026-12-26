@@ -7,6 +7,7 @@ import './file-download-panel.css';
 import './agent-chat.css';
 import './desktop/message-undo.css';
 import './transcript-visualize-card.css';
+import './desktop/34-interactive-widget.css';
 import './desktop/prompt-nav.css';
 import './desktop/composer-queue.css';
 import './desktop/composer-add-menu.css';

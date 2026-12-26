@@ -13,7 +13,7 @@ installTestDom(null, {
   expose: ['window'],
 });
 
-const { loadSandboxedPage, openSandboxedPagePreview, sandboxedPageDocument } = await import(
+const { loadSandboxedPage, openSandboxedPagePreview, resolvePreviewFrameUrl, sandboxedPageDocument } = await import(
   './sandboxed-page-preview.ts'
 );
 
@@ -42,6 +42,63 @@ function fakeFrame() {
 const say = (contentWindow, type) =>
   window.dispatchEvent(new window.MessageEvent('message', { data: { type }, source: contentWindow }));
 const turn = () => new Promise((resolve) => setTimeout(resolve));
+
+test('resolvePreviewFrameUrl selects the strict relay path only in non-Electron renderers', (t) => {
+  assert.equal(resolvePreviewFrameUrl(), '/preview-frame');
+  assert.equal(resolvePreviewFrameUrl({ strictNetwork: true }), '/preview-frame?net=none');
+  const remoteWindow = window;
+  const desktopUrl = 'mixdog-media://preview-frame/index.html';
+  t.after(() => {
+    globalThis.window = remoteWindow;
+  });
+  globalThis.window = { location: { protocol: 'file:' } };
+  assert.equal(resolvePreviewFrameUrl(), desktopUrl);
+  for (const bridge of ['mixdogDesktopHost', 'mixdogDesktop']) {
+    globalThis.window = { location: { protocol: 'http:', href: 'http://localhost:5173/' }, [bridge]: {} };
+    assert.equal(resolvePreviewFrameUrl({ strictNetwork: true }), desktopUrl, bridge);
+  }
+  globalThis.window.mixdogRemoteServer = 'connected';
+  assert.equal(resolvePreviewFrameUrl({ strictNetwork: true }), '/preview-frame?net=none');
+});
+
+test('widget preview uses its configured URL and forwards only its own unrecognized object messages', (t) => {
+  const frame = fakeFrame();
+  const messages = [];
+  const options = {
+    frameUrl: '/preview-frame?net=none',
+    allowLinks: false,
+    onMessage: (...args) => messages.push(args),
+  };
+  const activation = Object.getOwnPropertyDescriptor(window.navigator, 'userActivation');
+  Object.defineProperty(window.navigator, 'userActivation', { configurable: true, value: { isActive: true } });
+  const opened = t.mock.method(window, 'open', () => {});
+  t.after(() => {
+    if (activation) Object.defineProperty(window.navigator, 'userActivation', activation);
+    else delete window.navigator.userActivation;
+  });
+  const load = () => loadSandboxedPage(frame, '<p>a</p>', undefined, undefined, undefined, undefined, options);
+  const unload = load();
+  t.after(unload);
+  assert.deepEqual(frame.srcs, ['/preview-frame?net=none']);
+  const send = (data, source = frame.contentWindow) =>
+    window.dispatchEvent(new window.MessageEvent('message', { data, source }));
+  const custom = { type: 'widget-event', value: 1 };
+  send(custom, {});
+  send('widget-event');
+  send([]);
+  send(new Map());
+  send({ type: 'mixdog-preview-ready' });
+  send({ type: 'mixdog-preview-ready' });
+  send({ type: 'mixdog-preview-link', href: 'https://outside.test/' });
+  send(custom);
+  assert.deepEqual(messages, [[custom, frame]]);
+  assert.equal(opened.mock.callCount(), 0);
+  unload();
+  send(custom);
+  assert.equal(messages.length, 1);
+  load()();
+  assert.deepEqual(frame.replaced, ['https://relay.test/preview-frame?net=none']);
+});
 
 test('a frame that shows a page reloads by replacing its entry, never by a pushed navigation', () => {
   const frame = fakeFrame();

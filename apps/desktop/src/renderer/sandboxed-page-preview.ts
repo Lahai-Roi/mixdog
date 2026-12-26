@@ -11,9 +11,31 @@ import { t } from './i18n';
 import { registerMobileBack } from './mobile-back';
 import { PAGE_MEDIA_SHOWN, resourceFailureReason, servePageFetches, withPageFetchBridge } from './page-fetch-bridge';
 import { isPreviewCancelled } from './remote-file-range';
+import { isRemoteHostRenderer } from './remote-ui-projection';
 import { serveBlockedNetwork, withBlockedNetwork } from './visualize-blocked-network';
 
 const PREVIEW_FRAME_PATH = '/preview-frame';
+export const DESKTOP_PREVIEW_FRAME_URL = 'mixdog-media://preview-frame/index.html';
+export const STRICT_REMOTE_PREVIEW_FRAME_PATH = '/preview-frame?net=none';
+
+export interface SandboxedPageOptions {
+  frameUrl?: string;
+  allowLinks?: boolean;
+  onMessage?: (data: Record<string, unknown>, frame: HTMLIFrameElement) => void;
+}
+
+export function resolvePreviewFrameUrl(options?: { strictNetwork?: boolean }): string {
+  if (
+    !isRemoteHostRenderer() &&
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'file:' ||
+      Boolean((window as { mixdogDesktopHost?: unknown }).mixdogDesktopHost || window.mixdogDesktop))
+  ) {
+    return DESKTOP_PREVIEW_FRAME_URL;
+  }
+  return options?.strictNetwork ? STRICT_REMOTE_PREVIEW_FRAME_PATH : PREVIEW_FRAME_PATH;
+}
+
 const PREVIEW_READY = 'mixdog-preview-ready';
 const PREVIEW_DOCUMENT = 'mixdog-preview-document';
 export const PREVIEW_LINK = 'mixdog-preview-link';
@@ -32,13 +54,29 @@ const MAX_LINK_LENGTH = 8192;
 /** Frames loadSandboxedPage navigated once already. */
 const loadedFrames = new WeakSet<HTMLIFrameElement>();
 
+const chartToken = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+export const WIDGET_CHART_HEAD = `<!doctype html><html data-mixdog-chart="${chartToken}"><head><meta charset="utf-8">`;
+export const WIDGET_CHART_SCRIPT = '<script data-mixdog-chart></script>';
+let chartScript: { source: string; inline: (html: string) => string } | undefined;
+
+/** The library and bootstrap are constant across charts; options never become executable code. */
+export function registerWidgetChartScript(library: string, boot: string): void {
+  chartScript ??= {
+    source: `${library}\n;${boot}`,
+    inline: (html) =>
+      html
+        .replace(WIDGET_CHART_SCRIPT, () => `<script>${boot}</script>`)
+        .replace('</head>', () => `<script>${library.replace(/<\/(script)/gi, '<\\/$1')}</script></head>`),
+  };
+}
+
 /** The in-page half of link handling (plain ES5, no `</script`). A link
  *  click would navigate the frame itself away from the page, onto an address
  *  the app's frame policy refuses: the page went blank and stayed blank. The
  *  click is cancelled instead and the address handed to the app; in-page
  *  `#anchors`, `javascript:` links and clicks the page handles itself keep
  *  their own behaviour. */
-const PREVIEW_LINK_SCRIPT = `(function () {
+const PREVIEW_LINK_START = `(function () {
   var parentWindow = window.parent;
   if (!parentWindow || parentWindow === window) return;
   window.addEventListener('click', function (event) {
@@ -60,7 +98,8 @@ const PREVIEW_LINK_SCRIPT = `(function () {
     var href;
     try { href = new URL(raw, document.baseURI).href; } catch (error) { return; }
     parentWindow.postMessage({ type: ${JSON.stringify(PREVIEW_LINK)}, href: href }, '*');
-  });
+  });`;
+const PREVIEW_LINK_SCRIPT = `${PREVIEW_LINK_START}
   // The page has painted once (two frames after its DOM is ready): the app
   // shows the frame then, without waiting for slow images or fonts.
   function painted() {
@@ -68,6 +107,25 @@ const PREVIEW_LINK_SCRIPT = `(function () {
       requestAnimationFrame(function () {
         parentWindow.postMessage({ type: ${JSON.stringify(PREVIEW_PAINTED)} }, '*');
       });
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', painted);
+  else painted();
+})();`;
+
+/** Strict widgets report directly to their owner. A first height also acknowledges rendering. */
+const WIDGET_REPORT_SCRIPT = `${PREVIEW_LINK_START}
+  var port = window.mixdogWidgetPort;
+  delete window.mixdogWidgetPort;
+  var reported = false;
+  window.mixdogWidgetHeight = function (message) {
+    reported = true;
+    port.postMessage(message);
+  };
+  // The height observer starts in the capture phase, scheduling its check first.
+  function painted() {
+    requestAnimationFrame(function () {
+      if (!reported) port.postMessage({ type: '${PREVIEW_PAINTED}' });
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', painted);
@@ -119,6 +177,7 @@ export function pageStart(text: string): number {
  *  opaque origin makes localStorage/sessionStorage throw), then the link
  *  handler, then the page. */
 export function sandboxedPageDocument(html: string): string {
+  if (chartScript && html.startsWith(WIDGET_CHART_HEAD)) html = chartScript.inline(html);
   return withSandboxStorageShim(withHeadScript(html, PREVIEW_LINK_SCRIPT));
 }
 
@@ -161,11 +220,20 @@ export function loadSandboxedPage(
   onShown?: () => void,
   whole?: () => Promise<string>,
   rest?: () => Promise<string>,
-  onFallback?: () => void
+  onFallback?: () => void,
+  options?: SandboxedPageOptions
 ): () => void {
-  let srcdoc = sandboxedPageDocument(page);
+  const frameUrl = options?.frameUrl ?? PREVIEW_FRAME_PATH;
+  const widget =
+    !whole &&
+    !rest &&
+    options?.allowLinks === false &&
+    (frameUrl === STRICT_REMOTE_PREVIEW_FRAME_PATH || frameUrl === DESKTOP_PREVIEW_FRAME_URL);
+  let srcdoc = widget ? page : sandboxedPageDocument(page);
+  const legacyDocument = () => (widget ? sandboxedPageDocument(srcdoc) : srcdoc);
+  let port: MessagePort | undefined;
   /** The part of `srcdoc` given first; empty for a page given in one piece. */
-  let start = rest ? srcdoc : srcdoc.slice(0, pageStart(srcdoc));
+  let start = widget ? '' : rest ? srcdoc : srcdoc.slice(0, pageStart(srcdoc));
   /** The frame has the page: it is not held here too. */
   const letGo = (): void => {
     srcdoc = '';
@@ -195,14 +263,14 @@ export function loadSandboxedPage(
     revealTimer = armReveal();
     fallbackTimer = armFallback(whole);
     frame.addEventListener('load', onLoad);
-    frame.contentWindow?.location.replace(new URL(PREVIEW_FRAME_PATH, window.location.href).href);
+    frame.contentWindow?.location.replace(new URL(frameUrl, window.location.href).href);
   };
   const onMessage = (event: MessageEvent): void => {
-    if (event.source !== frame.contentWindow) return;
+    if (event.source === null || event.source !== frame.contentWindow) return;
     const data = event.data as { type?: unknown; href?: unknown } | null;
-    if (!data) return;
+    if (!data || Object.prototype.toString.call(data) !== '[object Object]') return;
     if (data.type === PREVIEW_LINK) {
-      openPageLink(data.href);
+      if (options?.allowLinks !== false) openPageLink(data.href);
       return;
     }
     if (data.type === PREVIEW_STARTED) {
@@ -215,11 +283,32 @@ export function loadSandboxedPage(
       if (sent) reveal(!whole || data.type === PAGE_MEDIA_SHOWN);
       return;
     }
-    if (sent || data.type !== PREVIEW_READY) return;
+    if (data.type !== PREVIEW_READY) {
+      options?.onMessage?.(data as Record<string, unknown>, frame);
+      return;
+    }
+    if (sent) return;
     sent = true;
     clearTimeout(fallbackTimer);
     if (!start) {
-      post({ type: PREVIEW_DOCUMENT, html: srcdoc });
+      if (widget && event.ports?.[0]) {
+        port = event.ports[0];
+        let first = true;
+        port.onmessage = ({ data }) => {
+          if (stopped || !data) return;
+          if (data.type === 'mixdog-widget-height') options?.onMessage?.(data, frame);
+          else if (data.type !== PREVIEW_PAINTED) return;
+          if (first && !stopped) {
+            first = false;
+            reveal(true);
+          }
+        };
+        const script = srcdoc.startsWith(WIDGET_CHART_HEAD) ? chartScript?.source : undefined;
+        const html = withSandboxStorageShim(withHeadScript(srcdoc, WIDGET_REPORT_SCRIPT));
+        port.postMessage({ type: PREVIEW_DOCUMENT, html, script });
+      } else {
+        post({ type: PREVIEW_DOCUMENT, html: legacyDocument() });
+      }
       letGo();
       return;
     }
@@ -244,7 +333,7 @@ export function loadSandboxedPage(
       sent = true;
       const complete = read?.();
       if (!complete) {
-        showScriptless(srcdoc);
+        showScriptless(legacyDocument());
         return;
       }
       // The frame has nothing to show until then.
@@ -294,10 +383,11 @@ export function loadSandboxedPage(
   // meant for the panel (the top window sees no popstate for it).
   const shown = frame.contentWindow && loadedFrames.has(frame);
   loadedFrames.add(frame);
-  if (shown) frame.contentWindow?.location.replace(new URL(PREVIEW_FRAME_PATH, window.location.href).href);
-  else frame.src = PREVIEW_FRAME_PATH;
+  if (shown) frame.contentWindow?.location.replace(new URL(frameUrl, window.location.href).href);
+  else frame.src = frameUrl;
   return () => {
     stopped = true;
+    port?.close();
     clearTimeout(fallbackTimer);
     reveal(false);
     window.removeEventListener('message', onMessage);

@@ -14,6 +14,17 @@ type RequestDetails = {
   referrer: string;
 };
 
+const navigationGuards = new WeakMap<WebContents, { service?: Pick<PageProblemSink, 'guardNavigation'> }>();
+type RequestService = Pick<PageProblemSink, 'guardRequest' | 'reportAssetFailure'>;
+type PageRequests = Pick<WebContents['session']['webRequest'], 'onBeforeRequest' | 'onCompleted' | 'onErrorOccurred'>;
+const requestGuards = new WeakMap<PageRequests, { service?: RequestService }>();
+
+export function isPreviewFrameChain(chain: readonly RequesterFrame[]): boolean {
+  return chain.some((frame) =>
+    (typeof frame === 'string' ? frame : frame.url).startsWith('mixdog-media://preview-frame/')
+  );
+}
+
 const isAsset = (type: string) => type !== 'mainFrame' && type !== 'subFrame';
 // An aborted request is a navigation or removed element; ERR_CACHE_MISS fires
 // before Chromium's network fetch for Cache-Control: no-store assets (e.g. fonts
@@ -60,34 +71,50 @@ function watchConsole(contents: WebContents, service: Pick<PageProblemSink, 'rep
  *  `location` assignment, a `blob:`/`data:` URL): that would hand the page
  *  an origin the request guard no longer recognizes by URL. Navigations the
  *  app starts itself (it points the iframe) are initiated by the main frame. */
-function guardNavigations(contents: WebContents, service: Pick<PageProblemSink, 'guardNavigation'>): void {
+function guardNavigations(contents: WebContents, service?: Pick<PageProblemSink, 'guardNavigation'>): void {
+  const previous = navigationGuards.get(contents);
+  if (previous) {
+    if (service) previous.service = service;
+    return;
+  }
+  const guard = { service };
+  navigationGuards.set(contents, guard);
   contents.on('will-frame-navigate', (event) => {
     if (event.isMainFrame || !event.frame) return;
     const appInitiated = event.initiator ? event.initiator.parent === null : false;
-    if (service.guardNavigation(frameChain(event.frame), event.url, appInitiated)) event.preventDefault();
+    const chain = frameChain(event.frame);
+    if ((!appInitiated && isPreviewFrameChain(chain)) || guard.service?.guardNavigation(chain, event.url, appInitiated)) {
+      event.preventDefault();
+    }
   });
 }
 
 /** Chromium logs a failed subresource load to the devtools console only, never
  *  to `console-message`, so failures are read from the network layer. */
-export function watchPageRequests(
-  requests: Pick<WebContents['session']['webRequest'], 'onBeforeRequest' | 'onCompleted' | 'onErrorOccurred'>,
-  service: Pick<PageProblemSink, 'guardRequest' | 'reportAssetFailure'>
-): void {
+export function watchPageRequests(requests: PageRequests, service?: RequestService): void {
+  const previous = requestGuards.get(requests);
+  if (previous) {
+    if (service) previous.service = service;
+    return;
+  }
+  const guard = { service };
+  requestGuards.set(requests, guard);
   requests.onBeforeRequest({ urls: OUTSIDE_NETWORK_URL_PATTERNS }, (details, callback) => {
-    // A request naming no window or frame belongs to no Visualize page (workers cannot run there) and passes untouched.
+    const origins = requesterOrigins(details);
     callback({
-      cancel: service.guardRequest(requesterOrigins(details), { url: details.url, resourceType: details.resourceType }),
+      cancel:
+        isPreviewFrameChain(origins) ||
+        (guard.service?.guardRequest(origins, { url: details.url, resourceType: details.resourceType }) ?? false),
     });
   });
   requests.onCompleted({ urls: ['http://*/*', 'https://*/*'] }, (details) => {
     if (details.statusCode >= 400 && isAsset(details.resourceType)) {
-      service.reportAssetFailure(details.url, `${details.statusCode}`, requesterOrigins(details));
+      guard.service?.reportAssetFailure(details.url, `${details.statusCode}`, requesterOrigins(details));
     }
   });
   requests.onErrorOccurred({ urls: ['http://*/*', 'https://*/*'] }, (details) => {
     if (isAsset(details.resourceType) && !IGNORED_REQUEST_ERRORS.has(details.error)) {
-      service.reportAssetFailure(details.url, details.error, requesterOrigins(details));
+      guard.service?.reportAssetFailure(details.url, details.error, requesterOrigins(details));
     }
   });
 }
@@ -121,14 +148,15 @@ function watchLoads(contents: WebContents, service: Pick<PageProblemSink, 'repor
 }
 
 /** Wires one webContents' console, frame navigations and loads into `service`. Call once per webContents. */
-export function watchPageContents(contents: WebContents, service: PageProblemSink): void {
-  watchConsole(contents, service);
+export function watchPageContents(contents: WebContents, service?: PageProblemSink): void {
   guardNavigations(contents, service);
+  if (!service) return;
+  watchConsole(contents, service);
   watchLoads(contents, service);
 }
 
 /** Wires `contents`' page problems and its session's requests into `service`. */
-export function watchPageProblems(contents: WebContents, service: PageProblemSink): void {
+export function watchPageProblems(contents: WebContents, service?: PageProblemSink): void {
   watchPageContents(contents, service);
   watchPageRequests(contents.session.webRequest, service);
 }

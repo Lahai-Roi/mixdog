@@ -160,6 +160,7 @@ import { bridgeDiscoveryDirectory } from './bridge/discovery-file';
 import { defaultBrowserPermissionPolicy } from '../shared/browser-permission-policy';
 import type { VisualizeBridgeServer } from './visualize/bridge-server';
 import type { DesktopVisualize } from './visualize/host';
+import { watchPageContents, watchPageRequests } from './visualize/host-page-observer';
 import { coreLocalPages, createCoreLocalPages, setCoreLocalPages } from './core-local-pages';
 import { BootReports } from './core-port/boot-progress';
 import { watchRecovery } from './core-port/failure-recovery';
@@ -169,7 +170,7 @@ import { createLinkLog } from '../../../../packages/protocol-client/src/link-log
 import type { ComputerUseOverlay } from './computer/overlay';
 import { createComputerPillControls, createCoreUserControl } from './host/computer-user-control';
 import { createComputerSwitch } from './host/computer-scope';
-import { MEDIA_SCHEME, registerMediaProtocol, registerMediaScheme } from './media-protocol';
+import { MEDIA_SCHEME, registerMediaProtocol, registerMediaScheme, registerPreviewFrameProtocol } from './media-protocol';
 import { desktopPermissionAllowed } from './permission-policy';
 import { installNativeMenu } from './menu';
 import { installDefaultContextMenu } from './context-menu';
@@ -2468,6 +2469,8 @@ const policedRendererSessions = new WeakSet<Electron.Session>();
 function installRendererSessionPolicy(target: Electron.Session): void {
   if (policedRendererSessions.has(target)) return;
   policedRendererSessions.add(target);
+  if (target !== session.defaultSession) registerPreviewFrameProtocol(target);
+  watchPageRequests(target.webRequest);
   target.webRequest.onHeadersReceived((details, callback) => {
     // Other responses keep their headers: stamped onto a previewed PDF and Chromium's PDF viewer page,
     // `frame-ancestors 'none'` blanks the editor's PDF preview.
@@ -2493,11 +2496,11 @@ function installRendererSessionPolicy(target: Electron.Session): void {
   });
   const trustedPermissionSender = (webContents: Electron.WebContents | null) =>
     webContents && !webContents.isDestroyed() && windowRoutes.has(webContents.id) ? webContents : null;
-  target.setPermissionCheckHandler((webContents, permission) =>
-    desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents))
+  target.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+    desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents), details, requestingOrigin)
   );
-  target.setPermissionRequestHandler((webContents, permission, callback) => {
-    const allowed = desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents));
+  target.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const allowed = desktopPermissionAllowed(permission, webContents, trustedPermissionSender(webContents), details);
     if (!allowed) {
       diagnostics?.write('permission-request', { permission });
     }
@@ -3322,6 +3325,7 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
   // Routed before anything can load: every IPC call from this window is
   // answered by this connection, and nothing else.
   windowRoutes.register(window.webContents, connection.id);
+  watchPageContents(window.webContents);
   connectionWindows.set(connection.id, window);
   // The core's server notifier asks whether a window is on screen (windowFocus).
   reportWindowFocusChanges(window);

@@ -9,12 +9,14 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 import { useAttachmentContextMenu } from './attachment-context-menu';
 import { canFinishLiveDocument } from './markdown-document';
+import { MarkdownInteractiveWidgetContext } from './markdown-interactive-widget-state';
 import { MarkdownOpenFileContext, MarkdownSessionContext, MarkdownTranscriptItemContext } from './MarkdownLink';
 import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
@@ -673,6 +675,11 @@ export const TranscriptRow = memo(
       rowRef
     );
     const { menuProps, menuElement } = useAttachmentContextMenu(useContext(MarkdownOpenFileContext));
+    const itemId = String(item.id ?? '');
+    const widgets = useMemo(
+      () => ({ enabled: item.kind === 'assistant', streaming, sessionId: sessionScope, itemId }),
+      [item.kind, streaming, sessionScope, itemId]
+    );
     if (item.kind === 'tool') return <ToolCard item={item} disclosureScope={disclosureScope} />;
     if (item.kind === 'statusdone' || item.kind === 'turndone') {
       return <CompletionStatus item={item} />;
@@ -780,18 +787,20 @@ export const TranscriptRow = memo(
               ))}
               {!user && (
                 // Only a settled reply's links can be downloaded by its row id.
-                <MarkdownTranscriptItemContext.Provider value={streaming ? '' : String(item.id ?? '')}>
-                  <MarkdownResponse
-                    text={revealed.text}
-                    rewrites={revealed.rewrites}
-                    publishKey={revealKey}
-                    // Ended, its text parses as final even while the row
-                    // stays live for a parse to land or a fade to run.
-                    streaming={streaming}
-                    preparsedRoot={finalRoot}
-                    finishLive={finishLive}
-                    fadeTimeline={fade.timeline}
-                  />
+                <MarkdownTranscriptItemContext.Provider value={streaming ? '' : itemId}>
+                  <MarkdownInteractiveWidgetContext.Provider value={widgets}>
+                    <MarkdownResponse
+                      text={revealed.text}
+                      rewrites={revealed.rewrites}
+                      publishKey={revealKey}
+                      // Ended, its text parses as final even while the row
+                      // stays live for a parse to land or a fade to run.
+                      streaming={streaming}
+                      preparsedRoot={finalRoot}
+                      finishLive={finishLive}
+                      fadeTimeline={fade.timeline}
+                    />
+                  </MarkdownInteractiveWidgetContext.Provider>
                 </MarkdownTranscriptItemContext.Provider>
               )}
             </div>

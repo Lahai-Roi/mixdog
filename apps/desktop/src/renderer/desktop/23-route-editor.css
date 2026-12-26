@@ -1324,6 +1324,21 @@
 .session-context-indicator[data-tone="danger"] .context-usage-value {
   color: var(--mx-meter-danger, var(--mx-danger));
 }
+html[data-mixdog-user-theme="preset:orange"] .session-context-indicator .context-usage-value {
+  color: #4fd1a5;
+}
+html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"] .session-context-indicator .context-usage-value {
+  color: #2a8f6a;
+}
+html[data-mixdog-user-theme="preset:orange"] .session-context-indicator[data-tone="warning"] .context-usage-value {
+  color: #f5b841;
+}
+html[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="light"] .session-context-indicator[data-tone="warning"] .context-usage-value {
+  color: #e08e0b;
+}
+html[data-mixdog-user-theme="preset:orange"] .session-context-indicator[data-tone="danger"] .context-usage-value {
+  color: var(--mx-meter-danger, var(--mx-danger));
+}
 .session-context-indicator[data-tone="warning"] .context-popover-header b {
   color: var(--mx-warning);
 }

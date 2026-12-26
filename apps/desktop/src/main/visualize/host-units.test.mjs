@@ -131,6 +131,56 @@ function fakeContents(id) {
   return { contents, handlers };
 }
 
+test('the preview guards block widget navigation and network before Visualize is active', () => {
+  const { contents, handlers } = fakeContents(7);
+  watchPageProblems(contents);
+  const main = { url: 'file:///app/index.html', parent: null, isDestroyed: () => false };
+  const widget = {
+    url: 'mixdog-media://preview-frame/index.html',
+    parent: main,
+    isDestroyed: () => false,
+  };
+  const child = { url: 'about:blank', parent: widget, isDestroyed: () => false };
+  const navigate = (url, initiator) => {
+    let prevented = false;
+    handlers['will-frame-navigate']({
+      frame: widget,
+      initiator,
+      url,
+      preventDefault: () => (prevented = true),
+    });
+    return prevented;
+  };
+  const request = (frame, url) => {
+    let cancelled;
+    handlers.onBeforeRequest({ frame, url, referrer: '', resourceType: 'image' }, (answer) => {
+      cancelled = answer.cancel;
+    });
+    return cancelled;
+  };
+  for (const url of ['http://127.0.0.1:8080/', 'mixdog-media://asset/abcdef12', 'file:///secret', 'https://outside.test/']) {
+    assert.equal(navigate(url, widget), true, url);
+  }
+  assert.equal(navigate(widget.url, main), false);
+  assert.equal(request(child, 'https://outside.test/'), true);
+  assert.equal(request(main, 'https://outside.test/'), false);
+  const installed = handlers.onBeforeRequest;
+  watchPageProblems(contents, {
+    guardNavigation: () => false,
+    guardRequest: (chain) => {
+      assert.equal(chain[0].url, main.url);
+      return true;
+    },
+    reportConsole() {},
+    reportAssetFailure() {},
+    reportNavigation() {},
+    reportLoadFailure() {},
+  });
+  assert.equal(handlers.onBeforeRequest, installed);
+  assert.equal(request(child, 'https://outside.test/'), true);
+  assert.equal(request(main, 'https://outside.test/'), true);
+});
+
 test('watchPageProblems judges a request of any window on the session, leaves an unattributed one alone, and ignores aborted loads', () => {
   const calls = [];
   const service = {

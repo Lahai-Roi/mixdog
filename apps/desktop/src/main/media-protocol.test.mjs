@@ -35,7 +35,7 @@ registerHooks({
   },
 });
 
-const { registerMediaProtocol } = await import('./media-protocol.ts');
+const { registerMediaProtocol, registerPreviewFrameProtocol } = await import('./media-protocol.ts');
 const { registerFilePreview } = await import('./file-preview.ts');
 
 const dir = mkdtempSync(join(tmpdir(), 'mixdog-media-protocol-'));
@@ -80,7 +80,7 @@ function serve(path, options) {
     fetch: (url, init = {}) =>
       globalThis.__mediaHandler({
         url,
-        method: 'GET',
+        method: init.method ?? 'GET',
         referrer: init.referrer ?? '',
         headers: new Headers(init.headers),
       }),
@@ -95,6 +95,44 @@ function serve(path, options) {
     },
   };
 }
+
+test('the media handler serves only the strict preview bootstrap at its dedicated route', async () => {
+  const { calls, fetch } = serve(null);
+  const url = 'mixdog-media://preview-frame/index.html';
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const csp = response.headers.get('content-security-policy');
+  assert.match(csp, /^sandbox allow-scripts allow-forms;/);
+  assert.match(csp, /connect-src 'none'; frame-src 'none'/);
+  assert.match(csp, /worker-src 'none'/);
+  assert.doesNotMatch(csp, /mixdog-media:|'self'|https?:|frame-ancestors|allow-same-origin|allow-top-navigation|allow-popups/);
+  assert.match(await response.text(), /mixdog-preview-document[\s\S]+mixdog-preview-ready/);
+  const head = await fetch(url, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.deepEqual([...head.headers], [...response.headers]);
+  assert.equal(await head.text(), '');
+  assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+  assert.equal((await fetch('mixdog-media://preview-frame/other.html')).status, 404);
+  assert.deepEqual(calls, []);
+});
+
+test('a partition preview handler registers once and does not serve assets', async () => {
+  const handlers = [];
+  const target = {
+    protocol: { isProtocolHandled: () => false, handle: (scheme, handler) => handlers.push([scheme, handler]) },
+  };
+  registerPreviewFrameProtocol(target);
+  registerPreviewFrameProtocol(target);
+  assert.equal(handlers.length, 1);
+  const [[scheme, handle]] = handlers;
+  assert.equal(scheme, 'mixdog-media');
+  assert.equal((await handle(new Request('mixdog-media://preview-frame/index.html'))).status, 200);
+  assert.equal((await handle(new Request('mixdog-media://asset/abcdef12'))).status, 404);
+});
 
 test('an asset URL streams the resolved file, with byte ranges', async () => {
   const file = join(dir, 'a.png');

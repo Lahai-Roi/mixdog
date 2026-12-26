@@ -100,4 +100,31 @@ test('context ring: the painted arc covers exactly the share of the window in us
       if (percent >= 10 && percent < 100) assert.equal(corner, false, `the corner is rounded off, ${at}`);
     }
   }
+
+  for (const [mode, expected] of [
+    ['light', { normal: 'rgb(42, 143, 106)', warning: 'rgb(224, 142, 11)', danger: 'rgb(207, 66, 73)' }],
+    ['dark', { normal: 'rgb(79, 209, 165)', warning: 'rgb(245, 184, 65)', danger: 'rgb(240, 138, 118)' }],
+  ]) {
+    const dangerRule =
+      mode === 'light'
+        ? '--mx-meter-danger: #cf4249; --mx-danger: #aa241c;'
+        : '--mx-danger: #f08a76;';
+    for (const [tone, color] of [
+      ['', expected.normal],
+      ['warning', expected.warning],
+      ['danger', expected.danger],
+    ]) {
+      const toneAttr = tone ? ` data-tone="${tone}"` : '';
+      await page.setContent(`<!doctype html><html data-mixdog-user-theme="preset:orange" data-mixdog-theme="${mode}">
+        <body style="margin:0"><div class="session-context-indicator" data-active="true"${toneAttr}><button type="button">${renderToStaticMarkup(
+          React.createElement(ContextUsageRing, { percent: 40 })
+        )}</button></div></body></html>`);
+      await page.addStyleTag({ content: styles.outputFiles[0].text });
+      await page.addStyleTag({
+        content: `:root[data-mixdog-user-theme="preset:orange"][data-mixdog-theme="${mode}"] { ${dangerRule} }`,
+      });
+      const actual = await page.evaluate(() => getComputedStyle(document.querySelector('.context-usage-value')).color);
+      assert.equal(actual, color, `preset:orange ${mode} ${tone || 'normal'} ring color`);
+    }
+  }
 });

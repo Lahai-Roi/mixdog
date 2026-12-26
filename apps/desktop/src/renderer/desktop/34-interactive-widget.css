@@ -1,0 +1,222 @@
+/* A reply's interactive widget (markdown-interactive-widget.tsx), in the rhythm and frame of its code cards. */
+.freedog-widget {
+  container-type: inline-size;
+  max-width: 100%;
+  margin: 18px 0;
+  overflow: hidden;
+  border-radius: var(--mx-radius-lg);
+  background: var(--mx-bg-base);
+  box-shadow: 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-text) 12%, transparent);
+}
+/* A reply's closing block has no margin: one hairline keeps the ring's bottom line inside the row (22-markdown.css). */
+.markdown > .freedog-widget:last-child,
+.markdown > .markdown-unit:last-child > .freedog-widget:last-child,
+.markdown :is(blockquote, li) > .freedog-widget:last-child {
+  margin-bottom: var(--mx-hairline);
+}
+/* The name and the controls share a line while the name keeps some room; a narrow column gives each its own. */
+.freedog-widget-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  min-height: 36px;
+  padding: 4px 6px 4px 12px;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+  background: linear-gradient(var(--mx-surface-plate), var(--mx-surface-plate)), var(--mx-bg-base);
+}
+.freedog-widget-name {
+  flex: 1 1 96px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+.freedog-widget-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+/* The labels of a long language stand under each other, and break between their words. */
+.freedog-widget-texts {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 4px;
+}
+.freedog-widget-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mx-text);
+  font-weight: var(--mx-weight-medium);
+}
+.freedog-widget-kind {
+  flex: none;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-accent) 14%, transparent);
+  color: var(--mx-text-muted);
+}
+.freedog-widget-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mx-radius-md);
+  background: transparent;
+  color: var(--mx-text-muted);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    color var(--mx-motion-ink),
+    background-color var(--mx-motion-ink);
+}
+.freedog-widget-action.is-icon {
+  width: 28px;
+  padding: 0;
+}
+.freedog-widget-action.is-engaged {
+  color: var(--mx-text-accent);
+}
+.freedog-widget-action:hover {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+}
+.freedog-widget-action:active {
+  background: var(--mx-pressed);
+}
+.freedog-widget :is(.freedog-widget-action, .freedog-widget-shield, .freedog-widget-run):focus-visible {
+  outline: 2px solid var(--mx-focus);
+  outline-offset: -2px;
+}
+/* A phone's column: the title keeps the room. */
+@container (max-width: 420px) {
+  .freedog-widget-kind {
+    display: none;
+  }
+}
+.freedog-widget-pulse {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--mx-accent);
+  animation: freedog-widget-pulse 1.6s steps(8, end) infinite;
+}
+@keyframes freedog-widget-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .freedog-widget-pulse {
+    animation: none;
+  }
+}
+.freedog-widget-note {
+  padding: 8px 12px 0;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+/* The source inside the widget's own frame. */
+:root .freedog-widget .freedog-widget-code {
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.freedog-widget.is-building .freedog-widget-code {
+  max-height: 240px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.freedog-widget-stage {
+  position: relative;
+  background: var(--mx-bg-base);
+}
+.freedog-widget-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--mx-bg-base);
+  overscroll-behavior: contain;
+}
+.freedog-widget-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--mx-text-muted);
+  font-size: var(--mx-font-meta);
+  /* A page that paints at once never shows it. */
+  animation: freedog-widget-loading 1ms 400ms both;
+}
+@keyframes freedog-widget-loading {
+  from {
+    opacity: 0;
+  }
+}
+/* Over the page until the reader enters it: a wheel or a swipe over the widget is the transcript's. */
+.freedog-widget-shield {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 0 10px 10px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  touch-action: pan-y;
+  cursor: pointer;
+}
+.freedog-widget-run {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  touch-action: pan-y;
+  cursor: pointer;
+}
+.freedog-widget :is(.freedog-widget-shield, .freedog-widget-run) > span {
+  padding: 4px 10px;
+  border-radius: var(--mx-radius-pill);
+  background: color-mix(in srgb, var(--mx-text) 8%, var(--mx-bg-base));
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  color: var(--mx-text-soft);
+  font-size: var(--mx-font-meta);
+  line-height: var(--mx-line-meta);
+}
+.freedog-widget-run:hover > span {
+  color: var(--mx-text);
+}
+/* A mouse finds the hint by hovering; a finger has no hover and always sees it. */
+@media (hover: hover) {
+  .freedog-widget-shield > span {
+    opacity: 0;
+    transition: opacity var(--mx-motion-ink);
+  }
+  .freedog-widget-shield:is(:hover, :focus-visible) > span {
+    opacity: 1;
+  }
+}

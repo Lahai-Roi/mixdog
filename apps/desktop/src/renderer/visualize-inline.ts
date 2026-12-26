@@ -53,7 +53,7 @@ export function inlineThemeFromDocument(): InlineTheme {
 }
 
 /** A CSS value that cannot leave its declaration. */
-const cssValue = (value: string): string => value.replace(/[^\w#%.,()\s/-]/g, '');
+export const cssValue = (value: string): string => value.replace(/[^\w#%.,()\s/-]/g, '');
 
 /** The frame document: theme prelude (CSS variables), CSP, then `body`. */
 export function buildInlineDocument(body: string, theme: InlineTheme): string {

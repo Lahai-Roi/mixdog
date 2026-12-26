@@ -16,6 +16,8 @@ import { markTabStripFades } from './tab-strip-fades';
 import { childrenText, MarkdownLink, MarkdownSessionContext } from './MarkdownLink';
 import { MarkdownCodeLines } from './markdown-code-lines';
 import { deferredModule, useDeferredModule } from './deferred-module';
+import { MarkdownInteractiveWidget } from './markdown-interactive-widget';
+import { interactiveWidgetKind, MarkdownInteractiveWidgetContext } from './markdown-interactive-widget-state';
 import type * as MarkdownLocalImageModule from './markdown-local-image';
 
 const LOCAL_IMAGE_TAG = 'mx-local-image';
@@ -224,6 +226,7 @@ function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
     }) {
       // Keep one stable CodeOnUse handle while copy has not been triggered so memoized controls skip streaming renders.
       const stableCodeRef = useRef<{ latest: CodeOnUse; proxy: CodeOnUse; used: boolean } | null>(null);
+      const widgets = useContext(MarkdownInteractiveWidgetContext);
       const child = React.Children.count(children) === 1 ? React.Children.only(children) : null;
       if (!React.isValidElement(child)) {
         return (
@@ -254,7 +257,14 @@ function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
       } else {
         held.latest = code;
       }
-      return (
+      const pre = (
+        <pre data-scrollable>
+          <MarkdownCodeLines place={place} className={props.className}>
+            {props.children}
+          </MarkdownCodeLines>
+        </pre>
+      );
+      const card = (
         <div className="markdown-code" data-md-unit={unit}>
           {/* No language, no label — a bare "code" caption named nothing. */}
           <header>
@@ -264,12 +274,21 @@ function createMarkdownComponents(CopyControl: MarkdownCopyControl) {
               <CopyControl value={held.proxy} label="Copy code" className="markdown-code-copy" />
             </span>
           </header>
-          <pre data-scrollable>
-            <MarkdownCodeLines place={place} className={props.className}>
-              {props.children}
-            </MarkdownCodeLines>
-          </pre>
+          {pre}
         </div>
+      );
+      const widget = widgets.enabled ? interactiveWidgetKind(language) : null;
+      if (!widget) return card;
+      return (
+        <MarkdownInteractiveWidget
+          kind={widget}
+          code={code}
+          card={card}
+          pre={pre}
+          blockKey={place ?? unit ?? ''}
+          unit={unit}
+          copyControl={CopyControl}
+        />
       );
     },
   };
