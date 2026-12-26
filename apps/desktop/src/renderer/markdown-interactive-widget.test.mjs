@@ -11,6 +11,7 @@ import {
   interactiveUiDocument,
   subscribeWidgetTheme,
   widgetTheme,
+  widgetThemeFromDocument,
 } from './markdown-interactive-widget-page';
 import {
   beginWidgetMount,
@@ -456,8 +457,46 @@ test('two mounts of one widget hold its latch together', (t) => {
 test('a widget page takes the app look over the shared prelude, with no outside network', () => {
   const theme = widgetTheme(THEME);
   assert.match(theme.css, /^:root\{color-scheme:dark;--mx-bg-base:#101010;--mx-surface:[^;]+;--mx-text:#eeeeee;/);
-  for (const name of ['text-muted', 'border', 'accent']) assert.ok(theme.css.includes(`--mx-${name}:`), name);
-  assert.equal(/[{}<;]/.test(widgetTheme({ ...THEME, accent: 'red;}</style><script>' }).accent), false);
+  for (const name of [
+    'text-muted',
+    'border',
+    'accent',
+    'bg-layer-1',
+    'bg-layer-2',
+    'text-soft',
+    'border-strong',
+    'success',
+    'success-bg',
+    'warning',
+    'warning-bg',
+    'danger',
+    'danger-bg',
+    'bg',
+    'canvas',
+    'card',
+    'bg-surface',
+    'panel',
+    'fg',
+    'primary',
+    'error',
+    'error-bg',
+  ])
+    assert.ok(theme.css.includes(`--mx-${name}:`), name);
+  assert.equal(theme.css.includes('--mx-accent-bg:'), false, 'solid accent button fill must not masquerade as badge bg');
+  assert.equal(theme.css.includes('--mx-muted:'), false, 'ambiguous bg/ink alias omitted');
+  assert.ok(theme.css.includes('--mx-bg:var(--mx-bg-base)'));
+  assert.ok(theme.css.includes('--mx-card:var(--mx-surface)'));
+  assert.ok(theme.css.includes('--mx-success:#3ddc6e'));
+  const lightTheme = widgetTheme({ ...THEME, scheme: 'light', background: '#ffffff', text: '#222222' });
+  assert.ok(lightTheme.css.includes('--mx-success:#077528'));
+  assert.ok(lightTheme.css.includes('--mx-danger-bg:#fdeaea'));
+  const sanitized = widgetTheme(
+    { ...THEME, accent: 'red;}</style><script>' },
+    { success: 'var(--mx-unresolved)', danger: 'green;}</style><script>' }
+  );
+  assert.equal(/[{}<;]/.test(sanitized.accent), false);
+  assert.ok(sanitized.css.includes('--mx-success:#3ddc6e'), 'unresolved var() falls back');
+  assert.equal(sanitized.css.includes('<script>'), false);
   for (const source of [
     '<p>fragment</p>',
     '<!doctype html><html><head><title>x</title></head><body><p>page</p></body></html>',
@@ -472,6 +511,21 @@ test('a widget page takes the app look over the shared prelude, with no outside 
     assert.ok(page.includes('mixdog-widget-height'));
     assert.ok(page.indexOf(BLOCKED_NETWORK_CSP) < page.indexOf('<script'), 'the policy comes before any script');
   }
+});
+
+test('widgetThemeFromDocument reads app status tokens and preserves theme aliases', (t) => {
+  const { document } = mount(t);
+  document.documentElement.style.colorScheme = 'light';
+  document.documentElement.style.setProperty('--mx-bg-base', '#ffffff');
+  document.documentElement.style.setProperty('--mx-text', '#222222');
+  document.documentElement.style.setProperty('--mx-success', '#118833');
+  document.documentElement.style.setProperty('--mx-success-bg', '#ddffdd');
+  const theme = widgetThemeFromDocument();
+  assert.equal(theme.scheme, 'light');
+  assert.ok(theme.css.includes('--mx-bg-base:#ffffff'));
+  assert.ok(theme.css.includes('--mx-bg:var(--mx-bg-base)'));
+  assert.ok(theme.css.includes('--mx-success:#118833'));
+  assert.ok(theme.css.includes('--mx-success-bg:#ddffdd'));
 });
 
 test('a chart page holds its option and look as data and goes to the frame in one piece', () => {

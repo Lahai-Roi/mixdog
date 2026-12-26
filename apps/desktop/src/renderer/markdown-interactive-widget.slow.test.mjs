@@ -511,3 +511,59 @@ test('every control of a widget stays in its header in a phone column, in the lo
     }
   }
 });
+
+test('a ui widget using --mx-bg and status vars stays readable across light and dark themes', async (t) => {
+  const { page, show, shown, frame } = await openReply(t);
+  await page.evaluate(() => {
+    document.documentElement.setAttribute('data-mixdog-theme', 'light');
+    document.documentElement.style.colorScheme = 'light';
+  });
+  const source =
+    '<style>' +
+    'body{background:var(--mx-bg,#0f1117);color:var(--mx-text,#e8ecf1);margin:0;padding:12px}' +
+    '.card{background:var(--mx-card,#171b24);border:1px solid var(--mx-border,#272e3d);padding:8px}' +
+    '.ok{background:var(--mx-success-bg,#123d20);color:var(--mx-success,#3ddc6e)}' +
+    '.warn{background:var(--mx-warning-bg,#4a3913);color:var(--mx-warning,#ffb52e)}' +
+    '.bad{background:var(--mx-danger-bg,#4a1618);color:var(--mx-danger,#ff6e69)}' +
+    '</style>' +
+    '<div class="card"><span class="ok">PASS</span><span class="warn">WARN</span><span class="bad">FAIL</span></div>';
+  await show('freedog-ui', source);
+  await shown();
+  await pause(150);
+  const readColors = () =>
+    frame().evaluate(() => ({
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      bodyColor: getComputedStyle(document.body).color,
+      okBg: getComputedStyle(document.querySelector('.ok')).backgroundColor,
+      okColor: getComputedStyle(document.querySelector('.ok')).color,
+      warnBg: getComputedStyle(document.querySelector('.warn')).backgroundColor,
+      warnColor: getComputedStyle(document.querySelector('.warn')).color,
+      badBg: getComputedStyle(document.querySelector('.bad')).backgroundColor,
+      badColor: getComputedStyle(document.querySelector('.bad')).color,
+    }));
+  const light = await readColors();
+  assert.equal(light.bodyBg, 'rgb(255, 255, 255)', 'light theme resolves --mx-bg instead of dark fallback');
+  assert.equal(light.bodyColor, 'rgb(34, 34, 34)');
+  assert.equal(light.okBg, 'rgb(225, 247, 231)');
+  assert.equal(light.okColor, 'rgb(7, 117, 40)');
+  assert.equal(light.warnBg, 'rgb(255, 243, 217)');
+  assert.equal(light.warnColor, 'rgb(163, 82, 0)');
+  assert.equal(light.badBg, 'rgb(253, 234, 234)');
+  assert.equal(light.badColor, 'rgb(200, 32, 31)');
+
+  await page.evaluate(async () => {
+    document.documentElement.setAttribute('data-mixdog-theme', 'dark');
+    document.documentElement.style.colorScheme = 'dark';
+    for (let round = 0; round < 6; round += 1) await new Promise(requestAnimationFrame);
+  });
+  await pause(150);
+  const dark = await readColors();
+  assert.equal(dark.bodyBg, 'rgb(34, 34, 37)');
+  assert.equal(dark.bodyColor, 'rgb(233, 233, 233)');
+  assert.equal(dark.okBg, 'rgb(18, 61, 32)');
+  assert.equal(dark.okColor, 'rgb(61, 220, 110)');
+  assert.equal(dark.warnBg, 'rgb(74, 57, 19)');
+  assert.equal(dark.warnColor, 'rgb(255, 181, 46)');
+  assert.equal(dark.badBg, 'rgb(74, 22, 24)');
+  assert.equal(dark.badColor, 'rgb(255, 110, 105)');
+});

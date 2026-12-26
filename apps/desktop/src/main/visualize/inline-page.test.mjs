@@ -87,6 +87,10 @@ test('a chart page is drawn again in the dark theme when the color scheme change
 test('an html sketch gets a zero-specificity app-theme base the author overrides', () => {
   const base = withHtmlThemePrelude('<p>x</p>');
   assert.match(base, /--mx-bg-base:#fff/);
+  assert.match(base, /--mx-bg:var\(--mx-bg-base\)/);
+  assert.match(base, /--mx-card:var\(--mx-surface\)/);
+  assert.match(base, /--mx-success:#077528/);
+  assert.match(base, /--mx-danger:#c8201f/);
   assert.match(base, /prefers-color-scheme:dark/);
   assert.match(base, /:where\(button,input,select,textarea\)\{font:inherit/);
   // Every selector sits under :where(), so author CSS always wins.

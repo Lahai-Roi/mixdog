@@ -82,9 +82,19 @@ export function chartPageDocument(source: string, echarts: EchartsSource): strin
 export const HTML_THEME_PRELUDE =
   `<style data-mixdog-theme>` +
   `:where(:root){color-scheme:light dark;--mx-bg-base:#fff;--mx-text:#1f1f1f;--mx-text-muted:#666;` +
-  `--mx-border:#d4d4d4;--mx-accent:#0b63ce;--mx-surface:#f3f3f3}` +
+  `--mx-border:#d4d4d4;--mx-accent:#0b63ce;--mx-surface:#f3f3f3;` +
+  `--mx-bg-layer-1:#f3f3f3;--mx-bg-layer-2:#eee;--mx-text-soft:#3d3d3d;--mx-border-strong:rgba(20,20,20,0.3);` +
+  `--mx-success:#077528;--mx-success-bg:#e1f7e7;--mx-warning:#a35200;--mx-warning-bg:#fff3d9;` +
+  `--mx-danger:#c8201f;--mx-danger-bg:#fdeaea;` +
+  `--mx-bg:var(--mx-bg-base);--mx-canvas:var(--mx-bg-base);--mx-card:var(--mx-surface);` +
+  `--mx-bg-surface:var(--mx-surface);--mx-panel:var(--mx-surface);` +
+  `--mx-fg:var(--mx-text);--mx-primary:var(--mx-accent);` +
+  `--mx-error:var(--mx-danger);--mx-error-bg:var(--mx-danger-bg)}` +
   `@media (prefers-color-scheme:dark){:where(:root){--mx-bg-base:#1e1e1e;--mx-text:#e6e6e6;` +
-  `--mx-text-muted:#9a9a9a;--mx-border:#3a3a3a;--mx-accent:#58a6ff;--mx-surface:#2a2a2a}}` +
+  `--mx-text-muted:#9a9a9a;--mx-border:#3a3a3a;--mx-accent:#58a6ff;--mx-surface:#2a2a2a;` +
+  `--mx-bg-layer-1:#2a2a2a;--mx-bg-layer-2:#323236;--mx-text-soft:#cfcfcf;--mx-border-strong:rgba(255,255,255,0.24);` +
+  `--mx-success:#3ddc6e;--mx-success-bg:#123d20;--mx-warning:#ffb52e;--mx-warning-bg:#4a3913;` +
+  `--mx-danger:#ff6e69;--mx-danger-bg:#4a1618}}` +
   `:where(body){margin:0;padding:12px;background:var(--mx-bg-base);color:var(--mx-text);` +
   `font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}` +
   `:where(a){color:var(--mx-accent)}:where(hr){border:0;border-top:1px solid var(--mx-border)}` +

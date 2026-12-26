@@ -19,6 +19,44 @@ export interface WidgetTheme extends InlineTheme {
   plain?: ChartColors;
 }
 
+export interface WidgetExtraColors {
+  layer1?: string;
+  layer2?: string;
+  textSoft?: string;
+  borderStrong?: string;
+  success?: string;
+  successBg?: string;
+  warning?: string;
+  warningBg?: string;
+  danger?: string;
+  dangerBg?: string;
+}
+
+const DARK_STATUS = {
+  success: '#3ddc6e',
+  successBg: '#123d20',
+  warning: '#ffb52e',
+  warningBg: '#4a3913',
+  danger: '#ff6e69',
+  dangerBg: '#4a1618',
+} as const;
+
+const LIGHT_STATUS = {
+  success: '#077528',
+  successBg: '#e1f7e7',
+  warning: '#a35200',
+  warningBg: '#fff3d9',
+  danger: '#c8201f',
+  dangerBg: '#fdeaea',
+} as const;
+
+function safeColor(value: string | undefined, fallback: string): string {
+  if (!value) return fallback;
+  const cleaned = cssValue(value).trim();
+  if (!cleaned || /\bvar\s*\(/i.test(cleaned)) return fallback;
+  return cleaned;
+}
+
 const chartKeys = ['background', 'text', 'muted', 'border', 'accent'] as const;
 const literalColor = /^#[\da-f]{6}$|^rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*(?:,\s*[\d.]+\s*)?\)$/i;
 let resolvedColors: { css: string; colors: ChartColors } | undefined;
@@ -62,22 +100,56 @@ function resolveChartColors(css: string, colors: ChartColors): ChartColors | und
   return colors;
 }
 
-export function widgetTheme(theme: InlineTheme): WidgetTheme {
+export function widgetTheme(theme: InlineTheme, extra?: WidgetExtraColors): WidgetTheme {
   const background = cssValue(theme.background);
   const text = cssValue(theme.text);
   const muted = cssValue(theme.muted);
   const border = cssValue(theme.border);
   const accent = cssValue(theme.accent);
   const surface = `color-mix(in srgb, ${text} 6%, ${background})`;
+  const defaults = theme.scheme === 'light' ? LIGHT_STATUS : DARK_STATUS;
+  const layer1 = safeColor(extra?.layer1, surface);
+  const layer2 = safeColor(extra?.layer2, `color-mix(in srgb, ${text} 10%, ${background})`);
+  const textSoft = safeColor(extra?.textSoft, `color-mix(in srgb, ${text} 85%, transparent)`);
+  const borderStrong = safeColor(extra?.borderStrong, `color-mix(in srgb, ${text} 24%, transparent)`);
+  const success = safeColor(extra?.success, defaults.success);
+  const successBg = safeColor(extra?.successBg, defaults.successBg);
+  const warning = safeColor(extra?.warning, defaults.warning);
+  const warningBg = safeColor(extra?.warningBg, defaults.warningBg);
+  const danger = safeColor(extra?.danger, defaults.danger);
+  const dangerBg = safeColor(extra?.dangerBg, defaults.dangerBg);
   const css =
     `:root{color-scheme:${theme.scheme};--mx-bg-base:${background};--mx-surface:${surface};--mx-text:${text};` +
-    `--mx-text-muted:${muted};--mx-border:${border};--mx-accent:${accent}}`;
+    `--mx-text-muted:${muted};--mx-border:${border};--mx-accent:${accent};` +
+    `--mx-bg-layer-1:${layer1};--mx-bg-layer-2:${layer2};--mx-text-soft:${textSoft};` +
+    `--mx-border-strong:${borderStrong};` +
+    `--mx-success:${success};--mx-success-bg:${successBg};--mx-warning:${warning};--mx-warning-bg:${warningBg};` +
+    `--mx-danger:${danger};--mx-danger-bg:${dangerBg};` +
+    `--mx-bg:var(--mx-bg-base);--mx-canvas:var(--mx-bg-base);--mx-card:var(--mx-surface);` +
+    `--mx-bg-surface:var(--mx-surface);--mx-panel:var(--mx-surface);` +
+    `--mx-fg:var(--mx-text);--mx-primary:var(--mx-accent);` +
+    `--mx-error:var(--mx-danger);--mx-error-bg:var(--mx-danger-bg)}`;
   const plain = resolveChartColors(css, { background, text, muted, border, accent });
   return { scheme: theme.scheme, background, surface, text, muted, border, accent, css, plain };
 }
 
 export function widgetThemeFromDocument(): WidgetTheme {
-  return widgetTheme(inlineThemeFromDocument());
+  const inline = inlineThemeFromDocument();
+  if (typeof document === 'undefined') return widgetTheme(inline);
+  const style = getComputedStyle(document.documentElement);
+  const read = (name: string) => style.getPropertyValue(name).trim() || undefined;
+  return widgetTheme(inline, {
+    layer1: read('--mx-bg-layer-1'),
+    layer2: read('--mx-bg-layer-2'),
+    textSoft: read('--mx-text-soft'),
+    borderStrong: read('--mx-border-strong'),
+    success: read('--mx-success'),
+    successBg: read('--mx-success-bg'),
+    warning: read('--mx-warning'),
+    warningBg: read('--mx-warning-bg'),
+    danger: read('--mx-danger'),
+    dangerBg: read('--mx-danger-bg'),
+  });
 }
 
 const themeListeners = new Set<(theme: WidgetTheme) => void>();
