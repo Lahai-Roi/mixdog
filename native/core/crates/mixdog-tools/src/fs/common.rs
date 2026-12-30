@@ -453,7 +453,8 @@ async fn is_there(ctx: &ToolContext, abs: &AbsPath) -> Result<bool, ToolError> {
 #[allow(clippy::result_large_err, reason = "preserve the canonical ToolError/FsError payload and exact filesystem-tool error contract without API boxing")]
 pub(crate) async fn resolve_changed_target(ctx: &ToolContext, raw: &str) -> Result<AbsPath, ToolError> {
     let abs = write_target(ctx, raw).await?;
-    let found = if is_there(ctx, &abs).await? { None } else { existing_form(ctx, "edit", &ctx.cwd, raw, Access::Write).await? };
+    let found =
+        if is_there(ctx, &abs).await? { None } else { existing_form(ctx, "edit", &ctx.cwd, &super::read::normalize_read_path(raw), Access::Write).await? };
     Ok(found.map_or(abs, |(found, _)| found))
 }
 

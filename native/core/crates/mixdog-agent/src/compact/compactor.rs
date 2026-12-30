@@ -501,11 +501,18 @@ impl Compactor for FreshCompactor {
         let meter = self.parts.replay_meter(&request.trigger);
         let ctx = self.parts.context(&meter, true);
         let input = FreshInput::read(&ctx, request.messages).await;
-        let planned = self.preview(&ctx, request, &input, true, String::new(), None, &RestoreTime::default(), false).await;
-        planned.is_ok_and(|planned| {
+        let mut exact = false;
+        loop {
+            let Ok(planned) = self.preview(&ctx, request, &input, true, String::new(), None, &RestoreTime::default(), exact).await else {
+                return false;
+            };
             let after = meter.compact_messages(&planned.result.messages) + SUMMARY_OUTPUT_TOKENS.saturating_sub(planned.summary_body_tokens);
-            tokens_exceed(&meter, request.messages, after)
-        })
+            let reduces = tokens_exceed(&meter, request.messages, after);
+            if reduces || planned.exact {
+                return reduces;
+            }
+            exact = true;
+        }
     }
 
     async fn preflight_attachments(&self, messages: &[AgentMessage]) -> Option<crate::compact::fresh::Preflight> {
@@ -1818,6 +1825,12 @@ mod tests {
         assert!(size(&messages) > exact + SUMMARY_OUTPUT_TOKENS && size(&messages) <= fast + SUMMARY_OUTPUT_TOKENS, "between the two measures");
         assert_eq!(twin.reduces_checked(&req).await, Ok(true));
         assert_eq!(uniform.reduces_checked(&req).await, Ok(true), "what the exact preview accepts");
+        assert!(twin.summary_reduces(&req).await);
+        assert!(uniform.summary_reduces(&req).await, "a summary reduces wherever the exact preview says so");
+        let short = conversation(0);
+        for compactor in [&twin, &uniform] {
+            assert!(!compactor.summary_reduces(&request(&short, 100_000)).await, "smaller than a summary's own output");
+        }
         assert!(!uniform.compact(req).await.expect("compacts").skipped);
 
         // A budget the exact rebuild just fits.

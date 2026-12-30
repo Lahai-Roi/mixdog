@@ -127,6 +127,14 @@ impl Reader {
     }
 }
 
+/// Whether the word of `before` that goes on with `rest` is a bare path. PowerShell ends a word at every brace, so `-t{owner}-XDELETE`
+/// gives `gh` the flag `-XDELETE`; no piece of such a path is one.
+fn is_placeholder_path(before: &str, rest: &[char]) -> bool {
+    let rest: String = rest.iter().take_while(|c| !c.is_whitespace() && !";&|)".contains(**c)).collect();
+    let word = format!("{before}{rest}");
+    before.contains('/') && !word.starts_with('-') && !word.contains("}-") && word.chars().all(|c| c.is_ascii_alphanumeric() || "/._-{}".contains(c))
+}
+
 /// The stages of `command`, a bracket starting one of its own; `None` where the text is not plain.
 fn stages(command: &str, powershell: bool) -> Option<Vec<Stage>> {
     let chars: Vec<char> = command.chars().collect();
@@ -171,8 +179,9 @@ fn stages(command: &str, powershell: bool) -> Option<Vec<Stage>> {
             '\r' if powershell => reader.end_stage()?,
             ' ' | '\t' => reader.end_word(),
             '&' if next != Some('>') => reader.end_stage()?,
-            // PowerShell splits the word there, into pieces that hold no flag.
-            '{' if reader.word.is_some() && ["{owner}", "{repo}", "{branch}"].iter().any(|name| chars[i..].starts_with(&name.chars().collect::<Vec<_>>())) => {
+            '{' if reader.word.as_ref().is_some_and(|word| !powershell || is_placeholder_path(&word.text, &chars[i..]))
+                && ["{owner}", "{repo}", "{branch}"].iter().any(|name| chars[i..].starts_with(&name.chars().collect::<Vec<_>>())) =>
+            {
                 while chars[i] != '}' {
                     reader.word().text.push(chars[i]);
                     i += 1;
@@ -308,7 +317,10 @@ fn gh_kind(stage: &Stage, words: &[Word], powershell: bool, carried: Carried<'_>
     let command = GhCommand::read(&given);
     if command.words == ["api"] {
         let certain = !stage.open && args.iter().all(|word| word.hides_no_flag(powershell));
-        return (command.ends == [1] && certain && GhApi::read(&given[1..]).only_reads()).then_some(None);
+        let reads = |given: &[String]| GhApi::read(&given[1..]).only_reads();
+        // Windows PowerShell 5.1 loses the embedded quotes on the way to `gh`, PowerShell 7 keeps them: it must read either way.
+        let reads_unquoted = || !powershell || reads(&given.iter().map(|text| text.replace('"', "")).collect::<Vec<_>>());
+        return (command.ends == [1] && certain && reads(&given) && reads_unquoted()).then_some(None);
     }
     let [group, action, ..] = command.words.as_slice() else { return None };
     if !literal(&args[..command.ends[1]]) {

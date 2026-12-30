@@ -719,7 +719,7 @@ impl SummaryPrep {
         self.prefix_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
-    /// Ends a pass overtaken by an invalidation: no digest is left cached where no summary is held to need it.
+    /// Ends a pass that starts and takes nothing: no digest is left cached where no summary is held to need it.
     fn abandon(&self, state: std::sync::MutexGuard<'_, State>) -> bool {
         let held = state.job.is_some();
         drop(state);
@@ -780,7 +780,7 @@ impl SummaryPrep {
             let snapshot = {
                 let mut state = self.state();
                 if state.cancel_epoch != entered.0 {
-                    return false;
+                    return self.abandon(state);
                 }
                 state.poll(point.session);
                 if !observed {
@@ -791,12 +791,12 @@ impl SummaryPrep {
                     Some(job) => Ok((job.generation, job.key.clone(), job.ready.is_some())),
                     None => {
                         if state.failures >= PREP_MAX_FAILURES || state.trigger_epochs() != entered {
-                            return false;
+                            return self.abandon(state);
                         }
                         let room = point.limits.trigger_tokens.saturating_sub(point.prompt_tokens);
                         let lead = point.limits.lead_tokens(state.growth_tokens(point.agent_owner));
                         if !reprepared && (room == 0 || room > lead) {
-                            return false;
+                            return self.abandon(state);
                         }
                         Err(state.next_generation)
                     }
@@ -842,11 +842,11 @@ impl SummaryPrep {
                 Err(gen_marker) => {
                     if let Err(reason) = (point.can_prepare)() {
                         trace(point.session, "skipped", reason);
-                        return false;
+                        return self.abandon(self.state());
                     }
                     // Bail before hashing if an external invalidation arrived during `can_prepare()`.
                     if self.state().trigger_epochs() != entered {
-                        return false;
+                        return self.abandon(self.state());
                     }
                     let key = self.key_of(point.messages, point.provider, point.model);
                     let mut state = self.state();
@@ -858,7 +858,7 @@ impl SummaryPrep {
                         continue;
                     }
                     if state.failures >= PREP_MAX_FAILURES {
-                        return false;
+                        return self.abandon(state);
                     }
                     state.start(point.session, key, reprepared, false, self.bills.clone(), self.summary_permit.clone(), start);
                     return true;
@@ -884,21 +884,21 @@ impl SummaryPrep {
             let snapshot = {
                 let mut state = self.state();
                 if state.idle_epochs() != entered {
-                    return false;
+                    return self.abandon(state);
                 }
                 state.poll(point.session);
                 if !still_idle() {
-                    return false;
+                    return self.abandon(state);
                 }
                 match &state.job {
                     Some(job) => Ok((job.generation, job.key.clone())),
                     None => {
                         if state.failures >= PREP_MAX_FAILURES {
-                            return false;
+                            return self.abandon(state);
                         }
                         if let Err(reason) = can_prepare {
                             trace(point.session, "skipped", reason);
-                            return false;
+                            return self.abandon(state);
                         }
                         Err(state.next_generation)
                     }
@@ -913,7 +913,7 @@ impl SummaryPrep {
                         return self.abandon(state);
                     }
                     if !still_idle() {
-                        return false;
+                        return self.abandon(state);
                     }
                     if state.job.as_ref().is_none_or(|job| job.generation != generation) {
                         continue;
@@ -938,13 +938,13 @@ impl SummaryPrep {
                         return self.abandon(state);
                     }
                     if !still_idle() {
-                        return false;
+                        return self.abandon(state);
                     }
                     if state.job.is_some() || state.next_generation != gen_marker {
                         continue;
                     }
                     if state.failures >= PREP_MAX_FAILURES {
-                        return false;
+                        return self.abandon(state);
                     }
                     state.start(point.session, key, false, true, self.bills.clone(), self.summary_permit.clone(), start);
                     return true;
@@ -986,7 +986,7 @@ impl SummaryPrep {
                 state.job.as_ref().map(|job| (job.generation, job.key.clone()))
             };
             let Some((generation, key)) = snapshot else {
-                return false;
+                return self.abandon(self.state());
             };
             let checked = self.check_fitting(&key, point);
             let mut state = self.state();
@@ -998,7 +998,7 @@ impl SummaryPrep {
                 Ok(_) => state.job.as_ref().is_some_and(|job| job.ready.is_none()),
                 Err(reason) => {
                     state.discard(point.session, reason);
-                    false
+                    self.abandon(state)
                 }
             };
         }
@@ -1071,7 +1071,10 @@ impl SummaryPrep {
             all_ended(ending).await;
         };
         all_ended(ending).await;
-        let (anchor, handoff) = taken?;
+        let Some((anchor, handoff)) = taken else {
+            self.abandon(self.state());
+            return None;
+        };
         self.clear_cache();
         trace(point.session, "swapped", "trigger");
         Some(PreparedSummary { text: handoff.text, summary_ms: handoff.summary_ms, route: handoff.route, anchor })
@@ -1089,7 +1092,9 @@ impl SummaryPrep {
             if state.job.as_ref().is_some_and(|job| job.ready.is_none()) {
                 state.discard(session, reason);
             }
-            state.ending()
+            let ending = state.ending();
+            self.abandon(state);
+            ending
         };
         all_ended(ending).await;
     }
@@ -1860,6 +1865,7 @@ mod tests {
         assert!(taking.await.is_none());
         assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0, "the replacement's request is gone");
         assert!(!prep.holds());
+        assert!(prep.prefix_cache.lock().unwrap().entries.is_empty(), "the replacement's digests went with it");
     }
 
     async fn until_written(prep: &SummaryPrep) {
@@ -1948,6 +1954,67 @@ mod tests {
             };
             assert!(!prep.settled(&point(&later, 165_000, WARM, &foreground), written("none")), "changed: {changed}");
             assert!(!prep.holds(), "changed: {changed}");
+            assert!(prep.prefix_cache.lock().unwrap().entries.is_empty(), "changed: {changed}");
         }
+    }
+
+    /// Whichever way a pass lets go of a summary without starting another, the digests it checked go with it.
+    #[tokio::test]
+    async fn no_digest_stays_cached_where_no_summary_is_held() {
+        let messages = conversation(3);
+        let mut edited = messages.clone();
+        edited[1] = AgentMessage::user("rewritten");
+        let hold = || async {
+            let prep = SummaryPrep::new();
+            assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), written("held")));
+            until_written(&prep).await;
+            prep
+        };
+        let let_go = |prep: &SummaryPrep, by: &str| {
+            assert!(!prep.holds(), "{by}");
+            assert!(prep.prefix_cache.lock().unwrap().entries.is_empty(), "{by}");
+        };
+
+        let prep = hold().await;
+        assert!(!prep.settled(&point(&edited, 50_000, WARM, SMALL), written("none")));
+        let_go(&prep, "settled far from the trigger");
+
+        let prep = hold().await;
+        assert!(!prep.settled(&point(&edited, 165_000, &|| Err("cold_cache"), SMALL), written("none")));
+        let_go(&prep, "settled on a cold cache");
+
+        let prep = hold().await;
+        assert!(!prep.idle(&swap(&edited, "p", SMALL), Err("cold_cache"), &|| true, written("none")));
+        let_go(&prep, "idle on a cold cache");
+
+        for asked in [2, 3] {
+            let prep = hold().await;
+            let left = std::cell::Cell::new(asked);
+            let still_idle = || left.replace(left.get() - 1) > 0;
+            assert!(!prep.idle(&swap(&edited, "p", SMALL), Ok(()), &still_idle, written("none")));
+            let_go(&prep, "a turn began during the idle pass");
+        }
+
+        for idle in [false, true] {
+            let prep = hold().await;
+            prep.state().poll("s");
+            prep.state().failures = PREP_MAX_FAILURES;
+            let started = if idle {
+                prep.idle(&swap(&edited, "p", SMALL), Ok(()), &|| true, written("none"))
+            } else {
+                prep.settled(&point(&edited, 165_000, WARM, SMALL), written("none"))
+            };
+            assert!(!started);
+            let_go(&prep, "the failure cap");
+        }
+
+        let prep = hold().await;
+        assert!(!prep.runs_on(&swap(&edited, "p", SMALL), LIMITS.trigger_tokens));
+        let_go(&prep, "a request past the trigger");
+
+        let prep = SummaryPrep::new();
+        assert!(prep.settled(&point(&messages, 165_000, WARM, SMALL), |_| Box::pin(futures::future::pending())));
+        prep.stop_writing("s", "foreground_compaction").await;
+        let_go(&prep, "a foreground summary");
     }
 }

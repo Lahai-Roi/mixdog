@@ -272,7 +272,9 @@ pub(super) fn strip_shell_comment(text: &str) -> String {
 }
 
 /// The searches an exit 1 may stand for when they found nothing.
-const SEARCH_HEADS: [&str; 6] = ["select-string", "sls", "grep", "egrep", "fgrep", "findstr"];
+const SEARCH_HEADS: [&str; 4] = ["grep", "egrep", "fgrep", "findstr"];
+/// PowerShell's own, which leaves the exit code of an earlier statement standing.
+const CMDLET_SEARCHES: [&str; 2] = ["select-string", "sls"];
 
 /// The last line a shell leaves on stderr when the search at the end of a pipeline found nothing though every command before it
 /// succeeded: the exit 1 alone may be the failure of one of those, which the shell hands on.
@@ -343,7 +345,7 @@ fn normalize_head(token: &str) -> String {
 
 /// Programs that say on stderr why they failed.
 const TELLING_HEADS: &str = "cat type echo printf ls dir head tail sort uniq tr cut wc nl tac rev du df ps tasklist netstat gci gc \
-    write-output where-object where select-object select sort-object out-string";
+    write-output where-object where select-object select sort-object out-string select-string sls";
 const TELLING_GIT: [&str; 11] = ["log", "show", "status", "diff", "ls-files", "ls-tree", "branch", "tag", "remote", "blame", "grep"];
 
 /// The place of git's subcommand in `tokens`, whose first is git.
@@ -353,6 +355,12 @@ fn git_subcommand(tokens: &[String]) -> usize {
         i += if GIT_GLOBAL_VALUE_OPTS.contains(&tokens[i].as_str()) && !tokens[i].contains('=') { 2 } else { 1 };
     }
     i
+}
+
+/// Whether `token` gives `sort` its `-c`, `-C` or `--check`, a short one also behind other flags without a value.
+fn checks_order(token: &str) -> bool {
+    let takes_none = |c: char| "bdfghimMnrRsuVz".contains(c);
+    token.starts_with("--ch") || token.strip_prefix('-').is_some_and(|short| short.trim_start_matches(takes_none).starts_with(['c', 'C']))
 }
 
 /// Whether `stage`, whose exit status a later stage of its pipe hides, would have shown its failure on the command's stderr.
@@ -376,6 +384,8 @@ fn fails_in_sight(stage: &str) -> bool {
         "grep" | "egrep" | "fgrep" | "rg" => {
             !flag(&["--no-messages"]) && !tokens.iter().any(|token| token.starts_with('-') && !token.starts_with("--") && token.contains('s'))
         }
+        // Only a check for order fails without a word (`-C`).
+        "sort" if tokens.iter().any(|token| checks_order(token)) => false,
         head => {
             let tells = SEARCH_HEADS.contains(&head) || head.starts_with("get-") || TELLING_HEADS.split(' ').any(|telling| telling == head);
             tells && !flag(&["-ea", "-erroraction"])
@@ -423,7 +433,7 @@ pub fn benign_exit_one(command: &str, exit_code: i32, signal: bool, stderr: &str
     // The shell's note is proof; without it every earlier stage must be one that shows its failure.
     let its_own =
         stages.len() == 1 || noted.is_some() || (!joined_by(last_segment, "|&") && stages[..stages.len() - 1].iter().all(|stage| fails_in_sight(stage)));
-    if SEARCH_HEADS.contains(&head.as_str()) {
+    if SEARCH_HEADS.contains(&head.as_str()) || segments.len() == 1 && CMDLET_SEARCHES.contains(&head.as_str()) {
         return (quiet && its_own).then_some("no-match");
     }
     if head != "git" || !only_warnings {
@@ -526,6 +536,18 @@ mod tests {
             "Get-Content f -ErrorAction SilentlyContinue | Select-String x",
             "curl -s https://example.com | grep x",
         ] {
+            assert!(!benign(command, 1, false, ""), "{command}");
+        }
+        for command in ["sort -C unsorted.txt | grep x", "sort -uc f | grep x", "sort --check=quiet f | grep x"] {
+            assert!(!benign(command, 1, false, ""), "{command}");
+        }
+        assert!(benign("Get-ChildItem | sort -Descending | findstr x", 1, false, ""));
+    }
+
+    /// `Select-String` sets no exit code: behind another statement the exit 1 is that one's.
+    #[test]
+    fn an_exit_one_before_a_select_string_is_not_its_no_match() {
+        for command in ["cmd /c \"exit 1\"; sls err log.txt", "npm test\nGet-Content log.txt | Select-String err"] {
             assert!(!benign(command, 1, false, ""), "{command}");
         }
     }

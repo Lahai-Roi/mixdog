@@ -118,17 +118,31 @@ fn nearest_entry(path: &Path) -> (&Path, Vec<&std::ffi::OsStr>) {
     (existing, missing)
 }
 
-/// Where `link`, an entry of the real folder `folder`, leads.
-fn link_target(folder: &Path, link: &Path) -> io::Result<PathBuf> {
-    Ok(folder.join(strip_verbatim(std::fs::read_link(link)?)).components().collect())
+/// Where `link`, an entry of the real folder `folder`, leads, without `.` or `..`. A name before a `..` may be missing. Windows takes
+/// `..` off the text; elsewhere it is the parent of the real folder before it, which may lie behind another link.
+fn link_target(folder: &Path, link: &Path, links: &mut usize) -> io::Result<PathBuf> {
+    let target = folder.join(strip_verbatim(std::fs::read_link(link)?));
+    if cfg!(windows) {
+        return Ok(lexical(&target));
+    }
+    let mut out = PathBuf::new();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out = follow(&mut out, links)?;
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
 }
 
-/// The canonical form of `path` through its nearest existing ancestor; a dangling link is followed to the place it names.
-pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
-    let mut path: PathBuf = path.components().collect();
-    let mut followed = 0;
+/// [`canonical_through_existing`] of `path`, which on a failure is left at the place the links led to. `links`: how many were followed.
+fn follow(path: &mut PathBuf, links: &mut usize) -> io::Result<PathBuf> {
     loop {
-        let (existing, missing) = nearest_entry(&path);
+        let (existing, missing) = nearest_entry(path);
         let error = match canonical(existing) {
             Ok(mut real) => {
                 real.extend(missing);
@@ -136,12 +150,20 @@ pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
             }
             Err(error) => error,
         };
-        let target = existing.parent().map(|parent| canonical(parent).and_then(|folder| link_target(&folder, existing)));
-        let Some(Ok(mut target)) = target.filter(|_| followed < MAX_LINKS) else { return Err(error) };
-        followed += 1;
+        if *links >= MAX_LINKS {
+            return Err(error);
+        }
+        *links += 1;
+        let target = existing.parent().map(|parent| canonical(parent).and_then(|folder| link_target(&folder, existing, links)));
+        let Some(Ok(mut target)) = target else { return Err(error) };
         target.extend(missing);
-        path = target;
+        *path = target;
     }
+}
+
+/// The canonical form of `path` through its nearest existing ancestor; a dangling link is followed to the place it names.
+pub fn canonical_through_existing(path: &Path) -> io::Result<PathBuf> {
+    follow(&mut path.components().collect(), &mut 0)
 }
 
 /// Node's `path.resolve`: absolute against the process folder, separators and `.`/`..` settled
@@ -164,10 +186,10 @@ pub fn resolve(path: &Path) -> PathBuf {
 
 /// Node's `canonicalPath` (`src/runtime/shared/worktrees/paths.mjs`): `resolve`, then the real path of
 /// the nearest existing ancestor with the missing tail kept; the resolved path itself when no ancestor
-/// can be read.
+/// can be read. Where a followed link leads to a place that cannot be read, that place, never the link's own.
 pub fn canonical_path(path: &Path) -> PathBuf {
-    let full = resolve(path);
-    canonical_through_existing(&full).unwrap_or(full)
+    let mut at = resolve(path);
+    follow(&mut at, &mut 0).unwrap_or(at)
 }
 
 /// Absolute path of a project-relative entry; neither `..` nor a link may
@@ -263,9 +285,12 @@ fn node_realpath_through_existing(path: &Path) -> Result<PathBuf, RealpathError>
             Err(error) => error,
         };
         // Only a link that leads nowhere fails as its `stat`, and nothing of the entry's path is left behind it.
-        let target = error.at.parent().filter(|_| error.syscall == "stat" && followed < MAX_LINKS).map(|folder| link_target(folder, &error.at));
-        let Some(Ok(mut target)) = target else { return Err(error) };
+        if error.syscall != "stat" || followed >= MAX_LINKS {
+            return Err(error);
+        }
         followed += 1;
+        let target = error.at.parent().map(|folder| link_target(folder, &error.at, &mut followed));
+        let Some(Ok(mut target)) = target else { return Err(error) };
         target.extend(missing);
         path = target;
     }
@@ -352,6 +377,42 @@ mod tests {
             assert_eq!(canonical_path(&root.join(rel).join("x.txt")), real, "{rel}");
         }
         assert!(canonical_through_existing(&root.join("round-a")).is_err());
+    }
+
+    /// A `..` behind a name that is missing is still settled, and one behind a link leaves the folder the link leads to.
+    #[test]
+    fn a_dangling_link_with_parent_steps_is_judged_by_the_place_it_names() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, outside) = (canonical(dir.path()).unwrap(), canonical(elsewhere.path()).unwrap());
+        assert_eq!(root.parent(), outside.parent());
+        std::fs::create_dir(root.join("kept")).unwrap();
+        let link_steps = |steps: &Path, link: &Path| {
+            #[cfg(windows)]
+            if std::os::windows::fs::symlink_dir(steps, link).is_ok() {
+                return;
+            }
+            // A junction takes no relative target.
+            link_folder(&if cfg!(windows) { root.join(steps) } else { steps.to_path_buf() }, link);
+        };
+        link_steps(&Path::new("missing").join("..").join("..").join(outside.file_name().unwrap()).join("secret"), &root.join("out"));
+        link_steps(&Path::new("missing").join("..").join("kept").join("file"), &root.join("in"));
+        for (rel, real) in [("out", outside.join("secret")), ("in", root.join("kept").join("file"))] {
+            assert_eq!(canonical_through_existing(&root.join(rel)).unwrap(), real, "{rel}");
+            assert_eq!(canonical_through_existing(&root.join(rel).join("x.txt")).unwrap(), real.join("x.txt"), "{rel}");
+            assert_eq!(canonical_path(&root.join(rel)), real, "{rel}");
+        }
+        for rel in ["out", "out/x.txt"] {
+            assert_eq!(project_entry_path(&root, rel).unwrap_err().message, RESOLVES_OUTSIDE_PROJECT, "{rel}");
+        }
+        assert_eq!(project_entry_path(&root, "in").unwrap(), root.join("in"));
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(outside.join("deep")).unwrap();
+            link_folder(&outside.join("deep"), &root.join("way"));
+            link_folder(Path::new("way/../secret"), &root.join("sly"));
+            assert_eq!(canonical_path(&root.join("sly")), outside.join("secret"));
+            assert_eq!(project_entry_path(&root, "sly").unwrap_err().message, RESOLVES_OUTSIDE_PROJECT);
+        }
     }
 
     /// A root that is gone fails as Node's `realpathSync` did: `lstat` of its first missing component.

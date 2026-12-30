@@ -506,6 +506,27 @@ async fn a_file_stored_under_a_decomposed_name_is_changed_by_its_composed_name()
     }
 }
 
+/// The other Unicode form is looked for under the path the write itself means: padding and control characters dropped, a POSIX drive
+/// spelling read.
+#[tokio::test]
+async fn a_file_to_change_is_found_in_its_other_unicode_form_behind_a_padded_spelling() {
+    let (stored, typed) = ("\u{1112}\u{1161}\u{11ab}.txt", "\u{d55c}.txt");
+    let (_dir, root) = small_dir();
+    let ctx = context_seeded_local(&root, local_ctx_files(), vec![(stored.to_owned(), b"one\n".to_vec())]);
+    let mut spellings = vec![typed.to_owned(), format!(" {typed}\n"), format!("\u{feff}{typed}\u{feff}"), format!("\u{7f}{typed}")];
+    if cfg!(windows) {
+        let full = root.as_path().join(typed).to_string_lossy().replace('\\', "/");
+        spellings.push(format!("\u{feff}/{}{}", full[..1].to_lowercase(), &full[2..]));
+    }
+    for raw in spellings {
+        let found = super::common::resolve_changed_target(&ctx, &raw).await.unwrap();
+        // The file systems of macOS take both forms for one name.
+        let want = if cfg!(target_os = "macos") { typed } else { stored };
+        assert_eq!(found.as_path().file_name().unwrap().to_string_lossy(), want, "{raw:?}");
+        assert_eq!(std::fs::read_to_string(found.as_path()).unwrap(), "one\n", "{raw:?}");
+    }
+}
+
 /// The names of a path may each be stored in a Unicode form of their own: the file is found by its composed path all the same,
 /// and a patch written against its old folder still finds it.
 #[tokio::test]

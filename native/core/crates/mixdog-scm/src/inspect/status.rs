@@ -257,6 +257,11 @@ fn parse_remotes(text: &str) -> (Vec<String>, String) {
         let Some((name, rest)) = line.split_once('\t') else {
             continue;
         };
+        // A partial clone's filter stands behind the role: `(fetch) [blob:none]`.
+        let rest = match rest.rsplit_once(" [") {
+            Some((entry, filter)) if filter.ends_with(']') => entry,
+            _ => rest,
+        };
         let Some((url, role)) = rest.trim().rsplit_once(' ') else {
             continue;
         };
@@ -752,6 +757,17 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\0\
         let (names, url) = parse_remotes("origin\thttps://user:pw@example.com/a/b.git?token=x#f (fetch)\norigin\thttps://example.com/a/b.git (push)\n");
         assert_eq!(names, ["origin"]);
         assert_eq!(url, "https://example.com/a/b.git");
+    }
+
+    #[test]
+    fn a_remote_keeps_the_spaces_of_its_path_and_loses_its_partial_clone_filter() {
+        for (text, want) in [
+            ("origin\thttps://example.com/r.git (fetch) [blob:none]\norigin\thttps://example.com/r.git (push)\n", "https://example.com/r.git"),
+            ("origin\t/srv/my repos/r (fetch)\norigin\t/srv/my repos/r (push)\n", "/srv/my repos/r"),
+            ("origin\t/srv/my [old] repos/r (fetch) [tree:0]\norigin\t/srv/pushed (push)\n", "/srv/my [old] repos/r"),
+        ] {
+            assert_eq!(parse_remotes(text), (vec!["origin".to_owned()], want.to_owned()), "{text:?}");
+        }
     }
 }
 

@@ -66,7 +66,7 @@ fn rewrite_msys_drive_paths(src: &str) -> (String, bool) {
         // The path goes on through its quoted and escaped parts, which stay as they are written.
         while let Some(&live) = live_chars.get(end) {
             match live {
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' => break,
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' | ',' => break,
                 space if super::scan::is_js_space(space) => break,
                 '/' => out.push('\\'),
                 '`' => {
@@ -130,6 +130,9 @@ mod tests {
                 ("Get-Content /c/a/b/c.txt; Get-Content /d/x", "Get-Content C:\\a\\b\\c.txt; Get-Content D:\\x"),
                 ("ls (/c/a)", "ls (C:\\a)"),
                 ("rm /c/Users/x/a b", "rm C:\\Users\\x\\a b"),
+                ("Get-Content /c/a.txt,/d/b.txt", "Get-Content C:\\a.txt,D:\\b.txt"),
+                ("Get-Content /c/a.txt, /d/b.txt", "Get-Content C:\\a.txt, D:\\b.txt"),
+                ("ls /g/'a,b'/x", "ls G:\\'a,b'\\x"),
                 // A quoted or escaped part of the path stays as it is written.
                 ("ls /g/'Vibe Coding'/x", "ls G:\\'Vibe Coding'\\x"),
                 ("ls /g/\"Vibe Coding\"/a/b; ls /g/한글/'a b'", "ls G:\\\"Vibe Coding\"\\a\\b; ls G:\\한글\\'a b'"),

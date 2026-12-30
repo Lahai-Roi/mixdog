@@ -1640,6 +1640,25 @@ mod tests {
         }
     }
 
+    /// PowerShell ends a word at a brace and Windows PowerShell drops embedded quotes, so `gh` receives a flag, a field or a header
+    /// the command's own words do not show.
+    #[test]
+    fn a_gh_write_powershell_splits_or_unquotes_into_being_is_held() {
+        for command in [
+            "gh api repos/o/r -t{owner}-XDELETE",
+            "gh api repos/{owner}-XDELETE",
+            "gh api repos/{owner}/{repo}\"-XDELETE\"",
+            "gh pr close 1 -c{owner}--delete-branch",
+            "gh api graphql -f 'query={viewer{login}}' -f 'qu\"e\"ry=mutation { deleteIssue(input:{issueId:$id}) { clientMutationId } }'",
+            "gh api graphql -f 'query=query a { x } mut\"atio\"n b { y }'",
+            "gh api repos/o/r -H 'X-HTTP-Method\"-\"Override: DELETE'",
+        ] {
+            for shells in [&[true][..], &[true, false]] {
+                assert_eq!(gh_outbound_kind(command, shells), Some(ActionKind::Delete), "{command:?} {shells:?}");
+            }
+        }
+    }
+
     const EVERY_SHELL: [&[bool]; 3] = [&[false], &[true], &[true, false]];
 
     /// Regression: `--state merged` made a permanent delete of a command that only reads. A read is none in every shell, whatever
