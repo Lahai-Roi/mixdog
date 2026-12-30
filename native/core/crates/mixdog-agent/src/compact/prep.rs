@@ -5,10 +5,12 @@
 
 use std::collections::VecDeque;
 use std::hash::Hasher;
+use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use mixdog_core_api::domain::provider::{Role, Usage};
+use mixdog_core_api::domain::provider::{Content, ContentPart, Role, ToolCall, Usage};
+use mixdog_protocol::SharedText;
 
 use crate::compact::compactor::Handoff;
 use crate::env::{CompactError, SummaryRouteUsed, SummarySpend, SummarySpendLog};
@@ -148,54 +150,219 @@ fn leading_system(messages: &[AgentMessage]) -> usize {
     messages.iter().take_while(|m| m.role() == Role::System).count()
 }
 
-/// What the conversation says, as its stored rows give it back: each message's role, text, tool calls and the call it
-/// answers. Wire and bookkeeping fields (routing, ids, cache marks) are left out, so the messages a run holds and the same
+const PREFIX_SEED: u64 = 0xcbf29ce484222325;
+
+fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::System => "System",
+        Role::User => "User",
+        Role::Assistant => "Assistant",
+        Role::Tool => "Tool",
+        Role::Developer => "Developer",
+    }
+}
+
+struct HashWriter<'a, H: Hasher>(&'a mut H);
+
+impl<H: Hasher> Write for HashWriter<'_, H> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn chain_digest(acc: u64, msg_hash: u64) -> u64 {
+    mix64(acc.rotate_left(13) ^ mix64(msg_hash))
+}
+
+/// Zero-allocation streaming hash of one message's canonical content fields (role, text, tool calls, tool call id).
+/// Wire and bookkeeping fields (routing, ids, cache marks) are left out, so the messages a run holds and the same
 /// messages rebuilt from their rows at the next send digest alike.
-fn digest(messages: &[AgentMessage]) -> u64 {
+fn message_digest(message: &AgentMessage) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     let mut field = |text: &str| {
         hasher.write(text.as_bytes());
         hasher.write_u8(0);
     };
-    for message in messages {
-        field(&format!("{:?}", message.role()));
-        field(&message.text());
-        for call in message.tool_calls() {
-            field(&call.id);
-            field(&call.name);
-            field(&call.arguments.to_string());
+    field(role_label(message.role()));
+    match &message.message.content {
+        Content::Text(text) => hasher.write(text.as_str().as_bytes()),
+        Content::Parts(parts) => {
+            let mut first = true;
+            for part in parts {
+                let piece = match part {
+                    ContentPart::Text(text, _) if !text.is_empty() => text.as_str(),
+                    ContentPart::Image(_) => "[Image]",
+                    _ => continue,
+                };
+                if !first {
+                    hasher.write(b"\n");
+                }
+                first = false;
+                hasher.write(piece.as_bytes());
+            }
         }
-        field(message.tool_call_id().unwrap_or(""));
-        field("\u{1}");
     }
+    hasher.write_u8(0);
+    for call in message.tool_calls() {
+        hasher.write(call.id.as_bytes());
+        hasher.write_u8(0);
+        hasher.write(call.name.as_bytes());
+        hasher.write_u8(0);
+        let _ = serde_json::to_writer(HashWriter(&mut hasher), &call.arguments);
+        hasher.write_u8(0);
+    }
+    hasher.write(message.tool_call_id().unwrap_or("").as_bytes());
+    hasher.write_u8(0);
+    hasher.write("\u{1}".as_bytes());
+    hasher.write_u8(0);
     hasher.finish()
 }
 
-impl PrepKey {
-    fn of(messages: &[AgentMessage], provider: &str, model: &str) -> Self {
-        let leading = leading_system(messages);
-        Self { covered: messages.len() - leading, digest: digest(&messages[leading..]), provider: provider.to_owned(), model: model.to_owned() }
+/// Fresh rolling prefix digest over `messages` without using any cache.
+#[cfg(test)]
+fn digest(messages: &[AgentMessage]) -> u64 {
+    messages.iter().fold(PREFIX_SEED, |acc, message| chain_digest(acc, message_digest(message)))
+}
+
+fn json_exact_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Object(ma), serde_json::Value::Object(mb)) => {
+            ma.len() == mb.len() && ma.iter().zip(mb.iter()).all(|((ka, va), (kb, vb))| ka == kb && json_exact_eq(va, vb))
+        }
+        (serde_json::Value::Array(aa), serde_json::Value::Array(ab)) => {
+            aa.len() == ab.len() && aa.iter().zip(ab.iter()).all(|(va, vb)| json_exact_eq(va, vb))
+        }
+        (serde_json::Value::Number(na), serde_json::Value::Number(nb)) => {
+            na == nb && na.as_f64().map(f64::to_bits) == nb.as_f64().map(f64::to_bits)
+        }
+        _ => a == b,
+    }
+}
+
+fn calls_exact_eq(a: &[ToolCall], b: &[ToolCall]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.name == y.name && json_exact_eq(&x.arguments, &y.arguments))
+}
+
+struct CachedMessage {
+    role: Role,
+    text: Option<SharedText>,
+    has_parts: bool,
+    tool_call_id: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    msg_hash: u64,
+    prefix_digest: u64,
+}
+
+impl CachedMessage {
+    fn from_message(message: &AgentMessage, msg_hash: u64, prefix_digest: u64) -> Self {
+        let (text, has_parts) = match &message.message.content {
+            Content::Text(shared) => (Some(shared.clone()), false),
+            Content::Parts(_) => (None, true),
+        };
+        Self {
+            role: message.role(),
+            text,
+            has_parts,
+            tool_call_id: message.tool_call_id().map(str::to_owned),
+            tool_calls: message.tool_calls().to_vec(),
+            msg_hash,
+            prefix_digest,
+        }
     }
 
-    /// The anchor in `messages`, when they still hold the covered conversation unchanged; else why not.
-    fn anchor_in(&self, messages: &[AgentMessage], provider: &str, model: &str) -> Result<usize, &'static str> {
-        if self.provider != provider || self.model != model {
-            return Err("swap_unsupported");
+    /// Exact identity check that guarantees `message_digest(message) == self.msg_hash` without re-hashing
+    /// large `SharedText` bodies (single pointer comparison when shared via `Arc`, exact byte check otherwise).
+    fn matches(&self, message: &AgentMessage) -> bool {
+        if self.has_parts || self.role != message.role() || self.tool_call_id.as_deref() != message.tool_call_id() {
+            return false;
         }
-        let leading = leading_system(messages);
-        let anchor = leading + self.covered;
-        if anchor > messages.len() || digest(&messages[leading..anchor]) != self.digest {
-            return Err("prefix_changed");
+        let Content::Text(shared) = &message.message.content else {
+            return false;
+        };
+        let Some(cached_text) = &self.text else {
+            return false;
+        };
+        if !shared.shares(cached_text) && shared.as_str() != cached_text.as_str() {
+            return false;
         }
-        Ok(anchor)
+        calls_exact_eq(&self.tool_calls, message.tool_calls())
+    }
+}
+
+/// Incremental per-message and rolling prefix hash cache, maintained outside [`State`]'s lock.
+/// Always returns the exact same digest as [`digest`], even on in-place mutation, truncation, rewind,
+/// or rebuild from stored rows.
+#[derive(Default)]
+struct PrefixCache {
+    entries: Vec<CachedMessage>,
+}
+
+impl PrefixCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn digest_prefix(&mut self, messages: &[AgentMessage]) -> u64 {
+        if messages.is_empty() {
+            return PREFIX_SEED;
+        }
+        let mut acc = PREFIX_SEED;
+        let mut diverged = false;
+        let existing = self.entries.len().min(messages.len());
+        for (i, message) in messages.iter().take(existing).enumerate() {
+            if !diverged && self.entries[i].matches(message) {
+                acc = self.entries[i].prefix_digest;
+                continue;
+            }
+            let msg_hash = message_digest(message);
+            if !diverged && msg_hash == self.entries[i].msg_hash {
+                acc = self.entries[i].prefix_digest;
+                continue;
+            }
+            diverged = true;
+            acc = chain_digest(acc, msg_hash);
+            self.entries[i] = CachedMessage::from_message(message, msg_hash, acc);
+        }
+        if diverged {
+            // Suffix entries beyond `messages.len()` were chained from an older prefix and are no longer valid.
+            self.entries.truncate(messages.len());
+        }
+        if messages.len() > existing {
+            self.entries.reserve(messages.len() - existing);
+            for message in &messages[existing..] {
+                let msg_hash = message_digest(message);
+                acc = chain_digest(acc, msg_hash);
+                self.entries.push(CachedMessage::from_message(message, msg_hash, acc));
+            }
+        }
+        acc
     }
 }
 
 /// Whether the messages from `anchor` on answer a tool call made before it: the swap would split the pair.
 fn splits_tool_pair(messages: &[AgentMessage], anchor: usize) -> bool {
     let (head, tail) = messages.split_at(anchor.min(messages.len()));
-    let called_before: std::collections::HashSet<&str> = head.iter().flat_map(|m| m.tool_calls().iter().map(|call| call.id.as_str())).collect();
-    tail.iter().filter_map(AgentMessage::tool_call_id).any(|id| called_before.contains(id))
+    let mut tail_ids: Vec<&str> = tail.iter().filter_map(AgentMessage::tool_call_id).collect();
+    if tail_ids.is_empty() {
+        return false;
+    }
+    if tail_ids.len() <= 8 {
+        head.iter().rev().any(|m| m.tool_calls().iter().any(|call| tail_ids.contains(&call.id.as_str())))
+    } else {
+        let wanted: std::collections::HashSet<&str> = tail_ids.drain(..).collect();
+        head.iter().rev().any(|m| m.tool_calls().iter().any(|call| wanted.contains(call.id.as_str())))
+    }
 }
 
 type Outcome = Arc<Mutex<Option<Result<Handoff, CompactError>>>>;
@@ -271,6 +438,7 @@ pub async fn written_by(
 }
 
 struct Job {
+    generation: u64,
     key: PrepKey,
     /// Started again from a newer anchor because the messages after the first outgrew their share.
     reprepared: bool,
@@ -288,6 +456,10 @@ struct Job {
 
 #[derive(Default)]
 struct State {
+    next_generation: u64,
+    /// Monotonic epoch bumped by external cancel/close/stop/unload/drop_idle invalidations so an unlocked `settled`
+    /// or `idle` pass cannot start a stale job after invalidation.
+    cancel_epoch: u64,
     job: Option<Job>,
     /// Jobs stopped while being written whose tasks may not have ended yet.
     stopping: Vec<Stopped>,
@@ -295,7 +467,6 @@ struct State {
     growth: VecDeque<u64>,
     last_prompt: Option<u64>,
 }
-
 /// Where a closed session's summary spend goes: the usage ledger, as its runs' summary spend does.
 pub type SpendRecorder = Box<dyn Fn(Vec<SummarySpend>) + Send + Sync>;
 
@@ -348,6 +519,7 @@ type Bills = Arc<BillSink>;
 #[derive(Default)]
 pub struct SummaryPrep {
     state: Mutex<State>,
+    prefix_cache: Mutex<PrefixCache>,
     bills: Bills,
     summary_permit: Arc<tokio::sync::Mutex<()>>,
 }
@@ -442,19 +614,6 @@ impl State {
         self.stopping.clone()
     }
 
-    /// Where the verbatim messages of `point` start under the job's summary, when it covers them and they fit beside it;
-    /// else the job is let go (or none is held) and `None`.
-    fn fitting(&mut self, point: &SwapPoint<'_>) -> Option<usize> {
-        let job = self.job.as_ref()?;
-        let refused = match job.key.anchor_in(point.messages, point.provider, point.model) {
-            Err(reason) => Err(reason),
-            Ok(anchor) if (point.tail_tokens)(&point.messages[anchor..]) > point.limits.tail_tokens() => Err("tail_outgrown"),
-            Ok(anchor) if splits_tool_pair(point.messages, anchor) => Err("splits_tool_pair"),
-            Ok(anchor) => Ok(anchor),
-        };
-        refused.map_err(|reason| self.discard(point.session, reason)).ok()
-    }
-
     #[allow(clippy::too_many_arguments, reason = "the job's own facts and where it bills")]
     fn start(
         &mut self,
@@ -489,7 +648,9 @@ impl State {
             drop(lease);
         })
         .abort_handle();
-        self.job = Some(Job { key, reprepared, idle, resting: idle, kept: false, outcome, done, task, ready: None });
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.job = Some(Job { generation, key, reprepared, idle, resting: idle, kept: false, outcome, done, task, ready: None });
         trace(
             session,
             "started",
@@ -541,46 +702,151 @@ impl SummaryPrep {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn clear_cache(&self) {
+        self.prefix_cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// Computes or verifies the rolling prefix digest of `messages` outside [`Self::state`]'s lock.
+    fn digest_prefix(&self, messages: &[AgentMessage]) -> u64 {
+        self.prefix_cache.lock().unwrap_or_else(PoisonError::into_inner).digest_prefix(messages)
+    }
+
+    fn key_of(&self, messages: &[AgentMessage], provider: &str, model: &str) -> PrepKey {
+        let leading = leading_system(messages);
+        PrepKey {
+            covered: messages.len() - leading,
+            digest: self.digest_prefix(&messages[leading..]),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        }
+    }
+
+    fn anchor_in(&self, key: &PrepKey, messages: &[AgentMessage], provider: &str, model: &str) -> Result<usize, &'static str> {
+        if key.provider != provider || key.model != model {
+            return Err("swap_unsupported");
+        }
+        let leading = leading_system(messages);
+        let anchor = leading + key.covered;
+        if anchor > messages.len() || self.digest_prefix(&messages[leading..anchor]) != key.digest {
+            return Err("prefix_changed");
+        }
+        Ok(anchor)
+    }
+
+    fn check_fitting(&self, key: &PrepKey, point: &SwapPoint<'_>) -> Result<usize, &'static str> {
+        let anchor = self.anchor_in(key, point.messages, point.provider, point.model)?;
+        if (point.tail_tokens)(&point.messages[anchor..]) > point.limits.tail_tokens() {
+            return Err("tail_outgrown");
+        }
+        if splits_tool_pair(point.messages, anchor) {
+            return Err("splits_tool_pair");
+        }
+        Ok(anchor)
+    }
+
     /// Right after a settled response: records the growth, takes in a finished summary, discards a held one the
     /// conversation no longer matches, and starts one when the room left to the trigger is within the lead. A summary held for
     /// the trigger whose verbatim messages outgrew their share is written once more from this newer anchor; one written for a
     /// rest is only let go. `start` writes the summary of `point.messages` into the log it is given. `true` when a summary
     /// started.
     pub fn settled(&self, point: &PrepPoint<'_>, start: impl FnOnce(Arc<SummarySpendLog>) -> BoxFuture<'static, Result<Handoff, CompactError>>) -> bool {
-        let mut state = self.state();
-        state.poll(point.session);
-        state.observe(point.prompt_tokens);
+        let mut observed = false;
         let mut reprepared = false;
-        if let Some(job) = &state.job {
-            match job.key.anchor_in(point.messages, point.provider, point.model) {
-                Err(reason) => {
-                    state.discard(point.session, reason);
+        let mut entry_cancel_epoch: Option<u64> = None;
+        loop {
+            let snapshot = {
+                let mut state = self.state();
+                let cancel_epoch = *entry_cancel_epoch.get_or_insert(state.cancel_epoch);
+                if state.cancel_epoch != cancel_epoch {
+                    return false;
                 }
-                Ok(anchor) => {
-                    let outgrown = job.ready.is_some() && (point.tail_tokens)(&point.messages[anchor..]) > point.limits.tail_tokens();
-                    if !outgrown || job.reprepared {
+                state.poll(point.session);
+                if !observed {
+                    state.observe(point.prompt_tokens);
+                    observed = true;
+                }
+                match &state.job {
+                    Some(job) => Ok((job.generation, cancel_epoch, job.key.clone(), job.ready.is_some())),
+                    None => {
+                        if state.failures >= PREP_MAX_FAILURES {
+                            return false;
+                        }
+                        let room = point.limits.trigger_tokens.saturating_sub(point.prompt_tokens);
+                        let lead = point.limits.lead_tokens(state.growth_tokens(point.agent_owner));
+                        if !reprepared && (room == 0 || room > lead) {
+                            return false;
+                        }
+                        Err((state.next_generation, cancel_epoch))
+                    }
+                }
+            };
+            match snapshot {
+                Ok((generation, cancel_epoch, key, was_ready)) => {
+                    let anchor = self.anchor_in(&key, point.messages, point.provider, point.model);
+                    let tail_outgrown = if was_ready {
+                        anchor.ok().map(|a| (point.tail_tokens)(&point.messages[a..]) > point.limits.tail_tokens())
+                    } else {
+                        None
+                    };
+                    let mut state = self.state();
+                    state.poll(point.session);
+                    if state.cancel_epoch != cancel_epoch {
+                        drop(state);
+                        self.clear_cache();
                         return false;
                     }
-                    reprepared = !job.idle;
-                    state.discard(point.session, "tail_outgrown");
+                    let Some(job) = state.job.as_ref() else {
+                        continue;
+                    };
+                    if job.generation != generation {
+                        continue;
+                    }
+                    match anchor {
+                        Err(reason) => {
+                            state.discard(point.session, reason);
+                        }
+                        Ok(_) => {
+                            if job.ready.is_some() && !was_ready {
+                                // Job finished while unlocked; loop once to measure `tail_tokens` outside the lock.
+                                continue;
+                            }
+                            let outgrown = job.ready.is_some() && tail_outgrown.unwrap_or(false);
+                            if !outgrown || job.reprepared {
+                                return false;
+                            }
+                            reprepared = !job.idle;
+                            state.discard(point.session, "tail_outgrown");
+                        }
+                    }
+                }
+                Err((gen_marker, cancel_epoch)) => {
+                    if let Err(reason) = (point.can_prepare)() {
+                        trace(point.session, "skipped", reason);
+                        return false;
+                    }
+                    // Bail before hashing if an external invalidation arrived during `can_prepare()`.
+                    if self.state().cancel_epoch != cancel_epoch {
+                        return false;
+                    }
+                    let key = self.key_of(point.messages, point.provider, point.model);
+                    let mut state = self.state();
+                    state.poll(point.session);
+                    if state.cancel_epoch != cancel_epoch {
+                        drop(state);
+                        self.clear_cache();
+                        return false;
+                    }
+                    if state.job.is_some() || state.next_generation != gen_marker {
+                        continue;
+                    }
+                    if state.failures >= PREP_MAX_FAILURES {
+                        return false;
+                    }
+                    state.start(point.session, key, reprepared, false, self.bills.clone(), self.summary_permit.clone(), start);
+                    return true;
                 }
             }
         }
-        if state.failures >= PREP_MAX_FAILURES {
-            return false;
-        }
-        let room = point.limits.trigger_tokens.saturating_sub(point.prompt_tokens);
-        let lead = point.limits.lead_tokens(state.growth_tokens(point.agent_owner));
-        if !reprepared && (room == 0 || room > lead) {
-            return false;
-        }
-        if let Err(reason) = (point.can_prepare)() {
-            trace(point.session, "skipped", reason);
-            return false;
-        }
-        let key = PrepKey::of(point.messages, point.provider, point.model);
-        state.start(point.session, key, reprepared, false, self.bills.clone(), self.summary_permit.clone(), start);
-        true
     }
 
     /// The session sits idle and its cache is about to expire: the summary of its whole conversation is written on the
@@ -595,49 +861,134 @@ impl SummaryPrep {
         still_idle: &dyn Fn() -> bool,
         start: impl FnOnce(Arc<SummarySpendLog>) -> BoxFuture<'static, Result<Handoff, CompactError>>,
     ) -> bool {
-        let mut state = self.state();
-        state.poll(point.session);
-        if !still_idle() {
-            return false;
-        }
-        if state.fitting(point).is_some() {
-            if let Some(job) = state.job.as_mut() {
-                job.resting = true;
+        let mut entry_cancel_epoch: Option<u64> = None;
+        loop {
+            let snapshot = {
+                let mut state = self.state();
+                let cancel_epoch = *entry_cancel_epoch.get_or_insert(state.cancel_epoch);
+                if state.cancel_epoch != cancel_epoch {
+                    return false;
+                }
+                state.poll(point.session);
+                if !still_idle() {
+                    return false;
+                }
+                match &state.job {
+                    Some(job) => Ok((job.generation, cancel_epoch, job.key.clone())),
+                    None => {
+                        if state.failures >= PREP_MAX_FAILURES {
+                            return false;
+                        }
+                        if let Err(reason) = can_prepare {
+                            trace(point.session, "skipped", reason);
+                            return false;
+                        }
+                        Err((state.next_generation, cancel_epoch))
+                    }
+                }
+            };
+            match snapshot {
+                Ok((generation, cancel_epoch, key)) => {
+                    let checked = self.check_fitting(&key, point);
+                    let mut state = self.state();
+                    state.poll(point.session);
+                    if !still_idle() || state.cancel_epoch != cancel_epoch {
+                        let invalidated = state.cancel_epoch != cancel_epoch;
+                        drop(state);
+                        if invalidated {
+                            self.clear_cache();
+                        }
+                        return false;
+                    }
+                    if state.job.as_ref().is_none_or(|job| job.generation != generation) {
+                        continue;
+                    }
+                    match checked {
+                        Ok(_) => {
+                            if let Some(job) = state.job.as_mut() {
+                                job.resting = true;
+                            }
+                            return false;
+                        }
+                        Err(reason) => {
+                            state.discard(point.session, reason);
+                        }
+                    }
+                }
+                Err((gen_marker, cancel_epoch)) => {
+                    let key = self.key_of(point.messages, point.provider, point.model);
+                    let mut state = self.state();
+                    state.poll(point.session);
+                    if !still_idle() || state.cancel_epoch != cancel_epoch {
+                        let invalidated = state.cancel_epoch != cancel_epoch;
+                        drop(state);
+                        if invalidated {
+                            self.clear_cache();
+                        }
+                        return false;
+                    }
+                    if state.job.is_some() || state.next_generation != gen_marker {
+                        continue;
+                    }
+                    if state.failures >= PREP_MAX_FAILURES {
+                        return false;
+                    }
+                    state.start(point.session, key, false, true, self.bills.clone(), self.summary_permit.clone(), start);
+                    return true;
+                }
             }
-            return false;
         }
-        if state.failures >= PREP_MAX_FAILURES {
-            return false;
-        }
-        if let Err(reason) = can_prepare {
-            trace(point.session, "skipped", reason);
-            return false;
-        }
-        let key = PrepKey::of(point.messages, point.provider, point.model);
-        state.start(point.session, key, false, true, self.bills.clone(), self.summary_permit.clone(), start);
-        true
     }
 
     /// The rest is over, or no summary is to be held for it any more: one written for the idle auto-clear is let go, as is
     /// one an unload kept for it. Any other started for the trigger stays, and stands for no rest.
     pub fn drop_idle(&self, session: &str) {
-        let mut state = self.state();
-        if state.job.as_ref().is_some_and(|job| job.idle || job.kept) {
-            state.discard(session, "returned");
-        } else if let Some(job) = state.job.as_mut() {
-            job.resting = false;
+        let cleared = {
+            let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
+            if state.job.as_ref().is_some_and(|job| job.idle || job.kept) {
+                state.discard(session, "returned");
+                true
+            } else {
+                if let Some(job) = state.job.as_mut() {
+                    job.resting = false;
+                }
+                false
+            }
+        };
+        if cleared {
+            self.clear_cache();
         }
     }
-
     /// Whether a request of `pressure` tokens may leave past the trigger: its summary is still being written, would be swapped
     /// in as the conversation stands, and the session has room left to run on in.
     pub fn runs_on(&self, point: &SwapPoint<'_>, pressure: u64) -> bool {
         if pressure >= point.limits.trigger_tokens.saturating_add(point.limits.overrun_tokens) {
             return false;
         }
-        let mut state = self.state();
-        state.poll(point.session);
-        state.fitting(point).is_some() && state.job.as_ref().is_some_and(|job| job.ready.is_none())
+        loop {
+            let snapshot = {
+                let mut state = self.state();
+                state.poll(point.session);
+                state.job.as_ref().map(|job| (job.generation, job.key.clone()))
+            };
+            let Some((generation, key)) = snapshot else {
+                return false;
+            };
+            let checked = self.check_fitting(&key, point);
+            let mut state = self.state();
+            state.poll(point.session);
+            if state.job.as_ref().is_none_or(|job| job.generation != generation) {
+                continue;
+            }
+            return match checked {
+                Ok(_) => state.job.as_ref().is_some_and(|job| job.ready.is_none()),
+                Err(reason) => {
+                    state.discard(point.session, reason);
+                    false
+                }
+            };
+        }
     }
 
     /// The held summary for the request at the trigger, waiting for one still being written (it started before any the
@@ -646,25 +997,63 @@ impl SummaryPrep {
     /// result. Every job stopped while being written has ended when this returns, so the blocking pass that follows never
     /// runs beside one. A summary held while the cache expired is still taken: it needs no cache.
     pub async fn take(&self, point: &SwapPoint<'_>) -> Option<PreparedSummary> {
-        let (waiting, ending) = {
+        let (waiting, ending) = loop {
+            let snapshot = {
+                let mut state = self.state();
+                state.poll(point.session);
+                match &state.job {
+                    Some(job) => Some((job.generation, job.key.clone())),
+                    None => break (None, state.ending()),
+                }
+            };
+            let Some((generation, key)) = snapshot else { unreachable!() };
+            let checked = self.check_fitting(&key, point);
             let mut state = self.state();
             state.poll(point.session);
-            let waiting = state.fitting(point).and_then(|_| state.job.as_ref().and_then(|job| job.ready.is_none().then(|| job.done.clone())));
-            (waiting, state.ending())
+            if state.job.as_ref().is_none_or(|job| job.generation != generation) {
+                continue;
+            }
+            let waiting = match checked {
+                Ok(_) => state.job.as_ref().and_then(|job| job.ready.is_none().then(|| job.done.clone())),
+                Err(reason) => {
+                    state.discard(point.session, reason);
+                    None
+                }
+            };
+            break (waiting, state.ending());
         };
         all_ended(ending).await;
         if let Some(mut done) = waiting {
             let _ = done.wait_for(|done| *done).await;
         }
-        let (taken, ending) = {
+        let (taken, ending) = loop {
+            let snapshot = {
+                let mut state = self.state();
+                state.poll(point.session);
+                match &state.job {
+                    Some(job) => Some((job.generation, job.key.clone())),
+                    None => break (None, state.ending()),
+                }
+            };
+            let Some((generation, key)) = snapshot else { unreachable!() };
+            let checked = self.check_fitting(&key, point);
             let mut state = self.state();
             state.poll(point.session);
-            let taken =
-                state.fitting(point).and_then(|anchor| state.job.take_if(|job| job.ready.is_some()).and_then(|job| job.ready).map(|handoff| (anchor, handoff)));
-            (taken, state.ending())
+            if state.job.as_ref().is_none_or(|job| job.generation != generation) {
+                continue;
+            }
+            let taken = match checked {
+                Ok(anchor) => state.job.take_if(|job| job.ready.is_some()).and_then(|job| job.ready).map(|handoff| (anchor, handoff)),
+                Err(reason) => {
+                    state.discard(point.session, reason);
+                    None
+                }
+            };
+            break (taken, state.ending());
         };
         all_ended(ending).await;
         let (anchor, handoff) = taken?;
+        self.clear_cache();
         trace(point.session, "swapped", "trigger");
         Some(PreparedSummary { text: handoff.text, summary_ms: handoff.summary_ms, route: handoff.route, anchor })
     }
@@ -675,6 +1064,7 @@ impl SummaryPrep {
     pub async fn stop_writing(&self, session: &str, reason: &str) {
         let ending = {
             let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
             state.poll(session);
             if state.job.as_ref().is_some_and(|job| job.ready.is_none()) {
                 state.discard(session, reason);
@@ -689,9 +1079,11 @@ impl SummaryPrep {
     pub async fn stop_all(&self, session: &str, reason: &str) {
         let ending = {
             let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
             state.discard(session, reason);
             state.ending()
         };
+        self.clear_cache();
         all_ended(ending).await;
     }
 
@@ -704,11 +1096,23 @@ impl SummaryPrep {
     /// The session unloads while it rests: the summary that stands for its idle auto-clear, or is still being written,
     /// outlives the unload for the next message to swap in; any other is stopped.
     pub fn unload(&self, session: &str) {
-        let mut state = self.state();
-        state.poll(session);
-        match state.job.as_mut().filter(|job| job.resting) {
-            Some(job) => job.kept = true,
-            None => state.discard(session, "closed"),
+        let cleared = {
+            let mut state = self.state();
+            state.poll(session);
+            match state.job.as_mut().filter(|job| job.resting) {
+                Some(job) => {
+                    job.kept = true;
+                    false
+                }
+                None => {
+                    state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
+                    state.discard(session, "closed");
+                    true
+                }
+            }
+        };
+        if cleared {
+            self.clear_cache();
         }
     }
 
@@ -718,6 +1122,7 @@ impl SummaryPrep {
     pub fn close(&self, session: &str, record: SpendRecorder) -> bool {
         let kept = {
             let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
             state.poll(session);
             let kept = state.job.as_ref().is_some_and(|job| job.kept);
             if !kept {
@@ -725,6 +1130,9 @@ impl SummaryPrep {
             }
             kept
         };
+        if !kept {
+            self.clear_cache();
+        }
         self.bills.close(record);
         kept
     }
@@ -732,18 +1140,31 @@ impl SummaryPrep {
     /// The session closed, its transcript was rewritten (undo, rewind, compaction) or its route moved: any summary in
     /// flight is stopped and any held one let go.
     pub fn cancel(&self, session: &str, reason: &str) {
-        self.state().discard(session, reason);
+        {
+            let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
+            state.discard(session, reason);
+        }
+        self.clear_cache();
     }
 
     /// Summaries ahead of the trigger are switched off: any held or being written is let go, except one that stands for the
     /// session's rest, which has a switch of its own.
     pub fn cancel_for_trigger(&self, session: &str, reason: &str) {
-        let mut state = self.state();
-        if state.job.as_ref().is_some_and(|job| !job.resting) {
-            state.discard(session, reason);
+        let cleared = {
+            let mut state = self.state();
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
+            if state.job.as_ref().is_some_and(|job| !job.resting) {
+                state.discard(session, reason);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.clear_cache();
         }
     }
-
     /// A summary is being written or held.
     pub fn holds(&self) -> bool {
         self.state().job.is_some()
@@ -1267,5 +1688,139 @@ mod tests {
         prep.stop_all("s", "custom_mode").await;
         assert!(!prep.holds());
         assert!(prep.take(&swap(&messages, "p", SMALL)).await.is_none());
+    }
+
+    #[test]
+    fn incremental_prefix_cache_matches_fresh_digest_across_append_mutate_truncate_and_rebuild() {
+        use crate::message::ToolKind;
+        use crate::message_row::{message_of, row_of};
+        use mixdog_core_api::domain::provider::{Content, ContentPart, ImageSource};
+
+        let mut cache = PrefixCache::default();
+        assert_eq!(cache.digest_prefix(&[]), digest(&[]));
+
+        let long_body = "x".repeat(512);
+        let mut msgs = vec![
+            AgentMessage::user(format!("start {long_body}")),
+            AgentMessage::assistant(
+                "calling",
+                vec![ToolCall { id: "c1".into(), name: "read".into(), arguments: serde_json::json!({"a": 1, "b": "two"}), native_type: None }],
+            ),
+            AgentMessage::tool_text("c1", format!("result {long_body}"), ToolKind::Normal),
+            AgentMessage::user_content(Content::Parts(vec![
+                ContentPart::Text("part one".into(), None),
+                ContentPart::Image(ImageSource::Url("https://example.invalid/img.png".into())),
+                ContentPart::Text(String::new(), None),
+                ContentPart::Text("part two".into(), None),
+            ])),
+            AgentMessage::assistant("reply", Vec::new()),
+        ];
+
+        // Incremental appends match fresh digest at every prefix length.
+        for len in 1..=msgs.len() {
+            assert_eq!(cache.digest_prefix(&msgs[..len]), digest(&msgs[..len]), "append len={len}");
+        }
+        // Shorter prefix query does not corrupt longer cached prefix.
+        assert_eq!(cache.digest_prefix(&msgs[..3]), digest(&msgs[..3]));
+        assert_eq!(cache.digest_prefix(&msgs), digest(&msgs));
+
+        // Rebuilt from stored rows matches original digest.
+        let rebuilt: Vec<AgentMessage> = msgs.iter().map(|m| message_of(&row_of(m)).expect("row")).collect();
+        assert_eq!(cache.digest_prefix(&rebuilt), digest(&rebuilt));
+        assert_eq!(digest(&rebuilt), digest(&msgs));
+
+        // In-place text mutation in the middle invalidates and recomputes exact digest.
+        let before_edit = digest(&msgs);
+        msgs[2] = AgentMessage::tool_text("c1", format!("edited {long_body}"), ToolKind::Normal);
+        assert_ne!(digest(&msgs), before_edit);
+        assert_eq!(cache.digest_prefix(&msgs), digest(&msgs));
+
+        // Tool call argument key-order mutation changes serialized JSON and is detected.
+        let mut flipped = serde_json::Map::new();
+        flipped.insert("b".into(), serde_json::json!("two"));
+        flipped.insert("a".into(), serde_json::json!(1));
+        let before_flip = digest(&msgs);
+        msgs[1].message.tool_calls[0].arguments = serde_json::Value::Object(flipped);
+        assert_ne!(digest(&msgs), before_flip);
+        assert_eq!(cache.digest_prefix(&msgs), digest(&msgs));
+
+        // Parts mutation in place is detected.
+        let before_parts = digest(&msgs);
+        msgs[3] = AgentMessage::user_content(Content::Parts(vec![ContentPart::Text("changed".into(), None)]));
+        assert_ne!(digest(&msgs), before_parts);
+        assert_eq!(cache.digest_prefix(&msgs), digest(&msgs));
+
+        // Truncate + append divergent suffix invalidates stale suffix entries.
+        msgs.truncate(2);
+        msgs.push(AgentMessage::user("rewound branch"));
+        assert_eq!(cache.digest_prefix(&msgs), digest(&msgs));
+    }
+
+    #[test]
+    fn splits_tool_pair_handles_empty_small_and_large_tails() {
+        use crate::message::ToolKind;
+
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            let id = format!("c{i}");
+            msgs.push(AgentMessage::assistant(
+                "",
+                vec![ToolCall { id: id.clone(), name: "read".into(), arguments: serde_json::json!({}), native_type: None }],
+            ));
+            msgs.push(AgentMessage::tool_text(id, "ok", ToolKind::Normal));
+        }
+        // No tool results in tail.
+        assert!(!splits_tool_pair(&msgs, msgs.len()));
+        // Clean boundary between pairs (anchor = 2 -> 11 pairs in tail, > 8 branch).
+        assert!(!splits_tool_pair(&msgs, 2));
+        // Split boundary inside pair 0 (anchor = 1 -> 12 tool results in tail, > 8 branch, c0 called at 0).
+        assert!(splits_tool_pair(&msgs, 1));
+        // Split boundary near end (<= 8 branch).
+        assert!(splits_tool_pair(&msgs, msgs.len() - 1));
+        assert!(!splits_tool_pair(&msgs, msgs.len() - 2));
+    }
+
+    #[test]
+    fn prefix_cache_distinguishes_signed_zero_in_tool_arguments() {
+        let mut cache = PrefixCache::default();
+        let make = |val: f64| {
+            vec![AgentMessage::assistant(
+                "num",
+                vec![ToolCall { id: "c1".into(), name: "calc".into(), arguments: serde_json::json!({ "x": val }), native_type: None }],
+            )]
+        };
+        let neg = make(-0.0);
+        let pos = make(0.0);
+        assert_ne!(digest(&neg), digest(&pos), "fresh digest must distinguish -0.0 from 0.0");
+        assert_eq!(cache.digest_prefix(&neg), digest(&neg));
+        assert_eq!(cache.digest_prefix(&pos), digest(&pos), "cache must not alias -0.0 to 0.0");
+    }
+
+    #[tokio::test]
+    async fn cancel_or_close_during_unlocked_settled_aborts_start_and_keeps_bills_closed() {
+        let messages = conversation(3);
+        let prep = Arc::new(SummaryPrep::new());
+        let prep_for_cancel = prep.clone();
+        let mut p = point(&messages, 165_000, WARM, SMALL);
+        let cancel_on_check = move || {
+            prep_for_cancel.cancel("s", "rewound");
+            Ok(())
+        };
+        p.can_prepare = &cancel_on_check;
+        assert!(!prep.settled(&p, written("stale")), "cancel during unlocked settled must prevent stale start");
+        assert!(!prep.holds());
+        assert!(prep.prefix_cache.lock().unwrap().entries.is_empty(), "cancel must not leave prefix cache repopulated");
+
+        let prep2 = Arc::new(SummaryPrep::new());
+        let prep_for_close = prep2.clone();
+        let mut p2 = point(&messages, 165_000, WARM, SMALL);
+        let close_on_check = move || {
+            prep_for_close.close("s", Box::new(|_| {}));
+            Ok(())
+        };
+        p2.can_prepare = &close_on_check;
+        assert!(!prep2.settled(&p2, written("stale-after-close")), "close during unlocked settled must prevent start");
+        assert!(!prep2.holds());
+        assert!(prep2.closed(), "close must not be undone by bills.reopen()");
     }
 }

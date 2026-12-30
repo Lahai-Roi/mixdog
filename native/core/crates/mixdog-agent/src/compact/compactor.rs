@@ -344,7 +344,6 @@ impl FreshCompactor {
         let opts = self.options(request, handoff_text, true, summarize, time);
         fresh_context_compact_input(ctx, input, &self.params(request.budget_tokens, &opts, handoff_room)).await
     }
-
     /// Whether `planned` no longer holds so much of `before` that a summary has to stand in for it; where the store cannot be
     /// read the summary decides, its own read failing the pass.
     async fn drops_enough(
@@ -391,7 +390,6 @@ impl FreshCompactor {
         let handoff_room = if enforces_acp_handoff_room_floor(request) { source.acp_handoff_room_floor() } else { None };
         (true, self.preview(&ctx, request, &input, true, source.minimum_handoff_text().unwrap_or_default(), handoff_room, time).await)
     }
-
     async fn prepare_checked(&self, messages: &[AgentMessage]) -> bool {
         if messages.iter().any(|m| matches!(m.message.content, mixdog_core_api::domain::provider::Content::Parts(_))) {
             self.parts.media.prepare(messages).await.is_ok()
@@ -1482,5 +1480,216 @@ mod tests {
             .expect("compact succeeds without invoking non-monotone handoff");
         assert_eq!(source.handoff_calls.load(Ordering::Relaxed), 0, "handoff must not run when full drop > 350");
         assert!(!out.messages.iter().any(|m| m.source == Some(crate::message::Source::CompactSummary)));
+    }
+
+    #[tokio::test]
+    async fn zero_dump_preview_skips_serialization_and_commit_persists_exact_archive() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicUsize;
+
+        struct UniformStore {
+            non_empty_previews: AtomicUsize,
+            empty_previews: AtomicUsize,
+            fail: AtomicBool,
+            persisted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ArtifactStore for UniformStore {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                if self.fail.load(Ordering::Relaxed) {
+                    return None;
+                }
+                self.persisted.lock().unwrap().push(content.to_owned());
+                let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+                let path = format!("mem/{hash}.txt");
+                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash })
+            }
+            async fn preview(&self, content: &str) -> Option<Artifact> {
+                if self.fail.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if content.is_empty() {
+                    self.empty_previews.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.non_empty_previews.fetch_add(1, Ordering::Relaxed);
+                }
+                let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+                let path = format!("mem/{hash}.txt");
+                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash })
+            }
+            fn is_uniform_content_addressed(&self) -> bool {
+                true
+            }
+        }
+
+        let store = Arc::new(UniformStore {
+            non_empty_previews: AtomicUsize::new(0),
+            empty_previews: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            persisted: Mutex::new(Vec::new()),
+        });
+        let redactor = Arc::new(SwitchableRedactor { redact_beta: AtomicBool::new(false) });
+        let handoff = Arc::new(MutableHandoff { room_floor: Mutex::new(None) });
+        let compactor = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: Arc::new(NoMedia),
+                replay_owner: ProviderId::from("openai"),
+                rows: Arc::new(Rows),
+                archive: store.clone(),
+                attachments: Arc::new(NoAttachments),
+                redactor: redactor.clone(),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(handoff),
+            config: CompactorConfig { reserve_tokens: 1_000, max_budget_tokens: 100_000, context_window: 100_000, ..CompactorConfig::default() },
+        };
+
+        let mut messages = vec![AgentMessage::user("sys")];
+        messages[0].message.role = mixdog_core_api::domain::provider::Role::System;
+        for i in 0..30 {
+            let mut u = AgentMessage::user(format!("turn {i} SECRET_ALPHA {}", "detail ".repeat(120)));
+            u.typed = true;
+            u.message_id = Some(format!("u-{i}"));
+            messages.push(u);
+            let cid = format!("c-{i}");
+            let mut a = AgentMessage::assistant("work", vec![ToolCall { id: cid.clone(), name: "read".into(), arguments: json!({}), native_type: None }]);
+            a.message_id = Some(format!("a-{i}"));
+            messages.push(a);
+            let mut t = AgentMessage::tool_text(cid, "body ".repeat(220), ToolKind::Normal);
+            t.message_id = Some(format!("t-{i}"));
+            messages.push(t);
+        }
+        let mut last = AgentMessage::user("continue");
+        last.typed = true;
+        last.message_id = Some("u-last".into());
+        messages.push(last);
+
+        let make_req = || CompactRequest {
+            messages: &messages,
+            budget_tokens: 10_000,
+            trigger: CompactTrigger::Auto,
+            require_reduction: true,
+            reference_latest_attachments: false,
+            active_turn: true,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        };
+
+        assert_eq!(compactor.reduces_checked(&make_req()).await, Ok(true));
+        assert_eq!(store.non_empty_previews.load(Ordering::Relaxed), 0, "uniform store preview must not serialize transcript");
+        assert!(store.empty_previews.load(Ordering::Relaxed) >= 1, "uniform store preview probes archive availability");
+
+        let out = compactor.compact(make_req()).await.expect("commit succeeds");
+        assert!(!out.skipped);
+        assert_eq!(store.non_empty_previews.load(Ordering::Relaxed), 0, "plan_preview inside compact must stay zero-dump");
+        {
+            let persisted = store.persisted.lock().unwrap();
+            assert_eq!(persisted.len(), 1, "commit persists archive exactly once");
+            assert!(!persisted[0].contains("SECRET_ALPHA"), "commit archive must apply redaction");
+        }
+        let expected_header = super::super::fresh::compact_header(&Rows, &messages[1..]);
+        let summary_msg = out.messages.iter().find(|m| m.source == Some(crate::message::Source::CompactSummary)).expect("summary present");
+        assert!(summary_msg.text().starts_with(&expected_header), "commit summary header must carry exact real SHA-256");
+
+        // Unavailable uniform archive still fails closed during preview.
+        store.fail.store(true, Ordering::Relaxed);
+        assert!(compactor.reduces_checked(&make_req()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fallback_preview_fails_closed_when_store_becomes_unavailable_after_summarized() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct NoopRedactor;
+        impl Redactor for NoopRedactor {
+            fn redact(&self, rows: Vec<Value>) -> Vec<Value> {
+                rows
+            }
+            fn is_noop(&self) -> bool {
+                true
+            }
+        }
+
+        struct FailAfterFirstPreview {
+            preview_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl ArtifactStore for FailAfterFirstPreview {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                self.preview(content).await
+            }
+            async fn preview(&self, content: &str) -> Option<Artifact> {
+                if self.preview_calls.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    return None;
+                }
+                Some(Artifact {
+                    display_path: "mem/non-uniform.jsonl".into(),
+                    path: "mem/non-uniform.jsonl".into(),
+                    lines: content.lines().count().max(1),
+                    sha256: "a1b2c3d4".repeat(8),
+                })
+            }
+        }
+
+        struct HighThresholdHandoff;
+        #[async_trait]
+        impl HandoffSource for HighThresholdHandoff {
+            fn triggered(&self, dropped_tokens: u64) -> bool {
+                dropped_tokens >= 500_000
+            }
+            fn is_monotone(&self) -> bool {
+                true
+            }
+            async fn handoff(&self, _: &[AgentMessage], _: u64, _: Option<&SummarySpendLog>) -> Result<Handoff, CompactError> {
+                unreachable!("below threshold")
+            }
+        }
+
+        let archive = Arc::new(FailAfterFirstPreview { preview_calls: AtomicUsize::new(0) });
+        let compactor = FreshCompactor {
+            parts: Arc::new(FreshParts {
+                media: Arc::new(NoMedia),
+                replay_owner: ProviderId::from("openai"),
+                rows: Arc::new(Rows),
+                archive: archive.clone(),
+                attachments: Arc::new(NoAttachments),
+                redactor: Arc::new(NoopRedactor),
+                blobs: Arc::new(EmptyBlobs),
+                skills: None,
+                file_restore: None,
+            }),
+            triggers: None,
+            summary: Some(Arc::new(HighThresholdHandoff)),
+            config: CompactorConfig { reserve_tokens: 1_000, max_budget_tokens: 100_000, context_window: 16_000, ..CompactorConfig::default() },
+        };
+
+        let mut messages = vec![AgentMessage::user("task")];
+        for i in 0..10 {
+            let cid = format!("c-{i}");
+            messages.push(AgentMessage::assistant("run", vec![ToolCall { id: cid.clone(), name: "bash".into(), arguments: json!({}), native_type: None }]));
+            messages.push(AgentMessage::tool_text(cid, "line ".repeat(400), ToolKind::Normal));
+        }
+        messages.push(AgentMessage::user("next"));
+
+        let req = CompactRequest {
+            messages: &messages,
+            budget_tokens: 10_000,
+            trigger: CompactTrigger::Auto,
+            require_reduction: true,
+            reference_latest_attachments: false,
+            active_turn: true,
+            latest_user_prefix: "",
+            tail_reminder: None,
+            spent: None,
+        };
+        let meter = compactor.parts.replay_meter(&req.trigger);
+        let (summarize, planned) = compactor.plan_preview(&req, &meter, &RestoreTime::default()).await;
+        assert!(!summarize, "must fall back to by_rules below threshold");
+        assert!(planned.is_err(), "by_rules preview must fail closed when archive becomes unavailable");
+        assert!(archive.preview_calls.load(Ordering::Relaxed) >= 2, "by_rules must re-check archive availability");
     }
 }

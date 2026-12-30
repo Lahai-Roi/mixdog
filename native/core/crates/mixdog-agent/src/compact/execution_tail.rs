@@ -7,6 +7,7 @@
 mod quote;
 mod user_words;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -20,13 +21,14 @@ use serde_json::Value as JsonValue;
 
 use super::dropped::Redactor;
 use super::estimate::MessageMeter;
+use super::estimate::PER_MESSAGE_TOKENS;
 use super::messages::is_compact_conversation_row;
 use super::messages::is_plain_assistant_reply;
 use super::messages::is_protected_context_ack;
 use super::messages::latest_actual_user_instruction_index;
 use super::messages::pending_task_notification_indexes;
 use super::messages::request_start;
-use super::observation::stale_observations;
+use super::observation::BackwardObservations;
 use super::observation::supersede_observation;
 use super::sizes::{CompactSizes, NEWEST_STEP_MAX_TOKENS, WITHOUT_SUMMARY_MAX_TOKENS, in_window};
 use crate::message::AgentMessage;
@@ -139,24 +141,90 @@ impl GroupSpan {
 
 #[derive(Clone)]
 enum KeptGroup {
-    /// Unmodified range in the prepared `messages`, moved into the output without intermediate clones.
-    Original(GroupSpan),
+    /// Unmodified range in [`TranscriptView`], moved into the output without intermediate clones.
+    Original { span: GroupSpan, tokens: u64 },
     /// Rewritten replacement for `start..end` (superseded observations, shrunk latest group, stand-in, or empty).
-    Rewritten { end: usize, messages: Vec<AgentMessage> },
+    Rewritten { end: usize, messages: Vec<AgentMessage>, tokens: u64 },
 }
 
 impl KeptGroup {
     fn end(&self) -> usize {
         match self {
-            Self::Original(span) => span.end,
+            Self::Original { span, .. } => span.end,
             Self::Rewritten { end, .. } => *end,
         }
     }
 
-    fn slice<'a>(&'a self, messages: &'a [AgentMessage]) -> &'a [AgentMessage] {
+    fn tokens(&self) -> u64 {
         match self {
-            Self::Original(span) => span.slice(messages),
-            Self::Rewritten { messages, .. } => messages,
+            Self::Original { tokens, .. } | Self::Rewritten { tokens, .. } => *tokens,
+        }
+    }
+
+    fn materialize(&self, view: &TranscriptView<'_>) -> Vec<AgentMessage> {
+        match self {
+            Self::Original { span, .. } => view.slice_cow(*span).into_owned(),
+            Self::Rewritten { messages, .. } => messages.clone(),
+        }
+    }
+
+    fn extend_into(&self, view: &TranscriptView<'_>, out: &mut Vec<AgentMessage>) {
+        match self {
+            Self::Original { span, .. } => {
+                for idx in span.start..span.end {
+                    out.push(view.get(idx).into_owned());
+                }
+            }
+            Self::Rewritten { messages, .. } => out.extend_from_slice(messages),
+        }
+    }
+}
+
+/// Borrowed view over a transcript that lazily applies `without_stale_replay` only to touched assistant
+/// messages instead of cloning the whole history upfront.
+struct TranscriptView<'a> {
+    transcript: &'a [AgentMessage],
+    newest_assistant: Option<usize>,
+    round_start: usize,
+    prefix_kept: bool,
+}
+
+impl<'a> TranscriptView<'a> {
+    fn new(transcript: &'a [AgentMessage], prefix_kept: bool) -> Self {
+        let newest_assistant = transcript.iter().rposition(|m| m.role() == Role::Assistant);
+        let mut round_start = newest_assistant.unwrap_or(0);
+        while round_start > 0 && matches!(transcript[round_start - 1].role(), Role::Assistant | Role::Tool) {
+            round_start -= 1;
+        }
+        Self { transcript, newest_assistant, round_start, prefix_kept }
+    }
+
+    fn raw(&self) -> &'a [AgentMessage] {
+        self.transcript
+    }
+
+    fn strips_replay(&self, index: usize) -> bool {
+        let m = &self.transcript[index];
+        if m.role() != Role::Assistant || self.newest_assistant.is_none_or(|n| index >= n) {
+            return false;
+        }
+        let open_round_thinking = self.prefix_kept && index >= self.round_start && crate::recovery::has_signed_thinking(m);
+        !open_round_thinking
+    }
+
+    fn get(&self, index: usize) -> Cow<'a, AgentMessage> {
+        if self.strips_replay(index) {
+            Cow::Owned(without_replay(&self.transcript[index]))
+        } else {
+            Cow::Borrowed(&self.transcript[index])
+        }
+    }
+
+    fn slice_cow(&self, span: GroupSpan) -> Cow<'a, [AgentMessage]> {
+        if (span.start..span.end).any(|index| self.strips_replay(index)) {
+            Cow::Owned((span.start..span.end).map(|index| self.get(index).into_owned()).collect())
+        } else {
+            Cow::Borrowed(span.slice(self.transcript))
         }
     }
 }
@@ -193,21 +261,39 @@ fn is_unread_notification(m: &AgentMessage, index: usize, written: Option<usize>
 /// What the messages after a held summary take of the room for recent work, quoted: what decides whether the summary can
 /// still be swapped in.
 pub(super) fn least_verbatim_tokens(ctx: &TailContext<'_>, messages: &[AgentMessage]) -> u64 {
-    let messages = without_stale_replay(messages, false);
-    let quoter = Quoter::new(&messages, "00000000");
-    least_tokens_from(ctx, &messages, &execution_groups(&messages), &quoter, 0)
+    let view = TranscriptView::new(messages, false);
+    let groups = execution_groups(messages);
+    let mut quoter = Quoter::new(messages, "00000000");
+    least_tokens_from(ctx, &view, &groups, &mut quoter, 0)
 }
 
 /// What the messages from `from` on take quoted, but for the newest step and what stands outside every size.
-fn least_tokens_from(ctx: &TailContext<'_>, messages: &[AgentMessage], groups: &[GroupSpan], quoter: &Quoter, from: usize) -> u64 {
-    let written = last_written(messages);
-    let in_group: HashSet<usize> = groups.iter().flat_map(|g| g.start..g.end).collect();
+fn least_tokens_from(ctx: &TailContext<'_>, view: &TranscriptView<'_>, groups: &[GroupSpan], quoter: &mut Quoter<'_>, from: usize) -> u64 {
+    let raw = view.raw();
+    if from >= raw.len() {
+        return 0;
+    }
+    let written = last_written(raw);
+    let in_group: HashSet<usize> = groups.iter().filter(|g| g.end > from).flat_map(|g| g.start.max(from)..g.end).collect();
     let older = groups.split_last().map_or(&[][..], |(_, older)| older);
-    let steps: u64 = older.iter().filter(|g| g.start >= from).map(|g| execution_tokens(ctx, &quoter.step(g.slice(messages), g.start))).sum();
-    let rows = messages.iter().enumerate().skip(from).filter(|(index, m)| {
+    let steps: u64 = older
+        .iter()
+        .filter(|g| g.start >= from)
+        .map(|g| {
+            let slice = view.slice_cow(*g);
+            execution_tokens(ctx, &quoter.step(&slice, g.start))
+        })
+        .sum();
+    let rows = raw.iter().enumerate().skip(from).filter(|(index, m)| {
         !in_group.contains(index) && !is_actual_user_instruction(m) && !is_injected_skill_body(m) && !is_unread_notification(m, *index, written)
     });
-    steps + rows.map(|(index, m)| execution_tokens(ctx, &[quoter.notice(m, index)])).sum::<u64>()
+    steps
+        + rows
+            .map(|(index, _)| {
+                let m = view.get(index);
+                execution_tokens(ctx, &[quoter.notice(&m, index)])
+            })
+            .sum::<u64>()
 }
 
 /// The assistant message without its provider replay (opaque reasoning and a
@@ -237,26 +323,6 @@ fn without_replay(m: &AgentMessage) -> AgentMessage {
     AgentMessage { message, stored, ..m.clone() }
 }
 
-/// Only the newest assistant message can still need its replay: an
-/// in-progress tool loop continues from it. The earlier steps of that loop keep
-/// their signed thinking too: the loop's request must start with it. Beside a new summary no request starts as it did, and
-/// what was signed for the old one is unbound.
-fn without_stale_replay(messages: &[AgentMessage], prefix_kept: bool) -> Vec<AgentMessage> {
-    let newest = messages.iter().rposition(|m| m.role() == Role::Assistant);
-    let mut round_start = newest.unwrap_or(0);
-    while round_start > 0 && matches!(messages[round_start - 1].role(), Role::Assistant | Role::Tool) {
-        round_start -= 1;
-    }
-    messages
-        .iter()
-        .enumerate()
-        .map(|(index, m)| {
-            let open_round_thinking = prefix_kept && index >= round_start && crate::recovery::has_signed_thinking(m);
-            if m.role() == Role::Assistant && newest.is_some_and(|n| index < n) && !open_round_thinking { without_replay(m) } else { m.clone() }
-        })
-        .collect()
-}
-
 /// Told each message's [`MessageRows::model_row`] as JSON, before any redaction, as an archive is written.
 pub(super) type OnRow<'a> = &'a mut (dyn FnMut(usize, &AgentMessage, &str) + Send);
 
@@ -277,8 +343,18 @@ async fn serialize_archive(ctx: &TailContext<'_>, transcript: &[AgentMessage], m
     // Redaction reads the transcript whole; without any each row is written and let go before the next is made.
     let mut redacted =
         if ctx.redactor.is_noop() { None } else { Some(ctx.redactor.redact((0..transcript.len()).map(|index| model_row(index).0).collect()).into_iter()) };
-    // Conservative capacity so oversized rows externalized to blobs do not pre-allocate their full size.
-    let mut out = String::with_capacity(transcript.len().saturating_mul(256).min(64 * 1024));
+    // Bounded capacity estimate so oversized rows externalized to blobs do not pre-allocate their full size.
+    let est_cap: usize = transcript
+        .iter()
+        .map(|m| {
+            let text_len = match &m.message.content {
+                Content::Text(t) => t.as_str().len(),
+                Content::Parts(_) => 512,
+            };
+            (text_len + 128).min(ARCHIVE_BLOB_MIN_BYTES)
+        })
+        .sum();
+    let mut out = String::with_capacity(est_cap.min(4 * 1024 * 1024));
     for (index, message) in transcript.iter().enumerate() {
         let (mut row, json) = match &mut redacted {
             Some(rows) => match rows.next() {
@@ -289,11 +365,12 @@ async fn serialize_archive(ctx: &TailContext<'_>, transcript: &[AgentMessage], m
         };
         let stripped = without_message_ids(&mut row);
         let mut line = json.filter(|_| !stripped).unwrap_or_else(|| mixdog_js::json_stringify(&row));
-        line.push('\n');
-        if line.len() < ARCHIVE_BLOB_MIN_BYTES {
+        if line.len() + 1 < ARCHIVE_BLOB_MIN_BYTES {
             out.push_str(&line);
+            out.push('\n');
             continue;
         }
+        line.push('\n');
         let blob = ctx.store(&line).await.ok_or(ARCHIVE_FAILED)?;
         let mut reference = serde_json::Map::new();
         reference.insert("path".to_owned(), JsonValue::String(blob.path));
@@ -509,17 +586,52 @@ struct Assemble<'a> {
 
 /// Kept groups verbatim, user instructions, unanswered task notifications, plain assistant replies, and the conversation
 /// the mode allows.
-fn assemble_tail<'a>(messages: &[AgentMessage], kept: impl IntoIterator<Item = (usize, &'a KeptGroup)>, a: &Assemble<'_>) -> Vec<AgentMessage> {
+fn assemble_tail<'a>(view: &TranscriptView<'_>, kept: impl IntoIterator<Item = (usize, &'a KeptGroup)>, a: &Assemble<'_>) -> Vec<AgentMessage> {
+    let raw = view.raw();
     let mut tail = Vec::new();
     let mut kept = kept.into_iter().peekable();
+    if !a.preserve_conversation {
+        let mut indices: Vec<usize> = a.rows.always.iter().copied().filter(|&i| i < raw.len()).collect();
+        let min_index = if a.rows.anchored { a.anchor } else { 0 };
+        indices.extend(a.rows.recent.iter().copied().filter(|&i| i >= min_index && i < raw.len()));
+        indices.extend(a.rows.words.iter().copied().filter(|&i| i >= min_index && i < raw.len()));
+        indices.extend(a.rows.rewritten.keys().copied().filter(|&i| i >= min_index && i < raw.len()));
+        indices.sort_unstable();
+        indices.dedup();
+        let mut row_iter = indices.into_iter().peekable();
+        loop {
+            match (kept.peek().copied(), row_iter.peek().copied()) {
+                (Some((start, group)), Some(row_idx)) if start <= row_idx => {
+                    kept.next();
+                    group.extend_into(view, &mut tail);
+                    let end = group.end();
+                    while row_iter.next_if(|&idx| idx < end).is_some() {}
+                }
+                (_, Some(row_idx)) => {
+                    row_iter.next();
+                    if let Some(rewritten) = a.rows.rewritten.get(&row_idx) {
+                        tail.push(rewritten.clone());
+                    } else {
+                        tail.push(view.get(row_idx).into_owned());
+                    }
+                }
+                (Some((_, group)), None) => {
+                    kept.next();
+                    group.extend_into(view, &mut tail);
+                }
+                (None, None) => break,
+            }
+        }
+        return tail;
+    }
     let mut i = 0;
-    while let Some(m) = messages.get(i) {
+    while let Some(m) = raw.get(i) {
         if let Some((_, group)) = kept.next_if(|(start, _)| *start == i) {
-            tail.extend_from_slice(group.slice(messages));
+            group.extend_into(view, &mut tail);
             i = group.end();
             continue;
         }
-        if a.preserve_conversation && m.role() == Role::Assistant && !is_protected_context_ack(m) {
+        if m.role() == Role::Assistant && !is_protected_context_ack(m) {
             // Omitted execution stays in the archive; its conversational text
             // remains verbatim without replaying an orphaned call.
             if !m.tool_calls().is_empty() {
@@ -531,19 +643,18 @@ fn assemble_tail<'a>(messages: &[AgentMessage], kept: impl IntoIterator<Item = (
                     tail.push(copy);
                 }
             } else {
-                tail.push(m.clone());
+                tail.push(view.get(i).into_owned());
             }
             i += 1;
             continue;
         }
-        let keep = if a.preserve_conversation {
-            is_actual_user_instruction(m) || is_compact_conversation_row(m) || a.rows.always.contains(&i)
-        } else {
-            let kept = a.rows.recent.contains(&i) || a.rows.words.contains(&i) || a.rows.rewritten.contains_key(&i);
-            a.rows.always.contains(&i) || (kept && (!a.rows.anchored || i >= a.anchor))
-        };
+        let keep = is_actual_user_instruction(m) || is_compact_conversation_row(m) || a.rows.always.contains(&i);
         if keep {
-            tail.push(a.rows.rewritten.get(&i).unwrap_or(m).clone());
+            if let Some(rewritten) = a.rows.rewritten.get(&i) {
+                tail.push(rewritten.clone());
+            } else {
+                tail.push(view.get(i).into_owned());
+            }
         }
         i += 1;
     }
@@ -557,12 +668,14 @@ async fn ensure_archive(
     transcript: &[AgentMessage],
     previous: &[AgentMessage],
     dump: Option<&Artifact>,
+    zero_dump: bool,
     archive: &mut Option<Artifact>,
     recovery: &mut Vec<AgentMessage>,
 ) -> Result<(), String> {
     if archive.is_none() {
         let stored = match dump {
             Some(dump) => dump.clone(),
+            None if zero_dump => ctx.archive.preview("").await.ok_or(ARCHIVE_FAILED)?,
             None => {
                 let text = serialize_archive(ctx, transcript, None).await?;
                 ctx.store(&text).await.ok_or(ARCHIVE_FAILED)?
@@ -582,16 +695,16 @@ pub(super) async fn transcript_dump(ctx: &TailContext<'_>, transcript: &[AgentMe
 }
 
 pub async fn build_execution_tail(ctx: &TailContext<'_>, transcript: &[AgentMessage], options: &TailOptions) -> Result<TailOutput, String> {
-    build_execution_tail_fitting(ctx, transcript, options, None, None).await
+    build_execution_tail_fitting(ctx, transcript, options, None, false, None).await
 }
 
 type ReplayFit<'a> = (&'a (dyn Fn(Vec<AgentMessage>) -> usize + Sync), usize);
 
-/// Drops the oldest retained group, giving its tokens back to the budget.
-fn drop_oldest_group(ctx: &TailContext<'_>, messages: &[AgentMessage], kept: &mut BTreeMap<usize, KeptGroup>, tokens: &mut u64) {
+/// Drops the oldest retained group, giving its cached tokens back to the budget.
+fn drop_oldest_group(kept: &mut BTreeMap<usize, KeptGroup>, tokens: &mut u64) {
     let oldest = *kept.keys().next().expect("non-empty");
     let removed = kept.remove(&oldest).expect("present");
-    *tokens = tokens.saturating_sub(execution_tokens(ctx, removed.slice(messages)));
+    *tokens = tokens.saturating_sub(removed.tokens());
 }
 
 /// Where the tail starts: the whole conversation when it is preserved, else the request of the earliest kept group or
@@ -604,33 +717,52 @@ fn tail_anchor(messages: &[AgentMessage], first_kept: usize, latest: Option<usiz
     request_start(messages, first_kept.min(latest_kept)).unwrap_or(0)
 }
 
+fn is_protected_group(transcript: &[AgentMessage], group: GroupSpan, is_latest: bool) -> bool {
+    if is_latest {
+        return true;
+    }
+    let calls = transcript[group.start].tool_calls();
+    if calls.is_empty() {
+        return false;
+    }
+    let tools = &transcript[group.start + 1..group.end];
+    calls.iter().any(|call| !tools.iter().any(|m| m.tool_call_id() == Some(call.id.as_str())))
+}
+
 /// `dump` is the [`transcript_dump`] of this transcript where the pass has made one already.
 pub(super) async fn build_execution_tail_fitting(
     ctx: &TailContext<'_>,
     transcript: &[AgentMessage],
     options: &TailOptions,
     dump: Option<&Artifact>,
+    zero_dump: bool,
     replay_fit: Option<ReplayFit<'_>>,
 ) -> Result<TailOutput, String> {
     let room = |tokens| in_window(tokens, options.context_window, options.token_calibration);
-    let messages = without_stale_replay(transcript, options.preserve_conversation);
-    let uncovered = options.uncovered.unwrap_or(messages.len()).min(messages.len());
-    let groups = execution_groups(&messages);
-    let stale = stale_observations(&messages);
-    let latest = latest_actual_user_instruction_index(&messages);
-    let previous_recovery: Vec<AgentMessage> = messages.iter().filter(|m| m.source == Some(Source::CompactExecutionRecovery)).cloned().collect();
+    let view = TranscriptView::new(transcript, options.preserve_conversation);
+    let uncovered = options.uncovered.unwrap_or(transcript.len()).min(transcript.len());
+    let groups = execution_groups(transcript);
+    let latest = latest_actual_user_instruction_index(transcript);
+    let previous_recovery: Vec<AgentMessage> = transcript.iter().filter(|m| m.source == Some(Source::CompactExecutionRecovery)).cloned().collect();
+    let active_request = request_start(transcript, transcript.len().saturating_sub(1)).unwrap_or(0);
     let mut books = Books {
+        kept: BTreeMap::new(),
+        tokens: 0,
+        dump: dump.cloned(),
+        archive: None,
         // One reminder at most: the newest, which replaces any earlier ones.
         recovery: previous_recovery.last().cloned().into_iter().collect(),
-        dump: dump.cloned(),
-        ..Books::default()
+        rows: KeptRows::default(),
+        observations: BackwardObservations::new(transcript.len(), active_request),
     };
-    let source = TailSource { ctx, messages: &messages, transcript, previous_recovery: &previous_recovery, groups: &groups, stale: &stale };
+    let source = TailSource { ctx, view: &view, transcript, previous_recovery: &previous_recovery, groups: &groups, zero_dump };
     let budget = if options.preserve_conversation {
         let budget = room(WITHOUT_SUMMARY_MAX_TOKENS);
         source.keep_whole_steps(budget, &mut books).await?;
-        if replay_fit.is_none() {
-            books.rows.always.extend((0..messages.len()).filter(|index| source.loaded_by_newest_step(*index)));
+        if replay_fit.is_none()
+            && let Some(newest) = groups.last()
+        {
+            books.rows.always.extend((newest.end..transcript.len()).filter(|index| is_injected_skill_body(&transcript[*index])));
         }
         budget
     } else {
@@ -639,7 +771,7 @@ pub(super) async fn build_execution_tail_fitting(
         source.keep_beside_summary(newest, recent, words, uncovered, &mut books).await?;
         newest + recent
     };
-    let Books { mut kept, mut tokens, dump, mut archive, mut recovery, rows } = books;
+    let Books { mut kept, mut tokens, dump, mut archive, mut recovery, rows, .. } = books;
     if execution_tokens(ctx, &recovery) > budget {
         return Err("compact: tool-history budget cannot hold its recovery reference; original context preserved".into());
     }
@@ -652,18 +784,19 @@ pub(super) async fn build_execution_tail_fitting(
         // The bytes of the replay that keeps the groups from message `from` on.
         let replay_bytes = |kept: &BTreeMap<usize, KeptGroup>, from: usize, recovery: &[AgentMessage]| -> usize {
             let kept = || kept.range(from..).map(|(start, group)| (*start, group));
-            let first_kept = kept().next().map_or(messages.len(), |(start, _)| start);
-            let anchor = tail_anchor(&messages, first_kept, latest, options.preserve_conversation);
+            let first_kept = kept().next().map_or(transcript.len(), |(start, _)| start);
+            let anchor = tail_anchor(transcript, first_kept, latest, options.preserve_conversation);
             let mut out = recovery.to_vec();
-            out.extend(assemble_tail(&messages, kept(), &Assemble { anchor, preserve_conversation: options.preserve_conversation, rows: &rows }));
+            out.extend(assemble_tail(&view, kept(), &Assemble { anchor, preserve_conversation: options.preserve_conversation, rows: &rows }));
             measure_replay(out)
         };
         let initial_bytes = replay_bytes(&kept, 0, &recovery);
         if initial_bytes > limit {
             let mut best = (initial_bytes, kept.clone(), recovery.clone(), tokens);
-            ensure_archive(ctx, transcript, &previous_recovery, dump.as_ref(), &mut archive, &mut recovery).await?;
-            while kept.len() > 1 && tokens + execution_tokens(ctx, &recovery) > budget {
-                drop_oldest_group(ctx, &messages, &mut kept, &mut tokens);
+            ensure_archive(ctx, transcript, &previous_recovery, dump.as_ref(), zero_dump, &mut archive, &mut recovery).await?;
+            let recovery_tokens = execution_tokens(ctx, &recovery);
+            while kept.len() > 1 && tokens + recovery_tokens > budget {
+                drop_oldest_group(&mut kept, &mut tokens);
             }
             let mut cand_bytes = replay_bytes(&kept, 0, &recovery);
             if cand_bytes < best.0 {
@@ -674,7 +807,7 @@ pub(super) async fn build_execution_tail_fitting(
                 let drop_n = fitting_prefix(keys.len() - 1, |mid| replay_bytes(&kept, keys[mid], &recovery) <= limit);
                 for key in &keys[..drop_n] {
                     if let Some(removed) = kept.remove(key) {
-                        tokens = tokens.saturating_sub(execution_tokens(ctx, removed.slice(&messages)));
+                        tokens = tokens.saturating_sub(removed.tokens());
                     }
                 }
                 cand_bytes = replay_bytes(&kept, 0, &recovery);
@@ -686,15 +819,16 @@ pub(super) async fn build_execution_tail_fitting(
                 && let Some(&latest_group) = groups.last()
             {
                 let current_latest =
-                    kept.remove(&latest_group.start).map_or_else(|| latest_group.slice(&messages).to_vec(), |entry| entry.slice(&messages).to_vec());
+                    kept.remove(&latest_group.start).map_or_else(|| view.slice_cow(latest_group).into_owned(), |entry| entry.materialize(&view));
                 tokens = 0;
                 let dump = archive.as_ref().expect("ensured");
                 let fits_latest = |cand: &[AgentMessage], rec: &[AgentMessage]| -> bool {
-                    if execution_tokens(ctx, cand) + execution_tokens(ctx, rec) > budget {
+                    let cand_tokens = execution_tokens(ctx, cand);
+                    if cand_tokens + execution_tokens(ctx, rec) > budget {
                         return false;
                     }
                     let mut trial = BTreeMap::new();
-                    trial.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: cand.to_vec() });
+                    trial.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: cand.to_vec(), tokens: cand_tokens });
                     replay_bytes(&trial, 0, rec) <= limit
                 };
                 let mut found = shrink_latest_group_to_fit(ctx, latest_group, current_latest, dump, |cand| fits_latest(cand, &recovery));
@@ -719,7 +853,7 @@ pub(super) async fn build_execution_tail_fitting(
                 }
                 if let Some(shrunk) = found {
                     tokens = execution_tokens(ctx, &shrunk);
-                    kept.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: shrunk });
+                    kept.insert(latest_group.start, KeptGroup::Rewritten { end: latest_group.end, messages: shrunk, tokens });
                 }
                 cand_bytes = replay_bytes(&kept, 0, &recovery);
             }
@@ -731,12 +865,12 @@ pub(super) async fn build_execution_tail_fitting(
             }
         }
     }
-    let first_kept = kept.keys().next().copied().unwrap_or(messages.len());
-    let anchor = tail_anchor(&messages, first_kept, latest, options.preserve_conversation);
+    let first_kept = kept.keys().next().copied().unwrap_or(transcript.len());
+    let anchor = tail_anchor(transcript, first_kept, latest, options.preserve_conversation);
     let retained_groups = kept.len();
     let omitted_groups = groups.len().saturating_sub(retained_groups);
     let assembly = Assemble { anchor, preserve_conversation: options.preserve_conversation, rows: &rows };
-    let tail = assemble_tail(&messages, kept.iter().map(|(start, group)| (*start, group)), &assembly);
+    let tail = assemble_tail(&view, kept.iter().map(|(start, group)| (*start, group)), &assembly);
     // Signed thinking the rewrite invalidates is dropped by the caller, against the request it sends.
     let tool_tokens = tokens + execution_tokens(ctx, &recovery);
     let mut out = recovery;
@@ -745,7 +879,6 @@ pub(super) async fn build_execution_tail_fitting(
 }
 
 /// What a pass keeps so far.
-#[derive(Default)]
 struct Books {
     kept: BTreeMap<usize, KeptGroup>,
     /// What the kept groups take.
@@ -755,25 +888,27 @@ struct Books {
     archive: Option<Artifact>,
     recovery: Vec<AgentMessage>,
     rows: KeptRows,
+    /// Suffix-only backward stale-observation tracker.
+    observations: BackwardObservations,
 }
 
 struct TailSource<'a> {
     ctx: &'a TailContext<'a>,
-    messages: &'a [AgentMessage],
+    view: &'a TranscriptView<'a>,
     transcript: &'a [AgentMessage],
     previous_recovery: &'a [AgentMessage],
     groups: &'a [GroupSpan],
-    stale: &'a HashMap<usize, super::observation::Found>,
+    zero_dump: bool,
 }
 
 impl TailSource<'_> {
     async fn ensure_archive(&self, books: &mut Books) -> Result<(), String> {
-        ensure_archive(self.ctx, self.transcript, self.previous_recovery, books.dump.as_ref(), &mut books.archive, &mut books.recovery).await
+        ensure_archive(self.ctx, self.transcript, self.previous_recovery, books.dump.as_ref(), self.zero_dump, &mut books.archive, &mut books.recovery).await
     }
 
     /// Whether message `index` holds the instructions of a skill the newest step loaded.
     fn loaded_by_newest_step(&self, index: usize) -> bool {
-        self.groups.last().is_some_and(|newest| index >= newest.end) && is_injected_skill_body(&self.messages[index])
+        self.groups.last().is_some_and(|newest| index >= newest.end) && is_injected_skill_body(&self.transcript[index])
     }
 
     /// Where no summary stands in for older work: whole steps, newest first, while they fit.
@@ -784,8 +919,9 @@ impl TailSource<'_> {
             }
         }
         // Adding the archive reference may displace an older retained group.
-        while !books.kept.is_empty() && books.tokens + execution_tokens(self.ctx, &books.recovery) > budget {
-            drop_oldest_group(self.ctx, self.messages, &mut books.kept, &mut books.tokens);
+        let recovery_tokens = execution_tokens(self.ctx, &books.recovery);
+        while !books.kept.is_empty() && books.tokens + recovery_tokens > budget {
+            drop_oldest_group(&mut books.kept, &mut books.tokens);
         }
         // A displaced latest group is refit against the final reference.
         if let Some(latest) = self.groups.last()
@@ -800,13 +936,13 @@ impl TailSource<'_> {
     /// newest first; everything the summary does not cover (from `uncovered`) and what nothing has read yet, whatever it
     /// takes; and the user's own messages within `words`.
     async fn keep_beside_summary(&self, newest: u64, recent: u64, words: Option<u64>, uncovered: usize, books: &mut Books) -> Result<(), String> {
-        let (ctx, messages) = (self.ctx, self.messages);
+        let (ctx, raw) = (self.ctx, self.view.raw());
         // Named in every quote; the reminder names it only once something is cut or left out.
         if books.dump.is_none() {
-            books.dump = transcript_dump(ctx, self.transcript, None).await;
+            books.dump = if self.zero_dump { ctx.archive.preview("").await } else { transcript_dump(ctx, self.transcript, None).await };
         }
         let dump = books.dump.clone();
-        let quoter = Quoter::new(messages, dump.as_ref().map_or("", |dump| &dump.sha256));
+        let mut quoter = Quoter::new(raw, dump.as_ref().map_or("", |dump| &dump.sha256));
         let older = match self.groups.split_last() {
             Some((latest, older)) => {
                 self.keep_whole(*latest, true, newest, books).await?;
@@ -814,24 +950,39 @@ impl TailSource<'_> {
             }
             None => self.groups,
         };
-        let written = last_written(messages);
+        let written = last_written(raw);
         books.rows.anchored = words.is_none();
         // Notifications no reply has answered yet are what the turn works on: whole while they fit.
-        let mut used = 0;
-        for index in pending_task_notification_indexes(messages).into_iter().rev().filter(|index| *index < uncovered) {
-            let cost = execution_tokens(ctx, std::slice::from_ref(&messages[index]));
-            if !is_unread_notification(&messages[index], index, written) && used + cost <= recent {
-                books.rows.always.insert(index);
-                used += cost;
+        let mut used: u64 = 0;
+        for index in pending_task_notification_indexes(raw).into_iter().rev().filter(|index| *index < uncovered) {
+            if !is_unread_notification(&raw[index], index, written) {
+                if used.saturating_add(PER_MESSAGE_TOKENS) > recent {
+                    continue;
+                }
+                let viewed = self.view.get(index);
+                let cost = execution_tokens(ctx, std::slice::from_ref(&*viewed));
+                if used + cost <= recent {
+                    books.rows.always.insert(index);
+                    used += cost;
+                }
             }
         }
         // What the messages the summary does not cover take, those still ahead of the walk.
-        let mut owed = least_tokens_from(ctx, messages, self.groups, &quoter, uncovered);
+        let mut owed = least_tokens_from(ctx, self.view, self.groups, &mut quoter, uncovered);
         let mut left_out = false;
         let mut steps = older.iter().rev().peekable();
         let in_newest = self.groups.last().copied();
-        let mut index = messages.len();
+        let mut index = raw.len();
         while index > 0 {
+            if left_out
+                && index <= uncovered
+                && used.saturating_add(owed).saturating_add(PER_MESSAGE_TOKENS) > recent
+                && words.is_some()
+                && written.is_some_and(|w| index <= w)
+                && in_newest.is_none_or(|latest| index <= latest.start)
+            {
+                break;
+            }
             index -= 1;
             let must = index >= uncovered;
             if let Some(latest) = in_newest.filter(|latest| (latest.start..latest.end).contains(&index)) {
@@ -843,10 +994,21 @@ impl TailSource<'_> {
             {
                 steps.next();
                 index = group.start;
-                let whole = self.with_superseded(group, books).await?;
-                let rows = whole.as_deref().unwrap_or_else(|| group.slice(messages));
-                let quoted = quoter.step(rows, group.start);
-                let cost = execution_tokens(ctx, &quoted);
+                if group.start < uncovered
+                    && (left_out || used.saturating_add(owed).saturating_add((group.len() as u64).saturating_mul(PER_MESSAGE_TOKENS)) > recent)
+                {
+                    left_out = true;
+                    continue;
+                }
+                let whole = self.with_superseded(group, false, books).await?;
+                let (quoted, cost, changed) = {
+                    let original = self.view.slice_cow(group);
+                    let rows = whole.as_deref().unwrap_or(original.as_ref());
+                    let quoted = quoter.step(rows, group.start);
+                    let cost = execution_tokens(ctx, &quoted);
+                    let changed = quoted.as_slice() != original.as_ref();
+                    (quoted, cost, changed)
+                };
                 if group.start >= uncovered {
                     owed = owed.saturating_sub(cost);
                 } else if left_out || used + owed + cost > recent {
@@ -854,14 +1016,14 @@ impl TailSource<'_> {
                     continue;
                 }
                 used += cost;
-                if quoted != group.slice(messages) {
+                if changed {
                     self.ensure_archive(books).await?;
                 }
                 books.tokens += cost;
-                books.kept.insert(group.start, KeptGroup::Rewritten { end: group.end, messages: quoted });
+                books.kept.insert(group.start, KeptGroup::Rewritten { end: group.end, messages: quoted, tokens: cost });
                 continue;
             }
-            let message = &messages[index];
+            let message = &raw[index];
             if books.rows.always.contains(&index) {
                 continue;
             }
@@ -880,14 +1042,23 @@ impl TailSource<'_> {
             } else if is_unread_notification(message, index, written) {
                 books.rows.always.insert(index);
             } else if must || is_compact_conversation_row(message) {
-                let mut quoted = quoter.notice(message, index);
-                // No row is cut whose whole no archive holds.
-                if dump.is_none() && quoted != *message {
-                    if !must {
-                        continue;
-                    }
-                    quoted = message.clone();
+                if !must && used.saturating_add(owed).saturating_add(PER_MESSAGE_TOKENS) > recent {
+                    continue;
                 }
+                let (quoted, changed) = {
+                    let viewed = self.view.get(index);
+                    let mut quoted = quoter.notice(&viewed, index);
+                    // No row is cut whose whole no archive holds.
+                    let mut changed = quoted != *viewed;
+                    if dump.is_none() && changed {
+                        if !must {
+                            continue;
+                        }
+                        quoted = viewed.into_owned();
+                        changed = false;
+                    }
+                    (quoted, changed)
+                };
                 let cost = execution_tokens(ctx, std::slice::from_ref(&quoted));
                 if must {
                     owed = owed.saturating_sub(cost);
@@ -898,19 +1069,27 @@ impl TailSource<'_> {
                     books.rows.recent.insert(index);
                 }
                 used += cost;
-                if quoted != *message {
+                if changed {
                     self.ensure_archive(books).await?;
                     books.rows.rewritten.insert(index, quoted);
                 }
             } else if Some(index) == written && is_plain_assistant_reply(message) {
                 // What the user's next message answers.
-                let mut cost = execution_tokens(ctx, std::slice::from_ref(message));
-                if cost > recent / 4 {
-                    if dump.is_none() {
-                        continue;
+                let (cost, maybe_quoted) = {
+                    let viewed = self.view.get(index);
+                    let cost = execution_tokens(ctx, std::slice::from_ref(&*viewed));
+                    if cost > recent / 4 {
+                        if dump.is_none() {
+                            continue;
+                        }
+                        let quoted = quoter.notice(&viewed, index);
+                        let qcost = execution_tokens(ctx, std::slice::from_ref(&quoted));
+                        (qcost, Some(quoted))
+                    } else {
+                        (cost, None)
                     }
-                    let quoted = quoter.notice(message, index);
-                    cost = execution_tokens(ctx, std::slice::from_ref(&quoted));
+                };
+                if let Some(quoted) = maybe_quoted {
                     self.ensure_archive(books).await?;
                     books.rows.rewritten.insert(index, quoted);
                 }
@@ -921,7 +1100,7 @@ impl TailSource<'_> {
         let mut shortened = left_out;
         if let Some(room) = words {
             let room = if dump.is_some() { room } else { u64::MAX };
-            shortened |= Words { ctx, messages, groups: self.groups, quoter: &quoter, uncovered, room }.keep(&mut books.rows, &mut books.kept);
+            shortened |= Words { ctx, messages: raw, groups: self.groups, quoter: &quoter, uncovered, room }.keep(&mut books.rows, &mut books.kept);
         }
         if shortened {
             self.ensure_archive(books).await?;
@@ -931,13 +1110,16 @@ impl TailSource<'_> {
 
     /// `group` with each observation a later one of the same page or window replaced reduced to its outcome and a reference
     /// to the archived original; `None` where it holds none.
-    async fn with_superseded(&self, group: GroupSpan, books: &mut Books) -> Result<Option<Vec<AgentMessage>>, String> {
-        if !(group.start..group.end).any(|index| self.stale.contains_key(&index)) {
+    async fn with_superseded(&self, group: GroupSpan, is_latest: bool, books: &mut Books) -> Result<Option<Vec<AgentMessage>>, String> {
+        let protected = is_protected_group(self.transcript, group, is_latest);
+        let stale = books.observations.evaluate_group(group.start, group.end, protected, |index| Cow::Borrowed(&self.transcript[index]));
+        if stale.is_empty() {
             return Ok(None);
         }
         self.ensure_archive(books).await?;
         let dump = books.archive.as_ref().expect("ensured");
-        let rows = group.slice(self.messages).iter().enumerate().map(|(offset, message)| match self.stale.get(&(group.start + offset)) {
+        let original = self.view.slice_cow(group);
+        let rows = original.iter().enumerate().map(|(offset, message)| match stale.get(&(group.start + offset)) {
             Some(found) => {
                 let origin = format!("The original is archived at {} (message index {}).", dump.path, group.start + offset);
                 supersede_observation(message, found, &origin)
@@ -950,16 +1132,17 @@ impl TailSource<'_> {
     /// Retains `group` whole if it fits `budget`; the newest one sheds evidence in levels where it does not.
     async fn keep_whole(&self, group: GroupSpan, newest: bool, budget: u64, books: &mut Books) -> Result<bool, String> {
         let ctx = self.ctx;
-        let observed = self.with_superseded(group, books).await?;
-        let fits = |selected: &[AgentMessage], recovery: &[AgentMessage], tokens: u64| {
-            tokens + execution_tokens(ctx, selected) + execution_tokens(ctx, recovery) <= budget
+        let observed = self.with_superseded(group, newest, books).await?;
+        let current_tokens = match &observed {
+            Some(rewritten) => execution_tokens(ctx, rewritten),
+            None => execution_tokens(ctx, self.view.slice_cow(group).as_ref()),
         };
-        let current = observed.as_deref().unwrap_or_else(|| group.slice(self.messages));
-        if fits(current, &books.recovery, books.tokens) {
-            books.tokens += execution_tokens(ctx, current);
+        let recovery_tokens = execution_tokens(ctx, &books.recovery);
+        if books.tokens + current_tokens + recovery_tokens <= budget {
+            books.tokens += current_tokens;
             let entry = match observed {
-                Some(rewritten) => KeptGroup::Rewritten { end: group.end, messages: rewritten },
-                None => KeptGroup::Original(group),
+                Some(rewritten) => KeptGroup::Rewritten { end: group.end, messages: rewritten, tokens: current_tokens },
+                None => KeptGroup::Original { span: group, tokens: current_tokens },
             };
             books.kept.insert(group.start, entry);
             return Ok(true);
@@ -971,26 +1154,30 @@ impl TailSource<'_> {
             // entering the tail as hollow stubs that invite re-reading.
             return Ok(false);
         }
-        let candidate = observed.unwrap_or_else(|| group.slice(self.messages).to_vec());
-        let mut found = shrink_latest_group_to_fit(ctx, group, candidate, dump, |candidate| fits(candidate, &books.recovery, books.tokens));
+        let recovery_tokens = execution_tokens(ctx, &books.recovery);
+        let base_tokens = books.tokens;
+        let fits_recovery = |selected: &[AgentMessage]| base_tokens + execution_tokens(ctx, selected) + recovery_tokens <= budget;
+        let candidate = observed.unwrap_or_else(|| self.view.slice_cow(group).into_owned());
+        let mut found = shrink_latest_group_to_fit(ctx, group, candidate, dump, fits_recovery);
         // Nothing shed kept a wide newest group in budget: one reference to its archived line range
         // replaces it (the archive is already written), so a retry is not the same failure again.
         if found.is_none() {
             let standin = vec![group_stand_in(group, dump)];
-            if fits(&standin, &books.recovery, books.tokens) {
+            if fits_recovery(&standin) {
                 found = Some(standin);
             } else {
                 // Two notices exceed the budget: the recovery reminder names the group's lines itself.
                 let named = vec![recovery_reminder(dump, self.previous_recovery, Some(group))];
-                if fits(&[], &named, books.tokens) {
+                if base_tokens + execution_tokens(ctx, &named) <= budget {
                     books.recovery = named;
                     found = Some(Vec::new());
                 }
             }
         }
         let Some(shrunk) = found else { return Ok(false) };
-        books.tokens += execution_tokens(ctx, &shrunk);
-        books.kept.insert(group.start, KeptGroup::Rewritten { end: group.end, messages: shrunk });
+        let shrunk_tokens = execution_tokens(ctx, &shrunk);
+        books.tokens += shrunk_tokens;
+        books.kept.insert(group.start, KeptGroup::Rewritten { end: group.end, messages: shrunk, tokens: shrunk_tokens });
         Ok(true)
     }
 }
@@ -1258,5 +1445,63 @@ mod tests {
         let fail_ctx = TailContext { meter: &meter, rows: &RawRows, archive: &FailingArchive, redactor: &NoRedaction, preview: false };
         let err = build_execution_tail(&fail_ctx, &transcript, &options).await.unwrap_err();
         assert_eq!(err, "compact: execution history could not be archived; original context preserved");
+    }
+
+    #[tokio::test]
+    async fn zero_dump_preview_and_short_circuit_tail_match_exact_selection_and_budget() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UniformArchive {
+            non_empty_previews: AtomicUsize,
+        }
+        #[async_trait]
+        impl ArtifactStore for UniformArchive {
+            async fn persist(&self, content: &str) -> Option<Artifact> {
+                self.preview(content).await
+            }
+            async fn preview(&self, content: &str) -> Option<Artifact> {
+                if !content.is_empty() {
+                    self.non_empty_previews.fetch_add(1, Ordering::Relaxed);
+                }
+                let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+                let path = format!("C:/tmp/tool-results/{hash}.txt");
+                Some(Artifact { display_path: path.clone(), path, lines: content.lines().count().max(1), sha256: hash })
+            }
+            fn is_uniform_content_addressed(&self) -> bool {
+                true
+            }
+        }
+
+        let owner = ProviderId::from("openai");
+        let meter = MessageMeter { media: &NoMedia, replay_owner: &owner };
+        let uniform = UniformArchive { non_empty_previews: AtomicUsize::new(0) };
+
+        let mut transcript = vec![AgentMessage::user("root goal")];
+        for i in 0..16 {
+            let cid = format!("c{i}");
+            let target = if i % 2 == 0 { "src/hot.rs" } else { "src/other.rs" };
+            transcript.push(AgentMessage::assistant(
+                format!("step {i}"),
+                vec![ToolCall { id: cid.clone(), name: "read".into(), arguments: serde_json::json!({"file_path": target}), native_type: None }],
+            ));
+            transcript.push(AgentMessage::tool_text(cid, format!("line content for step {i} ").repeat(120), ToolKind::Normal));
+        }
+        transcript.push(AgentMessage::assistant("ready for next step", Vec::new()));
+        transcript.push(AgentMessage::user("continue"));
+
+        let options = TailOptions { context_window: 16_000, preserve_conversation: false, ..Default::default() };
+        let exact_ctx = TailContext { meter: &meter, rows: &RawRows, archive: &uniform, redactor: &NoRedaction, preview: true };
+        let zero_dump_out = build_execution_tail_fitting(&exact_ctx, &transcript, &options, None, true, None).await.expect("zero-dump preview");
+        assert_eq!(uniform.non_empty_previews.load(Ordering::Relaxed), 0, "zero-dump preview must not serialize full transcript");
+
+        let exact_out = build_execution_tail_fitting(&exact_ctx, &transcript, &options, None, false, None).await.expect("exact preview");
+        assert!(uniform.non_empty_previews.load(Ordering::Relaxed) >= 1, "exact preview serializes full transcript");
+
+        assert_eq!(zero_dump_out.retained_groups, exact_out.retained_groups);
+        assert_eq!(zero_dump_out.omitted_groups, exact_out.omitted_groups);
+        assert_eq!(zero_dump_out.tool_budget, exact_out.tool_budget);
+        assert_eq!(zero_dump_out.tool_tokens, exact_out.tool_tokens);
+        assert_eq!(zero_dump_out.messages.len(), exact_out.messages.len());
     }
 }

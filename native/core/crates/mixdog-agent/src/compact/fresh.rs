@@ -560,10 +560,14 @@ pub(super) struct Source_ {
 }
 
 pub(super) async fn split_fresh_source(ctx: &FreshContext<'_>, messages: &[AgentMessage]) -> Source_ {
-    let preserves_indices = !messages.iter().any(|m| m.role() == Role::Tool || !m.tool_calls().is_empty());
-    let mut redacted = sanitized_cow(messages).into_owned();
+    let base = sanitized_cow(messages);
+    let preserves_indices = !messages.iter().any(|m| m.role() == Role::Tool || !m.tool_calls().is_empty()) && base.len() == messages.len();
+    split_fresh_source_sanitized(ctx, &base, preserves_indices).await
+}
+
+async fn split_fresh_source_sanitized(ctx: &FreshContext<'_>, base: &[AgentMessage], preserves_indices: bool) -> Source_ {
+    let mut redacted = base.to_vec();
     super::redact::redact_tool_call_secrets_in_place(&mut redacted);
-    let preserves_indices = preserves_indices && redacted.len() == messages.len();
     let split = split_protected_context_indexed(redacted);
     // A recovery or file-restore reminder right after the system prompt reads as protected
     // prefix and would outlive every pass; it belongs to the conversation.
@@ -667,6 +671,28 @@ impl HistoryHeader {
         let roles = if roles.is_empty() { "none".to_owned() } else { roles };
         format!("{SUMMARY_PREFIX}\nmessages={} sha256={hash} roles={roles}", self.messages)
     }
+}
+
+/// Fixed 16-hex-char digest placeholder (contains both digits and letters so `estimate_tokens`'
+/// encoded-word and dense-run floors match a real SHA-256 hex prefix identically).
+const PREVIEW_HEADER_SHA256: &str = "0123456789abcdef";
+
+fn analytical_preview(ctx: &FreshContext<'_>, opts: &FreshOptions) -> bool {
+    opts.preview && ctx.tail.preview && ctx.tail.archive.is_uniform_content_addressed()
+}
+
+fn analytical_preview_header(old_history: &[AgentMessage]) -> String {
+    let mut roles: Vec<(&'static str, usize)> = Vec::new();
+    for message in old_history {
+        let role = role_name(message.role());
+        match roles.iter_mut().find(|(known, _)| *known == role) {
+            Some((_, count)) => *count += 1,
+            None => roles.push((role, 1)),
+        }
+    }
+    let roles = roles.iter().map(|(role, count)| format!("{role}:{count}")).collect::<Vec<_>>().join(", ");
+    let roles = if roles.is_empty() { "none".to_owned() } else { roles };
+    format!("{SUMMARY_PREFIX}\nmessages={} sha256={PREVIEW_HEADER_SHA256} roles={roles}", old_history.len())
 }
 
 pub(super) fn compact_header(rows: &dyn MessageRows, old_history: &[AgentMessage]) -> String {
@@ -1066,7 +1092,8 @@ impl<'a> FreshInput<'a> {
     }
 
     async fn of(ctx: &FreshContext<'_>, messages: &'a [AgentMessage], base: Cow<'a, [AgentMessage]>) -> Self {
-        let source = split_fresh_source(ctx, &base).await;
+        let preserves_indices = !base.iter().any(|m| m.role() == Role::Tool || !m.tool_calls().is_empty());
+        let source = split_fresh_source_sanitized(ctx, &base, preserves_indices).await;
         Self { messages, base, source }
     }
 }
@@ -1079,7 +1106,6 @@ pub(super) struct FreshParams<'a> {
     pub(super) file_restorer: Option<&'a dyn FileRestorer>,
     pub(super) min_handoff_room_bytes: Option<usize>,
 }
-
 async fn fresh_layout(
     ctx: &FreshContext<'_>,
     input: &FreshInput<'_>,
@@ -1095,9 +1121,15 @@ async fn fresh_layout(
     let handoff = mixdog_js::js_trim(&opts.handoff_text);
     let replace_conversation = replaces_conversation(opts);
     let uncovered = uncovered_from(source, messages, opts);
+    let zero_dump = analytical_preview(ctx, opts);
     let (summary, transcript, summary_body_bytes, summary_body_tokens) = if replace_conversation {
-        // A preview names the path the dump would take, so it measures the same header the real pass writes.
-        let (transcript, header) = archive_and_header(ctx, &source.live, uncovered.unwrap_or(source.live.len())).await;
+        let covered = uncovered.unwrap_or(source.live.len());
+        // A uniform content-addressed preview measures the exact header and pointer shape without serializing the transcript.
+        let (transcript, header) = if zero_dump {
+            (ctx.tail.archive.preview("").await, analytical_preview_header(&source.live[..covered]))
+        } else {
+            archive_and_header(ctx, &source.live, covered).await
+        };
         let (message, body_bytes, body_tokens) = fresh_context_summary_message_measured(ctx, header, handoff, transcript.as_ref());
         (Some(message), transcript, body_bytes, body_tokens)
     } else {
@@ -1131,7 +1163,7 @@ async fn fresh_layout(
         }
     });
     let replay_fit = max_replay_bytes.zip(measure_closure.as_ref()).map(|(limit, f)| (f as &(dyn Fn(Vec<AgentMessage>) -> usize + Sync), limit));
-    let execution = build_execution_tail_fitting(&ctx.tail, &source.live, &tail_options, transcript.as_ref(), replay_fit).await?;
+    let execution = build_execution_tail_fitting(&ctx.tail, &source.live, &tail_options, transcript.as_ref(), zero_dump, replay_fit).await?;
     let lay_out = |skills: &SkillState| {
         let volatile = post_process_tail(execution.messages.clone(), skills, &latest_user, &continuation, opts);
         let tail = Tail { latest_user: latest_user.clone(), turn_input, volatile, omitted_groups: execution.omitted_groups };
@@ -1311,7 +1343,6 @@ pub(super) async fn fresh_context_compact_messages_with_skills_and_room(
     let input = FreshInput::of(ctx, messages, base).await;
     fresh_context_compact_input(ctx, &input, &FreshParams { budget_tokens, opts, resolver, file_restorer, min_handoff_room_bytes }).await
 }
-
 /// One pass over `input`, made whether or not the conversation fits as it is.
 pub(super) async fn fresh_context_compact_input(ctx: &FreshContext<'_>, input: &FreshInput<'_>, params: &FreshParams<'_>) -> Result<PlannedFresh, FreshError> {
     let &FreshParams { budget_tokens, opts, resolver, file_restorer, .. } = params;
@@ -1744,5 +1775,28 @@ mod tests {
         assert!(!summary.text().contains(TRANSCRIPT_POINTER_LEAD), "initial dump failed so summary has no transcript pointer");
         let recovery = out.result.messages.iter().find(|m| m.source == Some(Source::CompactExecutionRecovery)).expect("recovery present");
         assert!(recovery.text().contains("recovered/"), "execution tail recovery must reference the recovered archive");
+    }
+
+    #[test]
+    fn analytical_preview_header_matches_compact_header_tokens_and_bytes() {
+        let history = [
+            AgentMessage::user("first request"),
+            AgentMessage::assistant("working", Vec::new()),
+            AgentMessage::tool_text("c1", "한글 output", crate::message::ToolKind::Normal),
+            AgentMessage::user("second request"),
+        ];
+        for owner_name in ["openai", "acp-antigravity"] {
+            let owner = mixdog_protocol::ProviderId::from(owner_name);
+            let meter = MessageMeter { media: &TestNoMedia, replay_owner: &owner };
+            for len in 0..=history.len() {
+                let exact = compact_header(&TestRows, &history[..len]);
+                let preview = analytical_preview_header(&history[..len]);
+                assert_eq!(preview.len(), exact.len(), "byte length parity for {owner_name} len={len}");
+                assert_eq!(meter.text_tokens_of(&preview), meter.text_tokens_of(&exact), "token parity for {owner_name} len={len}");
+                let exact_roles = exact.split(" roles=").nth(1).unwrap();
+                let preview_roles = preview.split(" roles=").nth(1).unwrap();
+                assert_eq!(preview_roles, exact_roles, "role order parity for len={len}");
+            }
+        }
     }
 }
