@@ -202,6 +202,10 @@ pub trait Keeper: Send + Sync {
     /// The entries of the data folder that are of the kind.
     fn roots(&self) -> &'static [&'static str];
     async fn list(&self, around: &Around, cancel: &CancellationToken) -> Result<Vec<Found>, String>;
+    /// Lists what this keeper holds alongside any leaf sizes already measured during listing (single-pass optimization).
+    async fn list_with_sizes(&self, around: &Around, cancel: &CancellationToken) -> Result<(Vec<Found>, Vec<super::sizes::Measured>), String> {
+        Ok((self.list(around, cancel).await?, Vec::new()))
+    }
     /// Whether what the logs name decides what it lists.
     fn names_refs(&self) -> bool {
         false
@@ -453,6 +457,19 @@ impl Keeper for Temporary {
         Ok(found)
     }
 
+    async fn list_with_sizes(&self, around: &Around, cancel: &CancellationToken) -> Result<(Vec<Found>, Vec<super::sizes::Measured>), String> {
+        let parts = self.0.scratch_measured(cancel).await.ok_or("whose the scratch folders are cannot be told now")?;
+        let (mut found, mut measured) = (Vec::with_capacity(parts.len()), Vec::new());
+        for (part, sizes) in parts {
+            if cancel.is_cancelled() {
+                break;
+            }
+            found.push(self.found(part, around).await);
+            measured.extend(sizes);
+        }
+        Ok((found, measured))
+    }
+
     async fn remove(&self, removal: &Removal<'_>) -> Result<(), Refused> {
         let part = removal.subject.split_once('/').and_then(|(part, folder)| Some((PARTS.iter().find(|(_, name)| *name == part)?.0, folder)));
         let Some((part, folder)) = part else { return Err(StorageRefusal::Changed.into()) };
@@ -509,7 +526,8 @@ impl Keeper for AgentWork {
     }
 
     async fn remove(&self, removal: &Removal<'_>) -> Result<(), Refused> {
-        let kept = self.files.kept(removal.around.known(), removal.cancel).await.ok_or(StorageRefusal::Unknown)?;
+        let known = removal.around.known();
+        let kept = self.files.kept(known.clone(), removal.cancel).await.ok_or(StorageRefusal::Unknown)?;
         let Some(kept) = kept.into_iter().find(|kept| format!("{}/{}", kept.account, kept.id) == removal.subject) else { return Ok(()) };
         if !(removal.same)(&Self::stamp(&kept)) {
             return Err(StorageRefusal::Changed.into());
@@ -517,7 +535,7 @@ impl Keeper for AgentWork {
         if let Some(reason) = Self::found(kept.clone(), removal.around).in_use {
             return Err(reason.into());
         }
-        match self.files.remove_kept(kept, removal.around.known(), removal.ours.clone(), removal.cancel).await {
+        match self.files.remove_kept(kept, known, removal.ours.clone(), removal.cancel).await {
             KeptRemoval::Gone => Ok(()),
             KeptRemoval::Open => Err(StorageRefusal::Running.into()),
             KeptRemoval::Changed => Err(StorageRefusal::Changed.into()),

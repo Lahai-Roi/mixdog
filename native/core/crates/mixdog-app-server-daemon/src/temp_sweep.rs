@@ -172,7 +172,7 @@ impl CoreTempSessions {
             *lock(&self.earlier) = Some(commands);
         }
         lock(&self.earlier).as_mut().is_none_or(|commands| {
-            commands.retain(|(_, pid)| command_alive(*pid));
+            commands.retain(|(owner, pid)| owner != id || command_alive(*pid));
             commands.iter().any(|(owner, _)| owner == id)
         })
     }

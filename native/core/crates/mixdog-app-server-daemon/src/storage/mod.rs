@@ -64,7 +64,7 @@ impl Work {
     }
 }
 
-fn millis(at: std::time::SystemTime) -> u64 {
+pub(crate) fn millis(at: std::time::SystemTime) -> u64 {
     u64::try_from(mixdog_rt::time::epoch_ms(at)).unwrap_or(u64::MAX)
 }
 

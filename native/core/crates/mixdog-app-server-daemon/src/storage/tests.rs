@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "tests lay out and read their folders on the test thread")]
 
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 
 use async_trait::async_trait;
@@ -27,6 +29,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap()
 }
 
+type Then = Box<dyn FnOnce(&World) + Send>;
+
 /// The conversations of a made-up data folder; a delete removes what the real one does.
 #[derive(Default)]
 struct World {
@@ -35,6 +39,13 @@ struct World {
     /// Sessions the process has that are not stored yet.
     unsaved: Mutex<Vec<String>>,
     in_use: Mutex<HashSet<String>>,
+    unread: Mutex<HashSet<String>>,
+    /// Sessions whose stored record cannot be read.
+    unreadable: Mutex<HashSet<String>>,
+    sessions_calls: AtomicUsize,
+    sessions_calls_at_delete: Mutex<Vec<usize>>,
+    /// What happens right after the next questions which conversations there are were answered, one for each.
+    once_listed: Mutex<VecDeque<Then>>,
     /// The next delete tells that it is there and waits.
     held: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// The next question which conversations there are tells that it is there and gets no answer.
@@ -85,7 +96,13 @@ impl TempSessions for World {
     async fn known_ids(&self) -> Result<Vec<String>, String> {
         Ok(lock(&self.sessions).iter().map(|session| session.id.clone()).chain(lock(&self.unsaved).clone()).collect())
     }
-    async fn standing(&self, _: &str) -> Result<Standing, String> {
+    async fn standing(&self, id: &str) -> Result<Standing, String> {
+        if lock(&self.unreadable).contains(id) {
+            return Err("its record was not read".into());
+        }
+        if lock(&self.unread).contains(id) {
+            return Ok(Standing::Agent { heard: false });
+        }
         Ok(Standing::Conversation)
     }
     async fn in_use(&self, id: &str) -> bool {
@@ -112,12 +129,18 @@ impl Conversations for World {
         lock(&self.in_use).iter().cloned().collect()
     }
     async fn sessions(&self) -> Result<Vec<Session>, String> {
+        self.sessions_calls.fetch_add(1, SeqCst);
         let unanswered = lock(&self.unanswered).take();
         if let Some(arrived) = unanswered {
             arrived.send(()).unwrap();
             std::future::pending::<()>().await;
         }
-        Ok(lock(&self.sessions).clone())
+        let sessions = lock(&self.sessions).clone();
+        let then = lock(&self.once_listed).pop_front();
+        if let Some(then) = then {
+            then(self);
+        }
+        Ok(sessions)
     }
     fn held(&self) -> Vec<String> {
         lock(&self.unsaved).clone()
@@ -125,10 +148,11 @@ impl Conversations for World {
     async fn in_use(&self, id: &str) -> bool {
         lock(&self.in_use).contains(id)
     }
-    async fn is_unread(&self, _: &str) -> Result<bool, String> {
-        Ok(false)
+    async fn is_unread(&self, id: &str) -> Result<bool, String> {
+        Ok(matches!(self.standing(id).await?, Standing::Agent { heard: false }))
     }
     async fn delete(&self, id: &str, activity: i64, _: &CancellationToken) -> Result<bool, String> {
+        lock(&self.sessions_calls_at_delete).push(self.sessions_calls.load(SeqCst));
         let held = lock(&self.held).take();
         if let Some((arrived, go)) = held {
             arrived.send(()).unwrap();
@@ -381,6 +405,11 @@ impl Drop for Denied {
 
 async fn listed(house: &House, kind: StorageKind) -> Vec<StorageItem> {
     house.items(&StorageItemsQuery { kind: Some(kind), ..StorageItemsQuery::default() }).await.unwrap().items
+}
+
+/// What all of `kind` takes.
+fn bytes_of(house: &House, kind: StorageKind) -> u64 {
+    house.summary().kinds.iter().find(|usage| usage.kind == kind).unwrap().bytes
 }
 
 async fn ended(house: &House) -> StorageCleanRun {
@@ -1037,4 +1066,288 @@ async fn an_id_that_names_nothing_listed_deletes_nothing() {
     rig.world.not_ready.store(true, SeqCst);
     assert!(house.choose(vec![id], None, Vec::new()).is_err());
     assert!(picture.exists());
+}
+
+/// Single-pass scratch measurement produces identical fingerprints and hardlink-safe accounting (internal hardlinks counted once
+/// in `own`, external hardlinks tracked in `linked`, links/junctions never followed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_pass_scratch_accounting_preserves_fingerprints_and_hardlinks() {
+    let rig = Rig::new();
+    rig.conversation("sess_a", &[]);
+    let scratch = |id: &str| mixdog_tools::exec::session_scratch_dir(&rig.data, id).unwrap();
+    let temp = mixdog_tools::exec::CommandTemp::ensure(&mixdog_fsio::Unlaned, &scratch("sess_a")).unwrap().dir();
+
+    // Internal hardlink pair inside one Temp entry (`work/`): deleting it frees the bytes once.
+    let work_a = write(&temp.join("work").join("a.bin"), 16_384);
+    std::fs::hard_link(&work_a, temp.join("work").join("b.bin")).unwrap();
+
+    // External hardlink inside Temp + large outside directory behind a link/junction.
+    let outside = rig.data.parent().unwrap().join("outside_scratch");
+    let ext_out = write(&outside.join("shared.bin"), 24_576);
+    std::fs::hard_link(&ext_out, temp.join("shared.bin")).unwrap();
+    let giant = write(&outside.join("giant.bin"), 300_000);
+    link_dir(&outside, &temp.join("linked_out"));
+
+    // SetAside file beside TEMP.
+    let kept = write(&scratch("sess_a").join("kept.pdf"), 12_288);
+
+    // Orphan scratch folder with an internal hardlink spanning two subdirectories.
+    let orphan_a = write(&scratch("sess_gone").join("sub1").join("one.bin"), 16_384);
+    std::fs::create_dir_all(scratch("sess_gone").join("sub2")).unwrap();
+    std::fs::hard_link(&orphan_a, scratch("sess_gone").join("sub2").join("two.bin")).unwrap();
+
+    // Unnamed folder under `<data>/scratch`.
+    write(&rig.data.join("scratch").join("tool-cache").join("blob.bin"), 8_192);
+
+    // Verify `scratch_measured` preserves exact `Scratch` fingerprints (`stamp`, `changed`, `paths`, `unread`).
+    let lane = tokens().maintenance_io;
+    let sweeper = TempSweeper::new(&rig.data, lane, Arc::new(MockOwnership::default()), Arc::new(AtomicBool::new(true)), rig.world.clone());
+    let cancel = CancellationToken::new();
+    let mut ref_parts = sweeper.scratch(&cancel).await.unwrap();
+    let mut measured_parts: Vec<_> = sweeper.scratch_measured(&cancel).await.unwrap().into_iter().map(|(s, _)| s).collect();
+    ref_parts.sort_by(|a, b| a.folder.cmp(&b.folder).then_with(|| (a.part as u8).cmp(&(b.part as u8))));
+    measured_parts.sort_by(|a, b| a.folder.cmp(&b.folder).then_with(|| (a.part as u8).cmp(&(b.part as u8))));
+    assert_eq!(measured_parts, ref_parts);
+
+    let house = rig.measured().await;
+
+    let items = listed(&house, StorageKind::Temporary).await;
+    assert_eq!(items.len(), 4, "{items:?}");
+    let temp_item = items.iter().find(|item| item.name == "About sess_a" && item.detail.set_aside.is_none()).unwrap();
+    let aside_item = items.iter().find(|item| item.name == "About sess_a" && item.detail.set_aside == Some(true)).unwrap();
+    let orphan_item = items.iter().find(|item| item.detail.owner == Some(mixdog_app_protocol::v2::storage::StorageOwner::Orphan)).unwrap();
+    let unnamed_item = items.iter().find(|item| item.name == "tool-cache").unwrap();
+
+    assert!(temp_item.bytes >= 16_384 && temp_item.bytes < 64_000, "internal hardlink once, external excluded from own, link skipped: {temp_item:?}");
+    assert!(aside_item.bytes >= 12_288 && aside_item.bytes < 32_000, "{aside_item:?}");
+    assert!(orphan_item.bytes >= 16_384 && orphan_item.bytes < 48_000, "cross-subdir hardlink merged into own: {orphan_item:?}");
+    assert!(unnamed_item.bytes >= 8_192 && unnamed_item.bytes < 24_000, "{unnamed_item:?}");
+
+    let temp_usage = house.summary().kinds.into_iter().find(|k| k.kind == StorageKind::Temporary).unwrap();
+    let item_sum = temp_item.bytes + aside_item.bytes + orphan_item.bytes + unnamed_item.bytes;
+    assert!(temp_usage.bytes >= item_sum + 24_576, "kind total includes external hardlink: {temp_usage:?} vs {item_sum}");
+    assert!(temp_usage.bytes < 250_000, "outside junction target excluded from total: {temp_usage:?}");
+
+    let run = cleaned(&house, [temp_item]).await;
+    assert_eq!((run.state, reasons(&run), run.freed_bytes), (StorageCleanState::Completed, Vec::new(), temp_item.bytes));
+    assert!(kept.exists() && ext_out.exists() && giant.exists() && !work_a.exists());
+}
+
+/// Each listing of a survey asks whether a conversation is at work: a terminal opened in it since the first is told, though nothing
+/// was stored in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_begins_between_the_listings_of_a_survey_is_told() {
+    let rig = Rig::new();
+    rig.conversation("sess_a", &[]);
+    let begins: Then = Box::new(|world| {
+        lock(&world.in_use).insert("sess_a".into());
+    });
+    lock(&rig.world.once_listed).extend([Box::new(|_: &World| ()) as Then, begins]);
+    let house = rig.measured().await;
+    assert!(lock(&rig.world.once_listed).is_empty(), "listed twice");
+    assert_eq!(house.view().items.iter().find(|(_, subject)| subject == "sess_a").unwrap().0.in_use, Some(StorageRefusal::Running));
+}
+
+/// A session and its scratch folder that came after the survey asked which there are: the folder is not told as nobody's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scratch_of_a_session_begun_during_a_survey_is_no_orphans() {
+    let rig = Rig::new();
+    let begins: Then = Box::new(|world| {
+        lock(&world.unsaved).push("sess_new".into());
+        write(&mixdog_tools::exec::session_scratch_dir(&world.data, "sess_new").unwrap().join("note.txt"), 10);
+    });
+    lock(&rig.world.once_listed).push_back(begins);
+    let house = rig.measured().await;
+    let items = listed(&house, StorageKind::Temporary).await;
+    assert_eq!(items.iter().map(|item| (item.safe, item.detail.owner, item.detail.set_aside)).collect::<Vec<_>>(), [(false, None, Some(true))]);
+}
+
+/// A conversation whose stored record cannot be read is no more deleted than one at work, nor is its TEMP told as safe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_whose_record_cannot_be_read_stays_with_its_temp() {
+    let rig = Rig::new();
+    rig.conversation("sess_a", &[]);
+    let scratch = mixdog_tools::exec::session_scratch_dir(&rig.data, "sess_a").unwrap();
+    let build = write(&mixdog_tools::exec::CommandTemp::ensure(&mixdog_fsio::Unlaned, &scratch).unwrap().dir().join("build"), 10);
+    let house = rig.measured().await;
+    let mut items = listed(&house, StorageKind::Conversations).await;
+    items.extend(listed(&house, StorageKind::Temporary).await);
+    assert_eq!(items.iter().map(|item| item.in_use).collect::<Vec<_>>(), [None, None]);
+
+    lock(&rig.world.unreadable).insert("sess_a".into());
+    let unknown = ("About sess_a", StorageRefusal::Unknown);
+    assert_eq!(reasons(&cleaned(&house, &items).await), [unknown, unknown]);
+    assert!(build.exists() && lock(&rig.world.deleted).is_empty());
+    measure(&house).await;
+    for kind in [StorageKind::Conversations, StorageKind::Temporary] {
+        let items = listed(&house, kind).await;
+        assert_eq!(items.iter().map(|item| (item.safe, item.in_use)).collect::<Vec<_>>(), [(false, Some(StorageRefusal::Unknown))], "{kind:?}");
+    }
+}
+
+/// The chat of a deleted bot stays when the bot is restored while the run is at an item before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_chat_of_a_bot_restored_during_a_run_stays() {
+    let rig = Rig::new();
+    let bot = "sess_home_fox";
+    rig.conversation("sess_a", &[]);
+    rig.conversation(bot, &[]);
+    let retire = |retired: bool| lock(&rig.world.sessions).iter_mut().find(|session| session.id == bot).unwrap().retired = retired;
+    retire(true);
+    let house = rig.measured().await;
+    let items = listed(&house, StorageKind::Conversations).await;
+    assert_eq!(named(&items, "About sess_home_fox").in_use, None, "its owner is gone");
+
+    let ((arrived, there), (go, wait)) = (oneshot::channel(), oneshot::channel());
+    *lock(&rig.world.held) = Some((arrived, wait));
+    let ids = ["About sess_a", "About sess_home_fox"].map(|name| named(&items, name).id.clone());
+    house.choose(ids.to_vec(), None, Vec::new()).unwrap();
+    there.await.unwrap();
+    retire(false);
+    go.send(()).unwrap();
+    assert_eq!(reasons(&ended(&house).await), [("About sess_home_fox", StorageRefusal::Kept)]);
+    assert_eq!(*lock(&rig.world.deleted), ["sess_a"]);
+    assert!(rig.data.join("sessions").join(bot).exists());
+}
+
+/// The tool results and the agent work nobody had when the run began stay when a session that has them is stored during it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_session_stored_during_a_run_owns_stays() {
+    let rig = Rig::new();
+    rig.conversation("sess_a", &[]);
+    let result = write(&rig.data.join("tool-results/sess_new/1.txt"), 100);
+    let work = rig.agent_work(1, Some("sess_new"));
+    let house = rig.measured().await;
+    let mut items = listed(&house, StorageKind::Conversations).await;
+    items.extend(listed(&house, StorageKind::AgentWork).await);
+    items.sort_by_key(|item| item.name != "About sess_a");
+    assert_eq!(items.iter().map(|item| item.safe).collect::<Vec<_>>(), [false, true, true]);
+
+    let ((arrived, there), (go, wait)) = (oneshot::channel(), oneshot::channel());
+    *lock(&rig.world.held) = Some((arrived, wait));
+    house.choose(items.iter().map(|item| item.id.clone()).collect(), None, Vec::new()).unwrap();
+    there.await.unwrap();
+    lock(&rig.world.sessions).push(Session { id: "sess_new".into(), title: "New".into(), activity: 1000, ..Session::default() });
+    go.send(()).unwrap();
+    let run = ended(&house).await;
+    assert_eq!(run.failures.iter().map(|failure| failure.reason).collect::<Vec<_>>(), [StorageRefusal::Changed, StorageRefusal::Changed]);
+    assert!(result.exists() && work.iter().all(|path| path.exists()));
+}
+
+/// Conversations kept elsewhere through a link are read all the same. While the folder they are kept in is away, or something below
+/// is a link of its own, who has an attachment is not known, and it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversations_kept_elsewhere_through_a_link_still_hold_what_they_name() {
+    let rig = Rig::new();
+    let (copy, said) = rig.attachment("held.pdf", 9_000);
+    let session = r#"{"k":"session","v":2,"id":"sess_a","log_id":"L","header":{"inline":{}}}"#.to_owned();
+    let long = format!(r#"{{"k":"meta","change":{{"inline":{{"set":{{"note":"{}"}},"unset":[]}}}}}}"#, "x".repeat(20_000));
+    rig.log("sess_a", Some("About sess_a"), &[(0, session), (1, said), (2, long)]);
+    let (sessions, outside) = (rig.data.join("sessions"), rig.data.parent().unwrap().to_path_buf());
+    let (elsewhere, away) = (outside.join("elsewhere"), outside.join("away"));
+    std::fs::rename(&sessions, &elsewhere).unwrap();
+    link_dir(&elsewhere, &sessions);
+    let house = rig.measured().await;
+    let shown = async || {
+        let item = listed(&house, StorageKind::Attachments).await.remove(0);
+        (item.detail.conversations, item.in_use)
+    };
+    assert_eq!(shown().await, (Some(1), None));
+    let conversations = listed(&house, StorageKind::Conversations).await;
+    assert!((20_000..100_000).contains(&conversations[0].bytes), "{conversations:?}");
+    lock(&rig.world.in_use).insert("sess_a".into());
+    let items = listed(&house, StorageKind::Attachments).await;
+    assert_eq!(reasons(&cleaned(&house, &items).await), [("held.pdf", StorageRefusal::Running)]);
+    lock(&rig.world.in_use).clear();
+
+    // The measurement a run ends with holds folders open, which Windows does not rename.
+    measure(&house).await;
+    let unknown = (None, Some(StorageRefusal::Unknown));
+    std::fs::rename(&elsewhere, &away).unwrap();
+    measure(&house).await;
+    assert_eq!(shown().await, unknown, "the folder is away");
+    std::fs::rename(&away, &elsewhere).unwrap();
+    measure(&house).await;
+    assert_eq!(shown().await, (Some(1), None));
+
+    let theirs = outside.join("theirs");
+    write(&theirs.join("theirs.bin"), 900_000);
+    link_dir(&theirs, &elsewhere.join("sess_linked"));
+    measure(&house).await;
+    assert!((20_000..100_000).contains(&bytes_of(&house, StorageKind::Conversations)), "what a link below leads to is not counted");
+    assert_eq!(shown().await, unknown, "a link below is not read");
+    assert_eq!(reasons(&cleaned(&house, &items).await), [("held.pdf", StorageRefusal::Unknown)]);
+    assert!(copy.exists());
+}
+
+/// Tool results behind a linked `tool-results` root are never listed for deletion (fail-closed against junction retargeting).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_results_behind_a_linked_root_stay_fail_closed() {
+    let rig = Rig::new();
+    let outside = rig.data.parent().unwrap().to_path_buf();
+    let result = write(&outside.join("elsewhere/sess_gone/1.txt"), 20_000);
+    link_dir(&outside.join("elsewhere"), &rig.data.join("tool-results"));
+    let house = rig.measured().await;
+    assert!(listed(&house, StorageKind::Conversations).await.is_empty());
+    assert!(result.exists());
+}
+
+/// A folder that cannot be read deep in a scratch folder leaves the size of what lies beside it, told as not all.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_can_be_read_of_a_scratch_folder_is_counted() {
+    let rig = Rig::new();
+    let scratch = mixdog_tools::exec::session_scratch_dir(&rig.data, "sess_gone").unwrap();
+    write(&scratch.join("deep/open.bin"), 50_000);
+    let closed = write(&scratch.join("deep/closed/theirs.bin"), 10);
+    let _denied = Denied::new(closed.parent().unwrap(), "RD");
+    let house = rig.open().await;
+    survey(&house).await;
+    let items = listed(&house, StorageKind::Temporary).await;
+    assert_eq!(items.iter().map(|item| (item.safe, item.in_use, item.measuring)).collect::<Vec<_>>(), [(false, Some(StorageRefusal::Unknown), true)]);
+    assert!(items[0].bytes >= 50_000, "{items:?}");
+}
+
+/// A run over many items of several kinds asks anew which conversations there are before each, and refuses the same ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_asks_anew_which_conversations_there_are_before_each_item() {
+    let rig = Rig::new();
+    for n in 0..8 {
+        rig.conversation(&format!("sess_{n}"), &[]);
+    }
+    rig.conversation("sess_busy", &[]);
+    rig.conversation("sess_moved", &[]);
+    let owned_work = rig.agent_work(1, Some("sess_busy"));
+    let orphan_works = [rig.agent_work(2, None), rig.agent_work(3, None), rig.agent_work(4, None)];
+    let pics: Vec<PathBuf> = (0..5).map(|n| rig.picture(&format!("pic_{n}"), 10_000 + n * 1000)).collect();
+
+    let house = rig.measured().await;
+    let mut all_items = Vec::new();
+    for kind in [StorageKind::Conversations, StorageKind::AgentWork, StorageKind::Media] {
+        all_items.extend(listed(&house, kind).await);
+    }
+    assert_eq!(all_items.len(), 19);
+
+    lock(&rig.world.in_use).insert("sess_busy".into());
+    lock(&rig.world.sessions).iter_mut().find(|s| s.id == "sess_moved").unwrap().activity = 2000;
+    rig.world.sessions_calls.store(0, SeqCst);
+    lock(&rig.world.sessions_calls_at_delete).clear();
+
+    let run = cleaned(&house, &all_items).await;
+    assert_eq!((run.state, run.done), (StorageCleanState::Completed, 19));
+    let asked = lock(&rig.world.sessions_calls_at_delete).clone();
+    assert!(asked.len() == 8 && asked[0] > 1 && asked.windows(2).all(|two| two[0] < two[1]), "{asked:?}");
+    assert_eq!(
+        reasons(&run).into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            ("About sess_busy", StorageRefusal::Running),
+            ("About sess_moved", StorageRefusal::Changed),
+            ("About sess_busy", StorageRefusal::Needed),
+        ])
+    );
+    assert_eq!(lock(&rig.world.deleted).len(), 8);
+    assert!(owned_work.iter().all(|path| path.exists()));
+    assert!(orphan_works.iter().all(|[db, _]| !db.exists()));
+    assert!(pics.iter().all(|pic| !pic.exists()));
+    assert_eq!(rig.media.list_assets(None, None, None, "").unwrap()["total"], 0);
 }

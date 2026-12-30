@@ -125,7 +125,8 @@ fn below(data: &Path, path: &Path) -> String {
 }
 
 /// The log files of the conversations `only`, or else all there are, by path below `data`, with their size and time; and what of
-/// it could not be read.
+/// it could not be read. A folder right in `data` may be a link: the person may keep all of a kind elsewhere. A link below one is
+/// not followed, and what it leads to is not read.
 fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) -> (BTreeMap<String, (u64, u64)>, BTreeSet<String>) {
     let sessions = data.join("sessions");
     let mut folders: Vec<PathBuf> = match only {
@@ -138,9 +139,14 @@ fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) ->
     };
     let (mut logs, mut unread) = (BTreeMap::new(), BTreeSet::new());
     let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    // Where the folder it leads to is away (a drive that is not there), its conversations are not gone.
+    if mixdog_fsio::is_symlink(lane, &sessions) && mixdog_fsio::read_dir(lane, &sessions).is_err() {
+        unread.insert(below(data, &sessions));
+    }
     while let Some(dir) = folders.pop() {
         mixdog_rt::job_progress();
-        if mixdog_fsio::is_symlink(lane, &dir) {
+        if dir.parent() != Some(data) && mixdog_fsio::is_symlink(lane, &dir) {
+            unread.insert(below(data, &dir));
             continue;
         }
         let entries = match mixdog_fsio::read_dir(lane, &dir) {
@@ -167,7 +173,9 @@ fn listed(lane: &InLane<MaintenanceIo>, data: &Path, only: Option<&[String]>) ->
                     continue;
                 }
             };
-            if meta.is_dir() {
+            if meta.is_symlink() {
+                unread.insert(below(data, &path));
+            } else if meta.is_dir() {
                 folders.push(path);
             } else if meta.is_file() && (entry.file_name().to_string_lossy().starts_with("log.") || !path.starts_with(&sessions)) {
                 logs.insert(below(data, &path), (meta.len(), meta.modified().map_or(0, millis)));

@@ -102,7 +102,7 @@ const VERSION: u32 = 1;
 
 #[derive(Default)]
 struct State {
-    measured: Arc<Measurement>,
+    measured: Measurement,
     around: Around,
     /// Kinds some size of which is not known.
     pending: BTreeSet<StorageKind>,
@@ -120,13 +120,6 @@ struct State {
     working: bool,
     /// Blobs of deleted conversations that are still to be taken back.
     owed: Vec<String>,
-}
-
-impl State {
-    fn change(&mut self) -> &mut Measurement {
-        self.changes += 1;
-        Arc::make_mut(&mut self.measured)
-    }
 }
 
 pub struct House {
@@ -190,12 +183,12 @@ impl House {
         });
         let (file, record, at) = (folder.join("measured.json"), journal.clone(), places.clone());
         let read = on_lane(parts.lane, &parts.work.stop, move |lane| {
-            let measured = mixdog_fsio::read(lane, &file).ok().and_then(|text| serde_json::from_slice::<Measurement>(&text).ok());
+            let measured = mixdog_fsio::read(lane, &file).ok().and_then(|text| Measurement::from_json_slice(&text, &at));
             let measured =
                 measured.filter(|measured| measured.version == VERSION).unwrap_or_else(|| Measurement { version: VERSION, ..Measurement::default() });
             let pending: BTreeSet<StorageKind> = at.kinds.iter().copied().filter(|kind| !measured.found.contains_key(kind)).collect();
             let view = Arc::new(at.view(&measured, &pending, 0));
-            (State { measured: Arc::new(measured), pending, view, ..State::default() }, record.read(lane))
+            (State { measured, pending, view, ..State::default() }, record.read(lane))
         });
         let (mut state, told) = read.await.unwrap_or_default();
         if let Some(told) = &told {
@@ -427,11 +420,12 @@ impl House {
         }
         let measured = {
             let mut state = self.lock();
-            state.change().at = Some(wall_now_ms());
+            state.measured.at = Some(wall_now_ms());
+            state.changes += 1;
             state.measured.clone()
         };
         let file = self.folder.join("measured.json");
-        if let Some(Err(error)) = self.owned(stop, move |lane| super::write(lane, &file, &serde_json::to_vec(&*measured)?)).await {
+        if let Some(Err(error)) = self.owned(stop, move |lane| super::write(lane, &file, &serde_json::to_vec(&measured)?)).await {
             tracing::warn!(%error, "the measurement of the data folder was not kept");
         }
         self.redraw().await;
@@ -502,42 +496,66 @@ impl House {
     async fn measure(&self, keeper: &Arc<dyn Keeper>, stop: &CancellationToken) {
         let kind = keeper.kind();
         let around = self.lock().around.clone();
-        let listed = keeper.list(&around, stop).await;
+        let listed = keeper.list_with_sizes(&around, stop).await;
         if stop.is_cancelled() {
             return;
         }
-        let (items, in_use): (HashSet<PathBuf>, HashSet<PathBuf>) = {
+        let (items, in_use, premeasured): (HashSet<PathBuf>, HashSet<PathBuf>, Vec<sizes::Measured>) = {
             let mut state = self.lock();
-            match listed {
-                Ok(mut found) => {
+            let premeasured = match listed {
+                Ok((mut found, premeasured)) => {
                     for one in &mut found {
                         one.id = id_of(keeper.tag(), &one.stamp, &one.subject);
                     }
-                    state.change().found.insert(kind, found);
+                    state.measured.set_found(kind, found);
+                    state.changes += 1;
+                    premeasured
                 }
-                Err(why) => tracing::warn!(?kind, why, "what is stored was not listed"),
-            }
-            let found = state.change().found.entry(kind).or_default();
-            let of = |running: bool| {
-                found.iter().filter(move |found| !running || found.in_use == Some(StorageRefusal::Running)).flat_map(|found| found.paths.clone())
+                Err(why) => {
+                    tracing::warn!(?kind, why, "what is stored was not listed");
+                    Vec::new()
+                }
             };
-            (of(false).collect(), of(true).collect())
+            let found = state.measured.found.get(&kind);
+            let of = |running: bool| {
+                found
+                    .into_iter()
+                    .flat_map(|list| list.iter())
+                    .filter(move |found| !running || found.in_use == Some(StorageRefusal::Running))
+                    .flat_map(|found| found.paths.clone())
+            };
+            (of(false).collect(), of(true).collect(), premeasured)
         };
         let roots: Vec<PathBuf> = keeper.roots().iter().map(|root| self.parts.data.join(root)).collect();
         let Some(leaves) = on_lane(self.parts.lane, stop, move |lane| sizes::leaves(lane, &roots, &items)).await else { return };
         let due: Vec<Due> = {
             let mut state = self.lock();
             let kept: HashSet<&Path> = leaves.iter().map(PathBuf::as_path).collect();
-            state.change().sizes.keep_only(|path| self.places.kind_of(path) == Some(kind), &kept);
-            let known = |path: &PathBuf| state.measured.sizes.known(path);
-            let due: Vec<Due> = leaves.iter().map(|path| Due { known: known(path), in_use: in_use.contains(path), ..self.due(path.clone()) }).collect();
+            let mut changed = state.measured.keep_only_sizes(kind, |path| self.places.kind_of(path) == Some(kind), &kept);
+            let mut already_measured: HashSet<PathBuf> = HashSet::new();
+            if !premeasured.is_empty() {
+                let valid: Vec<sizes::Measured> = premeasured.into_iter().filter(|one| kept.contains(one.path())).collect();
+                if !valid.is_empty() {
+                    already_measured.extend(valid.iter().map(|one| one.path().to_path_buf()));
+                    state.measured.put_sizes(&self.places, kind, valid);
+                    changed = true;
+                }
+            }
+            if changed {
+                state.changes += 1;
+            }
+            let due: Vec<Due> = leaves
+                .iter()
+                .filter(|path| !already_measured.contains(*path))
+                .map(|path| Due { known: state.measured.known_size(&self.places, kind, path), in_use: in_use.contains(path), ..self.due(path.clone()) })
+                .collect();
             if due.iter().any(|due| due.known.is_none()) {
                 state.pending.insert(kind);
             }
             due
         };
         self.summary_changed.notify_one();
-        if self.measure_all(due, stop).await.is_none() {
+        if self.measure_all(kind, due, stop).await.is_none() {
             return;
         }
         {
@@ -556,7 +574,7 @@ impl House {
     }
 
     /// Measures `due`, a turn of the lane at a time: the bytes it takes less than was known. `None` when `stop` fired.
-    async fn measure_all(&self, mut due: Vec<Due>, stop: &CancellationToken) -> Option<u64> {
+    async fn measure_all(&self, fallback: StorageKind, mut due: Vec<Due>, stop: &CancellationToken) -> Option<u64> {
         let mut less = 0;
         while !due.is_empty() {
             let halt = stop.clone();
@@ -565,7 +583,10 @@ impl House {
             due = left;
             let measured = measured?;
             if !measured.is_empty() {
-                less += self.lock().change().sizes.put(measured);
+                let mut state = self.lock();
+                less += state.measured.put_sizes(&self.places, fallback, measured);
+                state.changes += 1;
+                drop(state);
                 self.summary_changed.notify_one();
             }
         }
@@ -791,9 +812,9 @@ impl House {
         let paths: Vec<PathBuf> = found.iter().flat_map(|found| found.paths.iter().chain(&found.along)).cloned().collect();
         let unknown: Vec<PathBuf> = {
             let state = self.lock();
-            paths.iter().filter(|path| state.measured.sizes.below(path).next().is_none()).cloned().collect()
+            paths.iter().filter(|path| !state.measured.has_sizes_below(&self.places, kind, path)).cloned().collect()
         };
-        self.look_again(unknown).await;
+        self.look_again(unknown, kind).await;
         if kind == StorageKind::Conversations {
             let blobs = ConversationKeeper::blobs_of(&around, subject);
             if !blobs.is_empty() {
@@ -819,11 +840,12 @@ impl House {
         };
         let touched =
             refused.as_ref().is_none_or(|Refused(reason, _)| matches!(reason, StorageRefusal::Locked | StorageRefusal::Refused | StorageRefusal::Unknown));
-        let freed = if touched { self.look_again(paths).await } else { 0 };
-        if refused.is_none()
-            && let Some(found) = self.lock().change().found.get_mut(&kind)
-        {
-            found.retain(|found| found.subject != subject);
+        let freed = if touched { self.look_again(paths, kind).await } else { 0 };
+        if refused.is_none() {
+            let mut state = self.lock();
+            if state.measured.remove_found(kind, subject) {
+                state.changes += 1;
+            }
         }
         Some((freed, refused))
     }
@@ -851,14 +873,19 @@ impl House {
     }
 
     /// Measures what is at `paths` now: the bytes it takes less than was known.
-    async fn look_again(&self, paths: Vec<PathBuf>) -> u64 {
+    async fn look_again(&self, paths: Vec<PathBuf>, fallback: StorageKind) -> u64 {
         let known: Vec<PathBuf> = {
             let state = self.lock();
-            let below = |path: &PathBuf| state.measured.sizes.below(path).map(|(at, _)| at.clone()).collect::<Vec<_>>();
-            paths.into_iter().flat_map(|path| Some(below(&path)).filter(|known| !known.is_empty()).unwrap_or_else(|| vec![path])).collect()
+            paths
+                .into_iter()
+                .flat_map(|path| {
+                    let below = state.measured.sizes_below(&self.places, fallback, &path);
+                    if below.is_empty() { vec![path] } else { below }
+                })
+                .collect()
         };
         let due = known.into_iter().map(|path| self.due(path)).collect();
-        self.measure_all(due, &self.parts.work.stop).await.unwrap_or(0)
+        self.measure_all(fallback, due, &self.parts.work.stop).await.unwrap_or(0)
     }
 
     /// Takes back the blobs of the conversations that went, those nothing names any more; `false` when that could not be recorded.
@@ -871,7 +898,9 @@ impl House {
         {
             let mut state = self.lock();
             state.owed.clear();
-            state.change().sizes.lessen(&self.parts.data.join("blobs"), freed);
+            if state.measured.lessen_size(&self.places, &self.parts.data.join("blobs"), freed) {
+                state.changes += 1;
+            }
         }
         self.update(|run| run.freed_bytes += freed);
         self.record(Line::Collected(freed)).await
