@@ -645,7 +645,8 @@ function errorRowNode(
       />
     );
   }
-  const failedAt = Number(lastItem?.at) || 0;
+  // A turn that failed with no end recorded stands on what it showed last, whose time is not the failure's.
+  const failedAt = ((lastItem?.kind === 'turndone' || lastItem?.kind === 'error') && Number(lastItem.at)) || 0;
   if (showTime && failedAt > 0) {
     notice = (
       <div className="turn-error-line">

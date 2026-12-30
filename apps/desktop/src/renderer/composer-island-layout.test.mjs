@@ -1023,4 +1023,25 @@ test('ZoneFitter reads a usage graph again when only its form changes, and nothi
   graph.setAttribute('data-percent', '41');
   await settled();
   assert.equal(reads, 0);
+
+  for (const [name, value] of [
+    ['style', '--usage-graph-share: 42%'],
+    ['stroke-width', '3'],
+    ['data-lit', 'true'],
+    ['data-tone', 'warning'],
+    ['data-open', 'true'],
+  ]) {
+    graph.setAttribute(name, value);
+    await settled();
+    syncZoneFits();
+    assert.equal(reads, 0, name);
+  }
+  graph.dataset.graph = 'column';
+  await settled();
+  assert.equal(hidden(), false, 'the column still fits');
+  assert.equal(reads, 0, 'the widths read of it before the marks hold');
+  graph.dataset.graph = 'ring';
+  await settled();
+  assert.ok(reads > 0, 'a form not seen before is measured');
+  assert.equal(hidden(), true);
 });

@@ -10,7 +10,10 @@ const { window, root } = installTestDom(null, {
 });
 window.Element.prototype.scrollIntoView = () => {};
 
-test('a step of the agent that waits is answered in the window of its browser', async () => {
+test('a step of the agent that waits is answered in the window of its browser', async (t) => {
+  const realNow = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, 'now', () => realNow() + ahead);
   let tell;
   const decided = [];
   window.mixdogDesktop = {
@@ -36,6 +39,8 @@ test('a step of the agent that waits is answered in the window of its browser', 
   await act(async () => tell(prompt('other', 's2')));
   assert.equal(window.document.querySelector('.approval-prompt'), null);
   await act(async () => tell(prompt('own', 's1')));
+  // The card takes no press until its 400 ms settle window is over.
+  ahead = 1_000;
   const allow = [...window.document.querySelectorAll('.approval-prompt button')].find((button) =>
     button.textContent.startsWith('Allow just once')
   );

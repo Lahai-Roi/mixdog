@@ -108,7 +108,8 @@ function fastRootFitKey(): string {
   return key;
 }
 
-/** What moves no box: the marks a fit writes itself, words for assistive tech, and the shape an svg draws in its own box. */
+/** What moves no box: the marks a fit writes itself, words for assistive tech, the shape an svg draws in its own box, and
+ *  the share, tone and open state something is painted by. */
 function isIgnoredAttr(name: string): boolean {
   return (
     name === 'data-folded' ||
@@ -118,6 +119,11 @@ function isIgnoredAttr(name: string): boolean {
     name === 'd' ||
     name === 'data-percent' ||
     name === 'stroke-dasharray' ||
+    name === 'stroke-width' ||
+    name === 'style' ||
+    name === 'data-lit' ||
+    name === 'data-tone' ||
+    name === 'data-open' ||
     name.startsWith('aria-')
   );
 }

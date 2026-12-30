@@ -494,6 +494,26 @@ test('holding Enter and pressing again while startMediaJob is pending queue only
   });
 });
 
+/** The actions of one render, which makes them anew. */
+const startActions = (api, setJobs, prompt) =>
+  createStudioGenerationActions({
+    activeModel: 'imagen',
+    api,
+    attachments: EMPTY_STUDIO_ATTACHMENTS,
+    boardId: '',
+    captureVideoPoster: async () => ({ url: '', duration: 0 }),
+    controls: {},
+    kind: 'image',
+    lane: { id: 'gemini', label: 'Gemini', authenticated: true, kinds: ['image'], image: null, video: null },
+    options: DEFAULT_STUDIO_OPTIONS,
+    prompt,
+    setAttachments: () => {},
+    setError: () => {},
+    setJobs,
+    setOptions: () => {},
+    showNotice: () => {},
+  });
+
 test('a start whose answer was lost is asked for again under its own id, and the run after it is a new one', async () => {
   const sent = [];
   const answers = [
@@ -515,25 +535,7 @@ test('a start whose answer was lost is asked for again under its own id, and the
   const setJobs = (updater) => {
     jobs = typeof updater === 'function' ? updater(jobs) : updater;
   };
-  // Each render makes the actions anew.
-  const actionsFor = (prompt) =>
-    createStudioGenerationActions({
-      activeModel: 'imagen',
-      api,
-      attachments: EMPTY_STUDIO_ATTACHMENTS,
-      boardId: '',
-      captureVideoPoster: async () => ({ url: '', duration: 0 }),
-      controls: {},
-      kind: 'image',
-      lane: { id: 'gemini', label: 'Gemini', authenticated: true, kinds: ['image'], image: null, video: null },
-      options: DEFAULT_STUDIO_OPTIONS,
-      prompt,
-      setAttachments: () => {},
-      setError: () => {},
-      setJobs,
-      setOptions: () => {},
-      showNotice: () => {},
-    });
+  const actionsFor = (prompt) => startActions(api, setJobs, prompt);
   assert.equal(await actionsFor('A brass compass').generate(), false);
   assert.equal(await actionsFor('A brass compass').generate(), true);
   assert.ok(sent[0].requestId);
@@ -545,6 +547,41 @@ test('a start whose answer was lost is asked for again under its own id, and the
   );
   assert.equal(await actionsFor('A brass compass').generate(), true);
   assert.notEqual(sent[2].requestId, sent[0].requestId, 'once answered, the next press is another run');
+});
+
+test('only a start that may have been taken is asked for again under its id, and a pane keeps the last eight', async () => {
+  const pane = (failure) => {
+    const ids = [];
+    const api = {
+      invokeCapability: async ({ capability, args }) => {
+        if (capability !== 'startMediaJob') return { value: undefined };
+        ids.push(args[0].requestId);
+        throw failure;
+      },
+    };
+    const setJobs = () => {};
+    return { ids, press: (prompt) => startActions(api, setJobs, prompt).generate() };
+  };
+  const coded = (code) => Object.assign(new Error('refused'), { code });
+  for (const code of ['MEDIA_PROMPT_TOO_LONG', 'MEDIA_CREDIT_LIMIT', 'MEDIA_ALREADY_STARTED']) {
+    const { ids, press } = pane(coded(code));
+    await press('A compass');
+    await press('A compass');
+    assert.notEqual(ids[1], ids[0], `${code}: the core started nothing`);
+  }
+  for (const code of ['MIXDOG_REMOTE_CALL_TIMEOUT', 'MIXDOG_REMOTE_CONNECTION_INTERRUPTED', 'ECONNRESET']) {
+    const { ids, press } = pane(coded(code));
+    await press('A compass');
+    await press('A compass');
+    assert.equal(ids[1], ids[0], `${code}: its answer was lost`);
+  }
+  const { ids, press } = pane(new Error('connection lost'));
+  for (let index = 0; index < 9; index += 1) await press(`Compass ${index}`);
+  await press('Compass 8');
+  await press('Compass 1');
+  assert.deepEqual(ids.slice(9), [ids[8], ids[1]]);
+  await press('Compass 0');
+  assert.notEqual(ids[11], ids[0], 'the oldest went');
 });
 
 test('a blocked Generate says why on the card edge, and Enter shows the reason it was waiting on', async (t) => {

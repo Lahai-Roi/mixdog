@@ -276,6 +276,8 @@ export interface TurnFoldInput {
   compacting?: boolean;
   /** The rows reach the conversation's live end (`BandRest`). */
   rest?: boolean;
+  /** Moves as what tells a visualize call's cards loads (visualize-card-bridge.ts): every run is read again. */
+  cardsVersion?: number;
 }
 
 const isReportEntry = ({ row, does }: Entry): boolean => does === 'work' && stepsOf(row).every(isReport);
@@ -798,6 +800,7 @@ interface Folded {
   rows: Rows;
   each: TurnFoldInput['each'];
   chosen: ReadonlyMap<string, boolean>;
+  cardsVersion: number;
   out: Rows;
   /** Each run: the key it begins with, where that is among the rows and among those shown, its turn's end, and whether it
    *  left no row. */
@@ -812,13 +815,16 @@ const NO_KEYS: ReadonlySet<string> = new Set();
 /** Folds a pane's rows, carried on from the ones it folded before: the runs before the first row that changed stand. */
 export function createTurnFolder() {
   let prior: Folded | null = null;
-  return (rows: Rows, { folds, each, chosen, waits, compacting, rest = false }: TurnFoldInput): Rows => {
+  return (
+    rows: Rows,
+    { folds, each, chosen, waits, compacting, rest = false, cardsVersion = 0 }: TurnFoldInput
+  ): Rows => {
     if (!folds) {
       prior = null;
       return rows;
     }
     const was = prior?.chosen === chosen && prior.each === each ? prior : null;
-    const kept = was ? keptFrom(rows, was.rows) : 0;
+    const kept = was?.cardsVersion === cardsVersion ? keptFrom(rows, was.rows) : 0;
     const priorRuns = was?.runs;
     let stayFrom =
       was?.stayFrom === undefined ? -1 : (priorRuns?.findLastIndex(({ key }) => key === was.stayFrom) ?? -1);
@@ -891,7 +897,16 @@ export function createTurnFolder() {
     wholes.set(shown, rows);
     const silence = nextSilentEnds(runs, was, first, newTailHasSilent);
     silences.set(shown, silence);
-    prior = { rows, each, chosen, out: shown, runs, silence, ...(stayKey === undefined ? {} : { stayFrom: stayKey }) };
+    prior = {
+      rows,
+      each,
+      chosen,
+      cardsVersion,
+      out: shown,
+      runs,
+      silence,
+      ...(stayKey === undefined ? {} : { stayFrom: stayKey }),
+    };
     return shown;
   };
 }

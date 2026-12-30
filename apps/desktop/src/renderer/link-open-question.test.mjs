@@ -194,6 +194,21 @@ test('a .md or .txt link of a reply opens in the default app of this PC at once,
   }
 });
 
+test('a press on a .md or .txt link that was never rested on looks it up once', async (t) => {
+  const looked = [];
+  const f = await mount(t, replied('docs/context.md'), {
+    api: {
+      statProjectFile: async (...args) => {
+        looked.push(args);
+        return { size: 1, mtimeMs: 1 };
+      },
+    },
+  });
+  await f.press();
+  assert.deepEqual(f.calls, [['default app', PROJECT, 'docs/context.md', undefined, undefined, 'link']]);
+  assert.equal(looked.length, 1);
+});
+
 test('a line of a .md or .txt in a reply opens in the editor at that line, whatever the choice', async (t) => {
   for (const [href, ...at] of [
     ['./README.md:42', 'README.md', 42],

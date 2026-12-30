@@ -128,6 +128,14 @@ test('the last reply of a turn that was stopped, taken over or failed keeps its 
     assert.ok(view.document.querySelector('.transcript-error-notice'));
     assert.equal(view.document.querySelector('.response-time'), null);
   });
+  await t.test('a failure with no end recorded does not take the time of what stood before it', async (sub) => {
+    const view = await mountTranscriptPane(sub);
+    for (const items of [[ask], [ask, a1], [ask, { ...call('t1'), at: T + 1_500 }]]) {
+      await view.render({ items, failedTurnKeys: ['turn:u1'] });
+      assert.ok(view.document.querySelector('.transcript-error-notice'));
+      assert.equal(view.document.querySelector('.turn-error-line, .response-time'), null, items.at(-1).kind);
+    }
+  });
   await t.test('a bot chat times its own bubbles', async (sub) => {
     const view = await mountTranscriptPane(sub, { agentMode: true });
     const end = done(T + 2_000, { status: 'failed', errorDetails: 'boom' });

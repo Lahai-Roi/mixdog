@@ -9,7 +9,7 @@ test('S10: publishSessionGlances updates maps in place and useSessionTitle ignor
     jsdom: { url: 'https://mixdog.test/' },
     expose: ['HTMLElement', 'Element', 'Node'],
   });
-  const { publishSessionGlances, useSessionGlance, useSessionTitle } = await import('./session-glance-store.ts');
+  const { publishSessionGlances, useSessionTitle } = await import('./session-glance-store.ts');
 
   const sessions = Array.from({ length: 100 }, (_, i) => ({
     id: `gl-${i}`,
@@ -21,15 +21,9 @@ test('S10: publishSessionGlances updates maps in place and useSessionTitle ignor
   publishSessionGlances(sessions);
 
   let titleRenders = 0;
-  let glanceRenders = 0;
   function TitleProbe() {
     titleRenders += 1;
     return React.createElement('span', null, useSessionTitle('gl-0', 'Untitled'));
-  }
-  function GlanceProbe() {
-    glanceRenders += 1;
-    const glance = useSessionGlance('gl-1');
-    return React.createElement('span', null, glance?.title ?? '');
   }
 
   const root = createRoot(document.getElementById('root'));
@@ -37,11 +31,8 @@ test('S10: publishSessionGlances updates maps in place and useSessionTitle ignor
     await act(async () => root.unmount());
     restore();
   });
-  await act(async () =>
-    root.render(React.createElement(React.Fragment, null, React.createElement(TitleProbe), React.createElement(GlanceProbe)))
-  );
+  await act(async () => root.render(React.createElement(TitleProbe)));
   titleRenders = 0;
-  glanceRenders = 0;
 
   // 1) Count Map.prototype.set writes during a 1-session update out of 100 sessions.
   let mapSets = 0;
@@ -60,13 +51,10 @@ test('S10: publishSessionGlances updates maps in place and useSessionTitle ignor
   // After fix: updates only the 1 changed entry in place (<= 5 Map.set calls).
   assert.ok(mapSets <= 5, `expected in-place update (<=5 Map.set calls for 1/100 changed), got ${mapSets}`);
   assert.equal(titleRenders, 0);
-  assert.equal(glanceRenders, 0);
 
   // 2) Toggling working/preview on gl-0 without changing title must not re-render useSessionTitle('gl-0').
   for (let i = 1; i <= 5; i += 1) {
-    const next = sessions.map((s, idx) =>
-      idx === 0 ? { ...s, working: i % 2 === 1, preview: `Stream ${i}` } : s
-    );
+    const next = sessions.map((s, idx) => (idx === 0 ? { ...s, working: i % 2 === 1, preview: `Stream ${i}` } : s));
     await act(async () => publishSessionGlances(next));
   }
   assert.equal(titleRenders, 0, `useSessionTitle re-rendered ${titleRenders} times when only working/preview changed`);

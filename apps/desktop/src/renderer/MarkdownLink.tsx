@@ -9,6 +9,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 import { showErrorToast, showLocalizedErrorToast } from './desktop-toast-emit';
@@ -316,8 +317,12 @@ function useLinkVerification({
   const [missingReason, setMissingReason] = useState('');
   const [retry, setRetry] = useState({ key: '', attempt: 0 });
   const attempt = retry.key === resolutionKey ? retry.attempt : 0;
-  const adoptResolved = (match: ResolvedLocalLink) =>
-    setResolved({ key: resolutionKey, title: displayPath(match.project, match.path, suffix), target: match });
+  /** What a press looked up, for the opening that follows it before the link is drawn again. */
+  const looked = useRef(resolved);
+  const adoptResolved = (match: ResolvedLocalLink) => {
+    looked.current = { key: resolutionKey, title: displayPath(match.project, match.path, suffix), target: match };
+    setResolved(looked.current);
+  };
   useEffect(() => {
     if (!verify || !local) return;
     // A retry keeps the current (missing) paint until it has an answer.
@@ -357,6 +362,7 @@ function useLinkVerification({
   return {
     resolvedTitle: resolved.key === resolutionKey ? resolved.title : '',
     resolvedTarget: resolved.key === resolutionKey ? resolved.target : null,
+    lookedUp: () => (looked.current.key === resolutionKey ? looked.current.target : null),
     adoptResolved,
     verified: verifiedKey === resolutionKey,
     missing: missingKey === resolutionKey,
@@ -386,15 +392,16 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   );
   const columnSuffix = location.column ? `:${location.column}` : '';
   const suffix = location.line ? `:${location.line}${columnSuffix}` : '';
-  const { resolvedTitle, resolvedTarget, adoptResolved, verified, missing, missingReason } = useLinkVerification({
-    verify: verify && !network,
-    local,
-    projectPath,
-    path: location.path,
-    sessionId,
-    resolutionKey,
-    suffix,
-  });
+  const { resolvedTitle, resolvedTarget, lookedUp, adoptResolved, verified, missing, missingReason } =
+    useLinkVerification({
+      verify: verify && !network,
+      local,
+      projectPath,
+      path: location.path,
+      sessionId,
+      resolutionKey,
+      suffix,
+    });
   const name =
     (decodePath(location.path)
       .replace(/[\\/]+$/, '')
@@ -442,8 +449,9 @@ function useLocalLinkTarget(target: string, { verify = false, reply = false } = 
   };
 
   const resolveTarget = async (): Promise<ResolvedLocalLink> => {
-    const match = await resolveLocalLinkForOpen(resolvedTarget, projectPath, location.path, sessionId || undefined);
-    if (match === resolvedTarget) return match;
+    const known = resolvedTarget ?? lookedUp();
+    const match = await resolveLocalLinkForOpen(known, projectPath, location.path, sessionId || undefined);
+    if (match === known) return match;
     adoptResolved(match);
     return match;
   };

@@ -35,6 +35,7 @@ const { AgentHandoffBlock, AgentTaskLine, HandoffQuestionsContext, TaskWaitState
 );
 const { publishCatalogApprovalSessions } = await import('./session-catalog-approvals.ts');
 const { useTranscriptRows } = await import('./use-conversation-rows.ts');
+const { wholeIndex, wholeRows } = await import('./turn-fold.ts');
 
 const DAY = new Date(2026, 9, 27, 10, 10).getTime();
 const A = 'sess_daemon_a';
@@ -383,13 +384,16 @@ test('after a standalone wait ends, a fresh blocked report for the same session 
       commandActivityVisible: false,
       optimisticActivityStartedAt: 0,
     });
-    latestRows = transcriptRows;
+    // The turn's work folds behind its line: a row is asked about among the whole rows, as the row renderer does.
+    const whole = wholeRows(transcriptRows);
+    latestRows = whole;
     return React.createElement(
       HandoffQuestionsContext.Provider,
       { value: { chatSessionId: 'sess_fresh_wait_test', questions, agentMode: true } },
       transcriptRows.map((row, index) => {
-        const block = handoffLinesAt(transcriptRows, index);
-        const waitHidden = taskReportHidden(transcriptRows, index);
+        const own = wholeIndex(transcriptRows, index);
+        const block = handoffLinesAt(whole, own);
+        const waitHidden = taskReportHidden(whole, own);
         const routine = row._tag === 'AssistantPart' ? row.item.routine : null;
         return React.createElement(
           React.Fragment,
@@ -399,8 +403,8 @@ test('after a standalone wait ends, a fresh blocked report for the same session 
                 TaskWaitStateContext.Provider,
                 {
                   value: {
-                    ended: taskWaitEndedAt(transcriptRows, index),
-                    prompt: taskWaitPromptAt(transcriptRows, index),
+                    ended: taskWaitEndedAt(whole, own),
+                    prompt: taskWaitPromptAt(whole, own),
                   },
                 },
                 React.createElement(AgentTaskLine, { routine })
@@ -507,7 +511,10 @@ test('the rows named between two lists are those whose variant changed, carried 
   // The wait asked again hides the one above; the newer reply takes the line; an end changes neither.
   const steps = [
     [[...start, wait('w2', B)], [0]],
-    [[...start, wait('w2', B), later], [2, 4]],
+    [
+      [...start, wait('w2', B), later],
+      [2, 4],
+    ],
     [[...start, wait('w2', B), later, report(A, 's1')], []],
   ];
   for (const carriedOn of [true, false]) {

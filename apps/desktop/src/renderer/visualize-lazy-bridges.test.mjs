@@ -5,6 +5,7 @@ import test from 'node:test';
 import React, { act } from 'react';
 import { onBrowserPageRevealRequested } from './browser-page-request.ts';
 import { SurfaceActiveContext } from './surface-activity.ts';
+import { saveReplyStyle } from './reply-style-store.ts';
 import { refuseImports } from './test-support/lazy-import.mjs';
 import { installTestDom } from './test-support/test-dom.mjs';
 import { waitFor } from './test-support/wait-for.mjs';
@@ -65,12 +66,37 @@ test('a turn shown before the model of its visualize calls has loaded is read ag
     { id: 'a1', kind: 'assistant', text: 'See [page](site/opened.html).' },
     { id: 'd1', kind: 'turndone', status: 'complete', finalAssistantId: 'a1' },
   ];
+  // A report woke the second turn, which shows a page and says nothing; the third leaves it among the rows folded before.
+  const wokenItems = [
+    { id: 'u1', kind: 'user', text: 'Hand it over' },
+    { id: 'a1', kind: 'assistant', text: 'Handed over.' },
+    { id: 'd1', kind: 'turndone', status: 'completed', finalAssistantId: 'a1' },
+    {
+      id: 'r1',
+      kind: 'tool',
+      name: 'agent',
+      args: { type: 'result', status: 'completed', task_id: 'r1', surface: 'agent' },
+      result: 'done',
+      completedCount: 1,
+      startedAt: 3,
+      completedAt: 4,
+    },
+    open,
+    { id: 'a2', kind: 'assistant', text: '.' },
+    { id: 'd2', kind: 'turndone', status: 'completed', finalAssistantId: 'a2' },
+    { id: 'u3', kind: 'user', text: 'Thanks' },
+    { id: 'a3', kind: 'assistant', text: 'Any time.' },
+    { id: 'd3', kind: 'turndone', status: 'completed', finalAssistantId: 'a3' },
+  ];
+  // Each turn as one line of work over its answer: the style in which a turn that says nothing leaves no row.
+  window.mixdogDesktop.writeReplyStyle = async (style) => style;
+  await act(() => saveReplyStyle('concise'));
+  let wokenRows;
   let reads = 0;
-  function Rows() {
-    reads += 1;
+  const rowsOf = (identity, items) =>
     useTranscriptRows({
-      identity: 's1',
-      sessionKey: 's1',
+      identity,
+      sessionKey: identity,
       settledItems: items,
       settledRowItems: items,
       failedTurnKeys: [],
@@ -83,9 +109,17 @@ test('a turn shown before the model of its visualize calls has loaded is read ag
       commandActivityVisible: false,
       optimisticActivityStartedAt: 0,
       footerFollowsCards: true,
-    });
+    }).transcriptRows;
+  function Rows() {
+    reads += 1;
+    rowsOf('s1', items);
     return null;
   }
+  function WokenRows() {
+    wokenRows = rowsOf('s2', wokenItems);
+    return null;
+  }
+  const wokenReply = () => wokenRows.find((row) => row._tag === 'AssistantPart' && row.item.id === 'a2');
   const surface = { sessionId: 's1', busy: false, turnRunning: false, onOpenSessionDiff() {}, onOpenFile() {} };
   await act(async () =>
     root.render(
@@ -96,7 +130,8 @@ test('a turn shown before the model of its visualize calls has loaded is read ag
           turnChanges: { checkpointId: 'cp', boundary: 'd1', trailing: false },
           previewContext: { sessionId: 's1', toolItems: [open], replyText: items[2].text },
         }),
-        h(Rows)
+        h(Rows),
+        h(WokenRows)
       )
     )
   );
@@ -104,6 +139,7 @@ test('a turn shown before the model of its visualize calls has loaded is read ag
     await waitFor(() => document.body.textContent.includes('app.ts') && model.refused() > 0);
   });
   assert.ok(!document.body.textContent.includes('opened.html'), 'a linked page nobody is known to have opened');
+  assert.equal(wokenReply(), undefined, 'a turn that says nothing, and is not known to have opened a page');
   const before = reads;
   model.allow();
   await act(async () => {
@@ -112,6 +148,7 @@ test('a turn shown before the model of its visualize calls has loaded is read ag
   });
   assert.ok(document.body.textContent.includes('opened.html'), 'its open has a card of its own to leave it out');
   assert.ok(reads > before, 'the rows look for the cards of the turn again');
+  assert.equal(wokenReply()?.completion?.id, 'd2', 'the end of the woken turn is there for its card');
 });
 
 test('feedback queued before a reload is back in the composer without the panel opening', async (t) => {

@@ -465,7 +465,7 @@ export function useTranscriptRows({
   const closingAt = endBeforeTrailingReports(settledProjection.rows) - 1;
   const closingRow = settledProjection.rows[closingAt];
   // Read again once the model of the visualize calls has loaded.
-  useVisualizeCardBridgeVersion();
+  const visualizeCardBridgeVersion = useVisualizeCardBridgeVersion();
   const endFooterHeld = (() => {
     if (!footerFollowsCards || !turnSettled || closingRow?._tag !== 'AssistantPart') return false;
     if (!showsResponseFooter(closingRow.item, closingRow.completion)) return false;
@@ -584,6 +584,7 @@ export function useTranscriptRows({
       waits: !following,
       compacting,
       rest: bandRest,
+      cardsVersion: visualizeCardBridgeVersion,
     });
     if (rows !== allRows) noteTurnRowsReveal(rows, { trailingTurnRunning, trailingCheckpointShown });
     return rows;
@@ -598,6 +599,7 @@ export function useTranscriptRows({
     following,
     trailingTurnRunning,
     trailingCheckpointShown,
+    visualizeCardBridgeVersion,
   ]);
   const nextLifecycle: SessionTranscriptLifecycle =
     preLifecycle.idleEnd === nextIdleEnd &&

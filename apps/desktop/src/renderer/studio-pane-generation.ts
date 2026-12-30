@@ -1,5 +1,6 @@
 import type { Dispatch, SetStateAction } from 'react';
 import { localFileMimeTypeForPath } from '../shared/local-files';
+import { textIdentity } from '../shared/tool-output-revision';
 import { t } from './i18n';
 import { absolutePathsForDragPayload, localFilesFromPaths, readFileDragPayload } from './file-drag';
 import {
@@ -97,12 +98,19 @@ export function showStartAnswer(
 
 /** Per-pane in-flight `generate()` starts, keyed by the pane's stable `setJobs` setter. */
 const startingGenerations = new WeakSet<Dispatch<SetStateAction<StudioMediaJob[]>>>();
-/** Starts that ended without a job. One whose answer was lost on the way may be running and paid for: the same request
- *  pressed again goes out under the same id, which the core answers with the job it already started. */
+/** Starts whose answer was lost on the way, newest last. One may be running and paid for: the same request pressed again
+ *  goes out under the same id, which the core answers with the job it already started. `asked` tells the request, its
+ *  pictures and clips included, without holding them. */
 const unansweredStarts = new WeakMap<
   Dispatch<SetStateAction<StudioMediaJob[]>>,
-  Array<{ input: object; requestId: string }>
+  Array<{ asked: string; requestId: string }>
 >();
+const UNANSWERED_STARTS_LIMIT = 8;
+/** The core's own refusal of a start (`MediaFailure`), which started nothing. */
+const refusedByCore = (reason: unknown): boolean => {
+  const code = (reason as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' && code.startsWith('MEDIA_');
+};
 const newRequestId = () =>
   globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
@@ -471,11 +479,11 @@ export function createStudioGenerationActions({
       ...(request.clips?.length ? { mediaReferences: mediaReferencesOf(request.clips) } : {}),
       ...(request.edit ? { edit: request.edit } : {}),
     };
-    const asked = JSON.stringify(input);
+    const asked = textIdentity(JSON.stringify(input));
     const unanswered = unansweredStarts.get(setJobs) ?? [];
     unansweredStarts.set(setJobs, unanswered);
-    const again = unanswered.findIndex((start) => JSON.stringify(start.input) === asked);
-    const start = again < 0 ? { input, requestId: newRequestId() } : unanswered.splice(again, 1)[0];
+    const again = unanswered.findIndex((start) => start.asked === asked);
+    const start = again < 0 ? { asked, requestId: newRequestId() } : unanswered.splice(again, 1)[0];
     const payload = { ...input, requestId: start.requestId };
     let answer: StudioAnswer;
     try {
@@ -487,7 +495,10 @@ export function createStudioGenerationActions({
       answer = { refused };
     }
     const job = 'job' in answer ? answer.job : null;
-    if (job === null) unanswered.push(start);
+    if (job === null && !('refused' in answer && refusedByCore(answer.refused))) {
+      unanswered.push(start);
+      if (unanswered.length > UNANSWERED_STARTS_LIMIT) unanswered.shift();
+    }
     if (work?.answered(ask, job) ?? true) starts?.heard(ask.id);
     showStartAnswer(answer, setJobs, setError);
     return job !== null;

@@ -27,6 +27,13 @@ const { islandAgentRows } = await import('./agent-activity-model.ts');
 const { AgentsPanel } = await import('./island-agent-list.tsx');
 const { ShellsPanel } = await import('./island-shell-list.tsx');
 const { AgentsSection, ShellsSection } = await import('./session-rail-jobs.tsx');
+const { OutputsSection } = await import('./session-rail-outputs.tsx');
+const { GoalSection } = await import('./session-rail-goal.tsx');
+const { SessionGoalIsland, useSessionGoal } = await import('./SessionGoalIsland.tsx');
+const { ComposerIsland } = await import('./ComposerIsland.tsx');
+const { useComposerIslandTab } = await import('./composer-island-state.ts');
+const { SurfaceActiveContext } = await import('./surface-activity.ts');
+const { applyVisualizeEvent } = await import('./visualize-store.ts');
 
 const NOW = 1_800_000_000_000;
 const SECOND = 1_000;
@@ -129,6 +136,7 @@ const hundredAgents = () =>
     if (index === 3) return agent('unconfirmed', 'cancel-unconfirmed', { turnStartedAt: NOW - 30 * SECOND });
     return agent(`done-${index}`, 'completed', { turnStartedAt: NOW - 2 * DAY - HOUR, settledAt: NOW - 2 * DAY });
   });
+const restingAgents = () => hundredAgents().filter(({ tag }) => !tag.startsWith('run-'));
 
 const USAGE = {
   agentTokens: null,
