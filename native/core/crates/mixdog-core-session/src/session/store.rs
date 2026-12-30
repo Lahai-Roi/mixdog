@@ -3038,7 +3038,7 @@ impl StoreThreads {
         let shape = cache.shapes.contains_key(id.as_str());
         let picked = cache.picked.get(id.as_str()).map_or(0, |by_fields| by_fields.len());
         drop(cache);
-        (shape, picked, self.context_lens.holds(id.as_str()))
+        (shape, picked, self.context_lens.kept(id.as_str()).is_some())
     }
 
     /// `pick` of the folded header of a stored session's record, read without opening the thread: `threadNotFound` for an
@@ -4771,7 +4771,7 @@ impl StoreThreads {
         // The notice that ends a damaged log is no row of the index: the rows before it are the newest, and none follow it.
         let at_notice = match &ask.at {
             PageAt::Before(shown) | PageAt::After(shown) => shape.unread.is_some() && super::reads::history_cursor_iid(shown).unwrap_or(shown) == UNREAD_TAIL,
-            PageAt::Newest | PageAt::Oldest => false,
+            PageAt::Newest | PageAt::Oldest | PageAt::At(_) => false,
         };
         let (read, named) = match &ask.at {
             PageAt::Newest => (self.read_rows_marked(lane, id, lineage, cut, Some(newest), ask.records, Some(ctl), boundaries, false)?, 1),

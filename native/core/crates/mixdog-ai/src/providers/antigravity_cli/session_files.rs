@@ -131,6 +131,7 @@ fn checkpoint_keys(session: &str, cwds: &[String]) -> HashSet<String> {
 }
 
 /// A Mixdog session the catalog lists, or the process has.
+#[derive(Clone)]
 pub struct StoredSession {
     pub id: String,
     /// Every folder it is known to have worked in.
