@@ -81,7 +81,7 @@ function harness() {
 async function openReply(t, { width = 700, scale = 1, phone = false } = {}) {
   const { outputFiles } = await harness();
   const files = new Map(outputFiles.map((file) => [`/${file.path.replaceAll('\\', '/').split('/').pop()}`, file]));
-  const css = [...outputFiles.filter((file) => file.path.endsWith('.css')).map((file) => file.text), await appStyles()];
+  const css = [...outputFiles.filter((file) => file.path.endsWith('stdin.css')).map((file) => file.text), await appStyles()];
   const server = createServer((request, response) => {
     const path = request.url.split('?')[0];
     if (path === '/preview-frame') return sendPreviewFrame(request, response);
