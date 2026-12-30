@@ -1,19 +1,21 @@
-// The Studio pane's status over time (StudioView.tsx): the heartbeat while a
-// job runs, and the one ready report once its surface is settled.
+// The Studio's status over time: the heartbeat of a running job's tile
+// (studio-gallery.tsx), and the pane's one ready report once its surface is settled.
 import { useEffect, useState } from 'react';
 import { reportStudioLoadStage } from './renderer-load-metrics';
 import type { MediaKind } from './studio-support';
+import { useSurfaceActive } from './surface-activity';
 
-/** The pending tiles print an elapsed clock, so the pane needs a heartbeat
- *  while a job runs (polling alone updates it only every 1.5s, which read as
- *  a stalled timer). */
-export function useStudioJobClock(active: boolean, generating: boolean): void {
+/** A running job's tile prints an elapsed clock, so it needs a heartbeat
+ *  (polling alone updates it only every 1.5s, which read as a stalled timer).
+ *  Called by that tile alone: the caller re-renders at every beat. */
+export function useStudioJobClock(running: boolean): void {
+  const active = useSurfaceActive();
   const [, setProgressTick] = useState(0);
   useEffect(() => {
-    if (!active || !generating) return undefined;
+    if (!active || !running) return undefined;
     const timer = window.setInterval(() => setProgressTick((value) => value + 1), 500);
     return () => window.clearInterval(timer);
-  }, [active, generating]);
+  }, [active, running]);
 }
 
 /** The composer shows the model and the options a run would send from its first frame, so only the loads are

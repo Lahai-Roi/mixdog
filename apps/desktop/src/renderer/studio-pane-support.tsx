@@ -33,7 +33,6 @@ export const STUDIO_NARROW_PANE = 760;
 // so moving right follows the familiar smaller → larger thumbnail direction.
 export const TILE_SIZES = [3, 4, 5, 6] as const;
 export const TILE_SIZE_KEY = 'mixdog.studio-tile-size';
-export const RATIO_CACHE_KEY = 'mixdog.studio-tile-ratios';
 let videoPosterFallbackTail: Promise<void> = Promise.resolve();
 
 export function scheduleVideoPosterFallback<T>(task: () => Promise<T>): Promise<T> {

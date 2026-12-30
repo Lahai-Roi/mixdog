@@ -25,6 +25,7 @@ import {
   type CSSProperties,
   type DragEvent,
   Fragment,
+  memo,
   type ReactNode,
   type RefObject,
   type UIEvent,
@@ -53,6 +54,7 @@ import { t } from './i18n';
 import { type JustifiedTile, mediaFrameRatio, studioGridColumns } from './studio-gallery-layout';
 import type { StudioMediaJob } from './studio-media-types';
 import type { StudioActionState } from './studio-pane-asset-routes';
+import { useStudioJobClock } from './studio-pane-status';
 import {
   assetLabel,
   creditsLeftText,
@@ -66,8 +68,11 @@ import {
 import type { StudioSharpPicture } from './studio-sharp-pictures';
 import { StudioThumbnail } from './studio-thumbnail';
 import { Slider } from './ui/slider';
+import { useStableCallback } from './use-stable-callback';
 
-function tileStyle(tile: JustifiedTile, lastRow: boolean, gridWidth: number): CSSProperties {
+type TileSize = Pick<JustifiedTile, 'width' | 'height'>;
+
+function tileStyle(tile: TileSize, lastRow: boolean, gridWidth: number): CSSProperties {
   // Flex ratios make every tile follow a live pane resize in the same frame;
   // the trailing row keeps proportional widths instead of filling the line.
   // Shares that add up to less than 1 would leave part of the line empty.
@@ -123,6 +128,7 @@ function PendingTile({
   const determinate = progress > 0;
   // A run waiting for its provider's free slot has no clock and no rail yet.
   const waiting = pending.status === 'queued';
+  useStudioJobClock(pending.status === 'running');
   const timing = waiting ? t('Queued') : jobElapsed(pending);
   const queuedReference = pending.request?.references[0];
   const queuedPrompt = pending.request?.prompt || pending.prompt || '';
@@ -401,27 +407,31 @@ function StudioTopbar({
   );
 }
 
-function StudioAssetTile({
+/** Memoized, and given its own values only (never a map, a list or an object made for the draw), so what changes for
+ *  another tile or in the composer does not draw it again. */
+const StudioAssetTile = memo(function StudioAssetTile({
   asset,
-  tile,
+  width,
+  height,
   lastRow,
   gridWidth,
-  assetIndex,
-  eagerThumbnailCount,
+  eager,
   selected,
   selecting,
   checked,
   narrowPane,
   localTransport,
   mediaForeground,
-  hovering,
-  assetUrl,
+  thumbUrl,
+  originalUrl,
   thumb,
   thumbFailed,
   duration,
   bundle,
   modelLabel,
-  referenceAction,
+  referenceEnabled,
+  referenceBusy,
+  referenceReason,
   menuOpen,
   onDelete,
   onHoverEnd,
@@ -441,26 +451,31 @@ function StudioAssetTile({
   onDragStart,
 }: {
   asset: MediaAsset;
-  tile: JustifiedTile;
+  width: number;
+  height: number;
   lastRow: boolean;
   gridWidth: number;
-  assetIndex: number;
-  eagerThumbnailCount: number;
+  /** Among the first works, whose thumbnails load at once. */
+  eager: boolean;
   selected: boolean;
   selecting: boolean;
   checked: boolean;
   narrowPane: boolean;
   localTransport: boolean;
   mediaForeground: boolean;
-  hovering: boolean;
-  assetUrl: (assetId: string, variant: 'thumb' | 'original') => string;
+  /** Its thumbnail's address on the media lane, '' when that shows none. */
+  thumbUrl: string;
+  /** Its original's address while the pointer is on it, else ''. */
+  originalUrl: string;
   thumb: string | undefined;
   thumbFailed: boolean;
   duration: number | undefined;
   /** Its place among the results of one run shown side by side in its row. */
   bundle: 'start' | 'mid' | 'end' | undefined;
   modelLabel: string;
-  referenceAction: StudioActionState;
+  referenceEnabled: boolean;
+  referenceBusy: boolean;
+  referenceReason: string;
   /** Its menu is open. */
   menuOpen: boolean;
   onDelete: (asset: MediaAsset) => void;
@@ -486,17 +501,17 @@ function StudioAssetTile({
   // stream originals repeatedly, and narrow panes keep the still
   // to avoid the renderer GPU exhaustion this guard fixed.
   const hoverPreview = !narrowPane && asset.kind === 'video' && localTransport;
-  const eagerLocalImage = localTransport && asset.kind === 'image' && assetIndex < eagerThumbnailCount;
+  const eagerLocalImage = localTransport && asset.kind === 'image' && eager;
   const seconds = asset.durationSeconds || duration;
   return (
     <figure
       className={`studio-tile ${selected ? 'selected' : ''}${checked ? ' checked' : ''}`}
       data-studio-asset-id={asset.id}
-      data-size={tileSizeBucket(tile.width)}
+      data-size={tileSizeBucket(width)}
       data-bundle={bundle}
       data-reordering={dragging ? 'true' : undefined}
       data-drag-handle={onDragStart ? '' : undefined}
-      style={tileStyle(tile, lastRow, gridWidth)}
+      style={tileStyle({ width, height }, lastRow, gridWidth)}
       draggable={Boolean(onDragStart)}
       onDragStart={onDragStart && ((event) => onDragStart(event, asset))}
     >
@@ -532,28 +547,24 @@ function StudioAssetTile({
         onMouseEnter={hoverPreview ? () => onHoverStart(asset) : undefined}
         onMouseLeave={hoverPreview ? onHoverEnd : undefined}
       >
-        {mediaForeground && hoverPreview && hovering && assetUrl(asset.id, 'original') ? (
-          <video src={assetUrl(asset.id, 'original')} muted loop autoPlay playsInline preload="metadata" />
+        {mediaForeground && hoverPreview && originalUrl ? (
+          <video src={originalUrl} muted loop autoPlay playsInline preload="metadata" />
         ) : null}
         {/* A sound has no picture: its tile reads the words it speaks or the music it describes. */}
         {asset.kind === 'audio' ? <span className="studio-tile-audio-text">{asset.prompt}</span> : null}
         <StudioThumbnail
-          src={asset.kind === 'audio' ? '' : thumb || (eagerLocalImage ? '' : assetUrl(asset.id, 'thumb'))}
+          src={asset.kind === 'audio' ? '' : thumb || (eagerLocalImage ? '' : thumbUrl)}
           kind={asset.kind}
-          eager={assetIndex < eagerThumbnailCount}
+          eager={eager}
           pending={eagerLocalImage && !thumb && !thumbFailed}
-          width={tile.width}
+          width={width}
           sharp={sharp}
           // A missing media route falls back tile-by-tile through RPC.
           onError={thumb ? undefined : () => onThumbnailError(asset.id)}
           // A cold custom-protocol rendition may still be live; start
           // local fallback without unmounting that direct request.
           onStall={
-            localTransport &&
-            asset.kind === 'video' &&
-            assetIndex < eagerThumbnailCount &&
-            !thumb &&
-            assetUrl(asset.id, 'thumb')
+            localTransport && asset.kind === 'video' && eager && !thumb && thumbUrl
               ? () => onThumbnailStall(asset.id)
               : undefined
           }
@@ -576,23 +587,23 @@ function StudioAssetTile({
         <span className="studio-tile-check" aria-hidden="true">
           {checked ? <Check size={14} /> : null}
         </span>
-      ) : phone && tile.width < PHONE_MORE_MIN_WIDTH ? null : (
+      ) : phone && width < PHONE_MORE_MIN_WIDTH ? null : (
         <div className="studio-tile-actions">
           <button
             type="button"
             aria-label={t('Use as reference')}
-            aria-busy={referenceAction.busy || undefined}
+            aria-busy={referenceBusy || undefined}
             data-tooltip={
-              referenceAction.busy
-                ? referenceAction.reason
-                : referenceAction.enabled
+              referenceBusy
+                ? referenceReason
+                : referenceEnabled
                   ? t('Use as reference')
-                  : referenceAction.reason || t('Use as reference')
+                  : referenceReason || t('Use as reference')
             }
-            disabled={!referenceAction.enabled || Boolean(referenceAction.busy)}
+            disabled={!referenceEnabled || referenceBusy}
             onClick={() => onUseAsReference(asset)}
           >
-            {referenceAction.busy ? (
+            {referenceBusy ? (
               <ProgressSpinner size={16} className="studio-spinner" aria-hidden="true" />
             ) : asset.kind === 'image' ? (
               <ImagePlus size={16} aria-hidden="true" />
@@ -656,7 +667,7 @@ function StudioAssetTile({
       )}
     </figure>
   );
-}
+});
 
 /** A work moves into any board, a new one named on the spot, or out of the one it is in. */
 function boardMenuItems(
@@ -698,7 +709,8 @@ function boardMenuItems(
   ];
 }
 
-export function StudioGallery({
+/** Memoized: the pane around it draws again at every key typed in the composer. */
+export const StudioGallery = memo(function StudioGallery({
   assetUrl,
   balance,
   boards,
@@ -937,9 +949,8 @@ export function StudioGallery({
         };
       })()
     : null;
-  const toggleChecked = useCallback(
-    (asset: MediaAsset, extend: boolean) => onToggleChecked(asset, extend ? visibleAssets : undefined),
-    [onToggleChecked, visibleAssets]
+  const toggleChecked = useStableCallback((asset: MediaAsset, extend: boolean) =>
+    onToggleChecked(asset, extend ? visibleAssets : undefined)
   );
 
   const noProviderNotice = !hasAvailableLane ? (
@@ -1049,30 +1060,33 @@ export function StudioGallery({
                   {row.map((tile, tileIndex) => {
                     const asset = tile.asset;
                     if (pendingById.has(asset.id)) return null;
+                    const reference = resolveReferenceAction(asset);
                     return (
                       <StudioAssetTile
                         key={asset.id}
                         asset={asset}
                         bundle={bundlePlace(row, tileIndex)}
                         modelLabel={modelLabel(asset)}
-                        referenceAction={resolveReferenceAction(asset)}
+                        referenceEnabled={reference.enabled}
+                        referenceBusy={Boolean(reference.busy)}
+                        referenceReason={reference.reason}
                         menuOpen={openMenu?.asset.id === asset.id}
                         onRegenerate={onRegenerate}
                         onSave={onSave}
                         onUseAsReference={onUseAsReference}
-                        tile={tile}
+                        width={tile.width}
+                        height={tile.height}
                         lastRow={rowIndex === section.rows.length - 1}
                         gridWidth={gridWidth}
-                        assetIndex={assetIndexById.get(asset.id) ?? 0}
-                        eagerThumbnailCount={eagerThumbnailCount}
+                        eager={(assetIndexById.get(asset.id) ?? 0) < eagerThumbnailCount}
                         selected={selectedId === asset.id}
                         selecting={selecting}
                         checked={selecting && checkedIds.has(asset.id)}
                         narrowPane={narrowPane}
                         localTransport={localTransport}
                         mediaForeground={mediaForeground}
-                        hovering={hoverId === asset.id}
-                        assetUrl={assetUrl}
+                        thumbUrl={assetUrl(asset.id, 'thumb')}
+                        originalUrl={hoverId === asset.id ? assetUrl(asset.id, 'original') : ''}
                         thumb={thumbs[asset.id]}
                         thumbFailed={Boolean(failedThumbs[asset.id])}
                         duration={durations[asset.id]}
@@ -1101,4 +1115,4 @@ export function StudioGallery({
       <ScmContextMenu state={contextMenu} onClose={closeContextMenu} />
     </>
   );
-}
+});

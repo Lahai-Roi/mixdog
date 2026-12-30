@@ -79,7 +79,6 @@ export function groupStudioGalleryAssets(
 
 // Pending run slots plus gallery tiles, solved into justified rows.
 export function useStudioGridRows({
-  frameRatiosSource,
   gridWidth,
   jobs,
   kind,
@@ -87,7 +86,6 @@ export function useStudioGridRows({
   rowHeight,
   visibleAssets,
 }: {
-  frameRatiosSource: Record<string, number>;
   gridWidth: number;
   jobs: StudioMediaJob[];
   kind: MediaKind;
@@ -104,13 +102,10 @@ export function useStudioGridRows({
   );
   // Requested metadata is available before image/video thumbnail hydration.
   // Use it as the first-frame authority so poster decode never resizes a tile.
-  const frameRatios = useMemo(() => {
-    const next = { ...frameRatiosSource };
-    for (const asset of visibleAssets) {
-      if (!next[asset.id]) next[asset.id] = mediaFrameRatio(asset);
-    }
-    return next;
-  }, [frameRatiosSource, visibleAssets]);
+  const frameRatios = useMemo(
+    () => Object.fromEntries(visibleAssets.map((asset) => [asset.id, mediaFrameRatio(asset)])),
+    [visibleAssets]
+  );
   // Results are grouped by day (Today, Yesterday, This week) and by month for
   // older works, runs in flight leading Today. Each section's rows are solved
   // against the MEASURED width so the last tile lands exactly on the right edge at every size.

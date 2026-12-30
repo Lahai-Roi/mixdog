@@ -1,11 +1,10 @@
 // The Studio gallery's thumbnails (StudioView.tsx): the landed thumbnails,
-// failures, renderer fallbacks, video durations and frame ratios, and the
+// failures, renderer fallbacks and video durations, and the
 // hydration loop that fills them for the visible tiles.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { subscribeRemoteReturn } from './remote-connection-state';
 import type { posterFromVideo } from './studio-media-decode';
 import type { useStudioMediaUrls } from './studio-media-urls';
-import { useStudioThumbRatios } from './studio-pane-persisted';
 import { startStudioThumbnailHydration } from './studio-pane-support';
 import type { MediaAsset, StudioApi } from './studio-support';
 
@@ -26,7 +25,6 @@ export function useStudioThumbnailState() {
   // request: dropping that URL produced an empty frame until fallback landed.
   const [thumbFallbacks, setThumbFallbacks] = useState<Record<string, true>>({});
   const [durations, setDurations] = useState<Record<string, number>>({});
-  const [ratios, rememberRatio] = useStudioThumbRatios();
   // Mirror of the thumbnail cache: the hydration loop reads it without taking
   // a state dependency, so a landed thumbnail never restarts the loop.
   const thumbsRef = useRef<Record<string, string>>({});
@@ -47,22 +45,22 @@ export function useStudioThumbnailState() {
     setThumbFallbacks((current) => retainRecordKeys(current, keep));
     setDurations((current) => retainRecordKeys(current, keep));
   }, []);
+  /** A tile's thumbnail decoded. */
+  const onLoad = useCallback((asset: MediaAsset) => {
+    loadedThumbsRef.current[asset.id] = true;
+  }, []);
+  /** A tile's direct thumbnail stalled: start the renderer fallback beside it. */
+  const onStall = useCallback((assetId: string) => {
+    setThumbFallbacks((current) => (current[assetId] ? current : { ...current, [assetId]: true }));
+  }, []);
   return {
     thumbs,
     failedThumbs,
     durations,
-    ratios,
     reset,
     retain,
-    /** A tile's thumbnail decoded: its frame ratio is now known. */
-    onLoad(asset: MediaAsset) {
-      loadedThumbsRef.current[asset.id] = true;
-      rememberRatio(asset);
-    },
-    /** A tile's direct thumbnail stalled: start the renderer fallback beside it. */
-    onStall(assetId: string) {
-      setThumbFallbacks((current) => (current[assetId] ? current : { ...current, [assetId]: true }));
-    },
+    onLoad,
+    onStall,
     hydration: {
       failedThumbsRef,
       loadedThumbsRef,

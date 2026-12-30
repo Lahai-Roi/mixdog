@@ -52,7 +52,7 @@ import { shouldFocusSurfaceInput, touchPrimaryPointer } from './surface-input-fo
 import { EAGER_THUMB_COUNT, mediaFile, TILE_SIZES, studioRouteRows } from './studio-pane-support';
 import { useStudioLaneCatalog, useStudioLaneChoice, useStudioLoad } from './studio-pane-catalog';
 import { useStudioDetailPaging } from './studio-pane-detail';
-import { useStudioJobClock, useStudioReadyReport } from './studio-pane-status';
+import { useStudioReadyReport } from './studio-pane-status';
 import { useStudioThumbnailHydration, useStudioThumbnailState } from './studio-pane-thumbnails';
 import { studioDropHandlers } from './studio-pane-chrome';
 import { studioModelEntries } from './studio-pane-models';
@@ -91,6 +91,7 @@ import { createStudioPaneWork } from './studio-pane-work';
 import { hostHandover, mediaJobHostFor } from './studio-media-job-host';
 import { useStudioSharpPictures } from './studio-sharp-pictures';
 import { onStudioNote, studioStandsAlone } from './studio-windows';
+import { useStableCallback } from './use-stable-callback';
 
 /** The Studio pane. Parked, it is a hidden surface: the menus and popovers over it close with it. */
 export function StudioPane(props: Omit<ComponentProps<typeof StudioPaneSurface>, 'arrival' | 'resumes'>) {
@@ -331,10 +332,9 @@ function StudioPaneSurface({
     visibleAssets,
   });
 
-  useStudioJobClock(active, Boolean(runningKey));
   // Controls belong to the MODEL: Veo takes 4/6/8s, Grok takes a 1-15s range,
   // Omni takes none — a lane-wide guess would offer rejected values.
-  const controls = modelControls(spec, activeModel);
+  const controls = useMemo(() => modelControls(spec, activeModel), [spec, activeModel]);
   const {
     applyStateRef,
     currentAttachments,
@@ -553,7 +553,7 @@ function StudioPaneSurface({
       return false;
     }
   };
-  const modelLabelOf = (asset: MediaAsset) => studioAssetModelLabel(lanes, asset);
+  const modelLabelOf = useCallback((asset: MediaAsset) => studioAssetModelLabel(lanes, asset), [lanes]);
   const {
     connectorLane,
     editAsset,
@@ -667,7 +667,6 @@ function StudioPaneSurface({
     [kind, loadMoreAssets]
   );
   const { layoutSections, pendingJobs } = useStudioGridRows({
-    frameRatiosSource: thumbnails.ratios,
     gridWidth,
     jobs: boardJobs,
     kind,
@@ -803,6 +802,36 @@ function StudioPaneSurface({
     takeAnswer: (answer) => showStartAnswer(answer, setJobs, setError),
   });
 
+  // The gallery's handlers keep their identity, so a draw of the pane that changes none of its works skips it.
+  const handleTileMoveToBoard = useStableCallback(moveToBoard);
+  const handleTileNewBoard = useStableCallback((asset: MediaAsset) => void moveToNewBoard([asset.id]));
+  const handleTileMakeVideo = useStableCallback((asset: MediaAsset) => void work.run(makeVideo(asset)));
+  const handleTileCopyPrompt = useStableCallback((asset: MediaAsset) => void copyPrompt(asset));
+  const handleTileOpenFolder = useStableCallback((asset: MediaAsset) => void openAssetFolder(asset));
+  const handleTileSelectFrom = useStableCallback(selectFrom);
+  const handleTileRegenerate = useStableCallback((asset: MediaAsset) => void work.run(regenerate(asset)));
+  const handleTileSave = useStableCallback((asset: MediaAsset) => void saveAsset(asset));
+  const handleTileUseAsReference = useStableCallback((asset: MediaAsset) => void work.run(takeAsReference(asset)));
+  const handleTileCancel = useStableCallback((id: string) => void cancel(id));
+  const handleTileDelete = useStableCallback(remove);
+  const handleTileDismiss = useStableCallback(dismissJob);
+  const handleTileHoverEnd = useCallback(() => setHoverId(''), []);
+  const handleTileHoverStart = useStableCallback((asset: MediaAsset) => void hoverPreview(asset));
+  const handleTileOpen = useStableCallback(openDetail);
+  const handleTileRetry = useStableCallback(retryJob);
+  const handleTileThumbnailError = useCallback((assetId: string) => markUrlBroken(assetId, 'thumb'), [markUrlBroken]);
+  const handleTileToggleChecked = useStableCallback(toggleChecked);
+  const handleTileDragStart = useStableCallback(dragTile);
+  const handleGallerySelectMode = useCallback(() => setSelecting(true), [setSelecting]);
+  const handleGalleryKindChange = useStableCallback(chooseKind);
+  const handleGalleryCleanUp = useStableCallback(cleanUpGallery);
+  const galleryCleanup = useMemo(
+    () => (
+      <StudioCleanupBar selecting={selecting} visibleCount={visibleAssets.length} onCleanUp={handleGalleryCleanUp} />
+    ),
+    [handleGalleryCleanUp, selecting, visibleAssets.length]
+  );
+
   return (
     <StudioSlotsProvider hub={dragHub} workMenu={workMenu} openFile={onOpenFile}>
       {/* biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: a click on empty surface focuses the prompt, which the keyboard reaches directly */}
@@ -828,26 +857,20 @@ function StudioPaneSurface({
                 balance={balance}
                 boards={boards}
                 openBoard={openBoard}
-                onMoveToBoard={moveToBoard}
-                onNewBoard={(asset) => void moveToNewBoard([asset.id])}
+                onMoveToBoard={handleTileMoveToBoard}
+                onNewBoard={handleTileNewBoard}
                 makeVideoState={makeVideoState}
-                onMakeVideo={(asset) => void work.run(makeVideo(asset))}
-                onCopyPrompt={(asset) => void copyPrompt(asset)}
-                onOpenFolder={(asset) => void openAssetFolder(asset)}
-                onSelectFrom={selectFrom}
+                onMakeVideo={handleTileMakeVideo}
+                onCopyPrompt={handleTileCopyPrompt}
+                onOpenFolder={handleTileOpenFolder}
+                onSelectFrom={handleTileSelectFrom}
                 checkedIds={checkedIds}
-                cleanup={
-                  <StudioCleanupBar
-                    selecting={selecting}
-                    visibleCount={visibleAssets.length}
-                    onCleanUp={cleanUpGallery}
-                  />
-                }
+                cleanup={galleryCleanup}
                 modelLabel={modelLabelOf}
-                onRegenerate={(asset) => void work.run(regenerate(asset))}
-                onSave={(asset) => void saveAsset(asset)}
-                onSelectMode={() => setSelecting(true)}
-                onUseAsReference={(asset) => void work.run(takeAsReference(asset))}
+                onRegenerate={handleTileRegenerate}
+                onSave={handleTileSave}
+                onSelectMode={handleGallerySelectMode}
+                onUseAsReference={handleTileUseAsReference}
                 referenceActionState={referenceActionState}
                 durations={thumbnails.durations}
                 eagerThumbnailCount={EAGER_THUMB_COUNT}
@@ -874,25 +897,25 @@ function StudioPaneSurface({
                 tileSize={tileSize}
                 tileSizes={TILE_SIZES}
                 visibleAssets={visibleAssets}
-                onCancel={(id) => void cancel(id)}
-                onDelete={remove}
-                onDismiss={dismissJob}
-                onHoverEnd={() => setHoverId('')}
-                onHoverStart={(asset) => void hoverPreview(asset)}
-                onKindChange={chooseKind}
-                onOpen={openDetail}
+                onCancel={handleTileCancel}
+                onDelete={handleTileDelete}
+                onDismiss={handleTileDismiss}
+                onHoverEnd={handleTileHoverEnd}
+                onHoverStart={handleTileHoverStart}
+                onKindChange={handleGalleryKindChange}
+                onOpen={handleTileOpen}
                 onResultsScroll={handleResultsScroll}
-                onRetry={retryJob}
-                onThumbnailError={(assetId) => markUrlBroken(assetId, 'thumb')}
+                onRetry={handleTileRetry}
+                onThumbnailError={handleTileThumbnailError}
                 onThumbnailLoad={thumbnails.onLoad}
                 onThumbnailStall={thumbnails.onStall}
                 onTileSizeChange={updateTileSize}
-                onToggleChecked={toggleChecked}
+                onToggleChecked={handleTileToggleChecked}
                 sharpOf={sharpOf}
                 sizing={sizing}
                 onSizingEnd={endSizing}
                 draggingId={dragHub.source?.from === 'asset' ? dragHub.source.asset.id : ''}
-                onTileDragStart={dragTile}
+                onTileDragStart={handleTileDragStart}
               />
             </div>
             <StudioPaneDock

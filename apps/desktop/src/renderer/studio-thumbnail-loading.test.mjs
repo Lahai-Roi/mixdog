@@ -246,6 +246,121 @@ test('a Studio kept behind another tab draws no tile again, and takes the curren
   }
 });
 
+test('typing, a run in flight and thumbnails landing draw no settled tile again', async (t) => {
+  window.localStorage.clear();
+  const { setInterval: browserInterval, clearInterval: browserClearInterval } = browserWindow;
+  browserWindow.setInterval = (...args) => globalThis.setInterval(...args);
+  browserWindow.clearInterval = (id) => globalThis.clearInterval(id);
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const storage = dom.window.Storage.prototype;
+  const { setItem } = storage;
+  const written = [];
+  storage.setItem = function (key, value) {
+    written.push(key);
+    return setItem.call(this, key, value);
+  };
+  // The last works stand past the eager ones, on their media address; one of them names no aspect ratio.
+  const works = Array.from({ length: 16 }, (_, index) => ({
+    ...assets[0],
+    id: `work-${index}`,
+    prompt: `work ${index}`,
+    options: index === 15 ? {} : { aspectRatio: index % 2 ? '16:9' : '1:1' },
+    createdAt: 100 - index,
+  }));
+  const lane = {
+    id: 'gemini',
+    label: 'Gemini',
+    authType: 'api',
+    authProvider: 'google',
+    authenticated: true,
+    kinds: ['image'],
+    image: {
+      models: [{ id: 'image-model', label: 'Image model' }],
+      defaultModel: 'image-model',
+      controls: { aspectRatio: ['1:1'], maxReferences: 3 },
+    },
+    video: null,
+  };
+  const api = {
+    mediaUrl: (id) => `https://mixdog.test/media/${id}`,
+    invokeCapability: async ({ capability, args = [] }) => {
+      let value = null;
+      if (capability === 'listMediaLanes') value = [lane];
+      if (capability === 'listMediaAssets') {
+        const rows = args[0].kind === 'image' ? works : [];
+        value = { assets: rows, total: rows.length };
+      }
+      if (capability === 'readMediaAsset') value = payload;
+      if (capability === 'startMediaJob') {
+        value = { ...args[0], id: 'run', status: 'running', progress: 0, startedAt: Date.now(), assetId: null };
+      }
+      return { value, snapshot: null };
+    },
+  };
+  const referenceStore = { read: async () => [], write: async () => {}, remove: async () => {} };
+  const host = document.createElement('main');
+  document.body.append(host);
+  const root = createRoot(host);
+  const tile = (id) => host.querySelector(`[data-studio-asset-id="${id}"]`);
+  const redrawn = async (action) => {
+    resetRenderCount();
+    await act(async () => action());
+    return renderCount().names;
+  };
+  try {
+    await act(async () => root.render(React.createElement(StudioPane, { api, referenceStore })));
+    await waitFor(() => host.querySelectorAll('[data-studio-asset-id] img').length === works.length);
+    await act(async () => tile('work-0').querySelector('[aria-label="Regenerate"]').click());
+    await waitFor(() => host.querySelector('.studio-pending-meta'));
+
+    const prompt = host.querySelector('textarea');
+    prompt.blur();
+    prompt.focus();
+    // React loaded before this file's DOM, so it reads a field's change off the key.
+    const typed = await redrawn(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(prompt, 'a fox');
+      prompt.dispatchEvent(new window.KeyboardEvent('keyup', { key: 'x', bubbles: true }));
+    });
+    assert.equal(prompt.value, 'a fox');
+    assert.ok(typed.StudioPaneSurface > 0);
+    assert.deepEqual([typed.StudioGallery, typed.StudioAssetTile], [undefined, undefined]);
+
+    const clock = () => host.querySelector('.studio-pending-meta').textContent;
+    const started = clock();
+    const ticked = await redrawn(() => t.mock.timers.tick(3_000));
+    assert.notEqual(clock(), started);
+    assert.ok(ticked.PendingTile > 0);
+    assert.deepEqual([ticked.StudioPaneSurface, ticked.StudioAssetTile], [undefined, undefined]);
+
+    resetRenderCount();
+    await act(async () => tile('work-14').querySelector('img').dispatchEvent(new window.Event('error')));
+    await waitFor(() => tile('work-14').querySelector('img')?.src.startsWith('data:'));
+    assert.equal(renderCount().names.StudioAssetTile, 2, 'one tile: its address withdrawn, then its fallback landed');
+
+    const shapes = () => works.map(({ id }) => tile(id).getAttribute('style'));
+    const laidOut = shapes();
+    written.length = 0;
+    const loaded = await redrawn(() => {
+      for (const { id } of works) {
+        const image = tile(id).querySelector('img');
+        Object.defineProperty(image, 'naturalWidth', { configurable: true, value: 400 });
+        Object.defineProperty(image, 'naturalHeight', { configurable: true, value: 100 });
+        image.dispatchEvent(new window.Event('load'));
+      }
+    });
+    assert.equal(host.querySelectorAll('.studio-thumbnail-image[data-ready="true"]').length, works.length);
+    assert.deepEqual(written, []);
+    assert.deepEqual(shapes(), laidOut);
+    assert.deepEqual([loaded.StudioPaneSurface, loaded.StudioAssetTile], [undefined, undefined]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    storage.setItem = setItem;
+    browserWindow.setInterval = browserInterval;
+    browserWindow.clearInterval = browserClearInterval;
+  }
+});
+
 test('thumbnail hydration cancels active work on unmount and skips already-cancelled work', async () => {
   const parent = new AbortController();
   let signal;

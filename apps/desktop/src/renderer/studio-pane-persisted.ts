@@ -1,7 +1,5 @@
-import { useState } from 'react';
-import { mediaFrameRatio } from './studio-gallery-layout';
-import type { MediaAsset } from './studio-support';
-import { RATIO_CACHE_KEY, TILE_SIZE_KEY, TILE_SIZES } from './studio-pane-support';
+import { useCallback, useState } from 'react';
+import { TILE_SIZE_KEY, TILE_SIZES } from './studio-pane-support';
 
 /** Gallery density (top-right control), remembered across sessions. */
 export function useStudioTileSize(): [number, (next: number) => void] {
@@ -9,40 +7,13 @@ export function useStudioTileSize(): [number, (next: number) => void] {
     const stored = Number(window.localStorage.getItem(TILE_SIZE_KEY));
     return TILE_SIZES.includes(stored as (typeof TILE_SIZES)[number]) ? stored : TILE_SIZES[1];
   });
-  const updateTileSize = (next: number) => {
+  const updateTileSize = useCallback((next: number) => {
     setTileSize(next);
     try {
       window.localStorage.setItem(TILE_SIZE_KEY, String(next));
     } catch {
       // Density is a convenience.
     }
-  };
+  }, []);
   return [tileSize, updateTileSize];
-}
-
-function storedThumbRatios(): Record<string, number> {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(RATIO_CACHE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? (raw as Record<string, number>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function useStudioThumbRatios(): [Record<string, number>, (asset: MediaAsset) => void] {
-  const [ratios, setRatios] = useState<Record<string, number>>(storedThumbRatios);
-  const rememberRatio = (asset: MediaAsset) => {
-    setRatios((current) => {
-      if (current[asset.id]) return current;
-      // Another window's Studio keeps its ratios in the same place.
-      const next = { ...storedThumbRatios(), ...current, [asset.id]: mediaFrameRatio(asset) };
-      try {
-        window.localStorage.setItem(RATIO_CACHE_KEY, JSON.stringify(next));
-      } catch {
-        // Ratio cache is a convenience.
-      }
-      return next;
-    });
-  };
-  return [ratios, rememberRatio];
 }

@@ -510,10 +510,55 @@ function removeBusyId(setBusy: Dispatch<SetStateAction<ReadonlySet<string>>> | u
   });
 }
 
+/** What "Use as reference" says of a work, under this draft and model. */
+function referenceStateReader({
+  attachments,
+  busyReferenceIds,
+  controls,
+  kind,
+  lane,
+  options,
+  shownPictureIds,
+}: Pick<
+  StudioAssetRoutesInput,
+  'attachments' | 'busyReferenceIds' | 'controls' | 'kind' | 'lane' | 'options' | 'shownPictureIds'
+>) {
+  return (asset: Pick<MediaAsset, 'id' | 'kind'>): StudioActionState =>
+    studioReferenceActionState({
+      controls,
+      hasLane: Boolean(lane),
+      kind,
+      options,
+      attachments,
+      assetKind: asset.kind,
+      assetId: asset.id,
+      shownCopy: Boolean(shownPictureIds?.has(asset.id)),
+      busy: Boolean(busyReferenceIds?.has(asset.id)),
+    });
+}
+
+/** What "To video" says of a work, with these lanes. */
+function videoStateReader({
+  busyVideoIds,
+  lanes,
+  pictureVideo,
+  soundVideo,
+}: Pick<StudioAssetRoutesInput, 'busyVideoIds' | 'lanes'> & {
+  pictureVideo: StudioPictureVideoTarget | null;
+  soundVideo: StudioSoundVideoTarget | null;
+}) {
+  return (asset: Pick<MediaAsset, 'id' | 'kind'>): StudioActionState =>
+    studioMakeVideoState({
+      lanes,
+      soundVideo,
+      pictureVideo,
+      assetKind: asset.kind,
+      busy: Boolean(busyVideoIds?.has(asset.id)),
+    });
+}
+
 function buildStudioAssetRoutes(
   {
-    lanes,
-    lane,
     laneId,
     model,
     routes,
@@ -522,7 +567,6 @@ function buildStudioAssetRoutes(
     prompt,
     attachments,
     getDraft,
-    controls,
     clipLookOf,
     addAssetClip,
     addAssetReference,
@@ -536,38 +580,15 @@ function buildStudioAssetRoutes(
     setAttachments,
     setSelected,
     promptRef,
-    busyReferenceIds,
     setBusyReferenceIds,
-    busyVideoIds,
     setBusyVideoIds,
-    shownPictureIds,
     showToast = showDesktopToast,
   }: StudioAssetRoutesInput,
   soundVideo: StudioSoundVideoTarget | null,
-  pictureVideo: StudioPictureVideoTarget | null
+  pictureVideo: StudioPictureVideoTarget | null,
+  referenceActionState: ReturnType<typeof referenceStateReader>,
+  makeVideoState: ReturnType<typeof videoStateReader>
 ) {
-  const referenceActionState = (asset: Pick<MediaAsset, 'id' | 'kind'>): StudioActionState =>
-    studioReferenceActionState({
-      controls,
-      hasLane: Boolean(lane),
-      kind,
-      options,
-      attachments,
-      assetKind: asset.kind,
-      assetId: asset.id,
-      shownCopy: Boolean(shownPictureIds?.has(asset.id)),
-      busy: Boolean(busyReferenceIds?.has(asset.id)),
-    });
-
-  const makeVideoState = (asset: Pick<MediaAsset, 'id' | 'kind'>): StudioActionState =>
-    studioMakeVideoState({
-      lanes,
-      soundVideo,
-      pictureVideo,
-      assetKind: asset.kind,
-      busy: Boolean(busyVideoIds?.has(asset.id)),
-    });
-
   /** `target`: the slot a work dropped on fills or replaces, which a full set of slots allows too. */
   const takeAsReference = async (asset: MediaAsset, target?: StudioSlotTarget | null): Promise<void> => {
     const state = referenceActionState(asset);
@@ -658,10 +679,19 @@ function buildStudioAssetRoutes(
 
 /** Pure factory for the Studio asset-route actions (`makeVideo`, `takeAsReference`, `referenceActionState`, `makeVideoState`). */
 export function createStudioAssetRoutes(input: StudioAssetRoutesInput) {
+  const soundVideo = studioSoundVideoTarget(input.lanes);
+  const pictureVideo = studioPictureVideoTarget(
+    input.lanes,
+    input.laneId,
+    input.model,
+    input.videoRoute ?? input.routes?.video
+  );
   return buildStudioAssetRoutes(
     input,
-    studioSoundVideoTarget(input.lanes),
-    studioPictureVideoTarget(input.lanes, input.laneId, input.model, input.videoRoute ?? input.routes?.video)
+    soundVideo,
+    pictureVideo,
+    referenceStateReader(input),
+    videoStateReader({ ...input, soundVideo, pictureVideo })
   );
 }
 
@@ -775,16 +805,22 @@ export function useStudioAssetRoutes(
     () => studioPictureVideoTarget(input.lanes, input.laneId, input.model, { laneId: videoLaneId, model: videoModel }),
     [input.lanes, input.laneId, input.model, videoLaneId, videoModel]
   );
+  const { attachments, controls, kind, lane, lanes, options, shownPictureIds } = input;
+  // The gallery draws by these answers: they are new functions only when an answer can differ.
+  const referenceActionState = useMemo(
+    () => referenceStateReader({ attachments, busyReferenceIds, controls, kind, lane, options, shownPictureIds }),
+    [attachments, busyReferenceIds, controls, kind, lane, options, shownPictureIds]
+  );
+  const makeVideoState = useMemo(
+    () => videoStateReader({ busyVideoIds, lanes, pictureVideo, soundVideo }),
+    [busyVideoIds, lanes, pictureVideo, soundVideo]
+  );
   const routes = buildStudioAssetRoutes(
-    {
-      ...input,
-      busyReferenceIds,
-      setBusyReferenceIds,
-      busyVideoIds,
-      setBusyVideoIds,
-    },
+    { ...input, setBusyReferenceIds, setBusyVideoIds },
     soundVideo,
-    pictureVideo
+    pictureVideo,
+    referenceActionState,
+    makeVideoState
   );
   return {
     ...routes,

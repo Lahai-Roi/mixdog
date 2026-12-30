@@ -51,15 +51,23 @@ function createSharpPictures() {
 
 export function useStudioSharpPictures(load: (asset: MediaAsset) => Promise<string>) {
   const [pictures] = useState(createSharpPictures);
+  /** One handle per work, so a tile given its own again is given nothing new. */
+  const [handles] = useState(() => new WeakMap<MediaAsset, StudioSharpPicture>());
   const loadRef = useRef(load);
   loadRef.current = load;
   useEffect(() => () => pictures.retain(() => false), [pictures]);
   const sharpOf = useCallback(
-    (asset: MediaAsset): StudioSharpPicture => ({
-      held: () => pictures.held(asset.id),
-      read: () => pictures.read(asset.id, () => loadRef.current(asset)),
-    }),
-    [pictures]
+    (asset: MediaAsset): StudioSharpPicture => {
+      const known = handles.get(asset);
+      if (known) return known;
+      const handle = {
+        held: () => pictures.held(asset.id),
+        read: () => pictures.read(asset.id, () => loadRef.current(asset)),
+      };
+      handles.set(asset, handle);
+      return handle;
+    },
+    [handles, pictures]
   );
   return { sharpOf, retainSharp: pictures.retain };
 }
