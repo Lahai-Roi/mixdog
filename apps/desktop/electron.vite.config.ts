@@ -658,13 +658,7 @@ export default defineConfig({
               peer: [['remote-transport-peer.html']],
             },
             apps: ['desktop', 'web'],
-            opensPanes: [
-              'MarkdownBody.tsx',
-              'bootstrap.tsx',
-              'remote-shim.ts',
-              'native-download-hook.ts',
-              'core-direct/install.ts',
-            ],
+            opensPanes: ['MarkdownBody.tsx', 'bootstrap.tsx'],
             guests: { pages: ['separate.html'], mounts: ['bootstrap.tsx'] },
             names: {
               'i18n.ts': 'i18n',

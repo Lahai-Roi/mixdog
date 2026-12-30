@@ -108,23 +108,6 @@ function assignChunks(plan: BootPlan, { getModuleIds, getModuleInfo }: ManualChu
   );
   const panes = demandedBy(openers);
   const demanded = demandedBy(ids).map(({ id }) => id);
-  // Dynamic imports reachable from each app (transitively through static and dynamic edges).
-  const appReachable = new Map<string, Set<string>>();
-  for (const page of pages) {
-    const pagePlanned = new Set(page.steps.flat());
-    const entryClosure = new Set((page.steps[0] ?? []).flatMap((id) => [...closure(id)]));
-    const seen = new Set<string>(pagePlanned);
-    for (const id of seen) {
-      for (const next of importsOf(id)) seen.add(next);
-      for (const next of getModuleInfo(id)?.dynamicallyImportedIds ?? []) {
-        if (!known.has(next)) continue;
-        // The shared entry branches per page (desktop vs web); do not walk into another page's planned steps.
-        if (entryClosure.has(id) && planned.has(next) && !pagePlanned.has(next)) continue;
-        seen.add(next);
-      }
-    }
-    appReachable.set(page.name, seen);
-  }
 
   const label = (id: string): string => posix.relative(root, slashed(id).replace(/^\0/, ''));
   const labels = (list: readonly string[]): string => list.map(label).sort().join(',');
@@ -137,19 +120,15 @@ function assignChunks(plan: BootPlan, { getModuleIds, getModuleInfo }: ManualChu
       )
       .map((entry) => entry.id);
 
-  const cssOnlyEntry = (start: string): boolean =>
-    [...closure(start)].every((member) => member === start || STYLESHEET.test(member));
-
-  /** Where a page loads a module: the step (plus its entry for CSS-only roots to preserve cascade order), and what may load it sooner. */
+  /** Where a page loads a module: the step, the first of it that reaches the module, and what may load it sooner. */
   const place = (page: (typeof pages)[number], id: string): { planned: boolean; key: string } => {
     const at = page.steps.findIndex((step) => step.some((start) => closure(start).has(id)));
     const by = page.steps[at]?.find((start) => closure(start).has(id));
     const begun = new Set(page.steps.slice(0, at < 0 ? undefined : at + 1).flat());
     const sooner = loading(early.get(page.name) ?? [], id, (importer) => begun.has(importer));
-    const tag = by === undefined ? '' : cssOnlyEntry(by) ? `${at}:${label(by)}` : String(at);
     return {
       planned: by !== undefined,
-      key: [tag, ...(sooner.length > 0 ? [labels(sooner)] : [])].join('+'),
+      key: [by === undefined ? '' : `${at}:${label(by)}`, ...(sooner.length > 0 ? [labels(sooner)] : [])].join('+'),
     };
   };
 
@@ -169,13 +148,7 @@ function assignChunks(plan: BootPlan, { getModuleIds, getModuleInfo }: ManualChu
     if (without.length === plan.apps.length) continue;
     const key = [...places].filter(([, where]) => where.key).map(([page, where]) => `${page}=${where.key}`);
     // An app that did not load it at the start loads it with whatever imports it on demand.
-    if (without.length > 0) {
-      key.push(
-        `later=${labels(
-          demanded.filter((entry) => closure(entry).has(id) && without.some((app) => appReachable.get(app)?.has(entry)))
-        )}`
-      );
-    }
+    if (without.length > 0) key.push(`later=${labels(demanded.filter((entry) => closure(entry).has(id)))}`);
     const group = groups.get(key.join(' '));
     if (group) group.push(id);
     else groups.set(key.join(' '), [id]);
@@ -210,25 +183,7 @@ function assignChunks(plan: BootPlan, { getModuleIds, getModuleInfo }: ManualChu
       return !getModuleInfo(id)?.isIncluded && imports.length > 0 && imports.every((next) => shared.includes(next));
     });
     const members = new Set([...shared, ...bringers]);
-    const matched = names.filter(({ id }) => members.has(id));
-    if (matched.length > 1) {
-      // Keep the primary named root with the shared group and give any leaf-only named sibling its own chunk.
-      const primary = matched[0];
-      const extras = new Set(
-        matched
-          .slice(1)
-          .filter(({ id }) => ![...members].some((other) => other !== id && importsOf(other).includes(id)))
-          .map(({ id }) => id)
-      );
-      for (const { id, name } of matched.slice(1)) {
-        if (extras.has(id)) chunks.set(id, name);
-      }
-      for (const id of members) {
-        if (!extras.has(id)) chunks.set(id, primary.name);
-      }
-      continue;
-    }
-    const name = matched[0]?.name ?? ownName(shared.map(label));
+    const name = names.find(({ id }) => members.has(id))?.name ?? ownName(shared.map(label));
     for (const id of members) chunks.set(id, name);
   }
   keepFromGuests(chunks, {
