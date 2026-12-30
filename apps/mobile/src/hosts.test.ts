@@ -7,11 +7,14 @@ import {
   emptyHostBook,
   extractPairingLink,
   fetchHostPresence,
+  forgetHost,
   installPageRelayOrigin,
   pairingTextFromAppUrl,
+  readHostBook,
   redeemCode,
   redeemCodeAt,
   rememberHost,
+  type HostBook,
 } from './hosts.ts';
 
 const DEVICE = '0123456789abcdef0123456789abcdef';
@@ -93,6 +96,36 @@ test('codeRelayOrigins tries the hint, then saved hosts, never the upstream defa
   assert.deepEqual(codeRelayOrigins(emptyHostBook(), 'https://hint.example'), ['https://hint.example']);
   assert.deepEqual(codeRelayOrigins(emptyHostBook(), null), [DEFAULT_RELAY_ORIGIN]);
   assert.deepEqual(codeRelayOrigins(emptyHostBook(), 'http://not-allowed.example'), [DEFAULT_RELAY_ORIGIN]);
+});
+
+test('forgetting the last PC of a personal relay keeps redeeming codes there, across a restart', () => {
+  const mine = { url: `https://mine.example/d/${DEVICE}/`, deviceId: DEVICE };
+  const upstream = { url: `${DEFAULT_RELAY_ORIGIN}/d/${OTHER}/`, deviceId: OTHER };
+  const reload = (book: HostBook) => readHostBook(JSON.stringify(book));
+
+  const forgotten = reload(forgetHost(rememberHost(emptyHostBook(), mine, 1), mine.url));
+  assert.deepEqual(forgotten.hosts, []);
+  assert.deepEqual(codeRelayOrigins(forgotten), ['https://mine.example']);
+
+  assert.deepEqual(forgetHost(emptyHostBook(), 'not a url'), emptyHostBook());
+  const upstreamOnly = forgetHost(rememberHost(emptyHostBook(), upstream, 1), upstream.url);
+  assert.deepEqual(upstreamOnly, emptyHostBook());
+  assert.deepEqual(codeRelayOrigins(readHostBook('{"hosts":[],"relay":"http://not-allowed.example"}')), [
+    DEFAULT_RELAY_ORIGIN,
+  ]);
+});
+
+test('a forgotten relay gets no code while another PC is saved, nor after one was paired', () => {
+  const a = { url: `https://a.example/d/${DEVICE}/`, deviceId: DEVICE };
+  const b = { url: `https://b.example/d/${OTHER}/`, deviceId: OTHER };
+  const onlyA = rememberHost(emptyHostBook(), a, 1);
+
+  const pairedB = rememberHost(forgetHost(onlyA, a.url), b, 2);
+  assert.deepEqual(codeRelayOrigins(pairedB), ['https://b.example']);
+  assert.deepEqual(codeRelayOrigins(forgetHost(pairedB, b.url)), ['https://b.example']);
+
+  const keptB = forgetHost(rememberHost(onlyA, b, 2), a.url);
+  assert.deepEqual(codeRelayOrigins(keptB), ['https://b.example']);
 });
 
 test('redeemCodeAt falls back to secondary relay and ranks failure reasons', async () => {

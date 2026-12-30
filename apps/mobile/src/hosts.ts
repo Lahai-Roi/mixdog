@@ -14,6 +14,8 @@ export interface HostBook {
   hosts: PairedHost[];
   /** URL of the host to open at launch. */
   last: string;
+  /** Origin of the personal relay whose last saved PC was forgotten: with no PC saved, 6-digit codes are still redeemed there. */
+  relay?: string;
 }
 
 export function parsePairingLink(text: unknown): { url: string; deviceId: string } | null {
@@ -72,7 +74,12 @@ export function rememberHost(
 
 export function forgetHost(book: HostBook, url: string): HostBook {
   const hosts = book.hosts.filter((host) => host.url !== url);
-  return { hosts, last: book.last === url ? '' : book.last };
+  const origin = parseAllowedRelayOrigin(url);
+  const personal =
+    origin !== null &&
+    origin !== UPSTREAM_RELAY_ORIGIN &&
+    !hosts.some((host) => parseAllowedRelayOrigin(host.url) === origin);
+  return { ...book, hosts, last: book.last === url ? '' : book.last, ...(personal && { relay: origin }) };
 }
 
 /** Prefix of the cookie, one per PC on its relay's origin, that tells the relay page the PC was forgotten here and when.
@@ -133,7 +140,7 @@ export async function fetchHostPresence(
 /** Tolerant load: anything unexpected in storage yields an empty book. */
 export function readHostBook(raw: string | null | undefined): HostBook {
   try {
-    const parsed = JSON.parse(raw || '') as { hosts?: unknown; last?: unknown };
+    const parsed = JSON.parse(raw || '') as { hosts?: unknown; last?: unknown; relay?: unknown };
     const hosts: PairedHost[] = [];
     for (const item of Array.isArray(parsed.hosts) ? parsed.hosts : []) {
       const link = parsePairingLink((item as { url?: unknown })?.url);
@@ -146,7 +153,8 @@ export function readHostBook(raw: string | null | undefined): HostBook {
       });
     }
     const last = typeof parsed.last === 'string' && hosts.some((host) => host.url === parsed.last) ? parsed.last : '';
-    return { hosts: hosts.slice(0, MAX_SAVED_HOSTS), last };
+    const relay = parseAllowedRelayOrigin(parsed.relay);
+    return { hosts: hosts.slice(0, MAX_SAVED_HOSTS), last, ...(relay && { relay }) };
   } catch {
     return emptyHostBook();
   }
@@ -156,12 +164,14 @@ export function readHostBook(raw: string | null | undefined): HostBook {
  *  verification builds that pair against a staging relay. */
 declare const __MIXDOG_RELAY_ORIGIN__: string | undefined;
 
+const UPSTREAM_RELAY_ORIGIN = 'https://192-255-139-161.sslip.io';
+
 /** The relay every install dials unless told otherwise; where a 6-digit code
  *  typed on a fresh phone is redeemed. */
 export const DEFAULT_RELAY_ORIGIN =
   typeof __MIXDOG_RELAY_ORIGIN__ === 'string' && __MIXDOG_RELAY_ORIGIN__
     ? __MIXDOG_RELAY_ORIGIN__
-    : 'https://192-255-139-161.sslip.io';
+    : UPSTREAM_RELAY_ORIGIN;
 
 /** The six digits in what was typed (`482·917`, `482 917`), or null. */
 export function parseCodeInput(text: unknown): string | null {
@@ -237,10 +247,11 @@ export function installPageRelayOrigin(text: unknown): string | null {
 }
 
 /** Ordered, deduplicated relay origins to try when redeeming a 6-digit code:
- *  a just-scanned relay hint first, then saved PC relays (most recent first).
- *  The upstream default relay is only tried when neither exists (fresh phone),
- *  so a failing own relay never sends the code to it; a build-time injected
- *  relay is the user's own and stays as a last fallback. */
+ *  a just-scanned relay hint first, then saved PC relays (most recent first),
+ *  or with no PC saved the personal relay of the last one forgotten. The
+ *  upstream default relay is only tried when none exists (fresh phone), so a
+ *  failing own relay never sends the code to it; a build-time injected relay
+ *  is the user's own and stays as a last fallback. */
 export function codeRelayOrigins(book: HostBook, hintOrigin?: string | null): string[] {
   const out: string[] = [];
   const add = (candidate: unknown): void => {
@@ -250,6 +261,7 @@ export function codeRelayOrigins(book: HostBook, hintOrigin?: string | null): st
   };
   add(hintOrigin);
   for (const host of book.hosts) add(host.url);
+  if (book.hosts.length === 0) add(book.relay);
   const injected = typeof __MIXDOG_RELAY_ORIGIN__ === 'string' && __MIXDOG_RELAY_ORIGIN__ !== '';
   if (out.length === 0 || injected) add(DEFAULT_RELAY_ORIGIN);
   return out;

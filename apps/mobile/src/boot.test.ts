@@ -29,11 +29,14 @@ const STUBS: Record<string, string> = {
   '@capacitor/app':
     'export const App = { addListener: async (event, fn) => { if (event === "appUrlOpen") { globalThis.__mx.openUrl = fn;' +
     ' if (globalThis.__mx.openedWith) fn({ url: globalThis.__mx.openedWith }); } return { remove() {} }; },' +
+    ' getLaunchUrl: async () => { if (globalThis.__mx.launchUrlFails) throw new Error("no plugin");' +
+    ' return globalThis.__mx.launchUrl ? { url: globalThis.__mx.launchUrl } : undefined; },' +
     ' minimizeApp: async () => { globalThis.__mx.minimized += 1; } };',
   '@capacitor/browser': 'export const Browser = { open: async () => {} };',
   '@capacitor/core':
     'export const Capacitor = { getPlatform: () => globalThis.__mx.platform, isNativePlatform: () => true };' +
-    'export const CapacitorCookies = { setCookie: async (cookie) => { globalThis.__mx.cookies.push(cookie); } };' +
+    'export const CapacitorCookies = { setCookie: async (cookie) => { globalThis.__mx.cookies.push(cookie);' +
+    ' await globalThis.__mx.cookieGate; } };' +
     'export const CapacitorHttp = { request: async (o) => { globalThis.__mx.requests.push(o.url);' +
     ' if (globalThis.__mx.slowOrigin && o.url.startsWith(globalThis.__mx.slowOrigin)) await globalThis.__mx.slowPromise;' +
     ' if (!globalThis.__mx.presence) throw new Error("offline");' +
@@ -73,6 +76,8 @@ interface Boot {
     pcs?: string[];
     minimized: number;
     cookies: Record<'url' | 'key' | 'value' | 'expires', string>[];
+    /** Holds back every cookie write until it settles. */
+    cookieGate?: Promise<void>;
     openUrl?: (event: { url: string }) => void;
     /** The PC a launch opened by itself that has not connected since, as the native side keeps it. */
     pending: string;
@@ -93,6 +98,11 @@ async function boot(options: {
   saveFails?: boolean;
   /** The URL the app was opened with: Capacitor hands it to the first `appUrlOpen` listener. */
   openedWith?: string;
+  /** What `App.getLaunchUrl` answers. */
+  launchUrl?: string;
+  launchUrlFails?: boolean;
+  /** An earlier load of the page in this WebView already took the launch URL. */
+  launchUrlRead?: boolean;
   presence?: Record<string, boolean>;
   slowOrigin?: string;
   slowPromise?: Promise<unknown>;
@@ -138,6 +148,8 @@ async function boot(options: {
     saved: options.saved ?? null,
     saveFails: options.saveFails,
     openedWith: options.openedWith,
+    launchUrl: options.launchUrl,
+    launchUrlFails: options.launchUrlFails,
     presence: options.presence,
     slowOrigin: options.slowOrigin,
     slowPromise: options.slowPromise,
@@ -151,6 +163,7 @@ async function boot(options: {
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, __mx: mx });
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US', userAgent: '' }, configurable: true });
 
+  if (options.launchUrlRead) dom.window.sessionStorage.setItem('mixdog.launchUrlRead', '1');
   const screen = dom.window.document.getElementById('screen') as HTMLElement;
   let drawn = false;
   const seen = (): boolean => screen.querySelector('button') !== null;
@@ -562,6 +575,114 @@ test('a pairing link the app was started with opens its own PC, not the last one
   for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
   assert.equal(b.navigations.length, 1);
   assert.equal(JSON.parse(b.mx.stored ?? '{}').last, OFFICE);
+});
+
+const CONNECT_LINK = `mixdog://pair?link=${encodeURIComponent('https://relay.example.com/connect')}`;
+const turns = async (count = 20) => {
+  for (let i = 0; i < count; i += 1) await new Promise((r) => setImmediate(r));
+};
+
+test('a launch URL opens its own PC once, though appUrlOpen brings it again later', async () => {
+  const url = `mixdog://pair?link=${encodeURIComponent(OFFICE)}`;
+  const b = await boot({ saved: SAVED, launchUrl: url, settle: (x) => x.navigations.length > 0 });
+  b.mx.openUrl?.({ url });
+  await turns();
+  assert.equal(b.navigations.length, 1);
+  assert.equal(storedBook(b)?.last, OFFICE);
+  b.mx.openUrl?.({ url });
+  await settleUntil(() => b.navigations.length > 1);
+  assert.equal(b.navigations.length, 2, 'the user opening the same link again is not a repeat');
+});
+
+test('a launch URL that leads to the code screen is not replaced by the last PC', async () => {
+  const b = await boot({ saved: SAVED, launchUrl: CONNECT_LINK, settle: (x) => x.actions().includes('connect') });
+  await turns();
+  assert.deepEqual(b.actions(), ['connect', 'cancel']);
+  assert.equal(b.navigations.length, 0);
+});
+
+test('a launch URL whose PC cannot be saved falls back to the picker', async () => {
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => rejections.push(reason);
+  process.on('unhandledRejection', onRejection);
+  try {
+    const b = await boot({
+      saved: SAVED,
+      launchUrl: `mixdog://pair?link=${encodeURIComponent(OFFICE)}`,
+      saveFails: true,
+      settle: (x) => x.actions().length > 0,
+    });
+    await turns();
+    assert.ok(b.actions().includes('scan'));
+    assert.deepEqual(names(b), ['Desk'], 'the PC that was not saved is not listed');
+    assert.equal(b.navigations.length, 0);
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
+});
+
+test('a link that arrives while the last PC is being opened stops that open', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const b = await boot({
+    saved: SAVED,
+    launchUrlFails: true,
+    // The first sync fails, so the launch itself waits on the second.
+    onOriginSync: (_origins, idx) => {
+      if (idx === 0) throw new Error('bridge busy');
+      return gate;
+    },
+    settle: (x) => x.mx.bridgeCalls.filter(({ method }) => method === 'setAllowedOrigins').length === 2,
+  });
+  b.mx.openUrl?.({ url: CONNECT_LINK });
+  release();
+  await turns();
+  assert.deepEqual(b.actions(), ['connect', 'cancel']);
+  assert.equal(b.navigations.length, 0);
+});
+
+test('a later load of this page does not open the launch URL again', async () => {
+  const b = await boot({
+    saved: SAVED,
+    launchUrl: CONNECT_LINK,
+    launchUrlRead: true,
+    settle: (x) => x.navigations.length > 0,
+  });
+  assert.equal(b.navigations.length, 1);
+  assert.equal(b.everDrawn(), false);
+});
+
+for (const outcome of ['written', 'refused'] as const) {
+  test(`a PC opens only once the cookie of a PC just forgotten is ${outcome}`, async () => {
+    let settleCookie!: () => void;
+    const b = await offlineList();
+    b.mx.cookieGate = new Promise<void>((resolve, reject) => {
+      settleCookie = outcome === 'written' ? resolve : () => reject(new Error('cookie store'));
+    });
+    await forget(b, 'Desk');
+    b.screen.querySelector<HTMLButtonElement>('.mxp-pc')?.click();
+    await turns();
+    assert.equal(b.mx.cookies.length, 1);
+    assert.equal(b.navigations.length, 0);
+    settleCookie();
+    await settleUntil(() => b.navigations.length > 0);
+    assert.equal(b.navigations.length, 1);
+  });
+}
+
+test('after the last PC is forgotten, a code still goes to its relay alone', async () => {
+  const b = await boot({ saved: SAVED, search: '?manage=1', settle: (x) => x.actions().includes('open-pc') });
+  await forget(b, 'Desk');
+  const next = await boot({ saved: b.mx.stored, settle: (x) => x.actions().length > 0 });
+  click(next, 'enter-code');
+  const input = next.screen.querySelector('input') as HTMLInputElement;
+  input.value = '482917';
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  click(next, 'connect');
+  await settleUntil(() => next.mx.requests.length > 0);
+  await turns();
+  assert.deepEqual(next.mx.requests, ['https://relay.example.com/pair-code/resolve']);
 });
 
 test('ordinary saved-host startup syncs native allowed origins only once', async () => {

@@ -29,7 +29,12 @@ export async function openHostFlow(
   const previous = deps.getBook();
   const mine = rememberHost(previous, link, deps.now(), redeemed?.name);
   deps.setBook(mine);
-  await deps.saveBook();
+  try {
+    await deps.saveBook();
+  } catch (error) {
+    if (deps.getBook() === mine) deps.setBook(previous);
+    throw error;
+  }
   if (!deps.isCurrent()) return rollback(deps, previous, mine);
   await deps.syncOrigins();
   if (!deps.isCurrent()) return rollback(deps, previous, mine);

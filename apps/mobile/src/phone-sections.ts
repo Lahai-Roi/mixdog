@@ -11,6 +11,7 @@ import {
   SECTION_NAMES,
   type DesktopProtocolStatus,
   type DesktopSectionsApi,
+  type DesktopSectionChange,
   type DesktopSectionEntry,
   type DesktopSectionsPush,
   type RendererProtocolMethod,
@@ -22,6 +23,10 @@ import { isLastingNotice } from '../../desktop/src/shared/desktop-notice.ts';
  *  (remote-protocol-notifications.ts) as raises the connected client hears, through `subscribeDesktopNotices`. */
 const heldOnPhone = ({ section, value }: DesktopSectionEntry): boolean =>
   section !== 'notice' || isLastingNotice((value as { code?: unknown } | null | undefined)?.code);
+
+/** A change to an entry the phone does not hold removes the key, so one that stops being held goes too. */
+const changeOnPhone = (change: DesktopSectionChange): DesktopSectionChange =>
+  change.entry && !heldOnPhone(change.entry) ? { ...change, entry: null } : change;
 
 const statusOf = (client: Client): DesktopProtocolStatus => {
   const state = client.status.state;
@@ -95,7 +100,9 @@ export function createPhoneSections(
         };
         const source = sectionsSourceFromFoldStore(client.store, SECTION_NAMES, () => statusOf(client));
         const offs = [
-          source.subscribe(push),
+          source.subscribe((value) =>
+            push(value.kind === 'sections' ? { ...value, changes: value.changes.map(changeOnPhone) } : value)
+          ),
           client.on((event) => {
             if (event.type === 'status') push({ kind: 'status', status: statusOf(client) });
           }),

@@ -336,3 +336,27 @@ test('scoped section feeds fold notifications into the section store, survive ap
   rendered.dispose();
   assert.equal(b.events.size + b.changes.size + phone.listeners.size, 0);
 });
+
+test('an incremental notice change reaches the store only for a lasting notice, and one no longer lasting is removed', async () => {
+  const a = client('a');
+  const api = sections(boot(a));
+  const rendered = createSectionStore(api);
+  await rendered.ready();
+  const notice = (key: string, code: string | null, revision: number) => {
+    if (code === null) a.entries.delete(`notice:${key}`);
+    else a.entries.set(`notice:${key}`, { section: 'notice', key, revision, value: { key, code, params: {} } });
+    a.change({ type: 'section', section: 'notice', key });
+  };
+  const held = () => rendered.list('notice').map(({ key }) => key);
+
+  notice('sign-in', 'provider-sign-in-expired', 1);
+  assert.deepEqual(held(), []);
+  notice('disk-low:C', 'disk-low', 1);
+  notice('disk-low:D', 'disk-low', 1);
+  assert.deepEqual(held(), ['disk-low:C', 'disk-low:D']);
+  notice('disk-low:C', null, 2);
+  assert.deepEqual(held(), ['disk-low:D']);
+  notice('disk-low:D', 'provider-sign-in-expired', 2);
+  assert.deepEqual(held(), []);
+  rendered.dispose();
+});

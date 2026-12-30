@@ -89,6 +89,7 @@ const FAKES = {
   final String s;
   Uri(String s) { this.s = s; }
   public static Uri parse(String s) { return new Uri(s); }
+  public static String encode(String s) { return s == null ? "" : java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8); }
   public String toString() { return s; }
 }`,
   'android.net.Network': 'class Network { public long getNetworkHandle() { return 1; } }',
@@ -318,10 +319,26 @@ const FAKES = {
 }`,
   'android.webkit.WebViewClient': 'class WebViewClient {}',
   'android.webkit.DownloadListener': 'interface DownloadListener {}',
+  'android.webkit.CookieManager': `class CookieManager {
+  private static final CookieManager INSTANCE = new CookieManager();
+  public static CookieManager getInstance() { return INSTANCE; }
+  public void flush() {}
+}`,
+  'android.webkit.WebHistoryItem': `class WebHistoryItem {
+  private final String url;
+  public WebHistoryItem(String u) { this.url = u; }
+  public String getUrl() { return url; }
+}`,
+  'android.webkit.WebBackForwardList': `class WebBackForwardList {
+  private final WebHistoryItem current;
+  public WebBackForwardList(String u) { this.current = u == null ? null : new WebHistoryItem(u); }
+  public WebHistoryItem getCurrentItem() { return current; }
+}`,
   'android.webkit.WebView': `class WebView extends android.view.View {
   public final List<String> loads = new ArrayList<>();
   public String url;
   public String getUrl() { return url; }
+  public WebBackForwardList copyBackForwardList() { return new WebBackForwardList(url); }
   public void loadUrl(String u) { url = u; loads.add(u); }
   public boolean canGoBack() { return false; }
   public boolean canGoBackOrForward(int n) { return false; }
@@ -458,8 +475,9 @@ const SCENES = String.raw`class Scenes {
     return page.loads;
   }
   static void activityScenes() {
-    eq(linkOver(false), Arrays.asList(PICKER), "a pairing link over an open PC page shows the pairing screen");
-    eq(linkOver(true), Arrays.asList(PICKER), "a pairing link over a failing PC page is not taken back by its reload");
+    String pickerFromPc = PICKER + "&from=" + Uri.encode(PC);
+    eq(linkOver(false), Arrays.asList(pickerFromPc), "a pairing link over an open PC page shows the pairing screen");
+    eq(linkOver(true), Arrays.asList(pickerFromPc), "a pairing link over a failing PC page is not taken back by its reload");
     MainActivity started = launched(link(), null);
     eq(started.getBridge().getWebView().loads, Arrays.asList("https://localhost"), "a link that starts the app stays on the bundled screen");
     MainActivity onPicker = launched(new Intent("main"), null);

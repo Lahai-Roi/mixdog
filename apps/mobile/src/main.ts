@@ -210,9 +210,14 @@ function askForget(url: string): void {
       ui = { ...ui, forgetting: undefined };
       armBack(pairingBackAction(ui) !== null);
     },
-    onForget: () => void forgetSaved(host),
+    onForget: () => {
+      pendingForgets = Promise.all([pendingForgets, forgetSaved(host)]).catch(() => undefined);
+    },
   });
 }
+
+// The relay page reads the forgotten-PC cookie as it loads: no PC opens before the cookie is written.
+let pendingForgets: Promise<unknown> = Promise.resolve();
 
 /** Take a PC off this phone; neither the PC nor its relay is asked. */
 async function forgetSaved(host: PairedHost): Promise<void> {
@@ -239,13 +244,18 @@ async function forgetSaved(host: PairedHost): Promise<void> {
   ]);
 }
 
-/** Stop whatever open is running and return to the first screen. */
-function cancelOpen(): void {
+/** Stop whatever open is running. */
+function stopOpen(): void {
   if (navigating || ui.step === 'waiting' || ui.step === 'waiting-offline' || ui.opening) window.stop();
   openGeneration += 1;
   redeeming = false;
   navigating = false;
   window.clearTimeout(navigationWatchdog);
+}
+
+/** Stop whatever open is running and return to the first screen. */
+function cancelOpen(): void {
+  stopOpen();
   go('start');
 }
 
@@ -352,7 +362,7 @@ async function openHost(
       },
       saveBook,
       syncOrigins: async () => {
-        await Promise.all([syncOrigins(), setPendingLaunch(listIfOffline ? deviceIdOf(url) : '')]);
+        await Promise.all([syncOrigins(), setPendingLaunch(listIfOffline ? deviceIdOf(url) : ''), pendingForgets]);
       },
       isCurrent: () => attempt === openGeneration,
       onRedeemed: (name) => {
@@ -417,6 +427,7 @@ async function connectWithCode(): Promise<void> {
 async function connectFrom(text: string): Promise<void> {
   const link = extractPairingLink(text);
   if (!link) {
+    stopOpen();
     // The PC's phone tab may show the install/connect QR (`<relay>/app` or `/connect`);
     // remember its relay origin so the 6-digit code resolves against that relay too.
     const installOrigin = installPageRelayOrigin(text);
@@ -619,6 +630,38 @@ const hooks = {
   onForgetHost: askForget,
 };
 
+function openAppUrl(url: string): void {
+  const text = pairingTextFromAppUrl(url);
+  if (text === null) return;
+  const opened = connectFrom(text);
+  const attempt = openGeneration;
+  opened.catch(() => {
+    if (attempt === openGeneration) cancelOpen();
+  });
+}
+
+// The native side answers `getLaunchUrl` with the same URL for as long as the app runs, also to a later load of this page.
+const LAUNCH_URL_READ_KEY = 'mixdog.launchUrlRead';
+// The launch URL being opened: `appUrlOpen` may bring it a second time.
+let launchUrl = '';
+let launchUrlGeneration = 0;
+
+/** Open the URL the app was started with, unless something is already being opened. */
+async function openLaunchUrl(): Promise<void> {
+  if (manage || window.sessionStorage.getItem(LAUNCH_URL_READ_KEY)) return;
+  window.sessionStorage.setItem(LAUNCH_URL_READ_KEY, '1');
+  let url = '';
+  try {
+    url = (await App.getLaunchUrl())?.url ?? '';
+  } catch {
+    // `appUrlOpen` still brings it.
+  }
+  if (!url || openGeneration !== 0) return;
+  openAppUrl(url);
+  launchUrl = url;
+  launchUrlGeneration = openGeneration;
+}
+
 async function boot(): Promise<void> {
   // Screenshot switch: `?mxPairingPreview=<state>` renders one step with no
   // network, only when localStorage `mixdog.debug.pairingPreview` is "1".
@@ -636,9 +679,11 @@ async function boot(): Promise<void> {
   // A list the user reached holds no later launch back.
   await Promise.all([syncOrigins(), manage ? setPendingLaunch('') : readPendingLaunch()]);
   void App.addListener('appUrlOpen', ({ url }) => {
-    const text = pairingTextFromAppUrl(url);
-    if (text !== null) void connectFrom(text);
+    const repeated = url === launchUrl && openGeneration === launchUrlGeneration;
+    launchUrl = '';
+    if (!repeated) openAppUrl(url);
   });
+  await openLaunchUrl();
 
   // Only Android sideloads: iOS updates arrive through TestFlight. The native
   // side owns the release lookup; the launch only reads its cached state (a
